@@ -142,7 +142,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.replayingList = true;
         replayDepth++;
         try {
-            const plan = replayDepth === 1 && !ctx.immediateMode ? resolvePlan(list) : null;
+            const plan = replayDepth === 1 && !ctx.immediateMode && ctx.renderMode !== 0x1c02 ? resolvePlan(list) : null;
             for (const item of plan ?? list.commands) {
                 if ("fn" in item) run(item);
                 else emitListPrimitive(ctx, item, run);
