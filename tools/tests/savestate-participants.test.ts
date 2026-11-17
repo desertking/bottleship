@@ -367,6 +367,15 @@ test("imagehlp restores image mappings and clears them for an empty state", asyn
 });
 
 describe("schema pin and mutation", () => {
+    test("version 1 dispatcher state restores without vectored registrations", () => {
+        registerAllParticipants();
+        const dispatcher = savestateParticipants.all().find(p => p.id === "dispatcher")!;
+        const legacy = { wbufTail: 0, asyncEpoch: 2, uef: 0, callbacks: { nextCallbackId: 1, nextFrameId: 1, stubs: [] } };
+        const migration = dispatcher.migrations?.[1];
+        expect(migration?.schemaHash).toBe("88687a30dd0036f2");
+        expect(migration?.migrate(legacy)).toEqual({ ...legacy, veh: { nextHandle: 1, entries: [] } });
+    });
+
     test("participant versions and schema hashes are pinned; a change here needs a version bump", () => {
         registerAllParticipants();
         const undo = [new WinMM(), new DSound(), new DInput(), new DMusic(), new OpenGL32(), new D3D9()].map(m => m.registerSavestate());
@@ -384,7 +393,7 @@ describe("schema pin and mutation", () => {
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
             "scheduler": { version: 4, schemaHash: "fdd4fb1af912be88" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
-            "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
+            "dispatcher": { version: 2, schemaHash: "60ed80f21cfdf1fa" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
             "cpu": { version: 1, schemaHash: "4aad346ee75f6054" },
             "window-manager": { version: 1, schemaHash: "0a7d493b700e7f53" },
