@@ -1,7 +1,7 @@
 import { registerGlyphOutlineExports } from './glyph-outline-api';
 
 import { type HleDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
-import { registerPaintingDcStateExports } from './painting-dc-state';
+import { registerPaintingDcStateExports, applyDcOriginToExports } from './painting-dc-state';
 import { registerPaintingMiscExports } from './painting-misc';
 import { registerOutlineMetricsExports } from './outline-metrics';
 import { installedFontExternalLeadingEm } from './font-resource';
@@ -2691,6 +2691,12 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetCharABCWidthsA'] = charAbcWidths(false);
     exports['GetCharABCWidthsW'] = charAbcWidths(true);
 
+    applyDcOriginToExports(exports, [
+        'TextOutA', 'TextOutW', 'ExtTextOutA', 'ExtTextOutW', 'Rectangle', 'Ellipse', 'RoundRect',
+        'PatBlt', 'BitBlt', 'StretchBlt', 'Polyline', 'Polygon', 'PolyPolygon', 'PolylineTo', 'PolyBezier',
+        'PolyBezierTo', 'MoveToEx', 'LineTo', 'Arc', 'Pie', 'Chord', 'FillRgn', 'FrameRgn', 'PaintRgn',
+        'InvertRgn', 'StretchDIBits', 'SetDIBitsToDevice', 'PolyTextOutA', 'PolyTextOutW',
+    ], ['IntersectClipRect', 'ExcludeClipRect']);
     return exports;
 }
 

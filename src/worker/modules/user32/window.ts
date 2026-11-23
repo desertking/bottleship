@@ -31,6 +31,7 @@ import {
 } from './paint-region';
 import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
 import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } from './window-drawing';
+import { applyDcOriginToExports } from '../gdi32/painting-dc-state';
 import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { registerWindowPropExports } from './window-props';
@@ -3261,6 +3262,11 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         },
     });
     registerWindowDrawingExports(exports);
+    applyDcOriginToExports(exports, [
+        'DrawTextA', 'DrawTextW', 'DrawTextExA', 'DrawTextExW', 'FillRect', 'FrameRect', 'InvertRect',
+        'DrawEdge', 'DrawFocusRect', 'DrawIcon', 'DrawIconEx', 'DrawFrameControl', 'DrawStateA', 'DrawStateW',
+        'GrayStringA', 'GrayStringW', 'TabbedTextOutA', 'TabbedTextOutW',
+    ]);
 
 
     return exports;
