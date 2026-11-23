@@ -142,12 +142,6 @@ export function noteDialogOverlayCandidate(win: WindowInfo | undefined): void {
     }
 }
 
-/**
- * An app top-level window (a Delphi/VCL TForm, an MFC frame, Game Maker's TMessageForm)
- * smaller than the screen, shown while the game owns the screen. On Windows it is a
- * window above the game's surface, so it is on screen and takes the mouse even though
- * it is not a #32770 and often has neither caption nor system controls.
- */
 export function isOverlayFormCandidate(win: WindowInfo): boolean {
     if (win.nativeClassName === '#32770' || (win.style & WS_CHILD) !== 0) return false;
     return win.width > 0 && win.height > 0
@@ -163,7 +157,6 @@ export function forgetOverlayForm(hwnd: number): void {
     setPointerOverlayFormLive(resolveFrontOverlayFormHwnd() !== 0);
 }
 
-/** The frontmost live overlay form, or 0. Keystrokes go to it: it is the modal UI on screen. */
 export function resolveFrontOverlayFormHwnd(): number {
     let best = 0, bestRank = -Infinity;
     for (const hwnd of overlayForms) {
@@ -175,7 +168,6 @@ export function resolveFrontOverlayFormHwnd(): number {
     return best;
 }
 
-/** The frontmost live overlay form whose visual bounds contain the point, or 0. */
 export function resolveOverlayFormHitHwnd(screenX: number, screenY: number): number {
     let best = 0, bestRank = -Infinity;
     for (const hwnd of overlayForms) {

@@ -239,12 +239,6 @@ registerDcTeardown((hdc) => { _dcMapping.delete(hdc); _savedMappings.delete(hdc)
 
 const _savedMappings = new Map<number, DcMapping[]>();
 
-/**
- * Device offset of an MM_TEXT DC whose window or viewport origin moved: a logical point
- * lands at logical - windowOrg + viewportOrg. Delphi's VCL paints every TGraphicControl
- * (TLabel, TSpeedButton) through MoveWindowOrg on the parent's DC, so ignoring it draws
- * all of them at the parent's corner. Other map modes scale as well and are left alone.
- */
 export function dcDeviceShift(hdc: number): { dx: number; dy: number } | null {
     const m = _dcMapping.get(hdc);
     if (!m || m.mapMode !== MM_TEXT) return null;
@@ -253,11 +247,6 @@ export function dcDeviceShift(hdc: number): { dx: number; dy: number } | null {
     return dx || dy ? { dx, dy } : null;
 }
 
-/**
- * Apply the DC origin to drawing calls that take a DC first: the canvas is translated by
- * the device shift for the call, and the clip-rect setters get their logical rectangle
- * moved into device space. SaveDC/RestoreDC carry the mapping with the other attributes.
- */
 export function applyDcOriginToExports(exports: Record<string, ThunkImplementation>, drawNames: string[], clipNames: string[] = []): void {
     for (const name of drawNames) {
         const inner = exports[name];
