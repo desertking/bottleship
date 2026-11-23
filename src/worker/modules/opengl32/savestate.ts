@@ -6,7 +6,7 @@ import { System } from "../../core/system";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import {
     CMD_F32, CMD_I32, VERT_FLOATS, resetOpenGLContext,
-    type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack, type GLPrebakedItem,
+    type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
@@ -322,9 +322,6 @@ let colorReadback: { width: number; height: number; rgba: Uint8Array } | null = 
 /** @transient(copies handed to the blob store, so later in-place writes by the guest cannot change saved bytes; each copy is valid for one gpuVersion) */
 const textureCopies = new WeakMap<GLTextureObject, { version: number; source: Uint8Array; bytes: Uint8Array }>();
 
-/** @transient(copies handed to the blob store for baked list vertices, which are never written after baking) */
-const prebakedCopies = new WeakMap<Float32Array, Uint8Array>();
-
 type TypedCtor =
     | Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor
     | Int8ArrayConstructor | Int16ArrayConstructor | Int32ArrayConstructor
@@ -424,17 +421,6 @@ const encodePixels: Encoder = (value, _where, io, owner) => {
     return io.blob(copy.bytes);
 };
 
-const encodePrebaked: Encoder = (value, where, io) => {
-    if (value === null) return null;
-    const items = value as GLPrebakedItem[];
-    return items.map((item, i) => {
-        if (item.kind === "cmd") return encodePlain({ kind: item.kind, fn: item.fn, args: item.args }, `${where}[${i}]`);
-        let copy = prebakedCopies.get(item.flatVerts);
-        if (!copy) prebakedCopies.set(item.flatVerts, copy = ownedBytes(item.flatVerts));
-        return { kind: item.kind, mode: item.mode, count: item.count, flatVerts: copy.length > 0 ? io.blob(copy) : null };
-    });
-};
-
 const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     modelviewStack: record(GL_MATRIX_STACK_FIELDS),
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
@@ -451,7 +437,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     texGenQ: record(GL_TEXGEN_FIELDS),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
     textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels })),
-    displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS, { prebaked: encodePrebaked })),
+    displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
 };
 
 function encodeTop(value: unknown, where: string): SaveValue {
@@ -556,15 +542,9 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
     };
 }
 
-function restoreDisplayList(saved: SaveValue, blob: RestoreContext["blob"]): GLDisplayList {
+function restoreDisplayList(saved: SaveValue): GLDisplayList {
     const s = saved as Record<string, SaveValue>;
-    const prebaked = s.prebaked === null ? null : (s.prebaked as Array<Record<string, SaveValue>>).map((item): GLPrebakedItem => {
-        if (item.kind === "cmd") return { kind: "cmd", fn: item.fn as string, args: [...(item.args as number[])] };
-        const count = item.count as number;
-        const bytes = typeof item.flatVerts === "string" ? blob(item.flatVerts).slice() : new Uint8Array(0);
-        return { kind: "verts", mode: item.mode as number, count, flatVerts: new Float32Array(bytes.buffer, 0, bytes.byteLength >> 2) };
-    });
-    return { commands: decodePlain(s.commands!) as GLDisplayList["commands"], prebaked };
+    return { commands: decodePlain(s.commands!) as GLDisplayList["commands"], prebaked: null };
 }
 
 function restoreCva(saved: SaveValue): GLCvaState {
@@ -601,7 +581,7 @@ export function restoreOpenGL(
         if (saved === undefined) throw new Error(`opengl32: the saved state has no ${key}`);
         switch (key) {
             case "textures": target[key] = restoreMap(saved, v => restoreTexture(v, blob)); break;
-            case "displayLists": target[key] = restoreMap(saved, v => restoreDisplayList(v, blob)); break;
+            case "displayLists": target[key] = restoreMap(saved, restoreDisplayList); break;
             case "cva": ctx.cva = restoreCva(saved); break;
             case "commands": {
                 const s = saved as Record<string, SaveValue>;

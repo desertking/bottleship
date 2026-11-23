@@ -1,6 +1,6 @@
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
-    OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST,
+    OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
     CMD_I32, CMD_F32,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
@@ -507,26 +507,21 @@ export function emitArenaDraw(
     pushGLDrawCommand(ctx, mode, base, count, extraFlags, capture);
 }
 
-/** For pre-baked display list items — data is already triangle-assembled, apply texgen + transform now */
-export function emitDrawCommandFromPrebaked(ctx: OpenGLContext, mode: number, flatVerts: Float32Array, count: number): void {
+export function emitDrawCommandFromPrebaked(
+    ctx: OpenGLContext, mode: number, vertices: Float32Array, count: number, materialIndices?: Uint32Array,
+): void {
     if (count === 0) return;
-
     const arena = ctx.vertArena;
     arena.reserve(count);
     const base = arena.used;
-    const floats = count * VERT_FLOATS;
-    if (flatVerts.length === floats) arena.data.set(flatVerts, base);
-    else arena.data.set(flatVerts.subarray(0, floats), base);
-    arena.used = base + floats;
-    const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
-
-    if (ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T)) {
-        applyTexGenFlat(ctx, arena.data, base, count);
+    const end = count * VERT_FLOATS;
+    arena.data.set(vertices.length === end ? vertices : vertices.subarray(0, end), base);
+    if (materialIndices) {
+        for (let offset = base + VERT_SECONDARY_COLOR; offset < base + end; offset += VERT_FLOATS) {
+            arena.data[offset] = materialIndices[arena.data[offset]];
+        }
     }
-    applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
-    transformFlatVerts(ctx, arena.data, base, count);
-
-    pushGLDrawCommand(ctx, mode, base, count, 0, capture);
+    emitArenaDraw(ctx, mode, base, count);
 }
 
 export function createImmediateExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {

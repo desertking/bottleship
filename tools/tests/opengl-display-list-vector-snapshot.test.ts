@@ -37,7 +37,7 @@ describe("display-list attribute vector snapshots", () => {
 
     test("lit replay uses call-time vertices, normals, colour and UVs after source memory changes", () => {
         const { mem,ctx,call,put } = rig();
-        ctx.enableFlags.add(0x0B50); // lit lists intentionally use raw command replay
+        ctx.enableFlags.add(0x0B50);
         ctx.enableFlags.add(0x4000);
         ctx.enableFlags.add(0x0B57);
         ctx.colorMaterialParam = 0x1201; // diffuse, exposing compiled colour and normal

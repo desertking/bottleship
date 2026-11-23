@@ -13,7 +13,7 @@ import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
 import { createWglExports, createWglState, resetWglState, type WglState } from "./wgl";
-import { createListExports } from "./lists";
+import { createListExports, snapshotCallLists } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
@@ -112,11 +112,8 @@ export class OpenGL32 implements IModule {
         const listControl = new Set<string>([
             "glNewList",
             "glEndList",
-            "glCallList",
-            "glCallLists",
             "glDeleteLists",
             "glGenLists",
-            "glListBase",
             "glIsList",
         ]);
 
@@ -130,7 +127,8 @@ export class OpenGL32 implements IModule {
                 }
 
                 if (ctx.compilingList !== null) {
-                    const snapshot = snapshotAttributeVector(name, args, ctx);
+                    const snapshot = name === "glCallLists" ? snapshotCallLists(ctx, args)
+                        : snapshotAttributeVector(name, args, ctx);
                     ctx.compilingCommands.push(snapshot ?? { fn: name, args: [...args] });
 
                     // GL_COMPILE: record only, no execution side effects.

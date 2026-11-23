@@ -28,12 +28,6 @@ export const VERT_SECONDARY_COLOR = 15;
 
 export const VERT_FOG_DIST = 8;
 
-// ---- Pre-baked display list types ----
-
-export type GLPrebakedItem =
-    | { kind: 'cmd'; fn: string; args: number[] }
-    | { kind: 'verts'; mode: number; flatVerts: Float32Array; count: number };
-
 export const enum GLDrawCommandType {
     CLEAR = 0,
     DRAW = 1,
@@ -536,9 +530,14 @@ export interface GLTexGenState {
 
 // ---- Display list ----
 
+export type GLListCommand = {
+    fn: string;
+    args: number[];
+};
+
 export interface GLDisplayList {
-    commands: Array<{ fn: string; args: number[] }>;
-    prebaked: GLPrebakedItem[] | null;
+    commands: GLListCommand[];
+    prebaked: null;
 }
 
 // ---- Frame snapshot for debug ----
@@ -713,7 +712,7 @@ export interface OpenGLContext {
     listBase: number;
     compilingList: number | null;
     compilingListMode: number;
-    compilingCommands: Array<{ fn: string; args: number[] }>;
+    compilingCommands: GLListCommand[];
     replayingList: boolean;
 
     // Command stream for backend + the vertex arena its DRAW records point into
