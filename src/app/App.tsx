@@ -77,7 +77,7 @@ import { INPUT_BUFFER_SIZE, INPUT_INDEX } from "../input/sab-layout";
 import { GuestCursorRenderer } from "./guest-cursor";
 import { inputDevice } from "../input/virtual-device";
 import { relativeIntent } from "../input/relative-intent";
-import { HostPointerTrack, wheelPointerTarget, type PointerSpace } from "../input/host-pointer-track";
+import { HostPointerTrack, wheelPointerTarget, type HostPoint, type PointerSpace } from "../input/host-pointer-track";
 import { touchDriver } from "../input/touch/driver";
 import { TouchControlLayer, type TouchControlsHandle } from "./TouchControlLayer";
 import { TouchHud } from "./TouchHud";
@@ -200,6 +200,7 @@ const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
 let reExecBundleUrl: string | null = null;
 let globalWorker: Worker | null = null;
 const STALL_HINT_ENABLED = typeof window === "undefined" || new URLSearchParams(window.location.search).get("stallHint") !== "0";
+const NATIVE_CURSOR_ENABLED = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("nativeCursor") === "1";
 let globalSab: SharedArrayBuffer | null = null;
 let globalInputView: Int32Array | null = null;
 let globalOffscreen: OffscreenCanvas | null = null;
@@ -289,8 +290,6 @@ export default function App() {
   const isCanvasHoveredRef = useRef(false);
   /** Hit-tested against the canvas rect — the one input to whether we draw the pointer. */
   const isPointerOverCanvasRef = useRef(false);
-  /** Sprite position of a SOFTWARE D3D device cursor; null = draw at the pointer. */
-  const deviceCursorPosRef = useRef<{ x: number; y: number } | null>(null);
   const [gamesCatalog, setGamesCatalog] = useState<GameEntry[] | null>(null);
   useEffect(() => {
     loadGamesCatalog().then(setGamesCatalog);
@@ -1080,16 +1079,8 @@ export default function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    // The guest pointer has exactly one renderer (see ./guest-cursor). Position comes
-    // from the SAB the GUEST reads, not from inputDevice's copy: touch, harness injection
-    // and guest warps all publish there, and the drawn pointer must sit where the game
-    // believes the pointer is, whoever moved it.
     const guestCursor = new GuestCursorRenderer({
       getPosition: () => {
-        // A software D3D device cursor is a sprite the runtime moves on its own; the OS
-        // pointer never followed it, so the worker has to tell us where it is.
-        const sprite = deviceCursorPosRef.current;
-        if (sprite) return sprite;
         const view = globalInputView;
         return view ? { x: view[INPUT_INDEX.mouseX]!, y: view[INPUT_INDEX.mouseY]! } : null;
       },
@@ -1126,15 +1117,13 @@ export default function App() {
       focus: document.hasFocus(),
     });
 
-    // Pointer Lock fires no enter/leave and confines the pointer to the canvas by
-    // definition, so it counts as inside — that is a statement about the HOST pointer's
-    // whereabouts, not a branch in the drawing path.
     // The guest's pointer is drawn over the guest's screen and nowhere else; the letterbox
     // gets the host's own pointer back. Presence is a HIT TEST, not an enter/leave flag:
     // pointerleave does not arrive when the mouse crosses the border fast or with a button
     // held (the canvas keeps pointer capture), and a stale flag leaves our pointer painted
     // on the picture while the OS one is already out on the black — two cursors at once.
     const syncCursorPresence = () => {
+      guestCursor.setPointerLocked(pointerLockedRef.current);
       guestCursor.setPointerInside(isPointerOverCanvasRef.current || pointerLockedRef.current);
     };
 
@@ -1381,12 +1370,9 @@ export default function App() {
       setIsBufferInitialized(true);
     }
     const inputBuffer = globalSab;
-    // Redraw on publication, not only on the renderer's own frame: a motion commit is
-    // itself rAF-coalesced and lands after our tick has already run, which would leave
-    // the pointer a whole frame behind the position the guest was just handed.
     inputDevice.attach(globalInputView!, () => {
       globalWorker?.postMessage({ type: "input_tick" });
-      guestCursor.sync();
+      guestCursor.syncInputPublication();
     });
     assertVirtualPad();
     if (!audioEngine) {
@@ -1861,6 +1847,7 @@ export default function App() {
         updatePointerLockIntent();
       }
       if (event.data?.type === "input_reset") {
+        guestCursor.clearHostPosition();
         // Game switch: the worker's key/button diff baselines are back to zero, so a
         // level we are still holding would arrive in the next game as a fresh press.
         inputDevice.releaseAllSources();
@@ -1878,14 +1865,15 @@ export default function App() {
         // SetCursorPos moves the GUEST's cursor, so it applies whatever transport the host
         // happens to be using: Pointer Lock must not be observable by the guest, and gating
         // the warp on it would make a WinAPI contract depend on a host decision.
+        guestCursor.useGuestPosition();
         inputDevice.warpPointer(Number(event.data.x) | 0, Number(event.data.y) | 0);
         inputDevice.commit({ immediate: true });
       }
       if (event.data?.type === "device_cursor_pos") {
         const x = event.data.x;
-        deviceCursorPosRef.current = x === null || x === undefined
+        guestCursor.setDevicePosition(x === null || x === undefined
           ? null
-          : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
+          : { x: Number(x) | 0, y: Number(event.data.y) | 0 });
       }
       if (event.data?.type === "show_message_box") {
         const { id, text, caption, uType } = event.data;
@@ -2062,6 +2050,14 @@ export default function App() {
         })
       : () => {};
 
+    const trackHostCursor = (event: MouseEvent, guest: HostPoint) => {
+      const cursor = inputDevice.getCursor();
+      guestCursor.setHostPosition(
+        { x: event.clientX, y: event.clientY },
+        { x: cursor.x - guest.x, y: cursor.y - guest.y },
+      );
+    };
+
     // 5. Input Handlers
     // The canvas handlers are the MOUSE path only. Touch and pen belong to the touch
     // driver on the panel; letting both consume the same contact publishes two
@@ -2120,6 +2116,7 @@ export default function App() {
         event.clientX <= rect.right &&
         event.clientY >= rect.top &&
         event.clientY <= rect.bottom;
+      if (!insideCanvas) guestCursor.clearHostPosition();
       if (!insideCanvas && !hasCaptured) {
         hostPointerTrackRef.current.lose();
         if (isCanvasHoveredRef.current) {
@@ -2138,6 +2135,7 @@ export default function App() {
       // HostPointerTrack). Identical to publishing `guest` while nothing has warped.
       const target = hostPointerTrackRef.current.next(guest, inputDevice.getCursor(), space);
       inputDevice.setPointerAbsolute(target.x, target.y);
+      if (insideCanvas) trackHostCursor(event, guest);
       inputDevice.setButtonsMask(event.buttons, "hw-mouse");
       const dinputDX = Math.round(event.movementX * scaleX);
       const dinputDY = Math.round(event.movementY * scaleY);
@@ -2168,6 +2166,7 @@ export default function App() {
 
       isCanvasHoveredRef.current = false;
       hostPointerTrackRef.current.lose();
+      guestCursor.clearHostPosition();
       syncCursorPresence();
       const inputView = globalInputView;
       if (!inputView) return;
@@ -2322,6 +2321,7 @@ export default function App() {
     // pointer on the picture on a device with no mouse — without it the guest's cursor is
     // never drawn there and the fingertip offset has nothing to offset.
     const handlePanelPointer = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") guestCursor.clearHostPosition();
       updatePointerOverCanvas(event);
     };
     const handlePanelLeave = (event: PointerEvent) => {
@@ -2352,12 +2352,14 @@ export default function App() {
       inputDevice.setPointerBounds(space);
       // Same host pointer as writePointer's, so the same track: a wheel notch must not
       // republish a stale absolute position over a pointer the guest has warped.
+      const guest = clientToGuestPoint(rect, event.clientX, event.clientY, space);
       const wheelTarget = wheelPointerTarget(
-        locked, hostPointerTrackRef.current,
-        clientToGuestPoint(rect, event.clientX, event.clientY, space),
-        inputDevice.getCursor(), space,
+        locked, hostPointerTrackRef.current, guest, inputDevice.getCursor(), space,
       );
-      if (wheelTarget) inputDevice.setPointerAbsolute(wheelTarget.x, wheelTarget.y);
+      if (wheelTarget) {
+        inputDevice.setPointerAbsolute(wheelTarget.x, wheelTarget.y);
+        trackHostCursor(event, guest);
+      }
       // Normalize deltaY to CSS pixel equivalent regardless of deltaMode:
       //   DOM_DELTA_PIXEL (0): use as-is (~100px per notch → InputManager * 1.2 ≈ 120 WHEEL_DELTA)
       //   DOM_DELTA_LINE  (1): ~33px per line; 3 lines/notch → 99px → * 1.2 ≈ 120
@@ -3568,9 +3570,11 @@ export default function App() {
           ref={canvasRef}
           tabIndex={-1}
           className={cx(s, "app__canvas", uiSettings.canvasFiltering === "pixelated" && "app__canvas--pixelated")}
-          style={{ aspectRatio: `${guestResolution.width} / ${guestResolution.height}` }}
+          style={{
+            aspectRatio: `${guestResolution.width} / ${guestResolution.height}`,
+            cursor: NATIVE_CURSOR_ENABLED ? "auto" : undefined,
+          }}
         />
-        {/* The guest's pointer — the canvas hides the OS one unconditionally. See ./guest-cursor. */}
         <canvas ref={cursorCanvasRef} className={s["app__cursor"]} aria-hidden />
         {workerStatus === "ready" && showTouchControls && (
           <TouchControlLayer

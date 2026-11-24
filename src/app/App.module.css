@@ -40,9 +40,6 @@
   touch-action: none;
   position: relative;
   z-index: 1;
-  /* The guest's pointer is drawn by us (see app/guest-cursor.ts), so the OS one is
-     never wanted over the canvas — and Pointer Lock would hide it anyway. It still
-     takes over the moment the pointer leaves. */
   cursor: none;
   /* The canvas is programmatically focused (tabIndex -1) to capture keyboard input;
      suppress the browser focus ring — it's just visual noise around the game. */
