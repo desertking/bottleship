@@ -32,6 +32,7 @@ export interface ListPrimitive {
     finalColor: Float32Array | undefined;
 }
 
+// @transient(constant name set)
 const materialNames = new Set(["glMaterialf", "glMateriali", "glMaterialfv", "glMaterialiv"]);
 const vertexPattern = /^glVertex[234][fdis]$/;
 const normalPattern = /^glNormal3[fdbis]$/;

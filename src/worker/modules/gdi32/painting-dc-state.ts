@@ -237,6 +237,7 @@ function writePair(mem: Uint8Array, ptr: number, a: number, b: number): void {
 // DeleteDC/ReleaseDC drop the mapping with the DC — BeginPaint makes one per paint.
 registerDcTeardown((hdc) => { _dcMapping.delete(hdc); _savedMappings.delete(hdc); });
 
+// @transient(SaveDC origin stack, rebuilt by the guest next SaveDC)
 const _savedMappings = new Map<number, DcMapping[]>();
 
 export function dcDeviceShift(hdc: number): { dx: number; dy: number } | null {

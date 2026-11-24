@@ -48,8 +48,11 @@ export function snapshotCallLists(ctx: OpenGLContext, args: number[]): GLListCom
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const compilePrimitive = createListPrimitiveCompiler(ctx);
+    // @transient(prebake cache, rebuilt from the saved display-list commands)
     const localItems = new WeakMap<GLDisplayList, ListItem[] | null>();
+    // @transient(prebake cache, rebuilt from the saved display-list commands)
     let plans = new WeakMap<GLDisplayList, ListPlan>();
+    // @transient(recursion depth of the replay in progress, zero between calls)
     let replayDepth = 0;
 
     function compileLocal(list: GLDisplayList): ListItem[] | null {
