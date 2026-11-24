@@ -20,6 +20,7 @@ import type { Process } from "../core/process";
 export interface CrtConvHost {
     process: Process;
     readCString(ptr: number, maxLen: number): string;
+    readFloatCString(ptr: number): string;
     readWString(ptr: number, maxChars: number): string;
     writeCString(ptr: number, value: string): void;
     writeUint16(addr: number, value: number): void;
@@ -28,6 +29,9 @@ export interface CrtConvHost {
     /** Live guest address of the toupper LUT (0 until allocated). */
     caseUpperTableAddr(): number;
 }
+
+const decimalPrefix = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
+const nonWhitespace = /\S/;
 
 export function registerCrtConvExports(exports: Record<string, ThunkImplementation>, host: CrtConvHost): void {
 
@@ -59,7 +63,7 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
     }
 
     function atof(ptr: number): number {
-        const str = host.readCString(ptr, 256).trim();
+        const str = host.readFloatCString(ptr);
         const value = parseFloat(str);
         const result = Number.isFinite(value) ? value : 0;
         fpuPush(host.process.v86, result);
@@ -136,17 +140,13 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
     }
 
     function strtod(strPtr: number, endPtr: number): number {
-        const str = host.readCString(strPtr, 256);
-        let start = 0;
-        while (start < str.length && /\s/.test(str[start])) start++;
-        const value = parseFloat(str.slice(start));
-        const result = Number.isFinite(value) ? value : 0;
-        fpuPush(host.process.v86, result);
+        const str = host.readFloatCString(strPtr);
+        const value = parseFloat(str);
+        fpuPush(host.process.v86, Number.isFinite(value) ? value : 0);
         if (endPtr) {
-            // Find where parsing ended
-            const match = str.slice(start).match(/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/);
-            const consumed = match ? start + match[0].length : start;
-            Mem.writeUint32(endPtr, strPtr + consumed);
+            const match = decimalPrefix.exec(str);
+            const consumed = match ? match[0].length : str.search(nonWhitespace);
+            Mem.writeUint32(endPtr, strPtr + (consumed < 0 ? str.length : consumed));
         }
         return 0;
     }

@@ -184,6 +184,19 @@ export class Mem {
         return mem[address]!;
     }
 
+    static tryReadCStringBytes(address: number, limit: number): Uint8Array | null {
+        if (this.dataRoutes?.hasMappings) return null;
+        const mem = this.getMemory();
+        if (!mem || !Number.isInteger(address) || address <= 0 || address >= mem.length) return null;
+        const length = Math.min(limit, mem.length - address);
+        if ((this.validateRange && !this.validateRange(address, length, "r")) ||
+            (this.dataRoutes && !this.dataRoutes.isAccessible(address, length, false))) return null;
+        const end = address + length;
+        let cursor = address;
+        while (cursor < end && mem[cursor] !== 0) cursor++;
+        return cursor === end && length !== limit ? null : mem.subarray(address, cursor);
+    }
+
     static readBytes(address: number, length: number): Uint8Array | null {
         const mem = this.ensure(address, length, "r", "Mem.readBytes", "read");
         if (!mem) return null;

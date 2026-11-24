@@ -628,6 +628,7 @@ export class Msvcrt implements IModule {
         registerCrtConvExports(exports, {
             process: this.process,
             readCString: (p, max) => this.readCString(p, max),
+            readFloatCString: p => this.readFloatCString(p),
             readWString: (p, max) => this.readWString(p, max),
             writeCString: (p, v) => this.writeCString(p, v),
             writeUint16: (addr, value) => this.writeUint16(addr, value),
@@ -2402,6 +2403,13 @@ export class Msvcrt implements IModule {
             `${(pfend - pfbegin) >>> 2} entries, ${constructors.length} non-null`);
 
         return invokeGuestVoidChain(this.process, constructors, "_initterm");
+    }
+
+    private readFloatCString(ptr: number): string {
+        if (!ptr) return "";
+        const bytes = Mem.tryReadCStringBytes(ptr, 256);
+        if (!bytes) return this.readCString(ptr, 256);
+        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(asBufferSource(bytes));
     }
 
     private readCString(ptr: number, maxLen: number): string {
