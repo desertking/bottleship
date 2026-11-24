@@ -121,7 +121,7 @@ describe("BltFast onto a surface whose pixels are on the GPU", () => {
 });
 
 describe("Blt between two GPU render targets of one format", () => {
-    test("the plain copy records into an encoder of its own, so the executor's work is submitted first", () => {
+    test("the plain copy is queued on the shared executor", () => {
         const mem = new Uint8Array(0x10000);
         Mem.bind(() => mem);
         const calls: string[] = [];
@@ -133,14 +133,8 @@ describe("Blt between two GPU render targets of one format", () => {
         const dst = state(DST_PIXELS), src = state(SRC_PIXELS);
         setAuthorityGpu(dst);
         setAuthorityGpu(src);
-        const device = {
-            createCommandEncoder: () => ({
-                copyTextureToTexture: () => { calls.push("copy"); },
-                finish: () => ({}),
-            }),
-        };
         const context: any = {
-            backend: { getDevice: () => device, getQueue: () => ({ submit: () => { calls.push("submit"); } }) },
+            backend: { getDevice: () => ({}) },
             surfaces: {},
             resourceProvider: {
                 getComObjectByAddress: (addr: number) => (addr === DST ? surfaceObject(dst) : addr === SRC ? surfaceObject(src) : null),
@@ -149,11 +143,16 @@ describe("Blt between two GPU render targets of one format", () => {
                 syncSurfaceToMemoryFromScratch: () => false,
                 blitWithColorKey() { calls.push("keyed"); },
                 blitWithShaderCopy() { calls.push("shader copy"); },
+                copySurfaceBlt(s: unknown, d: unknown) {
+                    expect(s).toBe(src);
+                    expect(d).toBe(dst);
+                    calls.push("copy");
+                },
                 flush() { calls.push("flush"); },
             },
         };
         const blt = createSurfaceBltFlipExports(context).IDirectDrawSurface7_Blt!;
         expect(blt({ esp: 0 } as never, mem, [DST, 0, SRC, 0, 0, 0])).toBe(DD_OK);
-        expect(calls).toEqual(["flush", "copy", "submit"]);
+        expect(calls).toEqual(["copy"]);
     });
 });

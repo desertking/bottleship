@@ -188,6 +188,20 @@ export const clipRect = (rect: Rect, width: number, height: number): Rect | null
 const rowSpanValid = (mem: Uint8Array, base: number, pitch: number, rows: number, rowBytes: number): boolean =>
     rows > 0 && rowBytes > 0 && pitch >= rowBytes && isValidAddress(mem, base, (rows - 1) * pitch + rowBytes);
 
+// @transient(synchronous CPU stretch scratch)
+let stretchSampleMap = new Int32Array(0);
+let stretchSourceWidth = 0, stretchDestWidth = 0;
+function stretchSamples(srcWidth: number, dstWidth: number): Int32Array | null {
+    if (dstWidth > 8192) return null;
+    if (stretchSampleMap.length < dstWidth) stretchSampleMap = new Int32Array(dstWidth);
+    if (stretchSourceWidth !== srcWidth || stretchDestWidth !== dstWidth) {
+        for (let x = 0; x < dstWidth; x++) stretchSampleMap[x] = (x * srcWidth / dstWidth) | 0;
+        stretchSourceWidth = srcWidth;
+        stretchDestWidth = dstWidth;
+    }
+    return stretchSampleMap;
+}
+
 /**
  * Copy pixel data between two DirectDraw surfaces.
  */
@@ -269,6 +283,14 @@ export const copySurfaceRegion = (
                 rowSpanValid(mem, src.surfacePtr + srcRect.top * src.pitch + srcRect.left * srcBpp, src.pitch, srcH, srcW * srcBpp) &&
                 rowSpanValid(mem, dst.surfacePtr + dstRect.top * dst.pitch + dstRect.left * dstBpp, dst.pitch, dstH, dstW * dstBpp);
 
+            const view16 = copyBpp === 2 && (mem.byteOffset & 1) === 0
+                ? new Uint16Array(mem.buffer, mem.byteOffset, Math.floor(memSize / 2)) : null;
+            const view32 = copyBpp === 4 && (mem.byteOffset & 3) === 0
+                ? new Uint32Array(mem.buffer, mem.byteOffset, Math.floor(memSize / 4)) : null;
+            // Reuse the same nearest-neighbor x coordinates on every row. Keep the
+            // division order so a sample on an integer boundary takes the same texel.
+            const samples = (view16 || view32) && dstH > 1 ? stretchSamples(srcW, dstW) : null;
+
             for (let dy = 0; dy < dstH; dy++) {
                 const sy = (dy * srcH / dstH) | 0;
                 const srcRowBase = src.surfacePtr + (srcRect.top + sy) * src.pitch + srcRect.left * srcBpp;
@@ -283,7 +305,13 @@ export const copySurfaceRegion = (
                     srcRowRel + srcW * srcBpp > memSize ||
                     dstRowRel + dstW * dstBpp > memSize) continue;
 
-                if (copyBpp === 2) {
+                if (view16 && samples && ((srcRowRel | dstRowRel) & 1) === 0) {
+                    const si = srcRowRel >>> 1, di = dstRowRel >>> 1;
+                    for (let dx = 0; dx < dstW; dx++) view16[di + dx] = view16[si + samples[dx]];
+                } else if (view32 && samples && ((srcRowRel | dstRowRel) & 3) === 0) {
+                    const si = srcRowRel >>> 2, di = dstRowRel >>> 2;
+                    for (let dx = 0; dx < dstW; dx++) view32[di + dx] = view32[si + samples[dx]];
+                } else if (copyBpp === 2) {
                     for (let dx = 0; dx < dstW; dx++) {
                         const sx = (dx * srcW / dstW) | 0;
                         const si = srcRowRel + sx * 2;
@@ -345,67 +373,37 @@ export const copySurfaceRegion = (
     }
 
     const rowBytes = width * bytesPerPixel;
+    const srcBase = src.surfacePtr + srcRect.top * src.pitch + srcRect.left * bytesPerPixel;
+    const dstBase = dst.surfacePtr + dstRect.top * dst.pitch + dstRect.left * bytesPerPixel;
+    const srcEnd = srcBase + (height - 1) * src.pitch + rowBytes;
+    const dstEnd = dstBase + (height - 1) * dst.pitch + rowBytes;
     const memSize = mem.length;
-    const spansValid =
-        rowSpanValid(mem, src.surfacePtr + srcRect.top * src.pitch + srcRect.left * bytesPerPixel, src.pitch, height, rowBytes) &&
-        rowSpanValid(mem, dst.surfacePtr + dstRect.top * dst.pitch + dstRect.left * bytesPerPixel, dst.pitch, height, rowBytes);
-
-    // Detect same-surface overlap and choose copy direction
-    const isSameSurface = src.surfacePtr === dst.surfacePtr;
-    const srcBaseY = srcRect.top;
-    const dstBaseY = dstRect.top;
-    const srcYEnd = srcRect.top + height;
-    const dstYEnd = dstRect.top + height;
-    const overlapsVertically = isSameSurface && !(srcYEnd <= dstBaseY || dstYEnd <= srcBaseY);
-    const copyBottomToTop = isSameSurface && overlapsVertically && dstBaseY > srcBaseY;
-
-    if (copyBottomToTop) {
-        for (let y = height - 1; y >= 0; y--) {
-            const srcAbsOffset = src.surfacePtr + (srcRect.top + y) * src.pitch + srcRect.left * bytesPerPixel;
-            const dstAbsOffset = dst.surfacePtr + (dstRect.top + y) * dst.pitch + dstRect.left * bytesPerPixel;
-
-            if (!spansValid && (!isValidAddress(mem, srcAbsOffset, rowBytes) || !isValidAddress(mem, dstAbsOffset, rowBytes))) {
-                continue;
-            }
-
-            const srcRelOffset = absToRel(mem, srcAbsOffset);
-            const dstRelOffset = absToRel(mem, dstAbsOffset);
-
-            if (srcRelOffset < 0 || srcRelOffset + rowBytes > memSize || dstRelOffset < 0 || dstRelOffset + rowBytes > memSize) {
-                continue;
-            }
-
-            if (dstRelOffset >= srcRelOffset && dstRelOffset < srcRelOffset + rowBytes) {
-                for (let i = rowBytes - 1; i >= 0; i--) {
-                    mem[dstRelOffset + i] = mem[srcRelOffset + i];
-                }
-            } else {
-                mem.set(mem.subarray(srcRelOffset, srcRelOffset + rowBytes), dstRelOffset);
+    const spansValid = rowSpanValid(mem, srcBase, src.pitch, height, rowBytes) &&
+        rowSpanValid(mem, dstBase, dst.pitch, height, rowBytes);
+    const sameSurface = src.surfacePtr === dst.surfacePtr;
+    const bottomUp = sameSurface && dstRect.top > srcRect.top && dstRect.top < srcRect.top + height;
+    if (spansValid && srcBase >= 0 && dstBase >= 0 && srcEnd <= memSize && dstEnd <= memSize) {
+        if (src.pitch === rowBytes && dst.pitch === rowBytes &&
+            (sameSurface || srcEnd <= dstBase || dstEnd <= srcBase)) {
+            mem.copyWithin(dstBase, srcBase, srcEnd);
+        } else {
+            const step = bottomUp ? -1 : 1;
+            const y = bottomUp ? height - 1 : 0;
+            let s = srcBase + y * src.pitch, d = dstBase + y * dst.pitch;
+            for (let rows = height; rows > 0; rows--) {
+                mem.copyWithin(d, s, s + rowBytes);
+                s += step * src.pitch;
+                d += step * dst.pitch;
             }
         }
     } else {
-        for (let y = 0; y < height; y++) {
-            const srcAbsOffset = src.surfacePtr + (srcRect.top + y) * src.pitch + srcRect.left * bytesPerPixel;
-            const dstAbsOffset = dst.surfacePtr + (dstRect.top + y) * dst.pitch + dstRect.left * bytesPerPixel;
-
-            if (!spansValid && (!isValidAddress(mem, srcAbsOffset, rowBytes) || !isValidAddress(mem, dstAbsOffset, rowBytes))) {
-                continue;
-            }
-
-            const srcRelOffset = absToRel(mem, srcAbsOffset);
-            const dstRelOffset = absToRel(mem, dstAbsOffset);
-
-            if (srcRelOffset < 0 || srcRelOffset + rowBytes > memSize || dstRelOffset < 0 || dstRelOffset + rowBytes > memSize) {
-                continue;
-            }
-
-            if (dstRelOffset >= srcRelOffset && dstRelOffset < srcRelOffset + rowBytes) {
-                for (let i = rowBytes - 1; i >= 0; i--) {
-                    mem[dstRelOffset + i] = mem[srcRelOffset + i];
-                }
-            } else {
-                mem.set(mem.subarray(srcRelOffset, srcRelOffset + rowBytes), dstRelOffset);
-            }
+        const step = bottomUp ? -1 : 1;
+        let y = bottomUp ? height - 1 : 0;
+        for (let rows = height; rows > 0; rows--, y += step) {
+            const s = srcBase + y * src.pitch, d = dstBase + y * dst.pitch;
+            if (!spansValid && (!isValidAddress(mem, s, rowBytes) || !isValidAddress(mem, d, rowBytes))) continue;
+            if (s < 0 || d < 0 || s + rowBytes > memSize || d + rowBytes > memSize) continue;
+            mem.copyWithin(d, s, s + rowBytes);
         }
     }
 
@@ -487,6 +485,7 @@ export const copySurfaceRegionWithColorKey = (
     const ckLow = ((colorKey.low >>> 0) & ckMask) >>> 0;
     const ckHigh = ((colorKey.high >>> 0) & ckMask) >>> 0;
 
+    const ckRange = ckHigh - ckLow;
     const byteBase = mem.byteOffset;
     const view16 = bytesPerPixel === 2 && (byteBase & 1) === 0
         ? new Uint16Array(mem.buffer, byteBase, mem.length >>> 1) : null;
@@ -507,8 +506,8 @@ export const copySurfaceRegionWithColorKey = (
         if (bytesPerPixel === 1) {
             for (let x = 0; x < width; x++) {
                 const pixel = mem[srcRelOffset + x]!;
-                const pixelKeyBits = (pixel & ckMask) >>> 0;
-                if (pixelKeyBits >= ckLow && pixelKeyBits <= ckHigh) continue;
+                const keyOffset = ((pixel & ckMask) - ckLow) >>> 0;
+                if (keyOffset <= ckRange) continue;
                 mem[dstRelOffset + x] = pixel;
             }
             continue;
@@ -517,8 +516,8 @@ export const copySurfaceRegionWithColorKey = (
             const s16 = srcRelOffset >>> 1, d16 = dstRelOffset >>> 1;
             for (let x = 0; x < width; x++) {
                 const pixel = view16[s16 + x]!;
-                const pixelKeyBits = (pixel & ckMask) >>> 0;
-                if (pixelKeyBits >= ckLow && pixelKeyBits <= ckHigh) continue;
+                const keyOffset = ((pixel & ckMask) - ckLow) >>> 0;
+                if (keyOffset <= ckRange) continue;
                 view16[d16 + x] = pixel;
             }
             continue;
@@ -527,8 +526,8 @@ export const copySurfaceRegionWithColorKey = (
             const s32 = srcRelOffset >>> 2, d32 = dstRelOffset >>> 2;
             for (let x = 0; x < width; x++) {
                 const pixel = view32[s32 + x]! >>> 0;
-                const pixelKeyBits = (pixel & ckMask) >>> 0;
-                if (pixelKeyBits >= ckLow && pixelKeyBits <= ckHigh) continue;
+                const keyOffset = ((pixel & ckMask) - ckLow) >>> 0;
+                if (keyOffset <= ckRange) continue;
                 view32[d32 + x] = pixel;
             }
             continue;
@@ -552,8 +551,8 @@ export const copySurfaceRegionWithColorKey = (
             }
 
             // Check colorkey - skip if pixel matches colorkey range
-            const pixelKeyBits = (pixel & ckMask) >>> 0;
-            if (pixelKeyBits >= ckLow && pixelKeyBits <= ckHigh) {
+            const keyOffset = ((pixel & ckMask) - ckLow) >>> 0;
+            if (keyOffset <= ckRange) {
                 continue; // Transparent - don't copy
             }
 

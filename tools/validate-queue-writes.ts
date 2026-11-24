@@ -52,8 +52,6 @@ const PINS: Record<string, Census> = {
     "src/worker/modules/ddraw/gpu-texture-utils.ts": { writeTexture: 4, copyExternalImageToTexture: 0, submit: 2, guardedSubmit: 0 },
     // debug surface probe (after flush).
     "src/worker/modules/ddraw/index.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 1 },
-    // Blt copy branch (after the GPU-path flush).
-    "src/worker/modules/ddraw/surface-blt-flip.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // readback copy (after flush).
     "src/worker/modules/ddraw/surface-sync.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // CPU-fallback upload x2 (guarded), readback of a texture into a buffer.

@@ -45,7 +45,7 @@ function surface(texture: GPUTexture): RenderSurface {
 function executor(): DDrawWebGPUExecutor {
     const e = Object.create(DDrawWebGPUExecutor.prototype) as object;
     const fields: Record<string, unknown> = {
-        deviceLost: false, flushing: false, encoderEpoch: 1, textureEpochs: new WeakMap(),
+        deviceLost: false, flushing: false, encoderEpoch: 1, textureCopiesInEncoder: 0, textureEpochs: new WeakMap(),
         currentEncoder: null, currentRenderPass: null, currentRenderTarget: null, currentBatch: null,
         opLogArmed: 0, queue, debugFlags: { disableTextureOverwriteSubmit: false },
         device: {
@@ -125,6 +125,16 @@ describe("a queue write to a texture that recorded work uses submits that work f
         const mem = new Uint8Array(64);
         uploadRGB565ToGPU(queue, b, mem, 0, 4, 2, 8);
         expect(ops).toEqual(["blit", "submit", "write:b"]);
+    });
+
+    test("same-format copies share a submit and retain source/destination write ordering", () => {
+        const a = tex("a"), b = tex("b");
+        const src = surface(a), dst = surface(b);
+        ex.copySurfaceBlt(src, dst, RECT, RECT, 4, 2);
+        ex.copySurfaceBlt(dst, src, RECT, RECT, 4, 2);
+        expect(ops).toEqual(["copy:a@0,0->b@0,0:4x2", "copy:b@0,0->a@0,0:4x2"]);
+        uploadToGPUTexture(queue, a, PIXELS, 4, 2);
+        expect(ops.slice(2)).toEqual(["submit", "write:a"]);
     });
 
     test("the target of a recorded render pass (draws, a consumed deferred clear)", () => {

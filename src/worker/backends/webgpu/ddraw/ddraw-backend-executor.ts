@@ -606,6 +606,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private onDeviceLost(): void {
         this.deviceLost = true;
         this.currentEncoder = null;
+        this.textureCopiesInEncoder = 0;
         this.currentRenderPass = null;
         this.currentBatch = null;
         this.encoderEpoch++;
@@ -629,6 +630,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // device; using it against the new device's resources is a validation error that
         // costs the whole frame. Drop the in-flight frame a second time, on this edge too.
         this.currentEncoder = null;
+        this.textureCopiesInEncoder = 0;
         this.currentRenderPass = null;
         this.currentBatch = null;
         this.encoderEpoch++;
@@ -2022,6 +2024,33 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             state.clearColor = undefined;
             this.surfacesNeedingClear.delete(state);
         }
+    }
+
+    /** Record a same-format Blt after the work that produced its source/destination. */
+    copySurfaceBlt(
+        src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState,
+        srcRect: { left: number; top: number }, dstRect: { left: number; top: number },
+        width: number, height: number,
+    ): void {
+        if (this.currentBatch) this.flushBatch();
+        this.encodePendingClear(src);
+        this.encodePendingClear(dst);
+        // Titles can issue GPU-only offscreen Blts without a frame boundary.
+        if (this.textureCopiesInEncoder >= 256) this.flush(false);
+        if (this.currentRenderPass) {
+            this.currentRenderPass.end();
+            this.currentRenderPass = null;
+            this.currentRenderTarget = null;
+        }
+        if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+        this.currentEncoder.copyTextureToTexture(
+            { texture: src.gpuTexture!, origin: { x: srcRect.left, y: srcRect.top } },
+            { texture: dst.gpuTexture!, origin: { x: dstRect.left, y: dstRect.top } },
+            { width, height },
+        );
+        this.textureCopiesInEncoder++;
+        this.noteRecordedTexture(src.gpuTexture);
+        this.noteRecordedTexture(dst.gpuTexture);
     }
 
     copySurface(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState): void {
@@ -3644,6 +3673,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 }
                 frameProfiler.endTimer("gpu", submitStart);
                 this.currentEncoder = null;
+                this.textureCopiesInEncoder = 0;
                 this.encoderEpoch++;
                 this.colorKeyBlitPipeline.slotsSubmitted();
                 // Flush garbage list after submit to safely destroy unused depth textures
@@ -3745,6 +3775,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         const encoder = this.currentEncoder;
         this.currentEncoder = null;
+        this.textureCopiesInEncoder = 0;
         // The caller submits it right away, blits included.
         this.colorKeyBlitPipeline.slotsSubmitted();
         // The caller submits this encoder (D3D8 single-submit present). Bump unconditionally:
@@ -4015,6 +4046,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      *  is the whole copy→draw→copy→draw hazard, and comparing this to a surface's
      *  sampledEncoderEpoch is how we detect it. */
     private encoderEpoch = 1;
+    private textureCopiesInEncoder = 0;
 
     /** The encoder epoch in which recorded (unsubmitted) work last read or wrote a texture.
      *  Keyed by GPUTexture, not by surface, so a flip chain that rotates textures between
