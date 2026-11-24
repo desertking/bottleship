@@ -496,7 +496,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Viewport
         glViewport: (_c, _m, args) => {
-            setViewport(ctx, args[0] | 0, args[1] | 0, args[2] | 0, args[3] | 0);
+            const x = args[0] | 0, y = args[1] | 0, w = args[2] | 0, h = args[3] | 0;
+            if (ctx.viewportFromGuest && x === ctx.viewportX && y === ctx.viewportY
+                && w === ctx.viewportW && h === ctx.viewportH && ctx.commands.count !== 0) return 0;
+            setViewport(ctx, x, y, w, h);
             ctx.viewportFromGuest = true;
             return 0;
         },
