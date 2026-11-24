@@ -292,7 +292,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
 
-    const textWidth = measureWholeTextWidthCached(ctx, text) ?? ctx.measureText(text).width;
+    const textWidth = ctx.measureText(text).width;
 
     // SetTextAlign: resolve TA_* flags to a left/top origin up front so the OPAQUE
     // fill, aliased path, DIB sync and dirty-rect code below all share one space.
