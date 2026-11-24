@@ -104,6 +104,7 @@ export class PreemptionManager {
     private hotEdgeRegionsEnabled = false;      // switch jit_hot_edge_regions
     private guardGroupsEnabled = true;          // switch jit_guard_groups
     private retMemoInlineEnabled = true;        // switch jit_ret_memo_inline
+    private indirectSiteCacheEnabled = false;   // switch jit_indirect_site_cache
     private fwaitInlineEnabled = true;          // switch jit_fwait_inline
     private multiEntryLoopSafetyEnabled = true; // switch jit_multi_entry_loop_safety
     private sseScalarInlineEnabled = true;      // switch jit_sse_scalar_inline
@@ -386,6 +387,7 @@ export class PreemptionManager {
             this.applyCodegenSwitch(this.wasmExports, "jit_hot_edge_regions", this.hotEdgeRegionsEnabled ? 1 : 0);
             this.applyCodegenSwitch(this.wasmExports, "jit_guard_groups", this.guardGroupsEnabled ? 1 : 0);
             this.applyCodegenSwitch(this.wasmExports, "jit_ret_memo_inline", this.retMemoInlineEnabled ? 1 : 0);
+            this.applyCodegenSwitch(this.wasmExports, "jit_indirect_site_cache", this.indirectSiteCacheEnabled ? 1 : 0);
             this.applyCodegenSwitch(this.wasmExports, "jit_fwait_inline", this.fwaitInlineEnabled ? 1 : 0);
             this.applyCodegenSwitch(this.wasmExports, "jit_multi_entry_loop_safety", this.multiEntryLoopSafetyEnabled ? 1 : 0);
             this.applyCodegenSwitch(this.wasmExports, "jit_sse_scalar_inline", this.sseScalarInlineEnabled ? 1 : 0);

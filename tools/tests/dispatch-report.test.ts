@@ -68,6 +68,22 @@ describe("dispatch class split", () => {
         expect(r.verdict.lever).toContain("memo");
     });
 
+    test("site-cache hits count as chained edges and bypass the global memo", () => {
+        const r = armed(summarizeDispatch(snap(), snap({
+            atMs: 1000, retiredTotal: 1000,
+            counters: counters({
+                blockExecution: 100, moduleReentry: 20, moduleExitIndirect: 100,
+                abseipDispatch: 100, retChainHit: 80, retChainMiss: 20,
+                indirectSiteCacheHit: 70, retMemoHit: 10, retMemoCold: 20,
+            }),
+        })));
+        expect(r.classes.chained.n).toBe(80);
+        expect(r.classes.indirect.n).toBe(20);
+        expect(r.absEip.siteCacheHits).toBe(70);
+        expect(r.absEip.memoProbes).toBe(30);
+        expect(r.absEip.probeOutcomesSumOk).toBe(true);
+    });
+
     test("a probe split that does not partition the dispatches says so", () => {
         const r = armed(summarizeDispatch(snap(), snap({
             atMs: 10, retiredTotal: 1000,
