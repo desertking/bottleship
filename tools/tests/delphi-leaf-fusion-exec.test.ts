@@ -36,6 +36,8 @@ let CONTROL_WORDS = ALL_MASKED;
 let INPUT_VALUES = ALL_INPUTS;
 const CALLS = 3;
 
+let EXT80 = false;
+const INPUTS80 = BASE + 0x6000;
 function buildImage(repeat: number): Uint8Array {
     const mem = new Uint8Array(BASE + IMG);
     const dv = new DataView(mem.buffer);
@@ -52,6 +54,18 @@ function buildImage(repeat: number): Uint8Array {
     f(0x9b, 0xdf, 0xe0, 0x9e, 0x73, 0x01, 0x4b, 0x8b, 0xc3, 0x5b, 0x5d, 0xc2, 0x0c, 0x00);
     dv.setFloat32(ZERO, 0, true);
     INPUT_VALUES.forEach((v, i) => dv.setFloat64(INPUTS + i * 8, v, true));
+    INPUT_VALUES.forEach((v, i) => {
+        const bits = new DataView(new ArrayBuffer(8)); bits.setFloat64(0, v, true);
+        const raw = bits.getBigUint64(0, true);
+        const sign = Number(raw >> 63n), exp = Number((raw >> 52n) & 0x7ffn), frac = raw & 0xfffffffffffffn;
+        let se = 0, mant = 0n;
+        if (exp === 0 && frac === 0n) { se = sign << 15; mant = 0n; }
+        else if (exp === 0x7ff) { se = (sign << 15) | 0x7fff; mant = (1n << 63n) | (frac << 11n); }
+        else if (exp === 0) { se = sign << 15; mant = frac << 11n; }
+        else { se = (sign << 15) | (exp - 1023 + 16383); mant = (1n << 63n) | (frac << 11n) | 0x5a5n; }
+        dv.setBigUint64(INPUTS80 + i * 16, mant, true);
+        dv.setUint16(INPUTS80 + i * 16 + 8, se, true);
+    });
     CONTROL_WORDS.forEach((v, i) => dv.setUint16(CWTAB + i * 2, v, true));
 
     let p = BASE + 0x40;
@@ -73,7 +87,10 @@ function buildImage(repeat: number): Uint8Array {
         e(0xdd, 0x66, 0x30);
         e(0x81, 0x05); u(PTR); u(REC);
     };
-    const loadInput = () => { e(0xdd, 0x04, 0xfd); u(INPUTS); };
+    const loadInput = () => {
+        if (EXT80) { e(0x89, 0xf8, 0xc1, 0xe0, 0x04, 0xdb, 0xa8); u(INPUTS80); }
+        else { e(0xdd, 0x04, 0xfd); u(INPUTS); }
+    };
     const extendedArg = () => { e(0x83, 0xec, 0x0c, 0xdb, 0x3c, 0x24); };
     e(0xbc); u(STACK);
     e(0xdb, 0xe3);
@@ -115,7 +132,7 @@ async function withoutWindow<T>(fn: () => Promise<T>): Promise<T> {
     }
 }
 
-interface Arm { jit: boolean; relaxed: boolean; fusion: boolean }
+interface Arm { jit: boolean; relaxed: boolean; fusion: boolean; m80?: boolean }
 
 async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; hits: number; lean: number }> {
     const { V86 } = await import(LIB);
@@ -129,6 +146,7 @@ async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; 
         applyCodegenSwitches(w);
     }
     if (typeof w.set_jit_delphi_call_fusion === 'function') w.set_jit_delphi_call_fusion(arm.fusion ? 1 : 0);
+    if (arm.m80) w.set_jit_x87_m80_inline(1);
     w.set_relaxed_fpu(arm.relaxed ? 1 : 0);
     try {
         await new Promise<void>((resolve, reject) => {
@@ -163,23 +181,30 @@ function diff(a: Uint32Array, b: Uint32Array): string[] {
 }
 
 describe.skipIf(!HAVE_V86)('Delphi Trunc/Frac/Floor call fusion', () => {
-    for (const [name, cws, inputs] of [
-        ['all exceptions masked', ALL_MASKED, ALL_INPUTS],
-        ['Delphi default control words, exception-free inputs', DELPHI_DEFAULT, SAFE_INPUTS],
+    for (const [name, cws, inputs, ext] of [
+        ['all exceptions masked', ALL_MASKED, ALL_INPUTS, false],
+        ['Delphi default control words, exception-free inputs', DELPHI_DEFAULT, SAFE_INPUTS, false],
+        ['80-bit inputs that are not f64-exact', ALL_MASKED, ALL_INPUTS, true],
+        ['80-bit inputs under Delphi control words', DELPHI_DEFAULT, SAFE_INPUTS, true],
     ] as const) it(`leaves registers, flags, FPU state and results identical to the guest code (${name})`, async () => {
         CONTROL_WORDS = [...cws];
         INPUT_VALUES = [...inputs];
+        EXT80 = ext;
         const bytes = buildImage(40);
         await withoutWindow(async () => {
             const reference = await runArm({ jit: false, relaxed: false, fusion: false }, bytes);
             for (const relaxed of [false, true]) {
                 const plain = await runArm({ jit: true, relaxed, fusion: false }, bytes);
-                const fused = await runArm({ jit: true, relaxed, fusion: true }, bytes);
-                expect(plain.hits).toBe(0);
-                expect(fused.hits).toBeGreaterThan(0);
-                if (relaxed) expect(fused.lean).toBeGreaterThan(0);
-                expect(diff(plain.rec, fused.rec)).toEqual([]);
-                if (!relaxed) expect(diff(reference.rec, fused.rec)).toEqual([]);
+                for (const m80 of [false, true]) {
+                    const plainM80 = m80 ? await runArm({ jit: true, relaxed, fusion: false, m80 }, bytes) : plain;
+                    const fused = await runArm({ jit: true, relaxed, fusion: true, m80 }, bytes);
+                    expect(plainM80.hits).toBe(0);
+                    expect(fused.hits).toBeGreaterThan(0);
+                    if (relaxed && !EXT80) expect(fused.lean).toBeGreaterThan(0);
+                    expect(diff(plain.rec, plainM80.rec)).toEqual([]);
+                    expect(diff(plain.rec, fused.rec)).toEqual([]);
+                    if (!relaxed) expect(diff(reference.rec, fused.rec)).toEqual([]);
+                }
             }
         });
     }, 600000);
