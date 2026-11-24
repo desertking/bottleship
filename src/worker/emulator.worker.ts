@@ -3103,6 +3103,12 @@ const initV86 = async (canvas: OffscreenCanvas) => {
           if (hostJitWrites.length) {
             Logger.log(LogCategory.SYSTEM, `[JIT] host mode "${hostJitMode}": set_jit_config ${hostJitWrites.map(([i, v]) => `${i}=${v}`).join(",")}`);
           }
+          const delphiLeafFusion = (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion === true;
+          const setDelphiLeafFusion = (cpu.wm.exports as { set_jit_delphi_call_fusion?: (on: number) => void }).set_jit_delphi_call_fusion;
+          if (typeof setDelphiLeafFusion === "function") {
+            setDelphiLeafFusion(delphiLeafFusion ? 1 : 0);
+            if (delphiLeafFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi leaf fusion on");
+          }
           const jitExports = cpu.wm.exports;
           execHealth.attach({
             readInsns: () => readRetiredInsns(cpu),
