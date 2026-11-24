@@ -77,6 +77,7 @@ import { INPUT_BUFFER_SIZE, INPUT_INDEX } from "../input/sab-layout";
 import { GuestCursorRenderer } from "./guest-cursor";
 import { inputDevice } from "../input/virtual-device";
 import { relativeIntent } from "../input/relative-intent";
+import { createPlayerMouseCapture } from "./player-mouse-capture";
 import { HostPointerTrack, wheelPointerTarget, type HostPoint, type PointerSpace } from "../input/host-pointer-track";
 import { touchDriver } from "../input/touch/driver";
 import { TouchControlLayer, type TouchControlsHandle } from "./TouchControlLayer";
@@ -838,6 +839,11 @@ export default function App() {
   /** Reads the host pointer as motion whenever the guest has moved its own pointer out
    *  from under it (SetCursorPos) — the no-Pointer-Lock half of the one-position rule. */
   const hostPointerTrackRef = useRef(new HostPointerTrack());
+  /** Click-to-lock for games marked data-bs-pointer-lock="click" (see ./player-mouse-capture). */
+  const playerCaptureRef = useRef(createPlayerMouseCapture({
+    isPlaying: () => (window as { bsGame?: { phase?: string } }).bsGame?.phase === "playing",
+    isHostHeld: () => relativeIntent.isHostHeld(),
+  }));
 
   const requestPointerLockSafe = (canvas: HTMLCanvasElement) => {
     if (pointerLockCooldownRef.current) return;
@@ -895,12 +901,16 @@ export default function App() {
   const updatePointerLockIntent = () => {
     const wants = relativeIntent.get();
     if (wants) {
+      playerCaptureRef.current.reset();
       const c = canvasRef.current;
       if (c && document.hasFocus() && !pointerLockedRef.current && !userReleasedLockRef.current) {
         requestPointerLockSafe(c);
         armPointerLockGesture();
       }
+    } else if (playerCaptureRef.current.owns(canvasRef.current)) {
+      disarmPointerLockGesture();
     } else if (document.pointerLockElement) {
+      playerCaptureRef.current.reset();
       pointerLockCooldownRef.current = true;
       document.exitPointerLock();
       setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
@@ -1110,6 +1120,7 @@ export default function App() {
     // shows none of them: a title steering by motion with no lock looks exactly like one
     // whose camera is broken.
     ((window as any).__BS__ ??= {}).relativeMouse = () => ({
+      playerCapture: playerCaptureRef.current.owns(canvasRef.current),
       intent: relativeIntent.get(),
       reasons: relativeIntent.reasons(),
       locked: !!document.pointerLockElement,
@@ -2267,6 +2278,9 @@ export default function App() {
       // the next gesture retries instead of the click being lost.
       armPointerLockGesture();
       // If cursor is hidden by guest, request pointer lock (user click = valid gesture)
+      if (!relativeIntent.get() && !pointerLockedRef.current && !pointerLockCooldownRef.current) {
+        playerCaptureRef.current.request(canvas, event);
+      }
       if (relativeIntent.get() && !pointerLockedRef.current) {
         requestPointerLockSafe(canvas);
         // Still forward this click — before pointer lock is acquired, absolute coords
@@ -2392,8 +2406,9 @@ export default function App() {
     // center would make LBUTTONUP jump to (width/2, height/2) mid-click (drag mismatch).
     const handlePointerLockChange = () => {
       pointerLockedRef.current = document.pointerLockElement === canvas;
+      playerCaptureRef.current.update(canvas, relativeIntent.get());
       syncCursorPresence();
-      if (pointerLockedRef.current && !relativeIntent.get()) {
+      if (pointerLockedRef.current && !relativeIntent.get() && !playerCaptureRef.current.owns(canvas)) {
         // The request was still pending when the guest dropped its claim (it hid the
         // pointer for a moment around the click that asked), so nothing has released a
         // lock that only now arrives. Without this it stays for good: the guest shows an

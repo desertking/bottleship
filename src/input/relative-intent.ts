@@ -45,6 +45,8 @@ class RelativeIntent {
      * answered. While held the store reads inactive whatever the guest signals; the signals
      * keep updating underneath and take effect again on release.
      */
+    isHostHeld(): boolean { return this.held; }
+
     setHostHold(held: boolean): void {
         if (this.held === held) return;
         this.held = held;
