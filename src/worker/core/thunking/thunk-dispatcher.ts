@@ -2444,6 +2444,7 @@ export class ThunkDispatcher {
         // Normal thunk IDs are small positive numbers (< MAX_THUNK_ID).
         // Magic markers have high bits set (0xDEADxxxx, 0x80xxxxxx, 0xFFFFFFFF).
         if (functionId > 0 && functionId < MAX_THUNK_ID) {
+            if (this.cachedScheduler?.config?.pollBackoff) this.cachedScheduler.noteThunkWork(this.namesTable[functionId]);
             const fastImpl = this.fastPathTable[functionId];
             if (fastImpl) {
                 // Census for THIS tier. apiCensus.record() only runs on the JS-dispatch path

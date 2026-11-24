@@ -435,6 +435,7 @@ export const enum TimerKind {
 
 export interface SchedulerConfig {
     enabled: boolean;
+    pollBackoff: boolean;
     minQuantumMs: number;
     debugLogging: boolean;
     /**
@@ -447,6 +448,7 @@ export interface SchedulerConfig {
 
 export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
     enabled: true,
+    pollBackoff: false,
     // NT's client quantum is ~15.6 ms (two clock ticks). A 1 ms quantum preempts ~15x
     // more often than the OS these titles were written against, which turns a benign
     // guest race into a reliable one: a thread that seeks then reads a shared file

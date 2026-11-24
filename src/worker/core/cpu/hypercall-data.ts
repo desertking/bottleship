@@ -25,6 +25,7 @@ import {
     OFF_HC_MUTEX_MIRROR_PTR,
     MUX_VALID,
     MUX_HAS_WAITERS,
+    MUX_OWNER_MASK,
     mutexMirrorValuesInRange,
     packMutexMirrorWord,
     unpackMutexMirrorWord,
@@ -241,6 +242,10 @@ const WASM_WRITE_HANDLERS = new Set<number>([
  *  which reads the TEB. The writers (SetLastError, Tls*) write the TEB and stay routed. */
 // @transient(constant handler-id set, never mutated)
 const TEB_STUB_CACHE_HANDLERS = new Set<number>([HANDLER_GET_LAST_ERROR, HANDLER_FLS_GET_VALUE]);
+
+const POLL_BACKOFF_HANDLERS = new Set([
+    HANDLER_ENTER_CS, HANDLER_LEAVE_CS, HANDLER_WAIT_FOR_SINGLE_OBJECT,
+]);
 
 const HANDLER_MAP: Record<string, number> = {
     'kernel32.gettickcount': HANDLER_GET_TICK_COUNT,
@@ -587,6 +592,7 @@ export class HypercallDataManager {
     // or a WASM-buffer change would silently re-enable them mid-run and the write trap
     // would report a clean range it never actually covered.
     private wasmStringWritersOff = false;
+    private pollBackoff = false;
     /** TEB stubs require GetLastError to bypass its cache; FLS always bypasses the cache. */
     private tebStubsBound = false;
     /** thread handle -> slot index in the shared suspend table (packed from the front). */
@@ -1157,6 +1163,14 @@ export class HypercallDataManager {
         };
     }
 
+    wouldHandleWaitProbe(handle: number, threadId: number): boolean {
+        if (!this.enabled || threadId === 0 || threadId > MUX_OWNER_MASK) return false;
+        const event = this.readEventMirrorState(handle);
+        if (event) return !event.manualReset && !event.pendingWake && !event.signaled;
+        const mutex = this.readMutexMirrorState(handle);
+        return !!mutex && !mutex.hasWaiters && !mutex.abandoned && mutex.owner !== null && mutex.owner !== threadId;
+    }
+
     /**
      * Set the starvation limit for WASM SetEvent handler.
      * Every N consecutive fast-path calls, one falls through to JS.
@@ -1273,7 +1287,21 @@ export class HypercallDataManager {
         // The old cache reader neither clears LastError nor detects a thread without a block.
         return handlerId === HANDLER_FLS_GET_VALUE
             || (this.wasmStringWritersOff && WASM_WRITE_HANDLERS.has(handlerId))
+            || (this.pollBackoff && POLL_BACKOFF_HANDLERS.has(handlerId))
             || (this.tebStubsBound && TEB_STUB_CACHE_HANDLERS.has(handlerId));
+    }
+
+    setPollBackoff(enabled: boolean): void {
+        if (this.pollBackoff === enabled) return;
+        this.pollBackoff = enabled;
+        this.refreshViews();
+        if (!this.view || this.hpBase === 0) return;
+        for (const [functionId, handlerId] of this.registeredEntries) {
+            if (POLL_BACKOFF_HANDLERS.has(handlerId)) {
+                this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId),
+                    this.isSuppressed(handlerId) ? 0 : handlerId);
+            }
+        }
     }
 
     /** The TEB guest stubs were bound (pe-loader): route the page-cache readers to JS. */

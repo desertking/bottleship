@@ -737,6 +737,7 @@ const syncModule = (() => {
         const hasWaiters = lockSem !== 0 && sched.hasWaitersForHandle(lockSem);
 
         if (hasWaiters) {
+            if (sched.config?.pollBackoff) sched.noteThunkWork();
             // Active waiters — keep CS locked (don't write OwnerThread=0 or LockCount=-1).
             // wakeThread does atomic ownership transfer: LockCount=0, RecursionCount=1, OwnerThread=waiter.
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
@@ -748,6 +749,7 @@ const syncModule = (() => {
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_OWNER) >>> 0, 0);
             clearCsOwner(lpCriticalSection, ownerThread);
+            if (ownerThread !== 0) sched.noteCriticalSectionPoll?.(lpCriticalSection);
         }
 
         return { value: 0, stackCleanup: 4 };
@@ -1170,7 +1172,7 @@ const syncModule = (() => {
         const returnAddr = view.getUint32(ctx.esp >>> 0, true) >>> 0;
         recordSyncEvent("resetGuest", hEvent, System.getInstance().scheduler.getCurrentThreadId() ?? 0,
             `ret=0x${returnAddr.toString(16)}`);
-        const ok = System.getInstance().scheduler.resetEvent(hEvent);
+        const ok = System.getInstance().scheduler.resetEvent(hEvent, true);
         logResetEvent(hEvent, ok, returnAddr);
         return ok ? 1 : 0;
     };
@@ -2092,6 +2094,7 @@ const syncModule = (() => {
         mem32[ptr32 + 3] = 0;          // offset 12: OwningThread = 0
         if (ownerThread !== 0) {
             clearCsOwner(ptr, ownerThread);
+            sched.noteCriticalSectionPoll?.(ptr);
         } else {
             clearCsOwner(ptr);
         }

@@ -84,6 +84,20 @@ import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../m
 const MUTEX_PROBE_HANDOFF_MS = 2;
 const POLL_SPIN_YIELD_MS = 2;
 
+const POLL_MAX_GAP_INSNS = 4096;
+const POLL_RUN_BUDGET_MS = [2, 1, 0.5];
+const POLL_READY_WINDOW_MS = [0.125, 0.25, 0.5];
+const POLL_THUNKS = /^(?:(?:kernel32|kernelbase|ntdll):(?:sleep|sleepex|waitforsingleobject(?:ex)?|resetevent|(?:rtl)?(?:tryenter|enter|leave)criticalsection|gettickcount(?:64)?|queryperformancecounter)(?:$|>)|winmm:timegettime$)/i;
+
+interface PollActivity {
+    handle?: number;
+    csAddress?: number;
+    lastInsn: number;
+    streak: number;
+    backoffs: number;
+    readyInsn?: number;
+}
+
 // Max virtual-time advance per idle pollTimeouts() pump. Bounds the jump when the
 // idle anchor is stale after a pause / background-throttle gap. See pollTimeouts().
 const IDLE_PUMP_MAX_MS = 250;
@@ -196,6 +210,7 @@ export class Scheduler {
     private currentThreadId: number | null = null;
     private nextThreadId = 1;
     private runQueue: number[] = [];
+    private pollActivity = new Map<number, PollActivity>();
 
     // TLS
     private tlsSlots = new Set<number>();
@@ -864,6 +879,7 @@ export class Scheduler {
 
     restoreState(state: SchedulerState, object: (ref: number) => unknown): void {
         this.threads.clear();
+        this.pollActivity.clear();
         this.stackSpanIndex = null;
         this.waitEngine.reset();
         const insn = this.readInsnCounterForRestore();
@@ -941,6 +957,7 @@ export class Scheduler {
         this.apcDispatchGeneration = -1;
         this.alertedWaitResults.clear();
         this.threads.clear();
+        this.pollActivity.clear();
         this.stackSpanIndex = null;
         this.runQueue = [];
         this.currentThreadId = null;
@@ -1051,6 +1068,75 @@ export class Scheduler {
      *  delta (the v86 counter wraps ~every 42 s, so callers must stay within one quantum). */
     private insnsSinceSwitch(thread: Thread, cpu: V86Cpu): number {
         return (this.retiredInsns(cpu) - (thread.lastSwitchInsn >>> 0)) >>> 0;
+    }
+
+    noteThunkWork(name?: string | null): void {
+        const tid = this.currentThreadId;
+        if (tid !== null && this.pollActivity.has(tid) && (!name || !POLL_THUNKS.test(name))) {
+            this.pollActivity.delete(tid);
+        }
+    }
+
+    private observePoll(thread: Thread, cpu: V86Cpu, target?: 'handle' | 'csAddress', value?: number): PollActivity | undefined {
+        if (thread.state !== ThreadState.RUNNING || thread.id === this.mainThreadId ||
+            thread.priority > 0 || thread.kernelPinCount > 0 || thread.id === this.getTimerThreadId()) return;
+
+        const now = readRetiredInsns(cpu);
+        const localInsn = (this.threadRetiredInsns.get(thread.id) ?? 0) +
+            (this.threadInsnMark < 0 ? 0 : (now - this.threadInsnMark) >>> 0);
+        let activity = this.pollActivity.get(thread.id);
+        const previous = target && activity?.[target];
+        if (!activity || (previous !== undefined && previous !== value) ||
+            localInsn - activity.lastInsn > POLL_MAX_GAP_INSNS) {
+            activity = { lastInsn: localInsn, streak: 0, backoffs: 0 };
+            this.pollActivity.set(thread.id, activity);
+        }
+        if (target) activity[target] = value;
+        activity.lastInsn = localInsn;
+        activity.streak = Math.min(activity.streak + 1, 3);
+        activity.readyInsn = undefined;
+        return activity;
+    }
+
+    private observePollingBurst(thread: Thread, target: 'handle' | 'csAddress', value: number, yielding = false): void {
+        const cpu = this.getCpu();
+        if (!cpu) return;
+        const activity = this.observePoll(thread, cpu, target, value);
+        if (!activity || activity.streak < 3 || !this.hasOtherRunnableThreads(thread.id)) return;
+        const level = Math.min(activity.backoffs, POLL_RUN_BUDGET_MS.length - 1);
+        const budgetMs = Math.min(POLL_RUN_BUDGET_MS[level], this.config.minQuantumMs / 2 ** (level + 1));
+        if (!yielding && this.insnsSinceSwitch(thread, cpu) < budgetMs * TARGET_INSN_PER_MS) return;
+        if (this.armPollBackoff(thread, activity, cpu) && !yielding) this.requestSwitch();
+    }
+
+    noteCriticalSectionPoll(address: number): void {
+        if (!this.config.pollBackoff) return;
+        const thread = this.getCurrentThread();
+        if (thread) this.observePollingBurst(thread, 'csAddress', address);
+    }
+
+    private armPollBackoff(thread: Thread, activity: PollActivity, cpu: V86Cpu): boolean {
+        for (const owner of this.criticalSectionOwners.values()) {
+            if (owner === thread.id) return false;
+        }
+        activity.readyInsn = this.retiredInsns(cpu);
+        activity.backoffs = Math.min(activity.backoffs + 1, POLL_READY_WINDOW_MS.length);
+        return true;
+    }
+
+    private pollBackoffActive(thread: Thread, now: number): boolean {
+        if (thread.priority > 0) return false;
+        const activity = this.pollActivity.get(thread.id);
+        if (activity?.readyInsn === undefined) return false;
+        if (((now - activity.readyInsn) >>> 0) >= POLL_READY_WINDOW_MS[activity.backoffs - 1] * TARGET_INSN_PER_MS) {
+            return false;
+        }
+        if (activity.handle !== undefined &&
+            this.syncObjects.isSignaled(activity.handle, thread.id, id => this.threads.get(id) ?? null)) {
+            this.pollActivity.delete(thread.id);
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -1851,6 +1937,12 @@ export class Scheduler {
         let current = this.getCurrentThread();
         this.recordSwitchTrace(cpu, kind, cleanup);
 
+        if (this.config.pollBackoff && current) {
+            const activity = this.pollActivity.get(current.id);
+            if (activity && (this.threadRetiredInsns.get(current.id) ?? 0) - activity.lastInsn > POLL_MAX_GAP_INSNS) {
+                this.pollActivity.delete(current.id);
+            }
+        }
         if ((globalThis as { __pinRunningMainThread?: boolean }).__pinRunningMainThread &&
             current?.id === this.mainThreadId && current.state === ThreadState.RUNNING) {
             return false;
@@ -1882,7 +1974,7 @@ export class Scheduler {
         }
 
         // Pick next thread
-        const next = this.pickNextRunnable(current?.id);
+        const next = this.pickNextRunnable(current?.id, cpu);
         if (!next) {
             this.roundTripStats.noRunnable++;
             if (current?.state === ThreadState.SUSPENDED && this.spinLoopBase > 0) {
@@ -2612,6 +2704,7 @@ export class Scheduler {
 
         // Alertable: check pending APCs
         if (alertable && thread.apcQueue.length > 0) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
             return WAIT_IO_COMPLETION;
         }
 
@@ -2620,6 +2713,16 @@ export class Scheduler {
             Logger.error(LogCategory.THREAD,
                 `sleepWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
             return 0; // Return immediately without blocking — caller continues from bad address anyway
+        }
+
+        if (this.config.pollBackoff) {
+            if (ms >= 2) {
+                this.pollActivity.delete(thread.id);
+            } else {
+                const cpu = this.getCpu();
+                const activity = cpu && this.observePoll(thread, cpu);
+                if (activity && ms === 0 && activity.streak >= 3) this.armPollBackoff(thread, activity, cpu);
+            }
         }
 
         if (ms === 0) {
@@ -2763,21 +2866,38 @@ export class Scheduler {
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
         alertable: boolean = false,
         onWake?: WaitCompletion,
+        nativeSingleWait = false,
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return WAIT_FAILED;
 
         const resolved = this.resolveHandles(handles, thread);
-        if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
+        if (!this.syncObjects.validateHandles(resolved)) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            this.setLastError(6);
+            return WAIT_FAILED;
+        }
 
         const decision = this.syncObjects.checkWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
-        if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
+        if (decision.ready) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            this.syncObjects.consumeWait(decision, thread.id);
+            return decision.result;
+        }
 
-        if (alertable && thread.apcQueue.length > 0) return WAIT_IO_COMPLETION;
-        if (timeoutMs === 0 && this.probeWaitsOnRunningMutexOwner(resolved, thread.id)) {
+        if (alertable && thread.apcQueue.length > 0) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            return WAIT_IO_COMPLETION;
+        }
+        const nativeProbe = timeoutMs === 0 && nativeSingleWait && this.config.pollBackoff &&
+            resolved[0] === handles[0] && hypercallDataManager.wouldHandleWaitProbe(resolved[0], thread.id);
+        if (timeoutMs === 0 && !nativeProbe && this.probeWaitsOnRunningMutexOwner(resolved, thread.id)) {
             timeoutMs = MUTEX_PROBE_HANDOFF_MS;
         }
         if (timeoutMs === 0) {
+            if (this.config.pollBackoff && resolved.length === 1) {
+                this.observePollingBurst(thread, 'handle', resolved[0], !nativeProbe);
+            }
             // A zero-timeout wait is only a probe: preserve WAIT_TIMEOUT and never
             // park the caller.  On Windows the polling thread is still preemptible,
             // though.  In the emulator a tight loop of WFSO(event, 0) can otherwise
@@ -2786,7 +2906,7 @@ export class Scheduler {
             // supposed to SetEvent (TLJ's loader/audio workers are one such pattern).
             // Requesting the normal thunk-boundary switch restores that fairness; it
             // does not consume/signals the object or change the observable result.
-            if (this.hasOtherRunnableThreads(thread.id)) this.requestSwitch();
+            if (!nativeProbe && this.hasOtherRunnableThreads(thread.id)) this.requestSwitch();
             return WAIT_TIMEOUT;
         }
 
@@ -2905,7 +3025,7 @@ export class Scheduler {
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
         alertable: boolean = false
     ): number {
-        return this.waitForObjectsWithContext([handle], false, timeoutMs, returnAddr, postReturnEsp, callerCtx, alertable);
+        return this.waitForObjectsWithContext([handle], false, timeoutMs, returnAddr, postReturnEsp, callerCtx, alertable, undefined, true);
     }
 
     waitForSingleObjectExWithContext(
@@ -3184,6 +3304,7 @@ export class Scheduler {
     ): boolean {
         const thread = this.getCurrentThread();
         if (!thread) return false;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
 
         // In our cooperative model, no other thread runs between JS statements.
         // Check if event is already signaled before blocking (avoids RUNNING→WAITING→READY→RUNNING dance).
@@ -3509,24 +3630,37 @@ export class Scheduler {
 
     setEvent(handle: number): boolean {
         const ok = this.syncObjects.setEvent(handle);
-        const waiters = ok ? this.syncObjects.getEventAliases(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
+        const aliases = ok ? this.syncObjects.getEventAliases(handle) : [];
+        const waiters = aliases.flatMap(alias => this.waitEngine.getHandleWaiters(alias));
         recordSyncEvent("setBy", handle, this.currentThreadId ?? 0, `ok=${ok} waiters=${waiters.length}`);
         if (ok && waiters.length > 0) {
             this.wakeWaitingThreadsForHandle(handle);
+        } else if (ok && this.config.pollBackoff) {
+            this.clearObjectPolls(handle, aliases);
         }
         return ok;
     }
 
-    resetEvent(handle: number): boolean {
-        return this.syncObjects.resetEvent(handle);
+    resetEvent(handle: number, guestCall = false): boolean {
+        const thread = guestCall && this.config.pollBackoff ? this.getCurrentThread() : null;
+        const wasReady = thread && this.syncObjects.isEventReady(handle);
+        const ok = this.syncObjects.resetEvent(handle);
+        if (thread) {
+            if (ok && !wasReady) this.observePollingBurst(thread, 'handle', handle);
+            else this.pollActivity.delete(thread.id);
+        }
+        return ok;
     }
 
     /** PulseEvent: signal, wake waiters while signaled, then reset — single JS orchestration. */
     pulseEvent(handle: number): boolean {
         const ok = this.syncObjects.setEvent(handle);
         if (!ok) return false;
-        if (this.syncObjects.getEventAliases(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
+        const aliases = this.syncObjects.getEventAliases(handle);
+        if (aliases.some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
             this.wakeWaitingThreadsForHandle(handle);
+        } else if (this.config.pollBackoff) {
+            this.clearObjectPolls(handle, aliases);
         }
         return this.syncObjects.resetEvent(handle);
     }
@@ -3673,6 +3807,7 @@ export class Scheduler {
             return 0xFFFFFFFF;
         }
         thread.suspendCount++;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         this.publishSuspendCount(thread);
 
         if (thread.state === ThreadState.READY || thread.state === ThreadState.RUNNING) {
@@ -3749,6 +3884,7 @@ export class Scheduler {
     setThreadPriority(handle: number, priority: number): boolean {
         const thread = this.threadFromHandle(handle);
         if (!thread) return false;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         thread.priority = priority;
         return true;
     }
@@ -4215,6 +4351,7 @@ export class Scheduler {
      * no guest callback runs on the host event's current/foreign thread.
      */
     private wakeAlertableThreadForApc(thread: Thread): void {
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         if (thread.state !== ThreadState.WAITING || !thread.waitInfo?.alertable || !thread.context) return;
         const process = this.process;
         if (!process?.dispatcher?.callbackManager) return;
@@ -4327,6 +4464,7 @@ export class Scheduler {
     takePendingApc(threadId: number): PendingApc | null {
         const thread = this.threads.get(threadId >>> 0);
         if (!thread || thread.apcQueue.length === 0) return null;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         return thread.apcQueue.shift() ?? null;
     }
 
@@ -5258,6 +5396,9 @@ export class Scheduler {
         messageWakeResult?: number,
         onWake?: WaitCompletion,
     ): void {
+        if (this.config.pollBackoff && (reason !== WaitReason.SLEEP || timeoutMs !== 1)) {
+            this.pollActivity.delete(thread.id);
+        }
         // Create timeout timer if needed
         let timerId = 0;
         if (timeoutMs !== null) {
@@ -5304,6 +5445,13 @@ export class Scheduler {
         const t = this.threads.get(tid);
         if (t && t.state === ThreadState.WAITING) {
             const wakeResult = t.waitInfo?.reason === WaitReason.SLEEP ? 0 : WAIT_TIMEOUT;
+            if (this.config.pollBackoff && t.waitInfo?.reason === WaitReason.SLEEP) {
+                const activity = this.pollActivity.get(tid);
+                if (activity && activity.streak >= 3) {
+                    const cpu = this.getCpu();
+                    if (cpu) this.armPollBackoff(t, activity, cpu);
+                }
+            }
             this.wakeThread(t, wakeResult);
         }
     }
@@ -5342,6 +5490,7 @@ export class Scheduler {
 
         // Transfer CS ownership BEFORE unregistering wait
         const reason = thread.waitInfo?.reason;
+        if (this.config.pollBackoff && (reason !== WaitReason.SLEEP || result !== 0)) this.pollActivity.delete(thread.id);
         if (reason === WaitReason.CRITICAL_SECTION && thread.waitInfo?.csAddress) {
             const csAddr = thread.waitInfo.csAddress;
             Mem.writeUint32((csAddr + 4) >>> 0, 0);          // LockCount = 0
@@ -5419,8 +5568,17 @@ export class Scheduler {
         this.wakeEarlyFromIdleYield();
     }
 
+    private clearObjectPolls(handle: number, aliases: number[]): void {
+        for (const [id, activity] of this.pollActivity) {
+            if (activity.handle !== undefined && (activity.handle === handle || aliases.includes(activity.handle))) {
+                this.pollActivity.delete(id);
+            }
+        }
+    }
+
     private wakeWaitingThreadsForHandle(triggerHandle: number): void {
         const aliases = this.syncObjects.getEventAliases(triggerHandle);
+        if (this.config.pollBackoff) this.clearObjectPolls(triggerHandle, aliases);
         const waiterIds = aliases.length > 1
             ? [...new Set(aliases.flatMap(handle => this.waitEngine.getHandleWaiters(handle)))]
             : this.waitEngine.getHandleWaiters(triggerHandle);
@@ -5472,7 +5630,12 @@ export class Scheduler {
             this.fpuLiveOwnerThreadId = null;
         }
 
+        if (this.config.pollBackoff && waitInfo?.reason === WaitReason.ASYNC_THUNK) this.pollActivity.delete(thread.id);
         if (newState === ThreadState.RUNNING) {
+            if (this.config.pollBackoff) {
+                const activity = this.pollActivity.get(thread.id);
+                if (activity) activity.readyInsn = undefined;
+            }
             thread.context = null; // Context is in CPU now
             this.currentThreadId = thread.id;
             // Async wake and ordinary switches publish the same owner metadata.
@@ -5516,6 +5679,7 @@ export class Scheduler {
             Logger.error(LogCategory.THREAD,
                 `Illegal state write: T${thread.id} ${THREAD_STATE_NAMES[thread.state]} -> ${THREAD_STATE_NAMES[newState]}`);
         }
+        if (this.config.pollBackoff && newState === ThreadState.TERMINATED) this.pollActivity.delete(thread.id);
         thread.state = newState;
     }
 
@@ -5526,7 +5690,7 @@ export class Scheduler {
         return !!t && t.state === ThreadState.READY && t.suspendCount === 0;
     }
 
-    private pickNextRunnable(excludeId?: number): Thread | null {
+    private pickNextRunnable(excludeId: number | undefined, cpu: V86Cpu): Thread | null {
         if (this.runQueue.length === 0) return null;
 
         // Bootstrap threads must reach their first wait before the creator can monopolize CPU
@@ -5542,17 +5706,28 @@ export class Scheduler {
         // NT dispatches a readied TIME_CRITICAL audio thread ahead of the normal-priority
         // threads queued before it; a latency-sensitive pump depends on exactly that.
         const byPriority = !(globalThis as { __noPriorityPick?: boolean }).__noPriorityPick;
+        const backoff = this.config.pollBackoff && this.pollActivity.size > 0;
+        const now = backoff ? this.retiredInsns(cpu) : 0;
         let best: Thread | null = null;
+        let regular: Thread | null = null;
         for (let i = 0; i < this.runQueue.length; i++) {
             const id = this.runQueue[i];
             if (id !== excludeId) {
                 const t = this.threads.get(id);
                 if (!this.isRunnable(t)) continue;
-                if (!byPriority) return t;
-                if (!best || t.priority > best.priority) best = t;
+                if (!backoff && !byPriority) return t;
+                if (!best || (byPriority && t.priority > best.priority)) best = t;
+                if (backoff && (!regular || (byPriority && t.priority > regular.priority)) &&
+                    !this.pollBackoffActive(t, now)) regular = t;
             }
         }
-        if (best) return best;
+        if (best) {
+            if (regular && regular !== best && regular.priority >= best.priority && this.pollBackoffActive(best, now)) {
+                this.pollActivity.get(best.id)!.readyInsn = undefined;
+                return regular;
+            }
+            return best;
+        }
 
         // No different thread — return any ready thread
         for (let i = 0; i < this.runQueue.length; i++) {

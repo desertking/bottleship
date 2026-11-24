@@ -3130,6 +3130,9 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       }
       bootMark("hypercall-init-done");
 
+      system.scheduler.config.pollBackoff = (globalThis as { __schedulerPollBackoff?: boolean }).__schedulerPollBackoff === true;
+      hypercallDataManager.setPollBackoff(system.scheduler.config.pollBackoff);
+
       // Apply pending registrations after modules are registered (JS impls) and stubs for external DLLs exist
       // (this also registers matching functions with hypercallDataManager)
       process.dispatcher.applyPendingRegistrations();

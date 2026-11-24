@@ -244,6 +244,11 @@ export class SyncObjectManager {
         return true;
     }
 
+    isEventReady(handle: number): boolean {
+        const event = this._getEvent(handle);
+        return !!event && this._eventReady(event, handle);
+    }
+
     resetEvent(handle: number): boolean {
         const event = this._getEvent(handle);
         if (!event) return false;
