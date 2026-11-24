@@ -3,9 +3,11 @@ import { OpenGL32 } from "../../src/worker/modules/opengl32/index";
 import { emitDrawCommandFlat } from "../../src/worker/modules/opengl32/immediate";
 import {
     CMD_I32, CMD_F32, CI_TYPE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, VERT_FLOATS, GLDrawCommandType,
-    DF_QUADS_INDEXED,
+    DF_QUADS_INDEXED, DF_GPU_LIGHTING, VERT_LIGHT_BACK,
 } from "../../src/worker/modules/opengl32/context";
 import { OpenGLBackendExecutor, quadIndexPattern } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
+
+import { GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE } from "../../src/worker/modules/opengl32/constants";
 
 const GL_TRIANGLES = 0x0004, GL_QUADS = 0x0007, GL_QUAD_STRIP = 0x0008, GL_POLYGON = 0x0009;
 const GL_FILL = 0x1B02, GL_LINE = 0x1B01, GL_RENDER = 0x1C00;
@@ -119,6 +121,22 @@ describe("GL_QUADS as indexed triangles", () => {
         const ctx = run([{ mode: GL_QUADS, count: 4, poly: GL_LINE, tex: 0, translate: 0, data }], true);
         expect(ctx.commands.i32[CI_FLAGS] & DF_QUADS_INDEXED).toBe(0);
         expect(ctx.commands.i32[CI_VERT_COUNT]).toBe(6);
+    });
+
+    test("two-sided lighting keeps each quad triangle's facing independent", () => {
+        const data = new Float32Array(4 * VERT_FLOATS);
+        for (const [index, [x, y]] of [[0, 0], [1, 0], [0, 1], [1, 1]].entries()) {
+            data.set([x, y, 0, 1], index * VERT_FLOATS);
+        }
+        const ctx = newCtx();
+        ctx.executor = { supportsGpuLighting: () => true };
+        ctx.enableFlags.add(GL_LIGHTING);
+        ctx.hints.set(GL_LIGHT_MODEL_TWO_SIDE, 1);
+        emitDrawCommandFlat(ctx, GL_QUADS, data, 4);
+        expect(ctx.commands.i32[CI_FLAGS] & (DF_QUADS_INDEXED | DF_GPU_LIGHTING)).toBe(DF_GPU_LIGHTING);
+        expect(ctx.commands.i32[CI_VERT_COUNT]).toBe(6);
+        expect(Array.from({ length: 6 }, (_, v) => ctx.vertArena.data[v * VERT_FLOATS + VERT_LIGHT_BACK]))
+            .toEqual([0, 0, 0, 1, 1, 1]);
     });
 
     test("negative control: a wrong index order is caught", () => {

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { glRing, fbits, type GLRing } from "./helpers/gl-ring-harness";
-import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context";
+import type { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
+import { CI_FLAGS, CI_VERT_COUNT, CMD_I32, CMD_F32, DF_GPU_LIGHTING, VERT_FLOATS, VERT_LIGHT_STATE } from "../../src/worker/modules/opengl32/context";
 
 type Step = [string, ...number[]];
 
@@ -10,6 +11,7 @@ function snapshot(r: GLRing) {
     return {
         i32: Array.from(cmds.i32.subarray(0, cmds.count * CMD_I32)),
         f32: Array.from(cmds.f32.subarray(0, cmds.count * CMD_F32)),
+        lighting: Array.from(c.commands.lightingData.subarray(0, c.commands.lightingUsed)),
         types: Array.from({ length: cmds.count }, (_, i) => cmds.typeAt(i)),
         verts: Array.from(c.vertArena.data.subarray(0, c.vertArena.used)),
         color: Array.from(c.currentColor),
@@ -78,6 +80,34 @@ test("the GL run consumer applies a ring exactly like the per-entry handlers", (
         const frame = randomFrame(rng(seed));
         expect(play(true, frame)).toEqual(play(false, frame));
     }
+});
+
+test("ring-run draw merging respects CPU/GPU transitions and keeps each lighting packet", () => {
+    const triangle: Step[] = [
+        ["glBegin", 4],
+        ["glNormal3f", 0, 0, fbits(1)],
+        ["glVertex2f", 0, 0], ["glVertex2f", fbits(1), 0], ["glVertex2f", 0, fbits(1)],
+        ["glEnd"],
+    ];
+    const steps: Step[][] = [[
+        ...triangle, ["glEnable", 0x0B50], ["glEnable", 0x4000], ...triangle,
+        ["glTranslatef", fbits(1), 0, 0], ...triangle, ["glDisable", 0x0B50], ...triangle,
+    ]];
+    const capable = (r: GLRing) => {
+        r.ctx.executor = { supportsGpuLighting: () => true } as OpenGLBackendExecutor;
+    };
+    const result = play(true, steps, capable);
+    expect(result).toEqual(play(false, steps, capable));
+    expect(result.draws).toBe(3);
+    expect(result.i32[CI_FLAGS] & DF_GPU_LIGHTING).toBe(0);
+    expect(result.i32[CMD_I32 + CI_FLAGS] & DF_GPU_LIGHTING).toBe(DF_GPU_LIGHTING);
+    expect(result.i32[2 * CMD_I32 + CI_FLAGS] & DF_GPU_LIGHTING).toBe(0);
+    expect(result.i32[CMD_I32 + CI_VERT_COUNT]).toBe(6);
+    const firstPacket = result.verts[3 * VERT_FLOATS + VERT_LIGHT_STATE];
+    const secondPacket = result.verts[6 * VERT_FLOATS + VERT_LIGHT_STATE];
+    expect(firstPacket).toBe(0);
+    expect(secondPacket).toBeGreaterThan(firstPacket);
+    expect(secondPacket * 4).toBeLessThan(result.lighting.length);
 });
 
 test("while a display list is compiling the run consumer declines and recording is unchanged", () => {

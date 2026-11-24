@@ -5,7 +5,7 @@ import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import {
-    CMD_F32, CMD_I32, VERT_FLOATS, resetOpenGLContext,
+    CMD_F32, CMD_I32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext,
     type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
@@ -449,11 +449,15 @@ function encodeTop(value: unknown, where: string): SaveValue {
 }
 
 function encodeStream(ctx: OpenGLContext, io: Io): SaveValue {
-    const count = ctx.commands.count;
+    const { count, lightingData, lightingUsed } = ctx.commands;
     return {
         count,
         i32: count > 0 ? io.blob(ownedBytes(ctx.commands.i32.subarray(0, count * CMD_I32))) : null,
         f32: count > 0 ? io.blob(ownedBytes(ctx.commands.f32.subarray(0, count * CMD_F32))) : null,
+        ...(lightingUsed > 0 ? {
+            lightingUsed,
+            lighting: io.blob(ownedBytes(lightingData.subarray(0, lightingUsed))),
+        } : {}),
     };
 }
 
@@ -590,6 +594,14 @@ export function restoreOpenGL(
                     const i32 = copyBytes(blob, s.i32 as string, count * CMD_I32 * 4, "command stream");
                     const f32 = copyBytes(blob, s.f32 as string, count * CMD_F32 * 4, "command stream");
                     ctx.commands.restore(count, new Int32Array(i32.buffer), new Float32Array(f32.buffer));
+                    if (s.lightingUsed !== undefined) {
+                        const used = s.lightingUsed as number;
+                        if (!Number.isInteger(used) || used <= 0 || used % 4 || used * 4 > MAX_LIGHTING_BYTES) {
+                            throw new Error("opengl32: invalid saved lighting extent");
+                        }
+                        const data = copyBytes(blob, s.lighting as string, used * 4, "lighting data");
+                        ctx.commands.appendLighting(new Float32Array(data.buffer));
+                    }
                 }
                 break;
             }

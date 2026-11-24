@@ -7,7 +7,7 @@ import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
-import { createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { CI_FLAGS, createOpenGLContext, DF_GPU_LIGHTING, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
@@ -288,6 +288,31 @@ describe("opengl32 savestate participant", () => {
         b.ctx.vertArena.data.fill(12345);
         b.ctx.commands.i32.fill(7);
         expect([...stored]).toEqual(snapshot);
+    });
+
+    test("queued GPU-lit draws preserve the referenced lighting packets across restore", () => {
+        const a = makeRig();
+        a.ctx.executor = { supportsGpuLighting: () => true } as OpenGLBackendExecutor;
+        a.call("glEnable", 0x0b50);
+        a.call("glEnable", GL_LIGHT0);
+        for (let i = 0; i < 2; i++) {
+            a.call("glTranslatef", 0, 0, bits(.1));
+            a.call("glBegin", GL_TRIANGLES);
+            a.call("glVertex2f", 0, 0);
+            a.call("glVertex2f", bits(1), 0);
+            a.call("glVertex2f", 0, bits(1));
+            a.call("glEnd");
+        }
+        expect(a.ctx.commands.count).toBe(1);
+        expect(a.ctx.commands.i32[CI_FLAGS] & DF_GPU_LIGHTING).toBe(DF_GPU_LIGHTING);
+        const { saved, graph } = capture(a);
+        const b = makeRig(a.mem);
+        restoreInto(b, saved, graph);
+        const { lightingData, lightingUsed } = b.ctx.commands;
+        expect(lightingUsed).toBe(a.ctx.commands.lightingUsed);
+        expect(lightingData.slice(0, lightingUsed)).toEqual(a.ctx.commands.lightingData.slice(0, lightingUsed));
+        expect(b.ctx.vertArena.data.slice(0, b.ctx.vertArena.used)).toEqual(a.ctx.vertArena.data.slice(0, a.ctx.vertArena.used));
+        expect(bytes(capture(b).saved)).toBe(bytes(saved));
     });
 
     test("the immediate-mode buffer is saved only while a primitive is open", () => {

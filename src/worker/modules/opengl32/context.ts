@@ -133,6 +133,12 @@ export const DF_COLOR_MASK_A = 1 << 9;
 export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
+export const DF_GPU_LIGHTING = 1 << 13;
+
+export const VERT_LIGHT_MATERIAL = VERT_SECONDARY_COLOR;
+export const VERT_LIGHT_BACK = 16;
+export const VERT_LIGHT_STATE = 17;
+export const MAX_LIGHTING_BYTES = 4 * 1024 * 1024;
 
 /** The enable set, with a byte table in front of it for the capability range the draw
  *  path probes on every glEnd. Still a Set for every other consumer. */
@@ -200,6 +206,9 @@ export class GLCommandStream {
     i32: Int32Array;
     f32: Float32Array;
     private capacity: number;
+    lightingData = new Float32Array(0);
+    lightingUsed = 0;
+    lightingScratch?: Float32Array;
 
     constructor(capacity = 2048) {
         this.capacity = capacity;
@@ -225,8 +234,24 @@ export class GLCommandStream {
         return this.i32[idx * CMD_I32 + CI_TYPE];
     }
 
+    appendLighting(data: Float32Array, length = data.length): boolean {
+        const end = this.lightingUsed + length;
+        if (end * 4 > MAX_LIGHTING_BYTES) return false;
+        if (end > this.lightingData.length) {
+            let capacity = Math.max(256, this.lightingData.length);
+            while (capacity < end) capacity *= 2;
+            const next = new Float32Array(capacity);
+            next.set(this.lightingData.subarray(0, this.lightingUsed));
+            this.lightingData = next;
+        }
+        this.lightingData.set(data.subarray(0, length), this.lightingUsed);
+        this.lightingUsed = end;
+        return true;
+    }
+
     reset(): void {
         this.count = 0;
+        this.lightingUsed = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {

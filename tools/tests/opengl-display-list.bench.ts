@@ -1,9 +1,12 @@
+import { CI_FLAGS, DF_GPU_LIGHTING } from "../../src/worker/modules/opengl32/context";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
 
 const mem = new Uint8Array(4096);
 const gl = new OpenGL32();
 gl.initialize({ getCurrentMemory: () => mem, dispatcher: {}, getModule: () => gl } as never);
 const ctx = gl.getContext()!;
+const gpuLighting = process.argv.includes("--gpu-lighting");
+if (gpuLighting) ctx.executor = { supportsGpuLighting: () => true } as typeof ctx.executor;
 const call = (name: string, ...args: number[]) => gl.exports[name](null as never, mem, args);
 const float = new Float32Array(1);
 const uint = new Uint32Array(float.buffer);
@@ -51,12 +54,15 @@ const batch = () => {
     }
     const elapsed = performance.now() - start;
     if (ctx.frameSnapshot.vertexCount !== callsPerBatch * 1500) throw new Error("Unexpected vertex count");
+    if (Boolean(ctx.commands.i32[CI_FLAGS] & DF_GPU_LIGHTING) !== gpuLighting || ctx.commands.count !== 1) {
+        throw new Error("Unexpected lighting path or draw count");
+    }
     return elapsed / callsPerBatch;
 };
 
 for (let i = 0; i < 8; i++) batch();
 const samples = Array.from({ length: 15 }, batch).sort((a, b) => a - b);
-console.log(`Median ${samples[7].toFixed(4)} ms/call (min ${samples[0].toFixed(4)}, max ${samples[14].toFixed(4)})`);
+console.log(`${gpuLighting ? "GPU" : "CPU"} lighting: median ${samples[7].toFixed(4)} ms/call (min ${samples[0].toFixed(4)}, max ${samples[14].toFixed(4)})`);
 
 const counts: Record<string, number> = {};
 let endTime = 0;
@@ -75,4 +81,5 @@ console.log(JSON.stringify({
     endMsPerCall: endTime / callsPerBatch,
     drawCommands: ctx.frameSnapshot.drawCalls,
     arenaBytes: ctx.vertArena.used * 4,
+    lightingBytes: ctx.commands.lightingUsed * 4,
 }));

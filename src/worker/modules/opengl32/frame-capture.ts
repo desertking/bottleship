@@ -2,7 +2,9 @@
  * One-shot completed GL frame capture. Optional bounded emission metadata records
  * state before later UI calls change it and normals before fog reuses their slot.
  */
-import { type OpenGLContext, CMD_I32, CMD_F32, VERT_FLOATS } from "./context";
+import { type OpenGLContext, CMD_I32, CMD_F32, VERT_FLOATS, VERT_LIGHT_STATE,
+    CI_TYPE, CI_FLAGS, CI_VERT_OFFSET, CI_VERT_COUNT, DF_GPU_LIGHTING, GLDrawCommandType,
+} from "./context";
 import { GL_RENDER, GL_LIGHTING, GL_LIGHT0, GL_COLOR_MATERIAL, GL_NORMALIZE } from "./constants";
 
 export interface GLComponentRange {
@@ -122,11 +124,28 @@ export function captureGLFrameIfArmed(ctx: OpenGLContext, drawableW: number, dra
     if (!armed || (armedContext && armedContext !== ctx)) return;
     armed = false;
     const n = ctx.commands.count;
+    const verts = ctx.vertArena.data.slice(0, ctx.vertArena.used);
+    const { i32, lightingData } = ctx.commands;
+    for (let command = 0; command < n; command++) {
+        const i = command * CMD_I32;
+        if (i32[i + CI_TYPE] !== GLDrawCommandType.DRAW || !(i32[i + CI_FLAGS] & DF_GPU_LIGHTING)) continue;
+        const begin = i32[i + CI_VERT_OFFSET];
+        const end = begin + i32[i + CI_VERT_COUNT] * VERT_FLOATS;
+        for (let b = begin; b < end; b += VERT_FLOATS) {
+            const m = verts[b + VERT_LIGHT_STATE] * 4;
+            const x = verts[b], y = verts[b + 1], z = verts[b + 2], w = verts[b + 3];
+            for (let row = 0; row < 4; row++) {
+                const r = m + row;
+                verts[b + row] = lightingData[r] * x + lightingData[r + 4] * y +
+                    lightingData[r + 8] * z + lightingData[r + 12] * w;
+            }
+        }
+    }
     last = {
         frameId: ctx.frameId, drawableW, drawableH, count: n,
         i32: new Int32Array(ctx.commands.i32.subarray(0, n * CMD_I32)),
         f32: new Float32Array(ctx.commands.f32.subarray(0, n * CMD_F32)),
-        verts: new Float32Array(ctx.vertArena.data.subarray(0, ctx.vertArena.used)),
+        verts,
         drawEmissions: emissions ?? [],
         emissionCoverage: { enabled: emissions !== null, limit: emissionLimit, dropped, commandsBeforeArm },
     };

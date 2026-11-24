@@ -11,7 +11,7 @@ import {
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED,
+    DF_QUADS_INDEXED, DF_GPU_LIGHTING,
     writeTexEnvSlots, texEnvSlotsEqual, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -19,12 +19,12 @@ import {
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_OPERATION, GL_FILL,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
-    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_FOG, GL_LIGHTING,
+    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
 import { guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
-import { applyLightingFlat, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
+import { applyLightingFlat, immediateMaterialIndex, queueGpuLighting, resetImmediateMaterials } from "./lighting";
 import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
 import {
     GLRingRun, GL_RUN_BEGIN, GL_RUN_VERTEX3, GL_RUN_VERTEX2, GL_RUN_TEXCOORD2, GL_RUN_NORMAL3,
@@ -442,6 +442,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
 
 export function quadsIndexed(ctx: OpenGLContext, mode: number): boolean {
     return mode === GL_QUADS && ctx.polygonModeFront === GL_FILL
+        && !(ctx.enableFlags.has(GL_LIGHTING) && ctx.hints.get(GL_LIGHT_MODEL_TWO_SIDE))
         && !(globalThis as { __noGlQuadIndex?: boolean }).__noGlQuadIndex;
 }
 
@@ -501,10 +502,14 @@ export function emitArenaDraw(
             applyTexGenFlat(ctx, arena.data, base, count);
         }
     }
-    applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
-    if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
+    const gpuLighting = !preTransformed && ctx.renderMode === GL_RENDER &&
+        queueGpuLighting(ctx, arena.data, base, count, mode);
+    if (!gpuLighting) {
+        applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
+        if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
+    }
 
-    pushGLDrawCommand(ctx, mode, base, count, extraFlags, capture);
+    pushGLDrawCommand(ctx, mode, base, count, extraFlags | (gpuLighting ? DF_GPU_LIGHTING : 0), capture);
 }
 
 export function emitDrawCommandFromPrebaked(
