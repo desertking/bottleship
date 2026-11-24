@@ -9,6 +9,7 @@ const commands = new Set(["openForSavestate","advanceHandles","socket","socketOw
 /** Each command is an immediate kernel operation; blocking guest calls wait on readiness after this returns. */
 export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorClientBoot | (()=>WsaActorClientBoot)): WsaActorTable {
     const local = new WsaSocketTable(network), listeners = new Set<() => void>(), notifications = new Map<number, (bit:number,error:number)=>void>();
+    const udpHints = new Map<number, Int32Array>();
     let generation = 0, nativeGeneration = 0, closed = false;
     let boot = typeof initialBoot === "function" ? initialBoot() : initialBoot;
     const changed = () => { for (const callback of [...listeners]) callback(); };
@@ -25,7 +26,7 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
         if(typeof initialBoot!=="function")return;
         const next=initialBoot();
         if(next.port===boot.port&&next.pid===boot.pid&&next.slot===boot.slot&&next.epoch===boot.epoch)return;
-        boot=next;closed=false;generation++;nativeGeneration++;notifications.clear();attach(next);changed();
+        boot=next;closed=false;generation++;nativeGeneration++;notifications.clear();udpHints.clear();attach(next);changed();
     };
     const mailbox = new SharedArrayBuffer(WSA_ACTOR_MAILBOX_BYTES), header = new Int32Array(mailbox, 0, WSA_ACTOR_HEADER_BYTES / 4);
     const routesFor = (address?:WsaAddress):WsaActorRoute[] => {
@@ -167,7 +168,7 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
         fileObjectId(socket: number) { return call("fileObjectId", [socket], [], true); },
         hasFileObject(objectId: number) { try { return !!call("hasFileObject", [objectId], [], true); } catch { return false; } },
         get, subscribe(callback:()=>void) { listeners.add(callback); return () => listeners.delete(callback); },
-        reset() { try { if (!closed) call("reset", []); } catch { closed = true; /* A retired guest has already released its references. */ } finally { generation++; notifications.clear(); properties.clear(); nativeProperties.clear(); changed(); } },
+        reset() { try { if (!closed) call("reset", []); } catch { closed = true; /* A retired guest has already released its references. */ } finally { generation++; notifications.clear(); udpHints.clear(); properties.clear(); nativeProperties.clear(); changed(); } },
         configureEvents(socket:number, mask:number, notify?:(bit:number,error:number)=>void, target?:WsaEventTarget) {
             if (notify) notifications.set(socket, notify); else notifications.delete(socket);
             call("configureEvents", [socket, mask, notify ? target : undefined]);
@@ -193,12 +194,28 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
         duplicate(socket:number,targetPid:number) { return call("duplicate",[socket,targetPid]); },
         importDuplicate(reservedHandle:number) { return call("import",[reservedHandle]); },
     };
+    const emptyNonblockingUdpFamily = (socket: number): number => {
+        if (!udpHints.size) return 0;
+        renew();
+        const hint = udpHints.get(socket >>> 0);
+        return !closed && hint ? Atomics.load(hint, 0) : 0;
+    };
+    const receiveSettings = (socket: number): ReturnType<WsaSocketTable["receiveSettings"]> => {
+        renew();
+        const id = socket >>> 0;
+        const hint = udpHints.get(id) ?? new Int32Array(new SharedArrayBuffer(4));
+        const state = call("receiveSettings", [id, hint.buffer]);
+        if (state.type === 2 && (state.af === 2 || state.af === 23)) udpHints.set(id, hint);
+        return state;
+    };
     let nativeView: WsaSocketTable;
     const view = (nativeHandleOnly: boolean): WsaActorTable => new Proxy(local, {
         get(target, name) {
             if (name === "nativeHandleView") return nativeView;
             if (name === "nativeIoGeneration") { try { renew(); } catch { return -1; } return nativeGeneration; }
             if (name === "get") return (socket: number) => get(socket, nativeHandleOnly);
+            if (name === "emptyNonblockingUdpFamily" && !nativeHandleOnly) return emptyNonblockingUdpFamily;
+            if (name === "receiveSettings") return nativeHandleOnly ? (socket: number) => get(socket, true) : receiveSettings;
             if (name === "generation") return nativeHandleOnly ? nativeGeneration : generation;
             if (typeof name === "string" && Object.hasOwn(overrides, name)) return overrides[name];
             if (typeof name === "string" && commands.has(name)) return (...args:unknown[]) => {
@@ -217,7 +234,7 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
                 if (name === "closesocket") {
                     let retained = false;
                     try { retained = !!call("isValid", [args[0]], [], true); } catch { /* A revoked process already retired its aliases. */ }
-                    if (!retained) { notifications.delete(args[0] as number); properties.delete(args[0] as number); nativeProperties.delete(args[0] as number); }
+                    if (!retained) { udpHints.delete((args[0] as number) >>> 0); notifications.delete(args[0] as number); properties.delete(args[0] as number); nativeProperties.delete(args[0] as number); }
                     changed();
                 }
                 return result;

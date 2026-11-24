@@ -1067,6 +1067,15 @@ export class WsaSocketTable {
         }
         return { from: head.from, data: head.data.slice(0, length), truncated: head.data.length > length };
     }
+    receiveSettings(sid: number): Pick<SocketState, "type" | "af" | "extendedAddress" | "nonBlocking" | "receiveTimeout"> {
+        return this.get(sid);
+    }
+    emptyNonblockingUdpFamily(sid: number): number {
+        const s = this.sockets.get(sid >>> 0);
+        if (!s || s.type !== 2 || (s.af !== 2 && s.af !== 23) || !s.local || !s.nonBlocking
+            || s.readShutdown || s.error || s.eventMask || this.udpReceiveQueues.has(s.id)) return 0;
+        return s.af;
+    }
     receive(sid: number, length: number, flags = 0): WsaPacket {
         const s = this.get(sid);
         this.rearm(s, FD_READ);

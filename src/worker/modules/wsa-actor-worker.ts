@@ -6,7 +6,7 @@ import { encodeWsaActorResponse } from "./wsa-actor-response";
 import { WSA_ACTOR_MAILBOX_BYTES, WSA_ACTOR_HEADER_BYTES, WSA_ACTOR_PENDING, WSA_ACTOR_EXECUTING, WSA_ACTOR_DONE, WSA_ACTOR_ERROR, actorRequestFits, copyActorUdpReceiveError, type WsaActorIdentity, type WsaActorRequest } from "./wsa-actor-protocol";
 let started = false;
 function start(network: NetworkNamespaceBoot, control: MessagePort): void {
-    const lan = new LanNetwork(), namespace = new ChildProcessNetworkNamespace(lan, network), kernel = new WsaActorKernel(new WsaSocketTable(lan));
+    const lan = new LanNetwork(), namespace = new ChildProcessNetworkNamespace(lan, network, true), kernel = new WsaActorKernel(new WsaSocketTable(lan));
     let closing = false;
     const clients = new Map<number, { identity: WsaActorIdentity; port: MessagePort }>();
     const reconcile = () => {

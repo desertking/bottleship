@@ -110,13 +110,17 @@ function encodeAddress(a: WsaAddress, extended = false): Uint8Array {
     else { data[2] = a.port >>> 8; data[3] = a.port & 255; if (a.ip) data.set(a.ip, 4); }
     return data;
 }
-function outputAddress(ptr: number, lengthPtr: number, family: number, extended = false): ((a: WsaAddress) => DeferredWrite[]) {
-    if (!ptr) return () => [];
+function checkOutputAddress(ptr: number, lengthPtr: number, family: number, extended = false): number {
+    if (!ptr) return 0;
     const size = family === 23 ? 28 : family === 6 && !extended ? 14 : 16;
     guard(lengthPtr, 4, true);
     if ((u32(lengthPtr) | 0) < size) fail(WSA.EFAULT);
     guard(ptr, size, true);
-    return a => [...patches(ptr, encodeAddress(a, extended)), dword(lengthPtr, size)];
+    return size;
+}
+function outputAddress(ptr: number, lengthPtr: number, family: number, extended = false): ((a: WsaAddress) => DeferredWrite[]) {
+    const size = checkOutputAddress(ptr, lengthPtr, family, extended);
+    return size ? a => [...patches(ptr, encodeAddress(a, extended)), dword(lengthPtr, size)] : () => [];
 }
 interface ReceiveAttempt { (): WsaPacket; partial(): WsaPacket | undefined; }
 /** MSG_WAITALL consumes progressively, returning window credit while the guest remains blocked. */
@@ -456,13 +460,21 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
     api.send = adapt(counter, setError, a => send(a, false));
     api.sendto = adapt(counter, setError, a => send(a, true));
     const recv = (a: number[], from: boolean): Prepared | Promise<Prepared> => {
-        const s = table.get(a[0]), length = a[2] | 0;
+        const sid = a[0], length = a[2] | 0, flags = a[3] | 0;
+        let emptyUdp = flags & ~2 ? 0 : table.emptyNonblockingUdpFamily(sid);
+        const s = emptyUdp ? undefined : table.receiveSettings(sid);
+        if (s?.nonBlocking && s.type === 2 && !(flags & ~2)) emptyUdp = table.emptyNonblockingUdpFamily(sid);
+        const family = s?.af ?? emptyUdp;
         if (length < 0) fail(WSA.EINVAL);
         if (length) guard(a[1], length, true);
         // recvfrom accepts either both optional name pointers or neither, before consuming a UDP notification.
-        if (from && s.type === 2 && (s.af === 2 || s.af === 23) && !!a[4] !== !!a[5]) fail(WSA.EFAULT);
-        const out = from ? outputAddress(a[4], a[5], s.af, s.extendedAddress) : () => [];
-        const attempt = receiveAttempt(table, a[0], length, a[3]);
+        if (from && (s?.type ?? 2) === 2 && (family === 2 || family === 23) && !!a[4] !== !!a[5]) fail(WSA.EFAULT);
+        const size = from ? checkOutputAddress(a[4], a[5], family, s?.extendedAddress) : 0;
+        if (emptyUdp) return { value: -1, error: WSA.EWOULDBLOCK };
+        const out = (address: WsaAddress): DeferredWrite[] => size
+            ? [...patches(a[4], encodeAddress(address, s?.extendedAddress)), dword(a[5], size)] : [];
+        const attempt = flags & 8 ? receiveAttempt(table, sid, length, flags) : undefined;
+        const receive = attempt ?? (() => table.receive(sid, length, flags));
         const received = (packet: WsaPacket): Prepared => ({
             value: packet.truncated ? -1 : packet.data.length, error: packet.truncated ? WSA.EMSGSIZE : 0,
             // Truncation reports an error while preserving the copied prefix.
@@ -474,7 +486,7 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
             return { value: -1, error: error.code, writes: out(error.from) };
         };
         try {
-            const result = waitOperation(table, a[0], attempt, s.receiveTimeout, false, attempt.partial);
+            const result = waitOperation(table, sid, receive, s?.receiveTimeout ?? 0, false, attempt?.partial);
             return result instanceof Promise ? result.then(received, failed) : received(result);
         } catch (error) { return failed(error); }
     };
