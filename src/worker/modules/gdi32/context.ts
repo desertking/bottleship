@@ -1009,7 +1009,7 @@ export class GDIContext {
         const canvas = ctx.canvas as OffscreenCanvas & { __linkedBitmap?: number; __bitmapCanvas?: OffscreenCanvas };
         canvas.__linkedBitmap = undefined;
         canvas.__bitmapCanvas = undefined;
-        if (this.idleMemoryDCs.length === 4) this.idleMemoryDCs.shift();
+        if (this.idleMemoryDCs.length === 2) this.idleMemoryDCs.shift();
         this.idleMemoryDCs.push(ctx);
     }
 
