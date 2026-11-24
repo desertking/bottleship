@@ -20,16 +20,20 @@ const FRAC = [
 const BASE = 0x100000, IMG = 0x40000;
 const TRUNC_AT = BASE + 0x1000, FRAC_AT = BASE + 0x1100, FLOOR_AT = BASE + 0x1200, ZERO = BASE + 0x1300;
 const INPUTS = BASE + 0x3000, CWTAB = BASE + 0x3800, CWI = BASE + 0x3860, PTR = BASE + 0x3864, REP = BASE + 0x3868;
-const RES = BASE + 0x8000, REC = 48;
+const RES = BASE + 0x8000, REC = 160;
 const STACK = BASE + 0x3f000;
 
-const INPUT_VALUES = [
+const ALL_INPUTS = [
     0, -0, 0.25, 0.5, 0.75, 1, 1.5, 2.5, -0.25, -0.5, -0.75, -1, -1.5, -2.5, 3.999999999999999,
     -3.0000000000000004, 1234.75, -77.25, 2147483647.5, 2147483648.5, -2147483648.5, -2147483649.5,
     4294967296.25, 2 ** 52 - 0.5, -(2 ** 52) + 0.5, 2 ** 62 + 2 ** 40, -(2 ** 63), 2 ** 63, 9.3e18,
     -9.3e18, 1e300, -1e300, Infinity, -Infinity, NaN, 5e-324, -5e-324,
 ];
-const CONTROL_WORDS = [0, 1, 2, 3].flatMap(rc => [3, 2, 0].map(pc => 0x7f | (pc << 8) | (rc << 10)));
+const ALL_MASKED = [0, 1, 2, 3].flatMap(rc => [3, 2, 0].map(pc => 0x7f | (pc << 8) | (rc << 10)));
+const DELPHI_DEFAULT = [0x1332, 0x1372, 0x1732, 0x1f32, 0x1232];
+const SAFE_INPUTS = [0, -0, 0.25, -0.25, 1.5, -1.5, 2.5, -2.5, 1234.75, -77.25, 2147483648.5, -2147483649.5, 2 ** 52 - 0.5, -(2 ** 52) + 0.5, 9.3e18, -9.3e18, 1e-300];
+let CONTROL_WORDS = ALL_MASKED;
+let INPUT_VALUES = ALL_INPUTS;
 const CALLS = 3;
 
 function buildImage(repeat: number): Uint8Array {
@@ -65,7 +69,9 @@ function buildImage(repeat: number): Uint8Array {
         if (frac) e(0xdd, 0x5e, 0x1c);
         e(0xdf, 0xe0);
         e(0x89, 0x46, 0x14);
-        e(0x83, 0x05); u(PTR); e(REC);
+        e(0xdd, 0x76, 0x30);
+        e(0xdd, 0x66, 0x30);
+        e(0x81, 0x05); u(PTR); u(REC);
     };
     const loadInput = () => { e(0xdd, 0x04, 0xfd); u(INPUTS); };
     const extendedArg = () => { e(0x83, 0xec, 0x0c, 0xdb, 0x3c, 0x24); };
@@ -111,7 +117,7 @@ async function withoutWindow<T>(fn: () => Promise<T>): Promise<T> {
 
 interface Arm { jit: boolean; relaxed: boolean; fusion: boolean }
 
-async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; hits: number }> {
+async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; hits: number; lean: number }> {
     const { V86 } = await import(LIB);
     const { SHIPPING_JIT, applyCodegenSwitches } = await import('../jit-config/shipping.mjs');
     const em = new V86({ autostart: false, memory_size: 16 << 20, wasm_path: WASM, log_level: 0, ...(arm.jit ? {} : { disable_jit: 1 }) });
@@ -134,7 +140,9 @@ async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; 
         const rec = new Uint32Array(n);
         for (let i = 0; i < n; i++) rec[i] = c.read32s(RES + i * 4) >>> 0;
         const hits = typeof w.jit_delphi_call_sites_get_hits === 'function' ? w.jit_delphi_call_sites_get_hits() >>> 0 : 0;
-        return { rec, hits };
+        const lean = typeof w.jit_delphi_call_lean_hits === 'function' ? w.jit_delphi_call_lean_hits() >>> 0 : 0;
+        for (let i = 0; i < rec.length; i += REC / 4) for (const k of [3, 4, 5, 6]) rec[i + 12 + k] = 0;
+        return { rec, hits, lean };
     } finally {
         await em.destroy();
         await new Promise(r => setTimeout(r, 0));
@@ -142,7 +150,7 @@ async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; 
 }
 
 function diff(a: Uint32Array, b: Uint32Array): string[] {
-    const names = ['eax', 'ecx', 'edx', 'esp', 'eflags', 'sw', 'ebx', 'frac-lo', 'frac-hi'];
+    const names = ['eax', 'ecx', 'edx', 'esp', 'eflags', 'sw', 'ebx', 'frac-lo', 'frac-hi', 'pad', 'pad', 'pad', 'fsave-cw', 'fsave-sw', 'fsave-tag'];
     const bad: string[] = [];
     for (let i = 0; i < a.length && bad.length < 20; i++) {
         if (a[i] === b[i]) continue;
@@ -155,7 +163,12 @@ function diff(a: Uint32Array, b: Uint32Array): string[] {
 }
 
 describe.skipIf(!HAVE_V86)('Delphi Trunc/Frac/Floor call fusion', () => {
-    it('leaves registers, flags, FPU state and results identical to the guest code', async () => {
+    for (const [name, cws, inputs] of [
+        ['all exceptions masked', ALL_MASKED, ALL_INPUTS],
+        ['Delphi default control words, exception-free inputs', DELPHI_DEFAULT, SAFE_INPUTS],
+    ] as const) it(`leaves registers, flags, FPU state and results identical to the guest code (${name})`, async () => {
+        CONTROL_WORDS = [...cws];
+        INPUT_VALUES = [...inputs];
         const bytes = buildImage(40);
         await withoutWindow(async () => {
             const reference = await runArm({ jit: false, relaxed: false, fusion: false }, bytes);
@@ -164,6 +177,7 @@ describe.skipIf(!HAVE_V86)('Delphi Trunc/Frac/Floor call fusion', () => {
                 const fused = await runArm({ jit: true, relaxed, fusion: true }, bytes);
                 expect(plain.hits).toBe(0);
                 expect(fused.hits).toBeGreaterThan(0);
+                if (relaxed) expect(fused.lean).toBeGreaterThan(0);
                 expect(diff(plain.rec, fused.rec)).toEqual([]);
                 if (!relaxed) expect(diff(reference.rec, fused.rec)).toEqual([]);
             }

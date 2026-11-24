@@ -3109,6 +3109,12 @@ const initV86 = async (canvas: OffscreenCanvas) => {
             setDelphiLeafFusion(delphiLeafFusion ? 1 : 0);
             if (delphiLeafFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi leaf fusion on");
           }
+          const m80Inline = (globalThis as { __jitX87M80Inline?: boolean }).__jitX87M80Inline === true;
+          const setM80Inline = (cpu.wm.exports as { set_jit_x87_m80_inline?: (mode: number) => void }).set_jit_x87_m80_inline;
+          if (m80Inline && typeof setM80Inline === "function") {
+            setM80Inline(1);
+            Logger.log(LogCategory.SYSTEM, "[JIT] x87 m80 inline on");
+          }
           const jitExports = cpu.wm.exports;
           execHealth.attach({
             readInsns: () => readRetiredInsns(cpu),
