@@ -623,17 +623,14 @@ function measureTextExtent(hdc: number, text: string, lpSize: number, mem: Uint8
     Mem.writeUint32(lpSize + 4, extent?.height ?? 16);
 }
 
+const DEFAULT_TEXT_METRICS = { ascent: 13, descent: 3, aveWidth: 8, maxWidth: 12 };
+
 function writeTextMetrics(hdc: number, lptm: number, mem: Uint8Array): void {
     const gdi = System.getInstance().gdiContext;
     const dcCtx = gdi.getMeasureContext(hdc);
 
-    // Defaults (fallback when no DC / measureText unavailable)
-    let { ascent, descent, aveWidth, maxWidth } = { ascent: 13, descent: 3, aveWidth: 8, maxWidth: 12 };
-
-    if (dcCtx) {
-        ({ ascent, descent, aveWidth, maxWidth } = measureTextMetricsCached(
-            dcCtx, { ascent, descent, aveWidth, maxWidth }));
-    }
+    const { ascent, descent, aveWidth, maxWidth } = dcCtx
+        ? measureTextMetricsCached(dcCtx, DEFAULT_TEXT_METRICS) : DEFAULT_TEXT_METRICS;
     const height = ascent + descent;
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
 
@@ -834,7 +831,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const result = System.getInstance().gdiContext.selectObject(hdc, hgdiobj);
         // Log to help diagnose hdcSrc=0 issues - show when bitmaps are selected
         if (hgdiobj > 0x30000 || hgdiobj < 0x80000000) {
-            Logger.verbose(LogCategory.GDI32, `SelectObject(hdc=0x${hdc.toString(16)}, obj=0x${hgdiobj.toString(16)}) -> 0x${result.toString(16)}`);
+            Logger.verboseLazy(LogCategory.GDI32, () => `SelectObject(hdc=0x${hdc.toString(16)}, obj=0x${hgdiobj.toString(16)}) -> 0x${result.toString(16)}`);
         }
         return result;
     };
@@ -1047,7 +1044,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     // DeleteDC - delete device context
     exports['DeleteDC'] = (ctx, mem, args): number => {
         const hdc = args[0];
-        Logger.verbose(LogCategory.GDI32, `DeleteDC called: hdc=0x${hdc.toString(16)}`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `DeleteDC called: hdc=0x${hdc.toString(16)}`);
         const success = System.getInstance().gdiContext.deleteDC(hdc);
         return success ? 1 : 0;
     };
@@ -1057,7 +1054,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const hdc = args[0];
         const newHdc = System.getInstance().gdiContext.createCompatibleDC(hdc);
         // Log at higher level to help diagnose hdcSrc=0 issues
-        Logger.verbose(LogCategory.GDI32, `CreateCompatibleDC(hdc=0x${hdc.toString(16)}) -> 0x${newHdc.toString(16)}`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `CreateCompatibleDC(hdc=0x${hdc.toString(16)}) -> 0x${newHdc.toString(16)}`);
         return newHdc;
     };
 
@@ -1121,15 +1118,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const ySrc = args[7] | 0;   // signed
         const rop = args[8];
 
-        const absW = Math.abs(width);
-        const absH = Math.abs(height);
-        if (absW >= 640 && absH >= 480) {
-            Logger.log(LogCategory.GDI32, `BitBlt: hdcDest=0x${hdcDest.toString(16)} hdcSrc=0x${hdcSrc.toString(16)} (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}) rop=0x${rop.toString(16)}`);
-        } else if (width > 0 || height > 0) {
-            Logger.verbose(LogCategory.GDI32, `BitBlt: hdcDest=0x${hdcDest.toString(16)} hdcSrc=0x${hdcSrc.toString(16)} (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}) rop=0x${rop.toString(16)}`);
-        } else {
-            Logger.verbose(LogCategory.GDI32, `BitBlt called: hdcDest=0x${hdcDest.toString(16)}, hdcSrc=0x${hdcSrc.toString(16)}, (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}), rop=0x${rop.toString(16)}`);
-        }
+        Logger.verboseLazy(LogCategory.GDI32, () =>
+            `BitBlt: hdcDest=0x${hdcDest.toString(16)} hdcSrc=0x${hdcSrc.toString(16)} (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}) rop=0x${rop.toString(16)}`);
 
         const success = System.getInstance().gdiContext.bitBlt(
             hdcDest, x, y, width, height,
@@ -2004,7 +1994,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetTextMetricsA'] = (ctx, mem, args): number => {
         const hdc = args[0];
         const lptm = args[1];
-        Logger.verbose(LogCategory.GDI32, `GetTextMetricsA(hdc=0x${hdc.toString(16)})`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `GetTextMetricsA(hdc=0x${hdc.toString(16)})`);
         if (lptm) {
             writeTextMetrics(hdc, lptm, mem);
         }
@@ -2066,7 +2056,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetTextMetricsW'] = (ctx, mem, args): number => {
         const hdc = args[0];
         const lptm = args[1];
-        Logger.verbose(LogCategory.GDI32, `GetTextMetricsW(hdc=0x${hdc.toString(16)})`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `GetTextMetricsW(hdc=0x${hdc.toString(16)})`);
         if (lptm) {
             writeTextMetrics(hdc, lptm, mem);
         }

@@ -471,9 +471,11 @@ export function getAncestorClipRect(
 ): { x: number; y: number; w: number; h: number } | null {
     const WS_CHILD = 0x40000000;
     let clip: { x: number; y: number; w: number; h: number } | null = null;
-    const visited = new Set<number>([win.handle]);
+    let visited: Set<number> | undefined;
     let cur: WindowInfo | undefined = win;
-    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent && !visited.has(cur.parent)) {
+    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent) {
+        visited ??= new Set<number>([win.handle]);
+        if (visited.has(cur.parent)) break;
         visited.add(cur.parent);
         const parent = windows.get(cur.parent);
         if (!parent) break;
@@ -642,10 +644,11 @@ export function isFullyCoveredByGuestChild(hwnd: number): boolean {
 export function isEffectivelyVisible(win: WindowInfo | undefined): boolean {
     const WS_CHILD = 0x40000000;
     let cur = win;
-    const visited = new Set<number>();
+    let visited: Set<number> | undefined;
     while (cur) {
         if (!cur.visible) return false;
         if ((cur.style & WS_CHILD) === 0 || cur.parent === undefined) return true;
+        visited ??= new Set<number>();
         if (visited.has(cur.parent)) return true; // cycle guard
         visited.add(cur.parent);
         cur = windows.get(cur.parent);

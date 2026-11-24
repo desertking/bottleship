@@ -468,11 +468,13 @@ function restoreSeedFromAncestors(gdi: GDIContext, hdc: number, window: WindowIn
  */
 function publishWindowDC(hWnd: number, hDC: number): boolean {
     const gdi = System.getInstance().gdiContext;
+    const dc = gdi.hdcStates.get(hDC);
+    if (!dc?.windowBlit || (!dc.dirty && !dc.skipOverlayFlush)) return false;
     const win = getWindowByHandle(hWnd);
     // No repaintedAfterFlush here: this path restamps only the OS-owned controls, so a
     // guest-owned child's pixels would be destroyed with nothing to bring them back —
     // every child stays punched out regardless of WS_CLIPCHILDREN.
-    const exclusions = hWnd ? getChildWindowExclusions(hWnd) : [];
+    const exclusions = win?.children.length ? getChildWindowExclusions(hWnd) : undefined;
     const flushed = win && (!isEffectivelyVisible(win)
         || isWindowFullyCoveredByHigherTopLevel(win))
         ? false
@@ -2510,7 +2512,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const hWnd = args[0];
         const gdi = System.getInstance().gdiContext;
         const hdc = createWindowClientDC(gdi, hWnd);
-        Logger.verbose(LogCategory.USER32, `GetDC(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
+        Logger.verboseLazy(LogCategory.USER32, () => `GetDC(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
         return hdc;
     };
 
@@ -2525,7 +2527,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     exports['ReleaseDC'] = (ctx, mem, args) => {
         const hWnd = args[0];
         const hDC = args[1];
-        Logger.verbose(LogCategory.USER32, `ReleaseDC(0x${hWnd.toString(16)}, 0x${hDC.toString(16)})`);
+        Logger.verboseLazy(LogCategory.USER32, () => `ReleaseDC(0x${hWnd.toString(16)}, 0x${hDC.toString(16)})`);
         const gdi = System.getInstance().gdiContext;
 
         // LockWindowUpdate: drawing without DCX_LOCKWINDOWUPDATE must not reach the

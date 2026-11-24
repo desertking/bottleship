@@ -174,6 +174,8 @@ function writeBackDib32(
     writeBackDibSectionRect(hBmp, destCtx, r.x, r.y, r.w, r.h);
 }
 
+const bitmapContexts = new WeakMap<OffscreenCanvas, OffscreenCanvasRenderingContext2D>();
+
 /**
  * Keep the DC's selected-bitmap canvas in step with a rect the DC just drew. Copying the
  * result back out of the DC canvas — rather than replaying the operation with its own
@@ -188,13 +190,21 @@ function mirrorToSelectedBitmap(
 ): void {
     const linked = (destCtx.canvas as { __bitmapCanvas?: OffscreenCanvas }).__bitmapCanvas;
     if (!linked) return;
-    const bitmapCtx = linked.getContext('2d') as OffscreenCanvasRenderingContext2D | null;
-    if (!bitmapCtx) return;
-    const r = gdi.clipCopyRect(hdcDest, x, y, width, height);
-    if (!r) return;
+    let bitmapCtx = bitmapContexts.get(linked);
+    if (!bitmapCtx) {
+        bitmapCtx = linked.getContext('2d') ?? undefined;
+        if (!bitmapCtx) return;
+        bitmapContexts.set(linked, bitmapCtx);
+    }
+    if (gdi.hdcStates.get(hdcDest)?.clip) {
+        const rect = gdi.clipCopyRect(hdcDest, x, y, width, height);
+        if (!rect) return;
+        ({ x, y, w: width, h: height } = rect);
+    }
+    if (width <= 0 || height <= 0) return;
     try {
-        bitmapCtx.clearRect(r.x, r.y, r.w, r.h);
-        bitmapCtx.drawImage(destCtx.canvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+        bitmapCtx.clearRect(x, y, width, height);
+        bitmapCtx.drawImage(destCtx.canvas, x, y, width, height, x, y, width, height);
     } catch { /* mismatched/zero-sized canvases: nothing to mirror */ }
 }
 
@@ -278,8 +288,8 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
 
     // A destination fully outside the DC's clip is a successful no-paint, exactly as a
     // zero-area blit is; nothing below has to re-test it.
-    const destClip = gdi.clipCopyRect(hdcDest, x, y, width, height);
-    if (!destClip) return true;
+    const destClip = destState?.clip ? gdi.clipCopyRect(hdcDest, x, y, width, height) : undefined;
+    if (destClip === null || width <= 0 || height <= 0) return true;
 
     // Handle source-less ROPs early if no source context
     if (!srcCtx) {
@@ -298,7 +308,8 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
             try {
                 // putImageData ignores the canvas clip, so this path inverts the clip's
                 // own rects; the bounding box would reach into an excluded hole.
-                const { x: ix, y: iy, w: iw, h: ih } = destClip;
+                const { x: ix, y: iy, w: iw, h: ih } = destClip
+                    ?? gdi.clipCopyRect(hdcDest, x, y, width, height)!;
                 invertDestRegion(gdi, hdcDest, destCtx, x, y, width, height);
                 writeBackDib32(gdi, hdcDest, destCtx, destState, ix, iy, iw, ih);
                 mirrorToSelectedBitmap(gdi, hdcDest, destCtx, ix, iy, iw, ih);
@@ -322,14 +333,13 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
         // Check if dest is overlay DC (linked to DDraw surface)
         const isOverlayDest = destCtx === gdi.overlayCtx;
 
-        // Save current composite operation
-        const savedCompositeOp = destCtx.globalCompositeOperation;
-
         // Format conversion, both directions: GDI translates through the DC colors
         // whenever exactly one side is 1bpp (CreateBitmap planes=1).
         const provider = SystemResourceProvider.getInstance();
-        const destBmp = destState?.hBitmap ? provider.getUserObject(destState.hBitmap) : null;
-        const srcBmp = srcState?.hBitmap ? provider.getUserObject(srcState.hBitmap) : null;
+        const destHandle = destState?.hBitmap;
+        const srcHandle = srcState?.hBitmap;
+        const destBmp = destHandle && destHandle !== DEFAULT_BITMAP_HANDLE ? provider.getUserObject(destHandle) : null;
+        const srcBmp = srcHandle && srcHandle !== DEFAULT_BITMAP_HANDLE ? provider.getUserObject(srcHandle) : null;
         const destIsMono = destBmp?.type === 'BITMAP' && destBmp.bmBpp === 1;
         const srcIsMono = srcBmp?.type === 'BITMAP' && srcBmp.bmBpp === 1;
 
@@ -425,7 +435,7 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
         gdi.expandDirtyRect(hdcDest, x, y, width, height);
         gdi.markDirty(hdcDest);
 
-        Logger.verbose(LogCategory.GDI32, `bitBlt: (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}), rop=0x${rop.toString(16)}, overlay=${isOverlayDest}`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `bitBlt: (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}), rop=0x${rop.toString(16)}, overlay=${isOverlayDest}`);
         return true;
     } catch (e) {
         Logger.warn(LogCategory.GDI32, `bitBlt: Error: ${e}`);
