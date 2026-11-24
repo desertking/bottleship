@@ -81,6 +81,20 @@ describe("AOT late publish", () => {
         expect(aotCache.pendingRetries()).toBe(1);
     });
 
+    test("a matching pack can be queued after the guest has already started", async () => {
+        const mem = new Uint8Array(PAGE * 4);
+        const calls = install(mem);
+        (aotCache as any).loadedVersion = await aotCache.version();
+        (aotCache as any).units = [{
+            entryPage: 1, tableIndex: 5, bytes: MODULE,
+            pages: [{ physPage: 1, stateFlags: 0, entries: [[0, 0]], sha: await sha(mem.subarray(PAGE, 2 * PAGE)) }],
+        }];
+        aotCache.queueLateReplay();
+        expect(calls).toEqual([]);
+        await (aotCache as any).retryPending();
+        expect(calls).toEqual(["begin", "commit"]);
+    });
+
     test("__aotNoRetry keeps the boot refusal final", async () => {
         const mem = new Uint8Array(PAGE * 4);
         (globalThis as any).__aotNoRetry = true;

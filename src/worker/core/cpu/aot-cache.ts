@@ -24,6 +24,7 @@ import { Logger, LogCategory } from "../logger";
 import { getContainerDir } from "../../runtime/filesystem/container-store";
 import { gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { gameBaseUrl } from "../../../deployment-config";
+import { AOT_HINT_FILE } from "./aot-hint-format";
 
 /** v86 places JIT slot i at wasm_table[i + WASM_TABLE_OFFSET] (vendor/v86/src/const.js). */
 const WASM_TABLE_OFFSET = 1024;
@@ -261,11 +262,11 @@ export function decodeAotPack(data: Uint8Array): { version: unknown; units: AotU
     if (12 + indexLength > data.length) return null;
     let index: { version?: unknown; units?: Array<{ entryPage: number; tableIndex: number; pages: AotPage[]; bytes: number }> };
     try { index = JSON.parse(new TextDecoder().decode(data.subarray(12, 12 + indexLength))); } catch { return null; }
-    if (!index.version || !Array.isArray(index.units)) return null;
+    if (!index?.version || !Array.isArray(index.units)) return null;
     const units: AotUnit[] = [];
     let o = 12 + indexLength;
     for (const u of index.units) {
-        if (!Number.isInteger(u.bytes) || u.bytes <= 0 || o + u.bytes > data.length) return null;
+        if (!u || !Number.isInteger(u.bytes) || u.bytes <= 0 || o + u.bytes > data.length) return null;
         const bytes = new Uint8Array(u.bytes);
         bytes.set(data.subarray(o, o + u.bytes));
         o += u.bytes;
@@ -273,6 +274,18 @@ export function decodeAotPack(data: Uint8Array): { version: unknown; units: AotU
     }
     if (o !== data.length) return null;
     return { version: index.version, units };
+}
+
+type PreparedAot = { loaded: number; key: string; source?: string } | { error: string; key?: string };
+
+function unitRefusal(unit: AotUnit): string | null {
+    if (!Array.isArray(unit.pages) || !unit.pages.length) return "no-pages";
+    if (!Number.isInteger(unit.tableIndex) || !(unit.tableIndex > 0 && unit.tableIndex < WASM_TABLE_SIZE)) return "no-table-index";
+    if (unit.pages.some(page => !page || !Number.isInteger(page.physPage) || page.physPage < 0 || page.physPage > 0xfffff
+        || !Array.isArray(page.entries) || page.entries.some(entry => !Array.isArray(entry) || entry.length !== 2))) {
+        return "invalid-page";
+    }
+    return unlistedCodePage(unit) !== null ? "unlisted-code-page" : null;
 }
 
 export class AotCache {
@@ -564,15 +577,18 @@ export class AotCache {
      */
     private async retryPending(): Promise<void> {
         this.retryStats.passes++;
-        const mem: Uint8Array | undefined = this.cpu()?.mem8;
-        if (!mem || performance.now() > this.retryDeadline || !this.loadedVersion) {
+        const cpu = this.cpu();
+        const mem: Uint8Array | undefined = cpu?.mem8;
+        const version = this.loadedVersion;
+        const batch = this.pending;
+        if (!mem || performance.now() > this.retryDeadline || !version) {
             this.retryStats.dropped += this.pending.length;
             this.pending = [];
             return;
         }
         const matched: Array<{ unit: AotUnit; copies: Array<{ addr: number; bytes: Uint8Array }> }> = [];
         const still: AotUnit[] = [];
-        for (const u of this.pending) {
+        for (const u of batch) {
             const copies: Array<{ addr: number; bytes: Uint8Array }> = [];
             let ok = true;
             for (const p of u.pages) {
@@ -586,12 +602,15 @@ export class AotCache {
             if (ok) matched.push({ unit: u, copies });
             else still.push(u);
         }
+        let same = false;
+        if (matched.length) {
+            try { same = this.sameVersion(version, await this.version()); } catch { /* drop mismatched units */ }
+        }
+        if (this.pending !== batch || this.loadedVersion !== version || this.cpu() !== cpu) return;
         this.pending = still;
         if (matched.length) {
-            let same = false;
-            try { same = this.sameVersion(this.loadedVersion, await this.version()); } catch { same = false; }
-            const live: Uint8Array | undefined = this.cpu()?.mem8;
-            const imports = this.cpu()?.["jit_imports"];
+            const live: Uint8Array | undefined = cpu?.mem8;
+            const imports = cpu?.["jit_imports"];
             const candidates: Array<{ unit: AotUnit; fn: unknown }> = [];
             for (const { unit, copies } of matched) {
                 if (!same || !live || !imports) { this.retryStats.dropped++; continue; }
@@ -789,7 +808,8 @@ export class AotCache {
 
     /** Load units persisted by an EARLIER SESSION. Version mismatch is not an error — it is
      *  the design working: the directory for this engine simply does not exist yet. */
-    async load(gameId: string): Promise<{ loaded: number; key: string } | { error: string; key?: string }> {
+    async load(gameId: string, signal?: AbortSignal): Promise<PreparedAot> {
+        signal?.throwIfAborted();
         this.clear();
         const container = await getContainerDir(gameId, false);
         if (!container) return { error: "no container" };
@@ -808,6 +828,7 @@ export class AotCache {
                 loaded.push({ entryPage: u.entryPage, tableIndex: u.tableIndex, pages: u.pages, bytes,
                     ...(Array.isArray(u.codePages) ? { codePages: u.codePages.map((x: number) => x >>> 0) } : {}) });
             }
+            signal?.throwIfAborted();
             this.units = loaded;
             this.loadedVersion = index.version;
             // Only now may save() prune: this session has seen the whole store.
@@ -821,16 +842,22 @@ export class AotCache {
 
     /** The pack shipped beside the player for this game and engine identity, when there is one. */
     shippedUrl(gameId: string, key: string): string | null {
-        const gameBase = gameBaseUrl();
-        if (gameBase) {
-            try { return new URL(`aot/${gameIdToContainerDir(gameId)}/${key}.bsaot`, gameBase).href; } catch { return null; }
-        }
-        const base = (globalThis as { location?: { href?: string } }).location?.href;
-        if (!base) return null;
-        try { return new URL(`../aot/${gameIdToContainerDir(gameId)}/${key}.bsaot`, base).href; } catch { return null; }
+        return this.shippedFileUrl(gameId, `${key}.bsaot`);
     }
 
-    async loadShipped(gameId: string): Promise<{ loaded: number; key: string; source: string } | { error: string; key?: string }> {
+    shippedHintsUrl(gameId: string): string | null {
+        return this.shippedFileUrl(gameId, AOT_HINT_FILE);
+    }
+
+    private shippedFileUrl(gameId: string, file: string): string | null {
+        const gameBase = gameBaseUrl();
+        const base = gameBase ?? globalThis.location?.href;
+        if (!base) return null;
+        const path = `aot/${gameIdToContainerDir(gameId)}/${file}`;
+        try { return new URL(gameBase ? path : `../${path}`, base).href; } catch { return null; }
+    }
+
+    async loadShipped(gameId: string, signal?: AbortSignal): Promise<PreparedAot> {
         if ((globalThis as { __aotNoShipped?: boolean }).__aotNoShipped) return { error: "shipped units disabled" };
         let version: AotVersion;
         try { version = await this.version(); } catch (e) { return { error: String(e) }; }
@@ -839,7 +866,8 @@ export class AotCache {
         if (!url) return { error: "no player location", key };
         let data: Uint8Array<ArrayBuffer>;
         try {
-            const r = await fetch(url, { cache: "no-cache", signal: AbortSignal.timeout(15_000) });
+            const timeout = AbortSignal.timeout(15_000);
+            const r = await fetch(url, { cache: "no-cache", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
             if (!r.ok) return { error: `no shipped units (HTTP ${r.status} ${new URL(url).pathname})`, key };
             data = new Uint8Array(await r.arrayBuffer());
             if (data.length > 2 && data[0] === 0x1f && data[1] === 0x8b) {
@@ -851,6 +879,7 @@ export class AotCache {
         const pack = decodeAotPack(data);
         if (!pack) return { error: "shipped pack malformed", key };
         if (!this.sameVersion(pack.version as AotVersion, version)) return { error: "shipped pack version identity mismatch", key };
+        signal?.throwIfAborted();
         this.clear();
         this.units = pack.units;
         this.loadedVersion = pack.version as AotVersion;
@@ -872,17 +901,25 @@ export class AotCache {
      * genuinely need final guest memory — the per-page SHA and registration — are left on
      * the critical path.
      */
-    async prepare(gameId: string): Promise<{ loaded: number; key: string; source?: string } | { error: string; key?: string }> {
-        let r: { loaded: number; key: string; source?: string } | { error: string; key?: string } = await this.load(gameId);
-        if (!("loaded" in r) || r.loaded === 0) {
-            const shipped = await this.loadShipped(gameId);
-            if ("loaded" in shipped) r = shipped;
-        }
+    async prepare(gameId: string, signal?: AbortSignal): Promise<PreparedAot> {
+        let r = await this.load(gameId, signal);
+        signal?.throwIfAborted();
+        if (!("loaded" in r) || r.loaded === 0) r = await this.loadShipped(gameId, signal);
+        signal?.throwIfAborted();
         if (!("loaded" in r) || r.loaded === 0) return r;
         await Promise.all(this.units.map(async (u) => {
             try { u.module = await WebAssembly.compile(u.bytes); } catch { /* replay recompiles */ }
         }));
+        signal?.throwIfAborted();
         return r;
+    }
+
+    /** The guest already started while the exact pack was loading. Reuse the running-guest
+     * publication path, which checks the byte copies again before touching JIT slots. */
+    queueLateReplay(): void {
+        this.pending = this.units.filter(unit => unitRefusal(unit) === null);
+        this.retryDeadline = performance.now() + RETRY_WINDOW_MS;
+        this.scheduleRetry();
     }
 
     // Some pages hold code WE patch after the boot replay (thunk prologues, hle-lib JMP
@@ -1030,19 +1067,10 @@ export class AotCache {
         const lateCandidates: AotUnit[] = [];
         for (const u of this.units) {
             noUnit = u;
-            // With no pages the publication loop would publish nothing and still count as a
-            // success. snapshot() never produces that; a truncated index.json could.
-            if (!u.pages?.length) { no("no-pages"); continue; }
-            if (!(u.tableIndex > 0 && u.tableIndex < WASM_TABLE_SIZE)) { no("no-table-index"); continue; }
-            // A page the module runs code from but the unit does not content-check: published,
-            // its old translation would run whatever that page holds now. Never retried.
-            if (unlistedCodePage(u) !== null) { no("unlisted-code-page"); continue; }
+            const refusal = unitRefusal(u);
+            if (refusal) { no(refusal); continue; }
             let contentOk = true;
             for (const p of u.pages) {
-                if (!Number.isInteger(p.physPage) || p.physPage < 0 || p.physPage > 0xFFFFF) {
-                    contentOk = false;
-                    break;
-                }
                 if ((await sha256Page(mem, p.physPage * PAGE_SIZE)) !== p.sha) { contentOk = false; break; }
             }
             if (!contentOk) { no("content-mismatch"); lateCandidates.push(u); continue; }

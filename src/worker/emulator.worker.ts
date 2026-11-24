@@ -165,6 +165,7 @@ import { SabIoSource } from "./runtime/filesystem/sab-io-source";
 import { RegistryPersistence } from "./runtime/filesystem/registry-persistence";
 import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { aotCache } from "./core/cpu/aot-cache";
+import { aotPageSeed } from "./core/cpu/aot-page-seed";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
@@ -458,6 +459,8 @@ networkConsent.onWaitingChange(waiting => {
 });
 /** True once a PE has been booted in this worker session (loadApp / load_bundle without page reload). */
 let gameSessionActive = false;
+/** @transient(package IO for the active game, aborted on game switch) */
+let aotBootController: AbortController | undefined;
 /** The payload that booted the current game — replayed verbatim by a self re-exec. */
 let lastBundlePayload: { data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy } | null = null;
 /** Command line the next boot must use instead of the manifest's `args` (self re-exec). */
@@ -1586,6 +1589,10 @@ async function importInstallerBundle(source: BuildSource) {
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
   stopChildProcesses();
+  aotBootController?.abort();
+  aotBootController = undefined;
+  aotCache.clear();
+  aotPageSeed.reset();
   if (gameSessionActive) {
     Logger.log(LogCategory.SYSTEM, "[GameSwitch] full reset before loading new game");
   }
@@ -1913,8 +1920,6 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
     await system.fileSystem.ensureOverlayIndex();
-    // Filled after manifest config is applied; AOT versioning depends on CPU flags.
-    let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
     // Install the per-game persist/ephemeral policy (#12): ephemeral writes stay in memory, never OPFS.
     system.fileSystem.setPathPolicy(new PathPolicy({
         ephemeral: bundle.manifest.emulator?.ephemeral,
@@ -2153,17 +2158,23 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     const emulatorConfig = EmulatorConfig.getInstance();
     emulatorConfig.reset();
     emulatorConfig.applyFromManifest(bundle.manifest);
-    // The AOT cache key includes manifest-controlled CPU flags such as relaxed FPU,
-    // so prepare only after the current bundle config has been applied.
-    //
-    // The gate is "this game HAS saved units", not "a debug flag is set". A worker-local
-    // flag cannot survive the reload that starts the next session, so a recording made
-    // under one would have been loaded by nothing — the capture would look successful and
-    // never be used. `prepare` refuses on a version/engine mismatch anyway, so presence is
-    // the honest condition; `__aotNoAutoLoad` remains as the off switch for an A/B arm.
-    aotPrepared = (globalThis as Record<string, unknown>).__aotNoAutoLoad
-      ? null
-      : aotCache.prepare(gameId).catch((e) => ({ error: String(e) }));
+    // Overlap package IO with image loading. A slow lookup must not hold up guest
+    // startup. A matching pack that finishes later uses the running-guest replay path.
+    const aotFlags = globalThis as { __aotNoAutoLoad?: boolean; __aotNoShipped?: boolean; __aotNoPageSeed?: boolean; __aotBoot?: unknown };
+    delete aotFlags.__aotBoot;
+    const aotController = aotFlags.__aotNoAutoLoad ? undefined : new AbortController();
+    aotBootController = aotController;
+    type Prepared = Awaited<ReturnType<typeof aotCache.prepare>>;
+    const aotState: { ready?: Prepared } = {};
+    const aotPrepared = aotController ? aotCache.prepare(gameId, aotController.signal)
+      .catch((e): Prepared => ({ error: String(e) }))
+      .then(loaded => aotState.ready = loaded) : null;
+
+    let startAotSeed: ((ready: boolean) => void) | undefined;
+    if (aotPrepared && !aotFlags.__aotNoShipped && !aotFlags.__aotNoPageSeed && deployment.aotPageSeed !== false) {
+      const url = aotCache.shippedHintsUrl(gameId);
+      if (url) aotPageSeed.start(url, new Promise<boolean>(resolve => { startAotSeed = resolve; }));
+    }
 
     // Delete crash-sentinel and other stale files from CoW overlay before game starts
     if (emulatorConfig.deleteOnBoot.length > 0) {
@@ -2291,7 +2302,12 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     // A failed load has already torn the process down and told the host (crash dialog).
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
-    if (await loadPeData(bundle.entrypointBytes, true) === "failed") return;
+    if (await loadPeData(bundle.entrypointBytes, true) === "failed") {
+      aotController?.abort();
+      aotPageSeed.reset();
+      startAotSeed?.(false);
+      return;
+    }
     bootMark("pe-loaded");
     if (savestatesEnabled()) {
       pauseEmulator();
@@ -2326,35 +2342,25 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
         if (loadFailed === null) resumeEmulator();
       }
       if (loadFailed !== null) {
+        aotController?.abort();
+        aotPageSeed.reset();
+        startAotSeed?.(false);
         system.reportGuestCrash({ reason: `Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
         return;
       }
     }
 
-    // AOT units must be transaction-committed BEFORE the JIT claims their pages
-    // refuses a page the live JIT already owns (rc 2), and that is the whole ordering problem
-    // of the track. This is the earliest point where the image is in memory. Registration is
-    // gated on the per-page SHA-256, so a page that gets patched after this (hle-lib) simply
-    // fails the check and keeps the ordinary JIT path. Opt-in until measured.
-    //
-    // loadPeData has just called resumeEmulator(), and publishing awaits — so without the
-    // pause the 1 ms scheduler tick runs the guest through every await and the JIT takes
-    // pages out from under us (that is where the rc-2 refusals came from). v86.run() only
-    // schedules, so nothing has executed yet at this point in the microtask.
-    if (aotPrepared) {
+    const recordAotBoot = (loaded: Prepared, replayed: unknown, ms: number, late: boolean) => {
+      aotFlags.__aotBoot = { loaded, replayed, ms, late };
+      Logger.log(LogCategory.SYSTEM, `[AOT] boot: ${JSON.stringify(loaded)} ${JSON.stringify(replayed)} in ${ms}ms`);
+    };
+    if (aotState.ready && "loaded" in aotState.ready && aotState.ready.loaded > 0) {
+      const t0 = performance.now();
+      pauseEmulator();
       try {
-        const t0 = performance.now();
-        pauseEmulator();
-        const loaded = await aotPrepared;
-        const replayed = "loaded" in loaded && loaded.loaded > 0 ? await aotCache.replay() : null;
-        const ms = (performance.now() - t0) | 0;
-        // Also parked where a probe can read it: this line is emitted during the load
-        // firehose and streaming does not reliably survive the reload that precedes it.
-        (globalThis as Record<string, unknown>).__aotBoot = { loaded, replayed, ms };
-        Logger.log(LogCategory.SYSTEM, `[AOT] boot: ${JSON.stringify(loaded)} ${JSON.stringify(replayed)} in ${ms}ms`);
-
+        recordAotBoot(aotState.ready, await aotCache.replay(), (performance.now() - t0) | 0, false);
       } catch (e) {
-        Logger.warn(LogCategory.SYSTEM, `[AOT] boot load failed (falling back to JIT): ${e}`);
+        Logger.warn(LogCategory.SYSTEM, `[AOT] boot replay failed: ${e}`);
       } finally {
         resumeEmulator();
       }
@@ -2382,7 +2388,23 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     _prefetchController = new AbortController();
     system.fileSystem.startProgressivePrefetch(_prefetchController.signal);
     gameSessionActive = true;
+    if (aotPrepared && aotController) {
+      void aotPrepared.then(loaded => {
+        if (aotController.signal.aborted) return;
+        const exact = "loaded" in loaded && loaded.loaded > 0;
+        if (!aotFlags.__aotBoot) {
+          if (exact) aotCache.queueLateReplay();
+          recordAotBoot(loaded, null, 0, exact);
+        }
+        startAotSeed?.(!exact);
+      }).catch(e => {
+        startAotSeed?.(false);
+        Logger.warn(LogCategory.SYSTEM, `[AOT] background preparation failed: ${e}`);
+      });
+    }
   } catch (err) {
+    aotBootController?.abort();
+    aotPageSeed.reset();
     const error = err as Error;
     Logger.error(LogCategory.SYSTEM, `Bundle load failed: ${error.message} (${error.name})\n${error.stack}`);
     await (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.closeAsync();

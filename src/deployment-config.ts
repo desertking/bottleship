@@ -21,6 +21,8 @@ export interface DeploymentConfig {
     version?: string;
     registry?: { root: string; path: string; values: { name: string; type: string; data: unknown }[] }[];
     codegenSwitches?: Record<string, number>;
+    /** Set false to disable background AOT page seeding for this deployment. */
+    aotPageSeed?: boolean;
 }
 
 let cached: DeploymentConfig | null = null;
