@@ -117,7 +117,7 @@ describe('executed density join (synthetic module)', () => {
 
 // ── real v86 ──────────────────────────────────────────────────────────────
 
-const BASE = 0x100000, ENTRY_OFF = 0x40, HOT_LEN = 40, COLD_PAIRS = 12, ITER = 200000;
+const BASE = 0x100000, ENTRY_OFF = 0x40, HOT_LEN = 40, COLD_PAIRS = 8, ITER = 200000;
 
 function image() {
     const buf = new Uint8Array(0x1000);
