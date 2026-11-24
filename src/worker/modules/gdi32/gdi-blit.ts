@@ -174,6 +174,7 @@ function writeBackDib32(
     writeBackDibSectionRect(hBmp, destCtx, r.x, r.y, r.w, r.h);
 }
 
+// @transient(2D contexts of bitmap canvases, recreated on demand)
 const bitmapContexts = new WeakMap<OffscreenCanvas, OffscreenCanvasRenderingContext2D>();
 
 /**

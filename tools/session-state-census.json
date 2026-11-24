@@ -281,6 +281,7 @@
   "src/worker/core/cpu/hypercall-data.ts": [
     "BULK_MEMORY_HANDLERS",
     "CHAR_NEXT_HANDLERS",
+    "POLL_BACKOFF_HANDLERS",
     "WASM_WRITE_HANDLERS",
     "handlerIdNames",
     "hypercallDataManager"
@@ -1276,7 +1277,8 @@
     "cached",
     "mutable",
     "omitted",
-    "operations"
+    "operations",
+    "readOnlyCommands"
   ],
   "src/worker/modules/wsa-actor-table.ts": [
     "commands"

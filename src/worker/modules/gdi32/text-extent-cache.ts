@@ -41,6 +41,7 @@ const extents = new Map<string, Map<string, CachedTextExtent>>();
 // @transient(host text cache occupancy)
 let extentEntries = 0;
 
+// @transient(host text-cache generation, bumped whenever the host caches are dropped)
 export let textCacheGeneration = 0;
 
 export function invalidateTextExtentCache(): void {

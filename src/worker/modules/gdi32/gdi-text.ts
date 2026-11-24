@@ -33,8 +33,11 @@ let aliasScratch: OffscreenCanvas | null = null;
 // @transient(host scratch canvas)
 let aliasScratchCtx: OffscreenCanvasRenderingContext2D | null = null;
 
+// @transient(host raster cache of non-antialiased text runs)
 const aliasedRuns = new Map<string, OffscreenCanvas>();
+// @transient(text-cache generation the raster cache belongs to)
 let aliasedGeneration = -1;
+// @transient(canvas constructor the raster cache was built with)
 let aliasedCanvasType: typeof OffscreenCanvas | undefined;
 
 /** Binary (alpha-thresholded) glyph fill: rasterize to a scratch canvas, then

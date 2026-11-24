@@ -6,7 +6,7 @@ const PAGE_SIZE = AOT_HINT_PAGE_SIZE;
 const SLICE_MS = 2;
 const MIN_INTERVAL_MS = 20;
 const RETRY_MS = 250;
-const WINDOW_MS = 15_000;
+const RETRY_MAX_MS = 4_000;
 const MAX_CHECKS_PER_SLICE = 8;
 // Matches the Rust seed entry buffer. Further offsets use ordinary JIT discovery.
 const MAX_SEED_ENTRIES = 64;
@@ -60,6 +60,16 @@ async function fetchHintText(url: string, signal: AbortSignal): Promise<string |
     }
 }
 
+function quickPageHash(mem: Uint8Array, physical: number): number {
+    const words = new Int32Array(mem.buffer, mem.byteOffset + physical, PAGE_SIZE >> 2);
+    let h = 0x811c9dc5 | 0;
+    for (let i = 0; i < words.length; i += 7) h = Math.imul(h ^ words[i], 0x01000193);
+    return h >>> 0;
+}
+
+/** @transient(last quick page fingerprint per hint, re-derived on the next attempt) */
+const lastQuick = new WeakMap<AotPageHint, number>();
+
 function resolveAndSeed(hint: AotPageHint, mem: Uint8Array, engine: SeedEngine, modules: LoadedPEModule[]): number {
     const context = hint.decode === "flat32-supervisor" ? 1 : 2;
     if (engine.jit_seed_context() !== context) return 1;
@@ -77,7 +87,12 @@ function resolveAndSeed(hint: AotPageHint, mem: Uint8Array, engine: SeedEngine, 
 
         // Resolve, hash and submit in one worker turn. The guest cannot change mappings
         // or bytes while this code runs. Rust rechecks the translation before codegen.
-        if (sha256HexSync(mem.subarray(physical, physical + PAGE_SIZE)) !== hint.sha) continue;
+        const quick = (mem.byteOffset + physical) % 4 === 0 ? quickPageHash(mem, physical) ^ physical : -1;
+        if (quick !== -1 && lastQuick.get(hint) === quick) continue;
+        if (sha256HexSync(mem.subarray(physical, physical + PAGE_SIZE)) !== hint.sha) {
+            if (quick !== -1) lastQuick.set(hint, quick);
+            continue;
+        }
         const entries = hint.entries.slice(0, MAX_SEED_ENTRIES);
         new Uint16Array(engine.memory.buffer, engine.jit_seed_entries_ptr() >>> 0, entries.length).set(entries);
         return engine.jit_seed_page(linear, physical, context, entries.length);
@@ -86,7 +101,7 @@ function resolveAndSeed(hint: AotPageHint, mem: Uint8Array, engine: SeedEngine, 
 }
 
 function emptyStats() {
-    return { total: 0, pending: 0, submitted: 0, alreadyCompiled: 0, discarded: 0, maxSliceMs: 0, workMs: 0 };
+    return { total: 0, pending: 0, submitted: 0, alreadyCompiled: 0, discarded: 0, maxSliceMs: 0, workMs: 0, passes: 0, lastProgressMs: 0 };
 }
 
 class AotPageSeed {
@@ -136,7 +151,10 @@ class AotPageSeed {
         let pages = hints.pages;
         let retry: AotPageHint[] = [];
         let cursor = 0;
-        const deadline = performance.now() + WINDOW_MS;
+        let retryDelay = RETRY_MS;
+        let progressInPass = false;
+        let moduleCount = -1;
+        const startedAt = performance.now();
         const slice = () => {
             const live = runtime();
             if (process !== live.process || cpu !== live.cpu || engine !== live.engine) {
@@ -144,11 +162,6 @@ class AotPageSeed {
                 return;
             }
             const start = performance.now();
-            if (start >= deadline) {
-                stats.discarded += stats.pending;
-                stats.pending = 0;
-                return;
-            }
             if (process.isPaused || (globalThis as any).System?.getInstance?.()?.isPaused || engine.codegen_is_compiling()) {
                 this.timer = setTimeout(slice, MIN_INTERVAL_MS);
                 return;
@@ -163,6 +176,8 @@ class AotPageSeed {
                     if (result === 1) retry.push(hint);
                     else {
                         stats.pending--;
+                        progressInPass = true;
+                        stats.lastProgressMs = Math.round(performance.now() - startedAt);
                         if (result === 2) stats.submitted++;
                         else if (result === 3) stats.alreadyCompiled++;
                         else stats.discarded++;
@@ -178,11 +193,17 @@ class AotPageSeed {
             stats.maxSliceMs = Math.max(stats.maxSliceMs, elapsed);
             stats.workMs += elapsed;
             if (cursor === pages.length) {
+                stats.passes++;
                 if (!retry.length) return;
                 pages = retry;
                 retry = [];
                 cursor = 0;
-                this.timer = setTimeout(slice, RETRY_MS);
+                const count = process.moduleRegistry?.getAllModules?.()?.length ?? 0;
+                if (progressInPass || count !== moduleCount) retryDelay = RETRY_MS;
+                else retryDelay = Math.min(RETRY_MAX_MS, retryDelay * 2);
+                moduleCount = count;
+                progressInPass = false;
+                this.timer = setTimeout(slice, retryDelay);
             } else {
                 this.timer = setTimeout(slice, Math.max(MIN_INTERVAL_MS, elapsed * 8));
             }
