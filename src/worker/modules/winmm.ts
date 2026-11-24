@@ -828,6 +828,7 @@ export class WinMM implements IModule {
         selfRearmInFlightSkips: 0, selfRearmRecreated: 0, selfRearmDuplicateCreates: 0,
         callbackQueued: 0, wakeCoalesced: 0, wakeSkippedRunnableThread: 0, maxPendingCallbacks: 0,
         drainBatches: 0, drainCallbacks: 0, multiCallbackDrains: 0, maxDrainBatch: 0,
+        coalescedPeriods: 0,
     };
     private timerCallbackDrainCount = 0;
 
@@ -961,6 +962,13 @@ export class WinMM implements IModule {
      */
     hasPendingCallbacks(): boolean {
         return this.pendingTimerHead < this.pendingTimerCallbacks.length;
+    }
+
+    private hasQueuedCallbackFor(timer: WinMMTimer): boolean {
+        for (let i = this.pendingTimerHead; i < this.pendingTimerCallbacks.length; i++) {
+            if (this.pendingTimerCallbacks[i].sourceTimer === timer) return true;
+        }
+        return false;
     }
 
     private enqueueTimerCallback(cb: PendingTimerCallback): void {
@@ -1422,6 +1430,11 @@ export class WinMM implements IModule {
 
         if (timer.mode === 'function') {
             this.dbgTimerStats.fireFunc++;
+            if (timer.isPeriodic && (globalThis as { __winmmTimerCoalesce?: boolean }).__winmmTimerCoalesce === true
+                && this.hasQueuedCallbackFor(timer)) {
+                this.dbgTimerStats.coalescedPeriods++;
+                return;
+            }
             // Queue for dedicated timer thread
             this.enqueueTimerCallback({
                 callbackAddr: timer.callbackOrEvent,
