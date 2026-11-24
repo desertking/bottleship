@@ -136,6 +136,10 @@ export class PostFxChain {
     // Pipeline cache: `${effectId}:${format}` and `__passthrough:${format}`.
     private pipelineCache = new Map<string, PipelineEntry>();
     private passthroughCache = new Map<GPUTextureFormat, GPURenderPipeline>();
+    private readonly passthroughGroups = [
+        new WeakMap<GPUTextureView, GPUBindGroup>(), // linear
+        new WeakMap<GPUTextureView, GPUBindGroup>(), // nearest
+    ];
 
     private intermediates: Intermediate[] = [];
 
@@ -318,9 +322,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         if (!this.format) return;
         this.ensureResources();
         this.frame++;
-        // Monotonic wall-clock seconds for animated effects. performance.now() is the worker's
-        // standard monotonic clock (not the banned Date.now()/Math.random()).
-        const time = performance.now() / 1000;
         const q = this.getQuality();
 
         const srcW = opts.sourceWidth ?? opts.viewport?.width ?? 0;
@@ -339,8 +340,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
         if (effects.length === 0) {
             // Fast path: single passthrough blit. Byte-identical to the legacy opaque present.
-            this.writeCommonSlot(0, srcW || outW || 1, srcH || outH || 1, outW, outH, outAspect, time, q, null);
-            const bg = this.buildBindGroup(srcView, !!opts.nearest, 0, null);
+            // Passthrough only samples the texture. The common buffer is required by
+            // the bind group layout, but this shader never reads its contents.
+            const cache = this.passthroughGroups[opts.nearest ? 1 : 0];
+            let bg = cache.get(srcView);
+            if (!bg) {
+                bg = this.buildBindGroup(srcView, !!opts.nearest, 0, null);
+                cache.set(srcView, bg);
+            }
             if (opts.sourceUv || opts.destPlace) this.sourceQuad = this.cropQuad.get(this.device, opts.sourceUv ?? WHOLE, opts.destPlace ?? WHOLE);
             this.drawPass(encoder, this.getPassthrough(this.format!), bg, target, finalGeom);
             return;
@@ -361,6 +368,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         // on the window's part of it.
         const needUpscale = !!opts.sourceUv || !!opts.destPlace || (wantOutputRes && (workW !== srcW || workH !== srcH));
 
+        const time = performance.now() / 1000;
         const ctx: PostFrameContext = {
             resolution: { width: workW, height: workH },
             outputSize: { width: outW || workW, height: outH || workH },
@@ -411,20 +419,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
         // Final effect → canvas, with present geometry (scaling / letterbox).
         this.runEffectPass(encoder, effects[preCount], slot, readView, target, this.format!, !!opts.nearest, finalGeom);
-    }
-
-    /** Write one CommonUniforms slot (helper for the fast path). */
-    private writeCommonSlot(
-        slot: number, resW: number, resH: number, outW: number, outH: number, outAspect: number,
-        time: number, q: QualityConfig, gammaLut: Float32Array | null,
-    ): void {
-        const cdv = new DataView(this.commonScratch);
-        writeCommonUniforms(cdv, 0, {
-            resolution: { width: resW, height: resH },
-            outputSize: { width: outW || resW, height: outH || resH },
-            time, frame: this.frame, quality: q, gammaLut, outputAspect: outAspect,
-        });
-        this.device.queue.writeBuffer(this.commonBuffer!, slot * this.uniformAlign, this.commonScratch);
     }
 
     private buildBindGroup(inputView: GPUTextureView, nearest: boolean, slot: number, paramsEffect: PostEffect | null): GPUBindGroup {

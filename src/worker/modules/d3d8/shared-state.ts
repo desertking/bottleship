@@ -234,6 +234,7 @@ export function resolveD3D8TextureSurface(addr: number): BitmapTextureSurface | 
 export function resetD3D8SharedState(): void {
     resetDeviceCursor();
     vtables = null;
+    for (const device of devices.values()) device.discardPendingDraws();
     devices.clear();
     resourceToDevice.clear();
     surfaceInfo.clear();

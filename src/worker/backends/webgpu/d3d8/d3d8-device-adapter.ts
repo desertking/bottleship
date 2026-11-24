@@ -415,6 +415,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     private material: D3DMaterial7Data = createDefaultMaterial();
     private lights = new Map<number, D3DLight7Data>();
     private lightsEnabled = new Set<number>();
+    private ffpLighting: FFPLightingState | undefined;
+    private ffpLightingAmbient = 0;
+    private ffpWorld: Float32Array | undefined;
+    private ffpView: Float32Array | undefined;
+    private ffpWorldView: Float32Array | null = null;
 
     constructor(
         readonly renderer: DDrawWebGPUExecutor,
@@ -1278,7 +1283,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         else if (entry.op === "indices") update(this, "ib", entry.ib);
     }
 
+    discardPendingDraws(): void {
+        this.programmable?.discardPendingDraws();
+    }
+
     clearBufferReferences(): void {
+        this.discardPendingDraws();
         if (this.recordingStateBlock) {
             for (const entry of this.stateBlockRecorder.end()) this.referenceStateBlockBuffer(entry, false);
         }
@@ -1338,6 +1348,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     }
 
     setLight(index: number, light: D3DLight7Data): void {
+        this.ffpLighting = undefined;
         this.lights.set(index, light);
     }
 
@@ -1348,6 +1359,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
 
     lightEnable(index: number, enable: boolean): void {
         if (this.recordingStateBlock) { this.recordStateBlock({ op: 'lightEnable', index, enable }); return; }
+        this.ffpLighting = undefined;
         if (enable) this.lightsEnabled.add(index);
         else this.lightsEnabled.delete(index);
     }
@@ -1357,9 +1369,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     }
 
     getFFPLightingState(): FFPLightingState | null {
-        const lightingEnabled = !!this.renderStates[D3DRENDERSTATE_LIGHTING];
-        
-        const ambientVal = this.renderStates[D3DRENDERSTATE_AMBIENT] >>> 0;
+        const states = this.renderStates;
+        const lightingEnabled = !!states[D3DRENDERSTATE_LIGHTING];
+        const ambientVal = states[D3DRENDERSTATE_AMBIENT] >>> 0;
+        const worldMatrix = this.transforms.get(D3DTS_WORLD) ?? FFP_IDENTITY;
+        const viewMatrix = this.transforms.get(D3DTS_VIEW) ?? FFP_IDENTITY;
+        const diffuseSource = states[D3DRENDERSTATE_DIFFUSEMATERIALSOURCE];
+        const ambientSource = states[D3DRENDERSTATE_AMBIENTMATERIALSOURCE];
+        const specularSource = states[D3DRENDERSTATE_SPECULARMATERIALSOURCE];
+        const emissiveSource = states[D3DRENDERSTATE_EMISSIVEMATERIALSOURCE];
+        const previous = this.ffpLighting;
+        if (previous && previous.material === this.material && previous.lightingEnabled === lightingEnabled &&
+            this.ffpLightingAmbient === ambientVal && previous.worldMatrix === worldMatrix &&
+            previous.viewMatrix === viewMatrix && previous.diffuseSource === diffuseSource &&
+            previous.ambientSource === ambientSource && previous.specularSource === specularSource &&
+            previous.emissiveSource === emissiveSource) {
+            return previous;
+        }
+
         const ambientColor: RGBA = {
             r: ((ambientVal >> 16) & 0xFF) / 255.0,
             g: ((ambientVal >> 8) & 0xFF) / 255.0,
@@ -1377,18 +1404,16 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             if (enabledLights.length >= 8) break;
         }
 
-        return {
+        this.ffpLightingAmbient = ambientVal;
+        return this.ffpLighting = {
             lightingEnabled,
             material: this.material,
             lights: enabledLights,
             ambientColor,
-            worldMatrix: this.transforms.get(D3DTS_WORLD) ?? identityMatrix(),
+            worldMatrix,
             worldViewMatrix: this.getWorldViewMatrix(),
-            viewMatrix: this.transforms.get(D3DTS_VIEW) ?? identityMatrix(),
-            diffuseSource: this.renderStates[D3DRENDERSTATE_DIFFUSEMATERIALSOURCE],
-            ambientSource: this.renderStates[D3DRENDERSTATE_AMBIENTMATERIALSOURCE],
-            specularSource: this.renderStates[D3DRENDERSTATE_SPECULARMATERIALSOURCE],
-            emissiveSource: this.renderStates[D3DRENDERSTATE_EMISSIVEMATERIALSOURCE],
+            viewMatrix,
+            diffuseSource, ambientSource, specularSource, emissiveSource,
         };
     }
 
@@ -1401,9 +1426,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     getWorldViewMatrix(): Float32Array | null {
         const world = this.transforms.get(D3DTS_WORLD);
         const view = this.transforms.get(D3DTS_VIEW);
-        if (!world && !view) return null;
-        const result = world ? new Float32Array(world) : identityMatrix();
-        return view ? multiplyMatrices(result, view) : result;
+        if (world === this.ffpWorld && view === this.ffpView) return this.ffpWorldView ?? null;
+        this.ffpWorld = world;
+        this.ffpView = view;
+        if (!world && !view) return this.ffpWorldView = null;
+        const result = world ? new Float32Array(world) : FFP_IDENTITY;
+        return this.ffpWorldView = view ? multiplyMatrices(result, view) : result;
     }
 
     // Reused world-matrix palette for fixed-function vertex blend (max 4 matrices = D3DVBF_3WEIGHTS).
@@ -1493,21 +1521,20 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         const blend = this.resolveVertexBlend(activeFvf);
         let mvp = this.getMVP() ?? undefined;
         let worldView = this.getWorldViewMatrix();
-        const lighting = this.getFFPLightingState() ?? undefined;
+        let lighting = this.getFFPLightingState() ?? undefined;
         if (blend) {
             const view = this.transforms.get(D3DTS_VIEW) ?? null;
             mvp = this.getViewProjMatrix() ?? undefined;
             worldView = view ? new Float32Array(view) : null;
             if (lighting) {
-                lighting.worldMatrix = identityMatrix();
-                lighting.worldViewMatrix = view ? new Float32Array(view) : identityMatrix();
+                lighting = { ...lighting, worldMatrix: FFP_IDENTITY, worldViewMatrix: worldView ?? FFP_IDENTITY };
             }
         }
         return { blend, mvp, worldView, lighting };
     }
 
     getMVP(): Float32Array | null {
-        if (!this.mvpDirty && this.cachedMVP) return this.cachedMVP;
+        if (!this.mvpDirty) return this.cachedMVP;
 
         const world = this.transforms.get(D3DTS_WORLD);
         const view = this.transforms.get(D3DTS_VIEW);
@@ -1994,17 +2021,18 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         const vertexCount = primCountToVertexCount(primitiveType, primitiveCount);
         this.noteDrawForDebug(primitiveType, vertexCount);
         const programmableLink = this.usesProgrammableLink();
-        if (!programmableLink && this.isDeclOnly() && this.declInterleave) {
+        const declOnly = this.isDeclOnly();
+        if (!programmableLink && declOnly && this.declInterleave) {
             // UP data feeds stream 0; streams ≥ 1 keep their SetStreamSource bindings.
             const s0 = stride > 0 ? stride : (this.declStreamStrides[0] ?? 0);
             if (s0 <= 0) return 0x8876086c;
             return this.drawDeclInterleavedFFP(primitiveType, 0, vertexCount, { guestPtr: dataPtr, stride: s0 });
         }
         const mem = this.getMemoryView();
-        const activeFvf = this.isDeclOnly()
+        const activeFvf = declOnly
             ? this.syntheticDeclFvf
             : (this.shaders.activeVsHandle !== 0 ? this.fvf : this.getActiveVertexToken());
-        const effectiveStride = !this.isDeclOnly() ? stride
+        const effectiveStride = !declOnly ? stride
             : programmableLink ? (stride > 0 ? stride : (this.declStreamStrides[0] ?? 0))
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
         if (activeFvf === 0) {
@@ -2017,48 +2045,51 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             const device = this.getGpuDevice();
             if (!device) return 0x8876086c;
             const byteSize = vertexCount * effectiveStride;
-            const gpuBuffer = device.createBuffer({
-                size: Math.max(16, byteSize),
-                usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-            });
-            device.queue.writeBuffer(gpuBuffer, 0, mem.buffer, mem.byteOffset + dataPtr, byteSize);
+            if (vertexCount === 0) return 0;
+            if (!Number.isSafeInteger(byteSize) || byteSize <= 0 || (byteSize % 4) !== 0 ||
+                dataPtr < 0 || dataPtr + byteSize > mem.length) return 0x8876086c;
             const extraStreams = this.collectExtraStreamBindings(
                 this.shaders.getActiveVs()!, 0, mem,
             );
-            if (extraStreams === null) { gpuBuffer.destroy(); return 0x8876086c; }
+            if (extraStreams === null) return 0x8876086c;
             const { topology, needsFanExpansion } = resolveD3D8Topology(primitiveType);
             // UP draws force cull-none regardless of topology (pre-existing behavior).
             const pipelineId = this.programmable.resolveProgrammablePipeline(
                 this, this.shaders, topology, true, effectiveStride,
             );
-            if (pipelineId < 0) { gpuBuffer.destroy(); return 0x8876086c; }
+            if (pipelineId < 0) return 0x8876086c;
             const bindStateIndex = this.programmable.captureDrawState(this, this.shaders, this.renderer);
-            this.programmable.getCommandRecorder().registerPooledBuffer(gpuBuffer);
+            const recorder = this.programmable.getCommandRecorder();
+            const vertex = this.programmable.stageUpGeometry(device, mem.subarray(dataPtr, dataPtr + byteSize));
             if (needsFanExpansion) {
-                const fanIndices = buildFanIndices(
-                    primitiveCount, undefined, this.fanIndexScratch16(primitiveCount * 3), undefined);
-                const ibGpu = this.createTransientIndexBuffer(fanIndices);
-                if (!ibGpu) return 0x8876086c;
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                const count = primitiveCount * 3;
+                const wide = vertexCount > 65536;
+                // Reserve padding in the scratch so both staged and immediate writes
+                // are 4-byte aligned, including a fan with an odd triangle count.
+                const fanIndices = buildFanIndices(primitiveCount, undefined,
+                    wide ? undefined : this.fanIndexScratch16(count + (count & 1)),
+                    wide ? this.fanIndexScratch32(count) : undefined);
+                const indexBytes = new Uint8Array(fanIndices.buffer, fanIndices.byteOffset, (fanIndices.byteLength + 3) & ~3);
+                const index = this.programmable.stageUpGeometry(device, indexBytes, true);
+                recorder.recordDrawIndexed({
                     pipelineId,
-                    vbGpuBuffer: gpuBuffer,
-                    vbOffset: 0,
+                    vbGpuBuffer: vertex.buffer,
+                    vbOffset: vertex.offset,
                     vbSize: byteSize,
-                    ibGpuBuffer: ibGpu,
+                    ibGpuBuffer: index.buffer,
                     ibFormat: fanIndices instanceof Uint32Array ? "uint32" : "uint16",
-                    indexCount: primitiveCount * 3,
-                    startIndex: 0,
+                    indexCount: count,
+                    startIndex: index.offset / fanIndices.BYTES_PER_ELEMENT,
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
                     viewport: this.programmable.drawViewport(this),
                 });
-                this.programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
             } else {
-                this.programmable.getCommandRecorder().recordDraw({
+                recorder.recordDraw({
                     pipelineId,
-                    gpuBuffer,
-                    bufferOffset: 0,
+                    gpuBuffer: vertex.buffer,
+                    bufferOffset: vertex.offset,
                     bufferSize: byteSize,
                     vertexCount,
                     startVertex: 0,
@@ -2448,10 +2479,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             this.renderer.clear(composite, 1 /* D3DCLEAR_TARGET */, 0xff000000, 1.0);
         }
         painted.left = d.left; painted.top = d.top; painted.right = d.right; painted.bottom = d.bottom;
-        // The copy samples the finished frame: batched draws and a deferred clear of the
-        // back buffer have to be in front of it, and neither is recorded yet. The same
-        // flush carries out the composite's own clear before the copy lands on it.
-        this.renderer.flush();
+        // Shader blits encode the pending draw batch and both surfaces' deferred
+        // clears ahead of the copy. Present submits that encoder with the canvas pass.
         this.renderer.blitWithShaderCopy(this.renderTarget, composite, plan.src, plan.dst);
         return composite;
     }
@@ -2492,8 +2521,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             // without any subsequent primitive draw (native video players do this).
             // Present must sample the current frame, not the previous GPU copy.
             // The executor's authority/version check leaves GPU-authored frames alone.
-            if (device && queue && context) {
-                this.renderer.syncSurfaceFromMemory(this.renderTarget);
+            const target = this.renderTarget;
+            if (device && queue && context && target.surfacePtr &&
+                (!target.gpuTexture || surfaceSyncManager.needsGPUSync(target).needed)) {
+                this.renderer.syncSurfaceFromMemory(target);
             }
             const presentSource = device && queue && context
                 ? this.resolvePresentSource(region) : this.renderTarget;
@@ -2591,10 +2622,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     webgpu.renderStatsOverlay(targetView, encoder);
                 }
             }
-
-            this.renderer.flushVertexParams();
-            this.renderer.ringBufferManager.flushUniforms();
-            this.renderer.ringBufferManager.flushStorageBuffer();
 
             const submitStart = frameProfiler.startTimer();
             queue.submit([encoder.finish()]);
@@ -2884,6 +2911,8 @@ export function buildFanIndices(
     }
     return out;
 }
+
+const FFP_IDENTITY = identityMatrix();
 
 function identityMatrix(): Float32Array {
     const m = new Float32Array(16);
