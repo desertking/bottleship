@@ -1,6 +1,7 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext } from "./context";
 import { selectDraw } from "./selection";
+import { createArraySelectionCache, selectionListsEnabled } from "./selection-geometry";
 import { immediateMaterialIndex } from "./lighting";
 import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
@@ -68,37 +69,39 @@ const INTERLEAVED_FORMATS: Record<number, InterleavedFormat> = {
     [GL_T4F_C4F_N3F_V4F]: { st: 4, sc: 4, colorType: GL_FLOAT,         hasNormal: true,  sv: 4, pc: 16, pn: 32, pv: 44, stride: 60 },
 };
 
-/** Gather + emit one client-array draw. `idx` must come from the index scratch so that
- *  the [min,max] recorded by the decode still describes it. */
-function drawClientArrays(ctx: OpenGLContext, mode: number, idx: Uint32Array, count: number): void {
-    if (count <= 0) return;
-    if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
-        ctx.error = GL_INVALID_OPERATION;
-        return;
-    }
-
-    const selecting = ctx.renderMode === GL_SELECT;
-    if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
-        selectDraw(ctx, mode, gatherSelectionPositions(ctx, idx, count), 0, count, 4);
-        return;
-    }
-
-    const direct = passThroughCount(mode, count);
-    if (direct >= 0) {
-        if (direct === 0) return;
-        const base = arenaReserve(ctx, direct);
-        const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
-        emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
-        return;
-    }
-
-    const scratch = ensureGatherScratch(count);
-    const space = gatherVertices(ctx, idx, count, scratch, 0, !selecting);
-    emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
-}
-
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
+    const selectListArray = createArraySelectionCache();
+
+    // idx must come from the index scratch so that [min,max] describes it.
+    function draw(mode: number, idx: Uint32Array, count: number, args: number[]): void {
+        if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
+            ctx.error = GL_INVALID_OPERATION;
+            return;
+        }
+
+        const selecting = ctx.renderMode === GL_SELECT;
+        if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
+            const positions = gatherSelectionPositions(ctx, idx, count);
+            if (!ctx.replayingList || !selectionListsEnabled() || !selectListArray(ctx, args, positions, count)) {
+                selectDraw(ctx, mode, positions, 0, count, 4);
+            }
+            return;
+        }
+
+        const direct = passThroughCount(mode, count);
+        if (direct >= 0) {
+            if (direct === 0) return;
+            const base = arenaReserve(ctx, direct);
+            const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
+            emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
+            return;
+        }
+
+        const scratch = ensureGatherScratch(count);
+        const space = gatherVertices(ctx, idx, count, scratch, 0, !selecting);
+        emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
+    }
 
     exports['glVertexPointer'] = (_c, _m, args): number => {
         ctx.vertexArray.size = args[0] | 0;
@@ -181,7 +184,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const first = args[1] | 0;
         const count = args[2] | 0;
         if (count <= 0) return 0;
-        drawClientArrays(ctx, mode, sequentialIndices(first, count), count);
+        draw(mode, sequentialIndices(first, count), count, args);
         return 0;
     };
 
@@ -193,7 +196,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (count <= 0 || !indicesPtr) return 0;
         const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
         if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        drawClientArrays(ctx, mode, idx, count);
+        draw(mode, idx, count, args);
         return 0;
     };
 
@@ -214,7 +217,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (count <= 0 || !indicesPtr) return 0;
         const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
         if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        drawClientArrays(ctx, mode, idx, count);
+        draw(mode, idx, count, args);
         return 0;
     };
 

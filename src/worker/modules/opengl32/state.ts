@@ -62,6 +62,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { convertPixelsToRGBA8 } from "./texture";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
+import { selectionListsEnabled } from "./selection-geometry";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
 
 // ---- Helpers ----
@@ -432,12 +433,13 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const front = face !== GL_BACK;
         const back = face !== GL_FRONT;
         const colorMaterial = ctx.enableFlags.has(GL_COLOR_MATERIAL);
+        const snapshotMaterial = ctx.immediateMode && (ctx.renderMode !== GL_SELECT || !selectionListsEnabled());
         if (pname === GL_SHININESS) {
             const value = shininess;
             if (!(value >= 0 && value <= 128)) { ctx.error = GL_INVALID_VALUE; return 0; }
             if (!ctx.immediateMode && !colorMaterial && (!front || Object.is(ctx.materialFrontShininess, value))
                 && (!back || Object.is(ctx.materialBackShininess, value))) return 0;
-            if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
+            if (snapshotMaterial) beforeImmediateMaterialChange(ctx);
             if (front) ctx.materialFrontShininess = value;
             if (back) ctx.materialBackShininess = value;
         } else {
@@ -449,7 +451,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (!ctx.immediateMode && !colorMaterial && (!frontColor || sameMaterialColor(frontColor)) && (!backColor || sameMaterialColor(backColor))
                 && (!frontDiffuse || sameMaterialColor(frontDiffuse)) && (!backDiffuse || sameMaterialColor(backDiffuse))) return 0;
             // Preserve material already referenced by an earlier immediate vertex.
-            if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
+            if (snapshotMaterial) beforeImmediateMaterialChange(ctx);
             frontColor?.set(materialValues);
             backColor?.set(materialValues);
             frontDiffuse?.set(materialValues);
@@ -458,7 +460,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         // Tracked parameters cannot be changed by glMaterial while color material
         // is enabled (GL 1.5 §2.14.3); untracked channels retain the explicit value.
         if (colorMaterial) applyColorMaterial(ctx);
-        if (ctx.immediateMode) afterImmediateMaterialChange(ctx);
+        if (snapshotMaterial) afterImmediateMaterialChange(ctx);
         return 0;
     }
 

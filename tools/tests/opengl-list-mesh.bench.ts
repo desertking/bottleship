@@ -1,7 +1,7 @@
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 
-const host = globalThis as { __glListMeshes?: boolean };
+const host = globalThis as { __glListMeshes?: boolean; __glSelectLists?: boolean };
 const mem = new Uint8Array(1 << 20);
 const count = Number(process.env.GL_BENCH_VERTS ?? 750);
 const triangles = new Float32Array(mem.buffer, 4096, count * 8);
@@ -37,6 +37,21 @@ function rig(enabled: boolean) {
     const materialA = [GL.GL_FRONT_AND_BACK, GL.GL_DIFFUSE, 256];
     const materialB = [GL.GL_FRONT_AND_BACK, GL.GL_DIFFUSE, 272];
     call("glSelectBuffer", 4096, 65536);
+    function select(pickX: number, pickY: number, scale: number) {
+        const projection = ctx.projectionStack.stack[0];
+        projection[0] = projection[5] = scale;
+        projection[12] = pickX;
+        projection[13] = pickY;
+        call("glRenderMode", GL.GL_SELECT);
+        call("glInitNames");
+        for (let i = 0; i < 48; i++) {
+            ctx.modelviewStack.stack[0][12] = (i & 7) * 0.0625;
+            call("glPushName", i + 1);
+            list();
+            call("glPopName");
+        }
+        return call("glRenderMode", GL.GL_RENDER);
+    }
     return {
         render() {
             for (let i = 0; i < 48; i++) {
@@ -48,15 +63,11 @@ function rig(enabled: boolean) {
             ctx.vertArena.reset();
             return draws;
         },
-        select() {
-            call("glRenderMode", GL.GL_SELECT);
-            call("glInitNames");
-            call("glPushName", 1);
-            for (let i = 0; i < 48; i++) {
-                ctx.modelviewStack.stack[0][12] = (i & 7) * 0.0625;
-                list();
-            }
-            return call("glRenderMode", GL.GL_RENDER);
+        select: () => select(0, 0, 1),
+        selectStill: () => select(-7.8, 1, 32),
+        selectMoving: (frame: number) => {
+            const step = frame % 193;
+            return select((step - 96) * 0.1875, (step % 13 - 6) * 0.35, 32);
         },
         repeated() { for (let i = 0; i < 512; i++) material(materialA); return ctx.materialFrontDiffuse[0]; },
         alternating() {
@@ -70,13 +81,14 @@ const before = rig(false);
 const after = rig(true);
 const frames = Number(process.env.GL_BENCH_FRAMES ?? 100);
 const rounds = 7;
-for (const name of ["render", "select", "repeated", "alternating"] as const) {
+for (const name of ["render", "select", "selectStill", "selectMoving", "repeated", "alternating"] as const) {
     if (process.env.GL_BENCH_MODE && !process.env.GL_BENCH_MODE.split(",").includes(name)) continue;
     const measure = (r: ReturnType<typeof rig>) => {
+        host.__glListMeshes = host.__glSelectLists = r === after;
         const t = performance.now();
         let result = 0;
-        for (let i = 0; i < frames; i++) result = Number(r[name]());
-        return { ns: (performance.now() - t) * 1e6 / (frames * (name === "render" || name === "select" ? 48 : 512)), result };
+        for (let i = 0; i < frames; i++) result = Number(r[name](i));
+        return { ns: (performance.now() - t) * 1e6 / (frames * (name === "render" || name.startsWith("select") ? 48 : 512)), result };
     };
     for (let i = 0; i < 3; i++) { measure(before); measure(after); }
     const a = [], b = [];

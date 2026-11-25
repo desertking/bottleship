@@ -1,8 +1,9 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { GL_TEXTURE0 } from "./constants";
+import { GL_SELECT, GL_TEXTURE0 } from "./constants";
 import { applyColorMaterial, type GLListCommand, type OpenGLContext, VERT_FLOATS, VERT_SECONDARY_COLOR } from "./context";
 import { assembledVertCount, assembleFlatVerts, createImmediateExports, emitDrawCommandFromPrebaked } from "./immediate";
 import { immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
+import { SelectionGeometry, selectionListsEnabled } from "./selection-geometry";
 import { createMultitextureExports } from "./multitexture";
 
 interface AttributePatch {
@@ -26,6 +27,7 @@ interface PrimitiveVariant {
 
 export interface ListPrimitive {
     mode: number;
+    selection?: SelectionGeometry;
     variants: PrimitiveVariant[];
     materials: MaterialStep[];
     materialIndices: Uint32Array;
@@ -159,7 +161,8 @@ export function emitListPrimitive(
     const { mode, materials, materialIndices, finalColor } = primitive;
     const variant = primitive.variants[ctx.activeTextureUnit] ?? primitive.variants[0];
     const { vertices, inherited, normal, texCoords, texMasks } = variant;
-    for (const patch of inherited) {
+    const selecting = ctx.renderMode === GL_SELECT && selectionListsEnabled();
+    for (const patch of selecting ? [] : inherited) {
         const c = patch.component;
         const value = c < 4 ? ctx.currentColor[c] : c < 7 ? ctx.currentNormal[c - 4]
             : ctx.currentTexCoord[c < 9 ? 0 : 1][(c - 7) % 2];
@@ -187,6 +190,7 @@ export function emitListPrimitive(
             const { color, command } = materials[i];
             if (color) setColor(color);
             run(command);
+            if (selecting) continue;
             const index = immediateMaterialIndex(ctx);
             materialIndices[i + 1] = index;
             if (index !== i + 1) remapMaterials = true;
@@ -203,6 +207,12 @@ export function emitListPrimitive(
         ctx.immediateMode = false;
         const count = vertices.length / VERT_FLOATS;
         if (count === 0) return;
+        if (selecting) {
+            // Positions are identical across server texture units. The legacy path
+            // selects from the assembled stream, so reuse its mode and ordering.
+            (primitive.selection ??= new SelectionGeometry(vertices, mode, count, VERT_FLOATS)).draw(ctx);
+            return;
+        }
         ctx.immediateFlatCount = count;
         emitDrawCommandFromPrebaked(ctx, mode, vertices, count, remapMaterials ? materialIndices : undefined);
     } finally {
