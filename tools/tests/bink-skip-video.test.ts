@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { BinkW32 } from "../../src/worker/modules/binkw32";
 
 test("a skipped Bink clip completes for callers using either HBINK or BinkGetSummary frame counts", async () => {
@@ -22,6 +23,9 @@ test("a skipped Bink clip completes for callers using either HBINK or BinkGetSum
     });
     const config = EmulatorConfig.getInstance();
     const oldSkip = config.skipVideo;
+    // The process-wide accessor may still point into a preceding test's guest.
+    // Exercise the module's local-memory fallback without replacing that binding.
+    const memWrite = spyOn(Mem, "writeUint32").mockReturnValue(false);
     config.skipVideo = true;
     try {
         const handle = await module.exports["_BinkOpen@8"]({} as never, mem, [32, 0]);
@@ -38,5 +42,6 @@ test("a skipped Bink clip completes for callers using either HBINK or BinkGetSum
         expect(await module.exports["_BinkOpen@8"]({} as never, mem, [32, 0])).toBe(0);
     } finally {
         config.skipVideo = oldSkip;
+        memWrite.mockRestore();
     }
 });
