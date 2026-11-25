@@ -17,6 +17,7 @@ const MODULES: Record<string, () => Promise<object>> = {
     crypt32: async () => new (await import("../../src/worker/modules/crypt32")).Crypt32(),
     winspool: async () => new (await import("../../src/worker/modules/winspool")).Winspool(),
     hid: async () => new (await import("../../src/worker/modules/hid")).Hid(),
+    riched32: async () => new (await import("../../src/worker/modules/riched32")).Riched32(),
     oledlg: async () => new (await import("../../src/worker/modules/oledlg")).Oledlg(),
     shell32: async () => new (await import("../../src/worker/modules/shell32")).Shell32(),
     advapi32: async () => new (await import("../../src/worker/modules/advapi32")).Advapi32(),
