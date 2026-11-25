@@ -77,7 +77,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             }, { trivial: true });
     }
 
-    if ((globalThis as { __d3d8RefcountFastPath?: boolean }).__d3d8RefcountFastPath === true) {
+    if ((globalThis as { __d3d8RefcountFastPath?: boolean }).__d3d8RefcountFastPath !== false) {
         dispatcher.registerFastPath('d3d8', 'IDirect3DTexture8_AddRef',
             (esp: number, view: DataView): number | null => addComRef(view.getUint32(esp + 4, true)) ?? null,
             { trivial: true });

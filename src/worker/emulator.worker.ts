@@ -3132,25 +3132,25 @@ const initV86 = async (canvas: OffscreenCanvas) => {
           if (hostJitWrites.length) {
             Logger.log(LogCategory.SYSTEM, `[JIT] host mode "${hostJitMode}": set_jit_config ${hostJitWrites.map(([i, v]) => `${i}=${v}`).join(",")}`);
           }
-          const delphiLeafFusion = (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion === true;
+          const delphiLeafFusion = (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion !== false;
           const setDelphiLeafFusion = (cpu.wm.exports as { set_jit_delphi_call_fusion?: (on: number) => void }).set_jit_delphi_call_fusion;
           if (typeof setDelphiLeafFusion === "function") {
             setDelphiLeafFusion(delphiLeafFusion ? 1 : 0);
             if (delphiLeafFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi leaf fusion on");
           }
-          const delphiSiteCache = (globalThis as { __jitDelphiSiteCache?: boolean }).__jitDelphiSiteCache === true;
+          const delphiSiteCache = (globalThis as { __jitDelphiSiteCache?: boolean }).__jitDelphiSiteCache !== false;
           const setDelphiSiteCache = (cpu.wm.exports as { set_jit_delphi_site_cache?: (on: number) => void }).set_jit_delphi_site_cache;
           if (typeof setDelphiSiteCache === "function") {
             setDelphiSiteCache(delphiSiteCache ? 1 : 0);
             if (delphiSiteCache) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi call-site cache on");
           }
-          const gm8CollisionHle = (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle === true;
+          const gm8CollisionHle = (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle !== false;
           const setGm8CollisionHle = (cpu.wm.exports as { set_jit_gm8_collision_hle?: (on: number) => void }).set_jit_gm8_collision_hle;
           if (typeof setGm8CollisionHle === "function") {
             setGm8CollisionHle(gm8CollisionHle ? 1 : 0);
             if (gm8CollisionHle) Logger.log(LogCategory.SYSTEM, "[JIT] GM8 collision HLE on");
           }
-          const m80Inline = (globalThis as { __jitX87M80Inline?: boolean }).__jitX87M80Inline === true;
+          const m80Inline = (globalThis as { __jitX87M80Inline?: boolean }).__jitX87M80Inline !== false;
           const setM80Inline = (cpu.wm.exports as { set_jit_x87_m80_inline?: (mode: number) => void }).set_jit_x87_m80_inline;
           if (m80Inline && typeof setM80Inline === "function") {
             setM80Inline(1);

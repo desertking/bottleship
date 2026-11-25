@@ -43,6 +43,7 @@ function rig() {
 
 describe("winmm periodic timer coalescing", () => {
     test("off: every missed period of a periodic callback timer is queued", () => {
+        flags.__winmmTimerCoalesce = false;
         const { winmm, timer } = rig();
         const t = timer("function", true);
         for (let i = 0; i < 12; i++) winmm.onTimerFire(t);

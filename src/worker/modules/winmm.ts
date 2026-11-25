@@ -854,7 +854,7 @@ export class WinMM implements IModule {
         // Only explicitly requested high-resolution periodic callbacks use the shorter floor.
         // Require queue coalescing to avoid replaying an unbounded burst after a slow frame.
         const precise = timer.isPeriodic && timer.mode === "function"
-            && flags.__winmmPrecisePeriodicTimers === true && flags.__winmmTimerCoalesce === true
+            && flags.__winmmPrecisePeriodicTimers === true && flags.__winmmTimerCoalesce !== false
             && resolution <= delayMs;
         timer.wheelId = System.getInstance().scheduler.timerWheel.add(
             delayMs, periodic, TimerKind.WINMM_TIMER, 0, now, 0, precise ? resolution : undefined,
@@ -1439,7 +1439,7 @@ export class WinMM implements IModule {
 
         if (timer.mode === 'function') {
             this.dbgTimerStats.fireFunc++;
-            if (timer.isPeriodic && (globalThis as { __winmmTimerCoalesce?: boolean }).__winmmTimerCoalesce === true
+            if (timer.isPeriodic && (globalThis as { __winmmTimerCoalesce?: boolean }).__winmmTimerCoalesce !== false
                 && this.hasQueuedCallbackFor(timer)) {
                 this.dbgTimerStats.coalescedPeriods++;
                 return;

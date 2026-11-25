@@ -125,7 +125,7 @@ function dispatcher(fast: boolean): any {
     d.markHleRegistrationComplete();
     d._reportInvalidReturnCrash = () => {};
     if (fast) control.__win32FastDispatch = true;
-    else delete control.__win32FastDispatch;
+    else control.__win32FastDispatch = false;
     registerWin32FastDispatch(d);
     for (const { dllName, functionName } of stubs) assert.equal(d.hasFastPath(dllName, functionName), fast);
     return d;

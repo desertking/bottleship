@@ -4832,7 +4832,7 @@ export class ThunkDispatcher {
 
     /** Session opt-in for fixed-arity stdcall handlers with a synchronous numeric result. */
     registerWin32FastPath(dllName: string, name: string, argCount: number, impl: Win32FastPath): void {
-        if ((globalThis as { __win32FastDispatch?: boolean }).__win32FastDispatch === true) {
+        if ((globalThis as { __win32FastDispatch?: boolean }).__win32FastDispatch !== false) {
             const handler: FastPathImplementation = (esp, view, mem) => impl(esp, view, mem);
             handler.win32Args = argCount;
             this.registerFastPath(dllName, name, handler);

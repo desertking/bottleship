@@ -59,7 +59,7 @@ export function createTickYield(yieldCallback: (tick: number) => void): (t: numb
             pendingTick = tick;
             if (!queued) {
                 queued = true;
-                if ((globalThis as { __hostYieldFairness?: boolean }).__hostYieldFairness === true) {
+                if ((globalThis as { __hostYieldFairness?: boolean }).__hostYieldFairness !== false) {
                     const now = performance.now();
                     if (busySince === 0) busySince = now;
                     else if (now - busySince >= FAIR_YIELD_MS) {
