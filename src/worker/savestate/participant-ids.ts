@@ -40,6 +40,7 @@ export const PARTICIPANT_IDS = [
     'dbghelp',
     'd3d8',
     'dispatcher',
+    'callback-frames',
     'loaded-modules',
     'cpu',
 ] as const;

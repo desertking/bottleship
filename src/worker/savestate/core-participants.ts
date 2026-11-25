@@ -1,4 +1,5 @@
 import { System } from '../core/system';
+import { dispatchFrameSavestates } from '../core/thunking/callback-resume';
 import { loadedHleModules } from '../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { TimeService, type ClockState } from '../runtime/time';
@@ -247,6 +248,16 @@ export function registerCoreParticipants(): void {
         capture: () => save(refusing('dispatcher', () => process().dispatcher.captureState())),
         restore: (s) => process().dispatcher.restoreState(as(s)),
     });
+    if (dispatchFrameSavestates()) {
+        savestateParticipants.add({
+            id: 'callback-frames', version: 1, order: 91,
+            schema: { frames: ['calleeSaved', 'calleeSavedValid', 'callbackId', 'espEntry', 'expectedPostEsp', 'frameId', 'returnAddr', 'slot', 'source', 'threadId', 'thunkCleanup'],
+                callbacks: ['args', 'callbackAddress', 'callerCleanup', 'espBeforeInvoke', 'frameId', 'id', 'isCdecl', 'ownerThreadId', 'resume', 'source', 'stubId', 'syntheticReturnEip', 'thunkContext'],
+                state: ['callbacks', 'frameWriteIdx', 'frames', 'stack'] },
+            capture: () => save(refusing('callback-frames', () => process().dispatcher.callbackManager.captureInFlight())),
+            restore: (s) => process().dispatcher.callbackManager.restoreInFlight(as(s)),
+        });
+    }
     savestateParticipants.add({
         id: 'loaded-modules', version: 1, order: 98, schema: { modules: ['name'] },
         capture: () => touchedModules().sort(),

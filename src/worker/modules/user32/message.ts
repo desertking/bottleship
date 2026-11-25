@@ -4,6 +4,7 @@
  * Atomic implementation for message queue operations
  */
 
+import { dispatchFrameSavestates, registerCallbackResume, type CallbackResume } from '../../core/thunking/callback-resume';
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { markRestartable } from '../../core/thunking/restartable';
@@ -96,6 +97,7 @@ export function invokeGuestWndProcSync(
     stackCleanup: number,
     tag: string,
     onReturn: (wndRet: number) => number | null,
+    resume?: CallbackResume,
 ): ThunkResult | null {
     const system = System.getInstance();
     const callbackManager = system.process?.dispatcher?.callbackManager;
@@ -124,6 +126,10 @@ export function invokeGuestWndProcSync(
             `${tag}: invokeCallback failed for msg=0x${message.toString(16)} hwnd=0x${hwnd.toString(16)}`);
         return { value: 0, stackCleanup };
     }
+    if (resume) {
+        const pending = callbackManager.getPendingCallback(first.callbackId);
+        if (pending) pending.resume = resume;
+    }
 
     return {
         value: 0,
@@ -134,6 +140,22 @@ export function invokeGuestWndProcSync(
         preserveCallbackReturnAddress: reusedFrame,
     };
 }
+
+const DISPATCH_RESUME = 'user32.DispatchMessage';
+
+registerCallbackResume(DISPATCH_RESUME, (data) => {
+    const message = Number(data.message) >>> 0, hwnd = Number(data.hwnd) >>> 0, subclassedPaint = data.subclassedPaint === true;
+    return (wndRet: number): number | null => {
+        if (message === 0x0082) finalizeWindowDestroy(hwnd);
+        if (subclassedPaint && hasPendingUpdate(hwnd)) {
+            const control = windows.get(hwnd);
+            clearWindowUpdate(hwnd);
+            const mem = System.getInstance().process?.getCurrentMemory();
+            if (control && mem) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
+        }
+        return wndRet >>> 0;
+    };
+});
 
 type CallbackManager = NonNullable<NonNullable<System['process']>['dispatcher']>['callbackManager'];
 
@@ -1704,6 +1726,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
                         return wndRet >>> 0;
                     },
+                    rawInput || !dispatchFrameSavestates() ? undefined : { kind: DISPATCH_RESUME, data: { message, hwnd, subclassedPaint: !!subclassedPaint } },
                 );
                 if (dispatchResult) {
                     if (!dispatchResult.suspendedForCallback) rawInput?.releaseBackground(lParam, hwnd, rawInputThread);

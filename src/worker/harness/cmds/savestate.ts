@@ -13,6 +13,7 @@ import { videoEngine } from "../../../video/video-engine";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
 import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, requestLoadOnNextBoot, saveToSlot, startImageStatus } from "../../savestate/host";
 import { haltAtSafePoint, type HaltIo } from "../../savestate/halt";
+import { dispatchFrameSavestates } from "../../core/thunking/callback-resume";
 
 export function registerSavestateCommands(svc: HarnessService): void {
     svc.register("savestateReadiness", () => readiness());
@@ -38,8 +39,8 @@ function readiness(): Readiness {
     return assessReadiness({
         asyncParks: () => dispatcher?.asyncParks() ?? [],
         pendingAsyncRestores: () => dispatcher?.pendingAsyncRestoreCount() ?? 0,
-        pendingCallbacks: () => dispatcher?.callbackManager?.pendingCallbackCount() ?? 0,
-        suspendedFrames: () => dispatcher?.callbackManager?.suspendedFrames() ?? [],
+        pendingCallbacks: () => (inFlightSaved() ? 0 : dispatcher?.callbackManager?.pendingCallbackCount() ?? 0),
+        suspendedFrames: () => (inFlightSaved() ? [] : dispatcher?.callbackManager?.suspendedFrames() ?? []),
         modalPumpArmed: hasWaitingModalPump,
         pendingModals: () => pendingMessageBoxes().length,
         writeBufferPendingBytes: () => dispatcher?.writeBufferPendingBytes() ?? 0,
@@ -75,4 +76,9 @@ function toBase64(bytes: Uint8Array): string {
     let s = "";
     for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(s);
+}
+
+function inFlightSaved(): boolean {
+    const cm = System.getInstance().process?.dispatcher?.callbackManager;
+    return dispatchFrameSavestates() && !!cm && cm.inFlightRefusal() === null;
 }
