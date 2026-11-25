@@ -32,6 +32,10 @@ function buildImage(repeat: number): Uint8Array {
     dv.setUint32(FLAGS, TABLE, true);
     dv.setUint32(NAMES, TABLE + 0x100, true);
     names.forEach((p, i) => { dv.setUint32(TABLE + 4 * i, flags[i], true); dv.setUint32(TABLE + 0x100 + 4 * i, p, true); });
+    dv.setUint32(0x58d3dc, names.length - 2, true);
+    dv.setUint32(0x58d3d4, TABLE + 0x200, true);
+    dv.setUint32(0x58d3d8, TABLE + 0x300, true);
+    names.forEach((p, i) => { dv.setUint32(TABLE + 0x200 + 4 * i, i === 4 ? 0 : 1, true); dv.setUint32(TABLE + 0x300 + 4 * i, p, true); });
     const queries = [str('speed', 2), str('abcde', 1), str('nothere', 3), 0, names[3], str('abce', -1), str('abcd', 5), str('x', 1)];
 
     let p = BASE + 0x40;
@@ -41,9 +45,9 @@ function buildImage(repeat: number): Uint8Array {
     e(0xc7, 0x05); u(REP); u(repeat);
     const outer = p;
     e(0xbf); u(RESULTS);
-    for (const q of queries) {
+    for (const fn of [0x4afd34, 0x4a63dc]) for (const q of queries) {
         e(0xb8); u(q); e(0xb9); u(0x11111111); e(0xba); u(0x22222222);
-        e(0xe8); u(0x4afd34 - (p + 4));
+        e(0xe8); u(fn - (p + 4));
         e(0x89, 0x07, 0x89, 0x4f, 0x04, 0x89, 0x57, 0x08, 0x89, 0x67, 0x0c, 0x9c, 0x8f, 0x47, 0x10, 0x83, 0xc7, 0x14);
     }
     e(0xff, 0x0d); u(REP);
@@ -79,7 +83,7 @@ async function runArm(arm: { jit: boolean; hle: boolean; siteCache?: boolean }, 
             em.run();
         });
         const out: number[] = [];
-        for (let i = 0; i < 8 * 5; i++) out.push(c.read32s(RESULTS + 4 * i) >>> 0);
+        for (let i = 0; i < 16 * 5; i++) out.push(c.read32s(RESULTS + 4 * i) >>> 0);
         for (let i = 0; i < 0x80; i++) out.push(c.read32s(STR + 4 * i) >>> 0);
         out.push(c.read32s(0x2effff0) >>> 0);
         return { out, hits: w.jit_gm8_name_lookup_hits() >>> 0 };
