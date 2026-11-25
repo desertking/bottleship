@@ -58,6 +58,21 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
         if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
         if (type === GLDrawCommandType.DRAW) {
             const off = I[i + CI_VERT_OFFSET]!, n = I[i + CI_VERT_COUNT]!;
+            const list = s.listMeshes.get(c);
+            if (list) {
+                draws++;
+                vertices += n * list.instances;
+                words += list.mesh.vertices.length + list.instances;
+                if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
+                if (h) {
+                    for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(I[i + k]!);
+                    for (let k = 0; k < CMD_F32; k++) h.add(fb![f + k]!);
+                    h.add(list.instances);
+                    for (let instance = 0; instance < list.instances; instance++) h.add(s.listInstances[list.firstInstance + instance]!);
+                    for (const word of new Uint32Array(list.mesh.vertices.buffer)) h.add(word);
+                }
+                continue;
+            }
             if (!Number.isSafeInteger(n) || n < 0 || off < 0 || off % VERT_FLOATS !== 0 || off + n * VERT_FLOATS > arena.used || arena.used > arena.data.length) throw new Error('invalid draw vertex extent');
             const gpuLighting = (I[i + CI_FLAGS]! & DF_GPU_LIGHTING) !== 0;
             draws++; vertices += n; words += n * (gpuLighting ? VERT_FLOATS : 16);

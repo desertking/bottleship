@@ -272,19 +272,29 @@ function spotCutoffUncertain(
     return false;
 }
 
-export function queueGpuLighting(ctx: OpenGLContext, buf: Float32Array, base: number, count: number, mode: number): boolean {
-    const disabled = (globalThis as { __noOpenGLGpuLighting?: boolean }).__noOpenGLGpuLighting;
-    if (disabled === true || !ctx.enableFlags.has(LIGHTING) || !ctx.executor?.supportsGpuLighting?.()) return false;
-    const snapshots = ctx.immediateFlatCount > 0 ? immediateMaterials.get(ctx)?.snapshots : undefined;
-    const snapshotCount = snapshots?.length ?? 0;
-    if (snapshotCount + 1 > maxMaterialPairs) return false;
-
-    const packet = ctx.commands.lightingScratch ??= new Float32Array(LIGHTING_PACKET_FLOATS);
+function packDrawMatrices(ctx: OpenGLContext, packet: Float32Array): void {
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
     mat4Multiply(mvp, ctx.projectionStack.stack[ctx.projectionStack.top], mv);
-    prepareNormalMatrix(mv, normalMatrix);
     packet.set(mvp, 0);
     packet.set(mv, 16);
+}
+
+function appendDrawLighting(ctx: OpenGLContext, packet: Float32Array, offset: number): number {
+    for (let i = 0; i < offset; i++) {
+        if (!Number.isFinite(packet[i])) return -1;
+    }
+    const state = ctx.commands.lightingUsed / 4;
+    return ctx.commands.appendLighting(packet, offset) ? state : -1;
+}
+
+function packLitDraw(
+    ctx: OpenGLContext, snapshots?: readonly Pair[], buf?: Float32Array, base = 0, count = 0,
+): number {
+    const snapshotCount = snapshots?.length ?? 0;
+    const packet = ctx.commands.lightingScratch ??= new Float32Array(LIGHTING_PACKET_FLOATS);
+    const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
+    packDrawMatrices(ctx, packet);
+    prepareNormalMatrix(mv, normalMatrix);
     for (let column = 0; column < 3; column++) {
         for (let row = 0; row < 3; row++) packet[32 + column * 4 + row] = normalMatrix[column * 3 + row];
     }
@@ -301,7 +311,7 @@ export function queueGpuLighting(ctx: OpenGLContext, buf: Float32Array, base: nu
     for (let index = 0; index < 8; index++) {
         if (!ctx.enableFlags.has(LIGHT0 + index)) continue;
         const light = ctx.lights[index];
-        if (light.spotCutoff !== 180 && spotCutoffUncertain(light, mv, buf, base, count)) return false;
+        if (light.spotCutoff !== 180 && (!buf || spotCutoffUncertain(light, mv, buf, base, count))) return -1;
         needsEye ||= light.position[3] !== 0;
         packLight(packet, offset, light);
         offset += LIGHT_VECTORS * 4;
@@ -318,12 +328,42 @@ export function queueGpuLighting(ctx: OpenGLContext, buf: Float32Array, base: nu
     packMaterial(packet, offset, material(ctx, false));
     packMaterial(packet, offset + MATERIAL_VECTORS * 4, material(ctx, true));
     offset += MATERIAL_PAIR_FLOATS;
-    for (let i = 0; i < offset; i++) {
-        if (!Number.isFinite(packet[i])) return false;
+    if (!buf) {
+        packet.set(ctx.currentColor, offset);
+        offset += 4;
     }
+    return appendDrawLighting(ctx, packet, offset);
+}
 
-    const state = ctx.commands.lightingUsed / 4;
-    if (!ctx.commands.appendLighting(packet, offset)) return false;
+export function listLightingColorOffset(data: Float32Array, state: number): number {
+    const base = state * 4;
+    return data[base + 54] < 0 ? base + 44
+        : base + LIGHTING_HEADER_VECTORS * 4 + data[base + 51] * LIGHT_VECTORS * 4 + MATERIAL_PAIR_FLOATS;
+}
+
+export function queueListLighting(ctx: OpenGLContext): number {
+    if (ctx.enableFlags.has(LIGHTING)) {
+        if (ctx.hints.get(TWO_SIDE) ||
+            (globalThis as { __noOpenGLGpuLighting?: boolean }).__noOpenGLGpuLighting) return -1;
+        return packLitDraw(ctx);
+    }
+    const packet = ctx.commands.lightingScratch ??= new Float32Array(LIGHTING_PACKET_FLOATS);
+    packDrawMatrices(ctx, packet);
+    packet.fill(0, 32, LIGHTING_HEADER_VECTORS * 4);
+    packet.set(ctx.currentColor, 44);
+    packet[54] = -1; // The list vertex shader reads color from slot 11 for unlit draws.
+    return appendDrawLighting(ctx, packet, LIGHTING_HEADER_VECTORS * 4);
+}
+
+export function queueGpuLighting(ctx: OpenGLContext, buf: Float32Array, base: number, count: number, mode: number): boolean {
+    const disabled = (globalThis as { __noOpenGLGpuLighting?: boolean }).__noOpenGLGpuLighting;
+    if (disabled === true || !ctx.enableFlags.has(LIGHTING) || !ctx.executor?.supportsGpuLighting?.()) return false;
+    const snapshots = ctx.immediateFlatCount > 0 ? immediateMaterials.get(ctx)?.snapshots : undefined;
+    const snapshotCount = snapshots?.length ?? 0;
+    if (snapshotCount + 1 > maxMaterialPairs) return false;
+
+    const state = packLitDraw(ctx, snapshots, buf, base, count);
+    if (state < 0) return false;
     const twoSide = twoSidedLighting(ctx, mode);
     let back = 0;
     for (let vertex = 0, b = base; vertex < count; vertex++, b += VERT_FLOATS) {

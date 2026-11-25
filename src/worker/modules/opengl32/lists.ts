@@ -1,15 +1,19 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import type { GLDisplayList, GLListCommand, OpenGLContext } from "./context";
 import {
-    GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION,
+    GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_RENDER,
     GL_2_BYTES, GL_3_BYTES, GL_4_BYTES, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT,
     GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT,
 } from "./constants";
 import { createListPrimitiveCompiler, emitListPrimitive, type ListPrimitive } from "./list-primitives";
 
+import { compileListMesh, drawListMesh, type ListMesh } from "./list-mesh";
+import { savestatesEnabled } from "../../savestate/participant";
+
 const RECORDED_CALL_LISTS = "glCallListsRecorded";
 const MAX_LIST_NESTING = 64;
 const MAX_PLAN_ITEMS = 65536;
+const MAX_LIST_GEOMETRY_BYTES = 32 * 1024 * 1024;
 
 type ListItem = GLListCommand | ListPrimitive;
 type ListPlan = { items: ListItem[] | null; base: number | null };
@@ -48,6 +52,17 @@ export function snapshotCallLists(ctx: OpenGLContext, args: number[]): GLListCom
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const compilePrimitive = createListPrimitiveCompiler(ctx);
+    // @transient(opt-in GPU geometry is disabled for sessions with savestates)
+    const meshes = new WeakMap<GLDisplayList, ListMesh>();
+    const meshBytes = new WeakMap<OpenGLContext["displayLists"], number>();
+
+    function dropMesh(list: GLDisplayList): void {
+        const mesh = meshes.get(list);
+        if (!mesh) return;
+        meshes.delete(list);
+        meshBytes.set(ctx.displayLists, meshBytes.get(ctx.displayLists)! - mesh.vertices.byteLength);
+    }
+    const gpuListsEnabled = () => (globalThis as { __glListMeshes?: boolean }).__glListMeshes === true && !savestatesEnabled();
     // @transient(prebake cache, rebuilt from the saved display-list commands)
     const localItems = new WeakMap<GLDisplayList, ListItem[] | null>();
     // @transient(prebake cache, rebuilt from the saved display-list commands)
@@ -126,6 +141,11 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const list = ctx.displayLists.get(args[0] >>> 0);
         if (!list || replayDepth >= MAX_LIST_NESTING) return 0;
 
+        if (replayDepth === 0 && ctx.renderMode === GL_RENDER && gpuListsEnabled()) {
+            const mesh = meshes.get(list);
+            if (mesh && drawListMesh(ctx, mesh)) return 0;
+        }
+
         const glModule = ctx.process.getModule("opengl32");
         const table = glModule?.exports;
         if (!table) return 0;
@@ -167,7 +187,12 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const range = args[1] | 0;
         let deleted = false;
         for (let i = 0; i < range; i++) {
-            if (ctx.displayLists.delete((list + i) >>> 0)) deleted = true;
+            const id = (list + i) >>> 0;
+            const entry = ctx.displayLists.get(id);
+            if (!entry) continue;
+            dropMesh(entry);
+            ctx.displayLists.delete(id);
+            deleted = true;
         }
         if (deleted) plans = new WeakMap();
         return 0;
@@ -187,7 +212,18 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
 
     exports['glEndList'] = (): number => {
         if (ctx.compilingList === null) { ctx.error = GL_INVALID_OPERATION; return 0; }
-        ctx.displayLists.set(ctx.compilingList, { commands: ctx.compilingCommands, prebaked: null });
+        const list: GLDisplayList = { commands: ctx.compilingCommands, prebaked: null };
+        const previous = ctx.displayLists.get(ctx.compilingList);
+        if (previous) dropMesh(previous);
+        if (gpuListsEnabled()) {
+            const used = meshBytes.get(ctx.displayLists) ?? 0;
+            const mesh = compileListMesh(ctx, list, MAX_LIST_GEOMETRY_BYTES - used);
+            if (mesh) {
+                meshes.set(list, mesh);
+                meshBytes.set(ctx.displayLists, used + mesh.vertices.byteLength);
+            }
+        }
+        ctx.displayLists.set(ctx.compilingList, list);
         plans = new WeakMap();
         ctx.compilingList = null;
         ctx.compilingCommands = [];

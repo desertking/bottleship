@@ -1,3 +1,4 @@
+import type { ListMeshDraw } from "./list-mesh";
 /**
  * OpenGL 1.3 context state machine.
  * Column-major 4x4 matrices (OpenGL convention). 16-element Float32Array per matrix.
@@ -134,6 +135,8 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
 export const DF_GPU_LIGHTING = 1 << 13;
+export const DF_LIST_MESH = 1 << 14;
+export const MAX_LIST_MESH_BYTES = 4 * 1024 * 1024;
 
 export const VERT_LIGHT_MATERIAL = VERT_SECONDARY_COLOR;
 export const VERT_LIGHT_BACK = 16;
@@ -209,6 +212,20 @@ export class GLCommandStream {
     lightingData = new Float32Array(0);
     lightingUsed = 0;
     lightingScratch?: Float32Array;
+    readonly listMeshes = new Map<number, ListMeshDraw>();
+    listInstances = new Uint32Array(0);
+    listInstanceCount = 0;
+
+    appendListInstance(state: number): number {
+        const index = this.listInstanceCount++;
+        if (index === this.listInstances.length) {
+            const next = new Uint32Array(Math.max(64, index * 2));
+            next.set(this.listInstances);
+            this.listInstances = next;
+        }
+        this.listInstances[index] = state;
+        return index;
+    }
 
     constructor(capacity = 2048) {
         this.capacity = capacity;
@@ -252,6 +269,8 @@ export class GLCommandStream {
     reset(): void {
         this.count = 0;
         this.lightingUsed = 0;
+        this.listMeshes.clear();
+        this.listInstanceCount = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {

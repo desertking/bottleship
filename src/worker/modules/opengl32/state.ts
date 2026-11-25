@@ -378,6 +378,26 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     }
 
+    let materialView: DataView | undefined;
+    const materialValues = new Float32Array(4);
+
+    function materialColor(pname: number, front: boolean): Float32Array {
+        switch (pname) {
+            case GL_AMBIENT: return front ? ctx.materialFrontAmbient : ctx.materialBackAmbient;
+            case GL_DIFFUSE: return front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse;
+            case GL_SPECULAR: return front ? ctx.materialFrontSpecular : ctx.materialBackSpecular;
+            default: return front ? ctx.materialFrontEmission : ctx.materialBackEmission;
+        }
+    }
+
+    function sameMaterialColor(target: Float32Array): boolean {
+        for (let i = 0; i < 4; i++) {
+            const value = materialValues[i];
+            if (target[i] !== value || (value === 0 && !Object.is(target[i], value))) return false;
+        }
+        return true;
+    }
+
     function materialCall(args: number[], integer: boolean, vector: boolean): number {
         const face = args[0] >>> 0;
         const pname = args[1] >>> 0;
@@ -388,39 +408,56 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.error = GL_INVALID_ENUM;
             return 0;
         }
-        const values = vector ? lightingValues(args[2] >>> 0, color ? 4 : 1, integer, color)
-            : [integer ? args[2] | 0 : bitsToF32(args[2])];
-        if (pname === GL_SHININESS && !(values[0] >= 0 && values[0] <= 128)) {
-            ctx.error = GL_INVALID_VALUE;
-            return 0;
-        }
-        // glMaterial is legal between vertices; preserve the material each earlier
-        // vertex used before changing the context's current material.
-        if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
-        for (const front of [true, false]) {
-            if ((front && face === GL_BACK) || (!front && face === GL_FRONT)) continue;
-            switch (pname) {
-                case GL_AMBIENT:
-                    (front ? ctx.materialFrontAmbient : ctx.materialBackAmbient).set(values); break;
-                case GL_DIFFUSE:
-                    (front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse).set(values); break;
-                case GL_SPECULAR:
-                    (front ? ctx.materialFrontSpecular : ctx.materialBackSpecular).set(values); break;
-                case GL_EMISSION:
-                    (front ? ctx.materialFrontEmission : ctx.materialBackEmission).set(values); break;
-                case GL_AMBIENT_AND_DIFFUSE:
-                    (front ? ctx.materialFrontAmbient : ctx.materialBackAmbient).set(values);
-                    (front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse).set(values);
-                    break;
-                case GL_SHININESS:
-                    if (front) ctx.materialFrontShininess = values[0];
-                    else ctx.materialBackShininess = values[0];
-                    break;
+        let shininess = 0;
+        if (vector) {
+            const mem = getMem();
+            if (!materialView || materialView.buffer !== mem.buffer || materialView.byteOffset !== mem.byteOffset) {
+                materialView = new DataView(mem.buffer, mem.byteOffset);
             }
+            const ptr = args[2] >>> 0;
+            if (!color) {
+                shininess = integer ? materialView.getInt32(ptr, true) : materialView.getFloat32(ptr, true);
+            } else {
+                for (let i = 0; i < 4; i++) {
+                    const offset = ptr + i * 4;
+                    materialValues[i] = integer
+                        ? Math.max(-1, materialView.getInt32(offset, true) / 2147483647)
+                        : materialView.getFloat32(offset, true);
+                }
+            }
+        } else {
+            shininess = integer ? args[2] | 0 : bitsToF32(args[2]);
+        }
+
+        const front = face !== GL_BACK;
+        const back = face !== GL_FRONT;
+        const colorMaterial = ctx.enableFlags.has(GL_COLOR_MATERIAL);
+        if (pname === GL_SHININESS) {
+            const value = shininess;
+            if (!(value >= 0 && value <= 128)) { ctx.error = GL_INVALID_VALUE; return 0; }
+            if (!ctx.immediateMode && !colorMaterial && (!front || Object.is(ctx.materialFrontShininess, value))
+                && (!back || Object.is(ctx.materialBackShininess, value))) return 0;
+            if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
+            if (front) ctx.materialFrontShininess = value;
+            if (back) ctx.materialBackShininess = value;
+        } else {
+            const primary = pname === GL_AMBIENT_AND_DIFFUSE ? GL_AMBIENT : pname;
+            const frontColor = front ? materialColor(primary, true) : null;
+            const backColor = back ? materialColor(primary, false) : null;
+            const frontDiffuse = front && pname === GL_AMBIENT_AND_DIFFUSE ? ctx.materialFrontDiffuse : null;
+            const backDiffuse = back && pname === GL_AMBIENT_AND_DIFFUSE ? ctx.materialBackDiffuse : null;
+            if (!ctx.immediateMode && !colorMaterial && (!frontColor || sameMaterialColor(frontColor)) && (!backColor || sameMaterialColor(backColor))
+                && (!frontDiffuse || sameMaterialColor(frontDiffuse)) && (!backDiffuse || sameMaterialColor(backDiffuse))) return 0;
+            // Preserve material already referenced by an earlier immediate vertex.
+            if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
+            frontColor?.set(materialValues);
+            backColor?.set(materialValues);
+            frontDiffuse?.set(materialValues);
+            backDiffuse?.set(materialValues);
         }
         // Tracked parameters cannot be changed by glMaterial while color material
         // is enabled (GL 1.5 §2.14.3); untracked channels retain the explicit value.
-        applyColorMaterial(ctx);
+        if (colorMaterial) applyColorMaterial(ctx);
         if (ctx.immediateMode) afterImmediateMaterialChange(ctx);
         return 0;
     }

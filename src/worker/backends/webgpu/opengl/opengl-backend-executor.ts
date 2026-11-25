@@ -8,6 +8,7 @@
  * - offscreen rendering + present to swapchain
  */
 
+import type { ListMesh } from "../../../modules/opengl32/list-mesh";
 import { lightingShaderCode } from "./opengl-lighting-shader";
 import { OpenGLFrameInput } from "./opengl-types";
 import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest";
@@ -38,7 +39,7 @@ import {
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING, MAX_LIGHTING_BYTES,
+    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
@@ -134,6 +135,24 @@ interface SelectedVertices {
 const VERTEX_FLOAT_STRIDE = 16; // clip.xyzw + color.rgba + uv0.xy + uv1.xy + fog distance + secondary.rgb
 const VERTEX_BYTE_STRIDE = VERTEX_FLOAT_STRIDE * 4;
 const ARENA_BYTE_STRIDE = VERT_FLOATS * 4;
+const LIST_BUFFER_BUDGET = 32 * 1024 * 1024;
+
+const listVertexLayout: GPUVertexBufferLayout[] = [
+    {
+        arrayStride: ARENA_BYTE_STRIDE,
+        attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x4" },
+            { shaderLocation: 2, offset: 44, format: "float32x2" },
+            { shaderLocation: 3, offset: 52, format: "float32x2" },
+            { shaderLocation: 4, offset: 32, format: "float32x3" },
+        ],
+    },
+    {
+        arrayStride: 4,
+        stepMode: "instance",
+        attributes: [{ shaderLocation: 5, offset: 0, format: "uint32" }],
+    },
+];
 
 export function openglVertexLayout(direct: boolean): GPUVertexBufferLayout {
     return direct
@@ -212,6 +231,9 @@ export class OpenGLBackendExecutor {
     private lightingBindGroup: GPUBindGroup | null = null;
     private lightingBuffer: GPUBuffer | null = null;
     private lightingBufferSize = 0;
+    private readonly listBuffers = new Map<ListMesh, GPUBuffer>();
+    private listBufferBytes = 0;
+    private listInstanceBuffer: GPUBuffer | null = null;
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
     private lastPipeline: GPURenderPipeline | null = null;
     private lastPipelineTopology = "";
@@ -286,6 +308,9 @@ export class OpenGLBackendExecutor {
                 this.lightingBindGroup = null;
                 this.lightingBuffer = null;
                 this.lightingBufferSize = 0;
+                this.listBuffers.clear();
+                this.listBufferBytes = 0;
+                this.listInstanceBuffer = null;
                 this.pipelineCache.clear();
                 this.lastPipeline = null;
                 this.textureCache.clear();
@@ -406,6 +431,7 @@ export class OpenGLBackendExecutor {
         const drawCount = this.countDrawCommands(input.commands);
         this.ensureUniformCapacity(device, drawCount);
         if (input.commands.lightingUsed > 0) this.uploadLighting(device, queue, input.commands);
+        if (input.commands.listInstanceCount > 0) this.uploadListInstances(device, queue, input.commands);
         this.ensureVertexBufferCapacity(device, this.estimateVertexBytes(input.commands));
         this.ensureQuadIndexCapacity(device, queue, this.maxIndexedQuads(input.commands));
 
@@ -441,14 +467,14 @@ export class OpenGLBackendExecutor {
         const stride = this.directVertices ? ARENA_BYTE_STRIDE : VERTEX_BYTE_STRIDE;
         const wholeVertexBuffer = trimState && (this.directVertices || input.commands.lightingUsed === 0);
         let passPipeline: GPURenderPipeline | null = null;
-        let passVertexBound = false;
+        let passVertexBound: GPUBuffer | null = null;
         let passIndexBound = false;
         let vpX = NaN, vpY = NaN, vpWl = NaN, vpHl = NaN, vpMin = NaN, vpMax = NaN;
 
         const beginDrawPass = (): GPURenderPassEncoder => {
             if (renderPass) return renderPass;
             passPipeline = null;
-            passVertexBound = false;
+            passVertexBound = null;
             passIndexBound = false;
             vpX = NaN;
             renderPass = encoder.beginRenderPass({
@@ -510,12 +536,15 @@ export class OpenGLBackendExecutor {
                     if (cullEnabled && cullFace === GL_FRONT_AND_BACK) break;
 
                     const gpuLighting = (flags & DF_GPU_LIGHTING) !== 0;
-                    const prepared = this.prepareDrawData(
+                    const list = (flags & DF_LIST_MESH) !== 0 ? stream.listMeshes.get(c) : undefined;
+                    const prepared = list ? null : this.prepareDrawData(
                         input.vertArena, I[i + CI_VERT_OFFSET], vertCount,
                         I[i + CI_MODE] >>> 0, I[i + CI_POLYGON_MODE] >>> 0, gpuLighting);
-                    if (!prepared || prepared.vertexCount <= 0) break;
-
-                    const vertexOffset = this.uploadVertices(queue, prepared.data, prepared.first, prepared.byteLength);
+                    if (!list && (!prepared || prepared.vertexCount <= 0)) break;
+                    const topology = prepared?.topology ?? "triangle-list";
+                    const vertexCount = prepared?.vertexCount ?? vertCount;
+                    const vertexOffset = prepared
+                        ? this.uploadVertices(queue, prepared.data, prepared.first, prepared.byteLength) : 0;
                     if (vertexOffset < 0) break;
 
                     const tex0 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID0]);
@@ -544,12 +573,12 @@ export class OpenGLBackendExecutor {
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
                     const pw = this.pipelineWords;
                     pw[0] = flags & (DF_BLEND | DF_DEPTH_TEST | DF_DEPTH_MASK | DF_COLOR_MASK_R | DF_COLOR_MASK_G
-                        | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_GPU_LIGHTING);
+                        | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_GPU_LIGHTING | DF_LIST_MESH);
                     pw[1] = I[i + CI_BLEND_SRC]; pw[2] = I[i + CI_BLEND_DST]; pw[3] = I[i + CI_DEPTH_FUNC];
                     pw[4] = cullEnabled ? 1 : 0; pw[5] = cullFace; pw[6] = I[i + CI_FRONT_FACE];
                     pw[7] = I[i + CI_STENCIL_FUNC]; pw[8] = I[i + CI_STENCIL_MASK]; pw[9] = I[i + CI_STENCIL_WRITE_MASK];
                     pw[10] = I[i + CI_STENCIL_FAIL]; pw[11] = I[i + CI_STENCIL_ZFAIL]; pw[12] = I[i + CI_STENCIL_ZPASS];
-                    let reuse = this.lastPipeline !== null && this.lastPipelineTopology === prepared.topology
+                    let reuse = this.lastPipeline !== null && this.lastPipelineTopology === topology
                         && !(globalThis as { __noGlPipelineMemo?: boolean }).__noGlPipelineMemo;
                     if (reuse) {
                         const lw = this.lastPipelineWords;
@@ -557,7 +586,8 @@ export class OpenGLBackendExecutor {
                     }
                     const pipeline = reuse ? this.lastPipeline! : this.getOrCreatePipeline(device, {
                         gpuLighting,
-                        topology: prepared.topology,
+                        listMesh: !!list,
+                        topology,
                         blendEnabled: (flags & DF_BLEND) !== 0,
                         blendSrc: I[i + CI_BLEND_SRC] >>> 0,
                         blendDst: I[i + CI_BLEND_DST] >>> 0,
@@ -581,7 +611,7 @@ export class OpenGLBackendExecutor {
                     });
                     if (!reuse) {
                         this.lastPipeline = pipeline;
-                        this.lastPipelineTopology = prepared.topology;
+                        this.lastPipelineTopology = topology;
                         this.lastPipelineWords.set(pw);
                     }
                     const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
@@ -618,25 +648,36 @@ export class OpenGLBackendExecutor {
                     }
                     pass.setBindGroup(0, bindGroup, [uniformOffset]);
                     if (gpuLighting) pass.setBindGroup(1, this.lightingBindGroup!);
-                    if (!wholeVertexBuffer) {
-                        pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared.byteLength);
-                    } else if (!passVertexBound) {
-                        pass.setVertexBuffer(0, this.vertexBuffer!);
-                        passVertexBound = true;
-                    }
-                    const firstVertex = wholeVertexBuffer ? vertexOffset / stride : 0;
-                    if ((flags & DF_QUADS_INDEXED) !== 0) {
-                        const quads = prepared.vertexCount >> 2;
-                        if (quads === 0 || quads > this.quadIndexCapacity) break;
-                        if (!trimState || !passIndexBound) {
-                            pass.setIndexBuffer(this.quadIndexBuffer!, "uint32");
-                            passIndexBound = true;
+                    if (list) {
+                        const buffer = this.getListBuffer(device, list.mesh);
+                        if (passVertexBound !== buffer) {
+                            pass.setVertexBuffer(0, buffer);
+                            passVertexBound = buffer;
                         }
-                        pass.drawIndexed(quads * 6, 1, 0, firstVertex, 0);
+                        pass.setVertexBuffer(1, this.listInstanceBuffer!);
+                        pass.draw(vertexCount, list.instances, 0, list.firstInstance);
                     } else {
-                        pass.draw(prepared.vertexCount, 1, firstVertex, 0);
+                        if (!wholeVertexBuffer) {
+                            pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared!.byteLength);
+                            passVertexBound = null;
+                        } else if (passVertexBound !== this.vertexBuffer) {
+                            pass.setVertexBuffer(0, this.vertexBuffer!);
+                            passVertexBound = this.vertexBuffer;
+                        }
+                        const firstVertex = wholeVertexBuffer ? vertexOffset / stride : 0;
+                        if ((flags & DF_QUADS_INDEXED) !== 0) {
+                            const quads = vertexCount >> 2;
+                            if (quads === 0 || quads > this.quadIndexCapacity) break;
+                            if (!trimState || !passIndexBound) {
+                                pass.setIndexBuffer(this.quadIndexBuffer!, "uint32");
+                                passIndexBound = true;
+                            }
+                            pass.drawIndexed(quads * 6, 1, 0, firstVertex, 0);
+                        } else {
+                            pass.draw(vertexCount, 1, firstVertex, 0);
+                        }
                     }
-                    if (audit) { audit.encodedDraws++; audit.encodedVertices += prepared.vertexCount; }
+                    if (audit) { audit.encodedDraws++; audit.encodedVertices += vertexCount * (list?.instances ?? 1); }
                     drawsIssued++;
                     break;
                 }
@@ -708,6 +749,7 @@ export class OpenGLBackendExecutor {
         this.blitOffscreenToCanvas(targetView, encoder, screenW, screenH);
         this.compositeStatsOverlay(targetView, encoder);
         queue.submit([encoder.finish()]);
+        if (this.listBufferBytes > LIST_BUFFER_BUDGET) this.trimListBuffers();
         if (audit) audit.submissions++;
 
         Logger.verbose(
@@ -841,6 +883,11 @@ export class OpenGLBackendExecutor {
         this.lightingBuffer?.destroy();
         this.lightingBuffer = null;
         this.lightingBufferSize = 0;
+        for (const buffer of this.listBuffers.values()) buffer.destroy();
+        this.listBuffers.clear();
+        this.listBufferBytes = 0;
+        this.listInstanceBuffer?.destroy();
+        this.listInstanceBuffer = null;
     }
 
     private ensureStaticResources(device: GPUDevice): void {
@@ -1017,7 +1064,7 @@ export class OpenGLBackendExecutor {
         let totalBytes = 0;
         for (let c = 0; c < stream.count; c++) {
             const i = c * CMD_I32;
-            if (I[i + CI_TYPE] !== GLDrawCommandType.DRAW) continue;
+            if (I[i + CI_TYPE] !== GLDrawCommandType.DRAW || (I[i + CI_FLAGS] & DF_LIST_MESH) !== 0) continue;
             const mode = I[i + CI_MODE] >>> 0;
             let count = I[i + CI_VERT_COUNT];
             if (mode === GL_LINE_LOOP) count += 1;
@@ -1100,6 +1147,42 @@ export class OpenGLBackendExecutor {
         });
         queue.writeBuffer(this.quadIndexBuffer, 0, indices.buffer, indices.byteOffset, indices.byteLength);
         this.quadIndexCapacity = capacity;
+    }
+
+    private getListBuffer(device: GPUDevice, mesh: ListMesh): GPUBuffer {
+        let buffer = this.listBuffers.get(mesh);
+        if (buffer) {
+            this.listBuffers.delete(mesh);
+        } else {
+            const size = mesh.vertices.byteLength;
+            buffer = device.createBuffer({ size, usage: GPUBufferUsage.VERTEX, mappedAtCreation: true });
+            new Float32Array(buffer.getMappedRange()).set(mesh.vertices);
+            buffer.unmap();
+            this.listBufferBytes += size;
+        }
+        this.listBuffers.set(mesh, buffer);
+        return buffer;
+    }
+
+    private trimListBuffers(): void {
+        // Queued draws keep their resources alive. Never evict while recording a frame.
+        for (const [mesh, buffer] of this.listBuffers) {
+            if (this.listBufferBytes <= LIST_BUFFER_BUDGET) break;
+            this.listBuffers.delete(mesh);
+            this.listBufferBytes -= mesh.vertices.byteLength;
+            buffer.destroy();
+        }
+    }
+
+    private uploadListInstances(device: GPUDevice, queue: GPUQueue, stream: GLCommandStream): void {
+        const size = stream.listInstanceCount * 4;
+        if (!this.listInstanceBuffer || this.listInstanceBuffer.size < size) {
+            this.listInstanceBuffer?.destroy();
+            this.listInstanceBuffer = device.createBuffer({
+                size: this.nextPow2(size), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+            });
+        }
+        queue.writeBuffer(this.listInstanceBuffer, 0, stream.listInstances.buffer, 0, size);
     }
 
     private uploadLighting(device: GPUDevice, queue: GPUQueue, stream: GLCommandStream): void {
@@ -1540,8 +1623,8 @@ export class OpenGLBackendExecutor {
             layout: cfg.gpuLighting ? this.lightingPipelineLayout! : this.pipelineLayout!,
             vertex: {
                 module: this.shaderModule!,
-                entryPoint: cfg.gpuLighting ? "vs_lit" : "vs_main",
-                buffers: cfg.gpuLighting ? [{
+                entryPoint: cfg.listMesh ? "vs_list" : cfg.gpuLighting ? "vs_lit" : "vs_main",
+                buffers: cfg.listMesh ? listVertexLayout : cfg.gpuLighting ? [{
                     arrayStride: ARENA_BYTE_STRIDE,
                     attributes: [
                         { shaderLocation: 0, offset: 0, format: "float32x4" },

@@ -1,0 +1,133 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OpenGL display list WebGPU pixel comparison</title>
+<script type="module">
+import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
+import * as GL from "../../src/worker/modules/opengl32/constants.ts";
+import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor.ts";
+
+window.compareListPixels = async () => {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("WebGPU adapter unavailable");
+    const device = await adapter.requestDevice();
+    const errors = [];
+    device.addEventListener("uncapturederror", event => errors.push(event.error.message));
+    const width = 96, height = 64;
+    const canvas = new OffscreenCanvas(width, height);
+    const gpu = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    gpu.configure({ device, format });
+    const float = new Float32Array(1);
+    const bitsView = new Uint32Array(float.buffer);
+    const bits = value => { float[0] = value; return bitsView[0]; };
+    const summaries = [];
+
+    async function render(enabled, lit) {
+        globalThis.__glListMeshes = enabled;
+        const gl = new OpenGL32();
+        const mem = new Uint8Array(65536);
+        gl.initialize({ getCurrentMemory: () => mem, dispatcher: {}, getModule: () => gl });
+        const ctx = gl.getContext();
+        const executor = new OpenGLBackendExecutor({
+            getDevice: () => device, getQueue: () => device.queue, getContext: () => gpu,
+            getFormat: () => format, drawTexture: () => {},
+        });
+        ctx.executor = executor;
+        executor.setDrawableSize(width, height);
+        if (!executor.supportsGpuLighting()) throw new Error("GPU lighting unavailable");
+        const call = (name, ...args) => gl.exports[name](null, mem, args);
+        const floats = (name, ...args) => call(name, ...args.map(bits));
+        const triangles = new Float32Array(mem.buffer, 4096, 48);
+        triangles.set([
+            -0.25, -0.25, 0.125, 0, 0, 0, 0, 1,
+             0.25, -0.25, 0.125, 1, 0, 0, 0, 1,
+            -0.25,  0.25, 0.125, 0, 1, 0, 0, 1,
+             0.25, -0.25, 0.125, 1, 0, 0, 0, 1,
+             0.25,  0.25, 0.125, 1, 1, 0, 0, 1,
+            -0.25,  0.25, 0.125, 0, 1, 0, 0, 1,
+        ]);
+        const color = new Float32Array(mem.buffer, 256, 4);
+        call("glViewport", 0, 0, width, height);
+        call("glEnable", GL.GL_DEPTH_TEST);
+        if (lit) {
+            call("glEnable", GL.GL_LIGHTING);
+            call("glEnable", GL.GL_LIGHT0);
+            call("glEnable", GL.GL_NORMALIZE);
+        }
+        call("glNewList", 1, GL.GL_COMPILE);
+        call("glEnableClientState", GL.GL_VERTEX_ARRAY);
+        call("glEnableClientState", GL.GL_NORMAL_ARRAY);
+        call("glEnableClientState", GL.GL_TEXTURE_COORD_ARRAY);
+        call("glVertexPointer", 3, GL.GL_FLOAT, 32, 4096);
+        call("glNormalPointer", GL.GL_FLOAT, 32, 4096 + 20);
+        call("glTexCoordPointer", 2, GL.GL_FLOAT, 32, 4096 + 12);
+        call("glDrawArrays", GL.GL_TRIANGLES, 0, 6);
+        call("glDisableClientState", GL.GL_NORMAL_ARRAY);
+        call("glDisableClientState", GL.GL_TEXTURE_COORD_ARRAY);
+        call("glDisableClientState", GL.GL_VERTEX_ARRAY);
+        call("glEndList");
+        const audit = { encodedDraws: 0, encodedVertices: 0, submissions: 0 };
+        const frames = [];
+        for (let frame = 0; frame < 2; frame++) {
+            call("glClear", GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT);
+            for (let i = 0; i < 3; i++) {
+                call("glLoadIdentity");
+                floats("glTranslatef", (i - 1) * 0.5, frame * 0.25 - 0.125, 0);
+                color.set([0.125 + i * 0.25, 0.625 - i * 0.25, 0.5, 1]);
+                call("glMaterialfv", GL.GL_FRONT_AND_BACK, GL.GL_DIFFUSE, 256);
+                floats("glColor4f", ...color);
+                call("glCallList", 1);
+            }
+            // Force a different raster record, then switch to an ordinary arena draw.
+            call("glEnable", GL.GL_SCISSOR_TEST);
+            call("glScissor", 0, 0, width, height);
+            call("glLoadIdentity");
+            floats("glTranslatef", 0.25, 0.625, 0);
+            call("glCallList", 1);
+            call("glDisable", GL.GL_SCISSOR_TEST);
+            call("glLoadIdentity");
+            call("glBegin", GL.GL_TRIANGLES);
+            floats("glVertex3f", -0.9, -0.9, 0.125);
+            floats("glVertex3f", -0.7, -0.9, 0.125);
+            floats("glVertex3f", -0.8, -0.7, 0.125);
+            call("glEnd");
+            if (enabled) {
+                const draws = [...ctx.commands.listMeshes.values()];
+                if (draws.length !== 2 || draws[0].instances !== 3 || draws[1].instances !== 1) {
+                    throw new Error("instancing or raster-state boundary did not apply");
+                }
+            }
+            device.pushErrorScope("validation");
+            executor.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, textures: ctx.textures }, audit);
+            const validationError = await device.popErrorScope();
+            if (validationError) throw new Error(validationError.message);
+            const pixels = await executor.readPixels(0, 0, width, height);
+            if (!pixels || !pixels.some((value, index) => index % 4 !== 3 && value !== 0)) {
+                throw new Error("no colored pixels");
+            }
+            frames.push(pixels);
+            ctx.commands.reset();
+            ctx.vertArena.reset();
+        }
+        executor.destroy();
+        return { frames, audit };
+    }
+
+    for (const lit of [false, true]) {
+        const before = await render(false, lit);
+        const after = await render(true, lit);
+        const frames = before.frames.map((pixels, frame) => {
+            let changedChannels = 0, maxDifference = 0;
+            for (let i = 0; i < pixels.length; i++) {
+                const difference = Math.abs(pixels[i] - after.frames[frame][i]);
+                if (difference !== 0) changedChannels++;
+                maxDifference = Math.max(maxDifference, difference);
+            }
+            return { changedChannels, maxDifference };
+        });
+        summaries.push({ lit, before: before.audit, after: after.audit, frames });
+    }
+    if (errors.length) throw new Error(errors.join("\n"));
+    return summaries;
+};
+</script>

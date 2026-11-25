@@ -29,9 +29,7 @@ fn lightPower(base: f32, exponent: f32) -> f32 {
     return pow(base, exponent);
 }
 
-@vertex
-fn vs_lit(input: LitVertexIn) -> VertexOut {
-    let state = u32(input.lighting.z);
+fn shadeLit(input: LitVertexIn, state: u32, color: vec4f) -> VertexOut {
     let options = lightingData[state + 12u];
     let materialOptions = lightingData[state + 13u];
     let back = input.lighting.y != 0.0;
@@ -40,10 +38,10 @@ fn vs_lit(input: LitVertexIn) -> VertexOut {
     let lights = state + ${LIGHTING_HEADER_VECTORS}u;
     let material = lights + lightCount * ${LIGHT_VECTORS}u +
         (2u * min(u32(input.lighting.x), u32(materialOptions.z)) + u32(back)) * ${MATERIAL_VECTORS}u;
-    let ambient = select(lightingData[material].rgb, input.color.rgb, (track & 1u) != 0u);
-    let diffuse = select(lightingData[material + 1u], input.color, (track & 2u) != 0u);
-    let specular = select(lightingData[material + 2u].rgb, input.color.rgb, (track & 4u) != 0u);
-    let emission = select(lightingData[material + 3u].rgb, input.color.rgb, (track & 8u) != 0u);
+    let ambient = select(lightingData[material].rgb, color.rgb, (track & 1u) != 0u);
+    let diffuse = select(lightingData[material + 1u], color, (track & 2u) != 0u);
+    let specular = select(lightingData[material + 2u].rgb, color.rgb, (track & 4u) != 0u);
+    let emission = select(lightingData[material + 3u].rgb, color.rgb, (track & 8u) != 0u);
     let shininess = lightingData[material + 4u].x;
 
     let normalMatrix = mat3x3f(lightingData[state + 8u].xyz, lightingData[state + 9u].xyz,
@@ -104,5 +102,32 @@ fn vs_lit(input: LitVertexIn) -> VertexOut {
     out.color = clamp(vec4f(primary, diffuse.a), vec4f(0.0), vec4f(1.0));
     out.secondary = clamp(highlight, vec3f(0.0), vec3f(1.0));
     return out;
+}
+@vertex
+fn vs_lit(input: LitVertexIn) -> VertexOut {
+    return shadeLit(input, u32(input.lighting.z), input.color);
+}
+
+@vertex
+fn vs_list(@location(0) pos: vec4f, @location(2) uv0: vec2f, @location(3) uv1: vec2f,
+           @location(4) normal: vec3f, @location(5) state: u32) -> VertexOut {
+    let options = lightingData[state + 13u];
+    if (options.z < 0.0) {
+        var out: VertexOut;
+        out.position = remapClipZ(lightMatrix(state) * pos);
+        out.color = clamp(lightingData[state + 11u], vec4f(0.0), vec4f(1.0));
+        out.uv0 = uv0;
+        out.uv1 = uv1;
+        out.secondary = vec3f(0.0);
+        out.fogCoord = 0.0;
+        if (uniforms.fogEnabled != 0u) {
+            out.fogCoord = abs((lightMatrix(state + 4u) * pos).z);
+        }
+        return out;
+    }
+    let colorIndex = state + ${LIGHTING_HEADER_VECTORS}u +
+        u32(lightingData[state + 12u].w) * ${LIGHT_VECTORS}u + 2u * ${MATERIAL_VECTORS}u;
+    let color = lightingData[colorIndex];
+    return shadeLit(LitVertexIn(pos, color, uv0, uv1, normal, vec3f(0.0)), state, color);
 }
 `;
