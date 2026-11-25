@@ -1080,7 +1080,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
 
         const adapter = resourceToDevice.get(pSurf);
         if (adapter && (adapter.depthStencilSurfacePtr >>> 0) === (pSurf >>> 0)) {
-            adapter.depthStencilSurfacePtr = 0;
+            adapter.setDepthStencilSurface(0);
             for (const [devPtr, dsPtr] of deviceBoundDepthStencil) {
                 if (dsPtr === pSurf) {
                     deviceBoundDepthStencil.delete(devPtr);

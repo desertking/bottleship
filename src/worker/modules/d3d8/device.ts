@@ -8,6 +8,7 @@ import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
+import { D3DCLEAR_STENCIL } from '../ddraw/constants';
 import { devices, deviceBoundDepthStencil, addComRef, isComObjectLive, deviceRenderTargetOverride, surfaceInfo } from './shared-state';
 import { ensureBackBufferSurface } from './device-lifecycle';
 import type { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
@@ -78,6 +79,9 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
 
         const Flags = args[3];
+        if ((Flags & D3DCLEAR_STENCIL) && device.activeRenderTarget?.gpuDepthFormat === "depth16unorm") {
+            return D3DERR_INVALIDCALL;
+        }
         const Color = args[4];
         // Z is passed as float bits in u32
         const zBits = new Uint32Array(1);
@@ -264,7 +268,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
 
         let bound = device.depthStencilSurfacePtr || deviceBoundDepthStencil.get(args[0]) || 0;
         if (bound !== 0 && !isComObjectLive(bound)) {
-            device.depthStencilSurfacePtr = 0;
+            device.setDepthStencilSurface(0);
             deviceBoundDepthStencil.delete(args[0]);
             bound = 0;
         }

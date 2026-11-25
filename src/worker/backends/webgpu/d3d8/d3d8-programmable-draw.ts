@@ -617,7 +617,8 @@ export class D3D8ProgrammableRenderer {
             : (ffpVertex?.projectedMask ?? 0);
         const hybridSamplers = hybridStages ? this.ffpSamplerStates(adapter, hybridStages) : null;
         const isStrip = topology === "triangle-strip" || topology === "line-strip";
-        const cacheKey = buildD3D8PipelineKey(
+        const depthFormat = adapter.renderer.getDepthFormat(adapter.activeRenderTarget);
+        const cacheKey = depthFormat + "|" + buildD3D8PipelineKey(
             adapter.renderStates,
             shaders.activeVsHandle,
             shaders.activePsHandle,
@@ -657,7 +658,6 @@ export class D3D8ProgrammableRenderer {
             const module = gpuDevice.createShaderModule({ code: link.wgsl });
             this.observeShaderCompilation(module, cacheKey, `d3d8-programmable:${shaders.activeVsHandle}`);
             const { pipelineLayout } = this.backendExecutor.getProgrammableLayout(link.cubeMask);
-            const depthFormat = adapter.renderer.getDepthFormat();
 
             const cullD3D = this.getRS(adapter, D3DRENDERSTATE_CULLMODE);
             let cullMode: GPUCullMode = "none";
@@ -909,6 +909,7 @@ export class D3D8ProgrammableRenderer {
             this.backendExecutor.execute(frame, uniforms, null, false, {}, {
                 colorViews: [colorView],
                 depthStencil,
+                depthFormat: renderer.getDepthFormat(rt),
             });
         } finally {
             // Clear staging and retire buffers even if the frame cannot be submitted.

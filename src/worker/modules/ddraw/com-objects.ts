@@ -201,6 +201,8 @@ export interface BaseSurfaceState {
     gpuMipLevels?: number;
     /** Color format of gpuTexture (for clear pipeline selection). Set when texture is created. */
     gpuTextureFormat?: GPUTextureFormat;
+    /** Optional format of the depth attachment paired with this color target. */
+    gpuDepthFormat?: GPUTextureFormat;
     /** RGB565 source texture in r16uint format (for GPU-based conversion) */
     gpuTextureRGB565?: GPUTexture;
     gpuTextureRGB565View?: GPUTextureView;

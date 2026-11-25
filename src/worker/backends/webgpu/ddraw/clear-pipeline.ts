@@ -13,22 +13,7 @@ import {
 import { ClearConfig } from "./types";
 import { normalizePortableWebGpuSampleCount } from "../shared/msaa-policy";
 
-/** Color pipelines: partial clear with color attachment (D3DCLEAR_TARGET). Format-specific. */
-type ClearPipelineSet = {
-    noDepth: GPURenderPipeline;
-    depthOnly: GPURenderPipeline;
-    stencilOnly: GPURenderPipeline;
-    depthAndStencil: GPURenderPipeline;
-};
-
 type DepthUniformBinding = { buffer: GPUBuffer; bindGroup: GPUBindGroup };
-
-/** Depth/stencil-only pipelines: no color target. Used when partial clear has only Z/stencil. */
-type DepthOnlyPipelineSet = {
-    depthOnly: GPURenderPipeline;
-    stencilOnly: GPURenderPipeline;
-    depthAndStencil: GPURenderPipeline;
-};
 
 const BLEND_CONSTANT_CLEAR = {
     color: { operation: "add" as const, srcFactor: "constant" as const, dstFactor: "zero" as const },
@@ -37,8 +22,7 @@ const BLEND_CONSTANT_CLEAR = {
 
 /**
  * Manages clear pipelines and operations.
- * Pipelines are cached per color format (rgba8unorm, bgra8unorm, etc.) to support
- * SwapChain and 16-bit surfaces. Depth/stencil uses depth24plus-stencil8.
+ * Pipelines are cached per color format, depth format and write mask.
  */
 /**
  * The parts of D3D Clear rects that lie inside the viewport. Clear's rects are clipped to
@@ -67,8 +51,7 @@ export class ClearPipeline {
     // match the MSAA color/depth attachments the executor supplies under quality.msaa>1.
     private sampleCount = 1;
 
-    private pipelines = new Map<GPUTextureFormat, ClearPipelineSet>();
-    private depthOnlyPipelines: DepthOnlyPipelineSet | null = null;
+    private pipelines = new Map<string, GPURenderPipeline>();
     private clearVertexBuffer: GPUBuffer | null = null;
     // Queue writes are not encoder-local. Every recorded clear must keep an immutable
     // value until submission; reusing one mutable buffer makes earlier clears read
@@ -158,7 +141,6 @@ export class ClearPipeline {
         if (clamped === this.sampleCount) return false;
         this.sampleCount = clamped;
         this.pipelines.clear();
-        this.depthOnlyPipelines = null;
         return true;
     }
 
@@ -166,202 +148,48 @@ export class ClearPipeline {
         return this.sampleCount;
     }
 
-    private getPipelinesForFormat(format: GPUTextureFormat): ClearPipelineSet {
-        let set = this.pipelines.get(format);
-        if (!set) {
-            set = this.createPipelinesForFormat(format);
-            this.pipelines.set(format, set);
-        }
-        return set;
-    }
-
-    private createPipelinesForFormat(format: GPUTextureFormat): ClearPipelineSet {
-        const sm = this.shaderModule!;
-        const layoutWithDepth = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.depthBindGroupLayout!],
-        });
-        const vertexDesc = {
-            module: sm,
-            entryPoint: "vs_main" as const,
-            buffers: [
-                {
-                    arrayStride: 8,
-                    attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" as const }],
-                },
-            ],
-        };
-        const targets = [{ format, blend: BLEND_CONSTANT_CLEAR }];
-        const primitive = { topology: "triangle-strip" as const };
-
-        const depthStencilBase = {
-            format: this.depthFormat,
-            depthCompare: "always" as const,
-        };
-
-        const noDepth = this.device.createRenderPipeline({
-            layout: layoutWithDepth,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: { module: sm, entryPoint: "fs_main", targets: [...targets] },
-            primitive,
-        });
-
-        const depthOnly = this.device.createRenderPipeline({
-            layout: layoutWithDepth,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: { module: sm, entryPoint: "fs_main", targets: [...targets] },
-            primitive,
-            depthStencil: {
-                ...depthStencilBase,
-                depthWriteEnabled: true,
-                stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilReadMask: 0xff,
-                stencilWriteMask: 0,
-            },
-        });
-
-        const stencilOps = {
-            compare: "always" as const,
-            failOp: "keep" as const,
-            depthFailOp: "keep" as const,
-            passOp: "replace" as const,
-        };
-        const stencilOnly = this.device.createRenderPipeline({
-            layout: layoutWithDepth,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: { module: sm, entryPoint: "fs_main", targets: [...targets] },
-            primitive,
-            depthStencil: {
-                ...depthStencilBase,
-                depthWriteEnabled: false,
-                stencilFront: stencilOps,
-                stencilBack: stencilOps,
-                stencilReadMask: 0xff,
-                stencilWriteMask: 0xff,
-            },
-        });
-
-        const depthAndStencil = this.device.createRenderPipeline({
-            layout: layoutWithDepth,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: { module: sm, entryPoint: "fs_main", targets: [...targets] },
-            primitive,
-            depthStencil: {
-                ...depthStencilBase,
-                depthWriteEnabled: true,
-                stencilFront: stencilOps,
-                stencilBack: stencilOps,
-                stencilReadMask: 0xff,
-                stencilWriteMask: 0xff,
-            },
-        });
-
-        return { noDepth, depthOnly, stencilOnly, depthAndStencil };
-    }
-
-    private getDepthOnlyPipelines(): DepthOnlyPipelineSet {
-        if (!this.depthOnlyPipelines) {
-            this.depthOnlyPipelines = this.createDepthOnlyPipelines();
-        }
-        return this.depthOnlyPipelines;
-    }
-
-    private createDepthOnlyPipelines(): DepthOnlyPipelineSet {
-        const sm = this.shaderModule!;
-        const layout = this.device.createPipelineLayout({
-            bindGroupLayouts: [this.depthBindGroupLayout!],
-        });
-        const vertexDesc = {
-            module: sm,
-            entryPoint: "vs_main" as const,
-            buffers: [
-                { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" as const }] },
-            ],
-        };
-        const depthStencilBase = {
-            format: this.depthFormat,
-            depthCompare: "always" as const,
-        };
-        const stencilOps = {
-            compare: "always" as const,
-            failOp: "keep" as const,
-            depthFailOp: "keep" as const,
-            passOp: "replace" as const,
-        };
-        const fragmentDepthOnly = { module: sm, entryPoint: "fs_main_depth_only" as const, targets: [] as GPUColorTargetState[] };
-
-        const depthOnly = this.device.createRenderPipeline({
-            layout,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: fragmentDepthOnly,
-            primitive: { topology: "triangle-strip" as const },
-            depthStencil: {
-                ...depthStencilBase,
-                depthWriteEnabled: true,
-                stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilReadMask: 0xff,
-                stencilWriteMask: 0,
-            },
-        });
-
-        const stencilOnly = this.device.createRenderPipeline({
-            layout,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: fragmentDepthOnly,
-            primitive: { topology: "triangle-strip" as const },
-            depthStencil: {
-                ...depthStencilBase,
-                depthWriteEnabled: false,
-                stencilFront: stencilOps,
-                stencilBack: stencilOps,
-                stencilReadMask: 0xff,
-                stencilWriteMask: 0xff,
-            },
-        });
-
-        const depthAndStencil = this.device.createRenderPipeline({
-            layout,
-            vertex: vertexDesc,
-            multisample: { count: this.sampleCount },
-            fragment: fragmentDepthOnly,
-            primitive: { topology: "triangle-strip" as const },
-            depthStencil: {
-                ...depthStencilBase,
-                depthWriteEnabled: true,
-                stencilFront: stencilOps,
-                stencilBack: stencilOps,
-                stencilReadMask: 0xff,
-                stencilWriteMask: 0xff,
-            },
-        });
-
-        return { depthOnly, stencilOnly, depthAndStencil };
-    }
-
     private getPipeline(
-        format: GPUTextureFormat,
-        hasColor: boolean,
-        needsDepth: boolean,
-        needsStencil: boolean
+        colorFormat: GPUTextureFormat | null,
+        depthFormat: GPUTextureFormat | null,
+        writeDepth: boolean,
+        writeStencil: boolean,
     ): GPURenderPipeline {
-        if (hasColor) {
-            const set = this.getPipelinesForFormat(format);
-            if (!needsDepth && !needsStencil) return set.noDepth;
-            if (needsDepth && !needsStencil) return set.depthOnly;
-            if (!needsDepth && needsStencil) return set.stencilOnly;
-            return set.depthAndStencil;
-        }
-        const set = this.getDepthOnlyPipelines();
-        if (needsDepth && !needsStencil) return set.depthOnly;
-        if (!needsDepth && needsStencil) return set.stencilOnly;
-        return set.depthAndStencil;
+        const key = `${colorFormat}|${depthFormat}|${Number(writeDepth)}|${Number(writeStencil)}`;
+        const cached = this.pipelines.get(key);
+        if (cached) return cached;
+
+        const module = this.shaderModule!;
+        const stencil: GPUStencilFaceState = { passOp: writeStencil ? "replace" : "keep" };
+        const pipeline = this.device.createRenderPipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.depthBindGroupLayout!] }),
+            vertex: {
+                module,
+                entryPoint: "vs_main",
+                buffers: [
+                    { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] },
+                ],
+            },
+            multisample: { count: this.sampleCount },
+            fragment: colorFormat ? {
+                module,
+                entryPoint: "fs_main",
+                targets: [{ format: colorFormat, blend: BLEND_CONSTANT_CLEAR }],
+            } : { module, entryPoint: "fs_main_depth_only", targets: [] },
+            primitive: { topology: "triangle-strip" },
+            depthStencil: depthFormat ? {
+                format: depthFormat,
+                depthCompare: "always",
+                depthWriteEnabled: writeDepth,
+                ...(depthFormat.includes("stencil") ? {
+                    stencilFront: stencil,
+                    stencilBack: stencil,
+                    stencilReadMask: 0xff,
+                    stencilWriteMask: writeStencil ? 0xff : 0,
+                } : {}),
+            } : undefined,
+        });
+        this.pipelines.set(key, pipeline);
+        return pipeline;
     }
 
     /**
@@ -432,8 +260,10 @@ export class ClearPipeline {
             );
         }
 
+        const depthFormat = config.depthFormat ?? this.depthFormat;
         const needsDepth = (config.flags & D3DCLEAR_ZBUFFER) !== 0;
-        const needsStencil = (config.flags & D3DCLEAR_STENCIL) !== 0;
+        const hasStencil = depthFormat.includes("stencil");
+        const needsStencil = hasStencil && (config.flags & D3DCLEAR_STENCIL) !== 0;
         const useDepthStencil = (needsDepth || needsStencil) && depthView;
         let depthStencilAttachment: GPURenderPassDepthStencilAttachment | undefined;
         if (useDepthStencil) {
@@ -441,8 +271,7 @@ export class ClearPipeline {
                 view: depthView,
                 depthLoadOp: needsDepth ? "clear" : "load",
                 depthStoreOp: "store",
-                stencilLoadOp: needsStencil ? "clear" : "load",
-                stencilStoreOp: "store",
+                ...(hasStencil ? { stencilLoadOp: needsStencil ? "clear" : "load", stencilStoreOp: "store" } as const : {}),
             };
             if (needsDepth) {
                 const depthValue = (config.depth !== undefined && !isNaN(config.depth)) 
@@ -480,9 +309,10 @@ export class ClearPipeline {
         msaaColorView?: GPUTextureView
     ): void {
         const hasColor = (config.flags & D3DCLEAR_TARGET) !== 0;
+        const depthFormat = config.depthFormat ?? this.depthFormat;
         const needsDepth = (config.flags & D3DCLEAR_ZBUFFER) !== 0;
-        const needsStencil = (config.flags & D3DCLEAR_STENCIL) !== 0;
-        const pipeline = this.getPipeline(targetFormat, hasColor, needsDepth, needsStencil);
+        const hasStencil = depthFormat.includes("stencil");
+        const needsStencil = hasStencil && (config.flags & D3DCLEAR_STENCIL) !== 0;
 
         if (!this.clearVertexBuffer) {
             Logger.warn(LogCategory.DDRAW, `ClearPipeline: Vertex buffer not initialized`);
@@ -516,13 +346,18 @@ export class ClearPipeline {
                 view: depthView,
                 depthLoadOp: "load",
                 depthStoreOp: "store",
-                stencilLoadOp: "load",
-                stencilStoreOp: "store",
+                ...(hasStencil ? { stencilLoadOp: "load", stencilStoreOp: "store" } as const : {}),
             };
         }
 
         if (colorAttachments.length === 0 && !depthStencilAttachment) return;
 
+        const pipeline = this.getPipeline(
+            hasColor ? targetFormat : null,
+            depthStencilAttachment ? depthFormat : null,
+            needsDepth,
+            needsStencil,
+        );
         const depthValue = needsDepth
             ? ((config.depth !== undefined && !isNaN(config.depth)) ? config.depth : 1.0)
             : 0.0;
@@ -653,6 +488,5 @@ export class ClearPipeline {
         this.depthBindGroupLayout = null;
         this.shaderModule = null;
         this.pipelines.clear();
-        this.depthOnlyPipelines = null;
     }
 }

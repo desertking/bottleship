@@ -1,0 +1,117 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>D3D8 depth attachment pixel test</title>
+<script type="module">
+import { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter.ts";
+import { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor.ts";
+import {
+    D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DCMP_LESSEQUAL, D3DCULL_NONE,
+    D3DFVF_DIFFUSE, D3DFVF_XYZ, D3DPT_TRIANGLESTRIP, D3DRENDERSTATE_CULLMODE,
+    D3DRENDERSTATE_ZBIAS, D3DRENDERSTATE_ZENABLE, D3DRENDERSTATE_ZFUNC,
+    D3DRENDERSTATE_ZWRITEENABLE, D3DTS_PROJECTION,
+} from "../../src/worker/modules/ddraw/constants.ts";
+
+window.testDepthPixels = async () => {
+    const gpu = await navigator.gpu.requestAdapter();
+    if (!gpu) throw new Error("WebGPU adapter unavailable");
+    const device = await gpu.requestDevice();
+    const executor = new DDrawWebGPUExecutor({
+        getDevice: () => device, getQueue: () => device.queue, getFormat: () => "rgba8unorm",
+    });
+    const width = 64, height = 32, stride = 16, vertexAddr = 16;
+    const adapter = new D3D8DeviceAdapter(executor, width, height);
+    const memory = new Uint8Array(vertexAddr + stride * 4);
+    adapter.getMemoryView = () => memory;
+    const vertices = new DataView(memory.buffer);
+    const staging = device.createBuffer({
+        size: width * height * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    function draw(z, color, writeDepth = true) {
+        adapter.setRenderState(D3DRENDERSTATE_ZWRITEENABLE, Number(writeDepth));
+        const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+        corners.forEach(([x, y], i) => {
+            const offset = vertexAddr + i * stride;
+            vertices.setFloat32(offset, x, true);
+            vertices.setFloat32(offset + 4, y, true);
+            vertices.setFloat32(offset + 8, z, true);
+            vertices.setUint32(offset + 12, color, true);
+        });
+        if (adapter.drawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertexAddr, stride) !== 0) {
+            throw new Error("DrawPrimitiveUP failed");
+        }
+    }
+
+    async function frame(format, z, bias = 0) {
+        // The two nearly coplanar values round to the same D16 value at 0.6. On
+        // depth24plus-stencil8 their order remains observable.
+        adapter.setDepthStencilSurface(1, format);
+        adapter.clear(D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000, 1, 0);
+        adapter.setRenderState(D3DRENDERSTATE_ZBIAS, 0);
+        draw(0.6, 0xffff0000);
+        // Preserve the red pixel on the left via a partial depth-only clear.
+        adapter.clear(D3DCLEAR_ZBUFFER, 0, 0.2, 0, [{x1: 0, y1: 0, x2: 32, y2: 32}]);
+        adapter.setRenderState(D3DRENDERSTATE_ZBIAS, bias);
+        draw(z, 0xff00ff00, false);
+        executor.endFrameForPresent();
+
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer(
+            { texture: adapter.renderTarget.gpuTexture },
+            { buffer: staging, bytesPerRow: width * 4 },
+            [width, height, 1],
+        );
+        device.queue.submit([encoder.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const pixels = new Uint8Array(staging.getMappedRange());
+        const at = (x, y) => [...pixels.subarray(4 * (y * width + x), 4 * (y * width + x) + 4)].join(",");
+        const result = [at(16, 16), at(48, 16)];
+        staging.unmap();
+        return result;
+    }
+
+    adapter.setTransform(D3DTS_PROJECTION, new Float32Array([
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    ]));
+    adapter.setFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    adapter.setRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+    adapter.setRenderState(D3DRENDERSTATE_ZENABLE, 1);
+    adapter.setRenderState(D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL);
+    const red = "255,0,0,255", green = "0,255,0,255";
+    const summary = [];
+    device.pushErrorScope("validation");
+    try {
+        for (const legacy of [false, true]) {
+            executor.setDebugToggle("disableMegaBatch", legacy);
+            const d24 = [
+                await frame(75, 0.5999997),
+                await frame(75, 0.6000003),
+                await frame(75, 0.5999997),
+            ];
+            const d16 = [
+                await frame(80, 0.5999997),
+                await frame(80, 0.6000003),
+                await frame(70, 0.5999997),
+            ];
+            const bias = [await frame(80, 0.600025, 1), await frame(80, 0.600025, 2)];
+            const d24Again = await frame(75, 0.6000003);
+            const actual = [...d24, ...d16, ...bias, d24Again];
+            const expected = [[red, green], [red, red], [red, green],
+                [red, green], [red, green], [red, green],
+                [red, red], [red, green], [red, red]];
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+                throw new Error("Unexpected pixels " + JSON.stringify({ legacy, actual, expected }));
+            }
+            summary.push({ legacy, d24, d16, bias, d24Again });
+        }
+        return summary;
+    } finally {
+        staging.destroy();
+        const error = await device.popErrorScope();
+        if (error) throw new Error(error.message);
+    }
+};
+</script>

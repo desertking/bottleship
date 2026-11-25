@@ -859,8 +859,8 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         // target it will be paired with is rejected before either is bound. Resolve the
         // target dims BEFORE the RT switch below: pRenderTarget==0 means the color target
         // is left unchanged, so the check must run against whichever RT is about to be live.
+        const dsInfo = pZStencil ? surfaceInfo.get(pZStencil) : undefined;
         if (pZStencil !== 0) {
-            const dsInfo = surfaceInfo.get(pZStencil);
             if (!dsInfo) return D3DERR_INVALIDCALL;
             const rtDims = pRenderTarget !== 0
                 ? (surfaceInfo.get(pRenderTarget)?.surface ?? device.activeRenderTarget)
@@ -896,13 +896,9 @@ export function createStateExports(): Record<string, ThunkImplementation> {
             }
         }
 
-        if (pZStencil === 0) {
-            device.depthStencilSurfacePtr = 0;
-            deviceBoundDepthStencil.delete(devicePtr);
-        } else {
-            device.depthStencilSurfacePtr = pZStencil;
-            deviceBoundDepthStencil.set(devicePtr, pZStencil);
-        }
+        device.setDepthStencilSurface(pZStencil, dsInfo?.d3dFormat);
+        if (pZStencil) deviceBoundDepthStencil.set(devicePtr, pZStencil);
+        else deviceBoundDepthStencil.delete(devicePtr);
         return D3D_OK;
     };
 

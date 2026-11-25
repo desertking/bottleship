@@ -159,6 +159,9 @@ const D3DTS_TEXTURE0   = 16;  // D3DTS_TEXTURE0..7 = 16..23
 const D3DRENDERSTATE_COLORWRITEENABLE = 168;
 const D3DRENDERSTATE_BLENDOP          = 171;
 
+const D3DFMT_D16_LOCKABLE = 70;
+const D3DFMT_D16 = 80;
+
 /**
  * Pure D3D8 default render-state table — extracted so it can be pinned by a unit test without
  * constructing a full D3D8DeviceAdapter (which needs a live WebGPU/guest-memory context). Keep
@@ -399,8 +402,22 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         return this.fanOut32;
     }
 
-    // Bound depth-stencil surface COM ptr (0 = none)
+    /** Bound depth-stencil COM pointer. Zero denotes an unbound surface. */
     depthStencilSurfacePtr = 0;
+
+    setDepthStencilSurface(ptr: number, format = 0): void {
+        const target = this.activeRenderTarget;
+        const depthFormat = ptr !== 0 && (format === D3DFMT_D16 || format === D3DFMT_D16_LOCKABLE)
+            ? "depth16unorm"
+            : undefined;
+        if (target.gpuDepthFormat !== depthFormat) {
+            // A queued draw has already selected a pipeline for the old attachment.
+            this.flushProgrammablePending();
+            this.renderer.flush();
+            target.gpuDepthFormat = depthFormat;
+        }
+        this.depthStencilSurfacePtr = ptr;
+    }
 
     // Swap-chain back buffer — Present always composites THIS surface.
     renderTarget: RenderSurface;

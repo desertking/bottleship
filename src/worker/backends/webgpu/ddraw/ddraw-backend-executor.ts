@@ -732,9 +732,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.msaaColorManager.removeForSurface(surfacePtr);
     }
 
-    /** Depth format shared by FFP and programmable D3D8 draws (depth24plus-stencil8). */
-    getDepthFormat(): GPUTextureFormat {
-        return this.depthManager.getDepthFormat();
+    /** Depth format shared by FFP and programmable D3D8 draws for this target. */
+    getDepthFormat(target?: DirectDrawSurfaceState): GPUTextureFormat {
+        return this.depthManager.getDepthFormat(target);
     }
 
     /**
@@ -1388,6 +1388,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         const colorFormat = this.resolveSurfaceTextureFormat(target);
         const config: ClearConfig = {
+            depthFormat: target.gpuDepthFormat,
             flags,
             color,
             depth,
@@ -4625,7 +4626,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // so the target's colour format has to be declared here too — declaring it only at
         // pass-open would cache this draw's pipeline against the previous target's format.
         this.pipelineFactory.setColorTargetFormat(
-            target.gpuTexture?.format ?? this.resolveSurfaceTextureFormat(target)
+            target.gpuTexture?.format ?? this.resolveSurfaceTextureFormat(target),
+            target.gpuDepthFormat,
         );
 
         // CPU drawing can target a normal video-memory backbuffer too. In particular,
@@ -5345,10 +5347,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 ? this.clearPipeline.parseColor(target.clearColor)
                 : undefined;
             
-            // Always use depthManager for depth stencil attachment
-            // Note: Attached Z-buffer surfaces are created with BGRA8Unorm format (not depth format),
-            // so we cannot use them directly as depth attachments. Instead, we use the depthManager
-            // which creates proper depth24plus-stencil8 textures.
+            // The guest surface describes the attachment. DepthManager owns the actual GPU depth texture.
             this.depthManager.ensureDepthForTarget(target);
             const depthStencilAttachment = this.depthManager.createDepthStencilAttachmentForTarget(target);
 
@@ -5372,15 +5371,6 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     clearValue: clearColor,
                     storeOp: "store",
                 };
-
-            // Pipelines must be built for THIS attachment's colour format, not the swapchain's.
-            // A DirectDraw surface owns its texture and paths that recreate it (presenter
-            // RGB565/PALETTE8 conversion) can hand a bgra8unorm-swapchain build an rgba8unorm
-            // render target; a mismatch makes WebGPU reject the pass and invalidate the whole
-            // command buffer, dropping every draw and every texture upload recorded on it.
-            // Ask the texture, not the config.
-            const attachmentFormat = target.gpuTexture?.format ?? this.resolveSurfaceTextureFormat(target);
-            this.pipelineFactory.setColorTargetFormat(attachmentFormat);
 
             this.currentRenderPass = this.currentEncoder.beginRenderPass({
                 colorAttachments: [colorAttachment],

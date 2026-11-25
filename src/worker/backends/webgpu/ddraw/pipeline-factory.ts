@@ -226,6 +226,7 @@ export class PipelineFactory {
     // bgra8unorm-swapchain build an rgba8unorm render target. Keyed, not cleared, so a game
     // alternating targets of different formats does not thrash the cache.
     private colorFormat: GPUTextureFormat;
+    private depthFormat: GPUTextureFormat = "depth24plus-stencil8";
     // MSAA sample count (1 = off). Must equal the color + depth attachment sampleCount at
     // draw time. Baked into every pipeline's `multisample.count` and the cache key.
     private sampleCount = 1;
@@ -291,11 +292,11 @@ export class PipelineFactory {
         this.colorFormat = swapChainFormat;
     }
 
-    /** Declare the colour format of the render target subsequent pipelines will draw into.
-     *  Called when a render pass is opened; see `colorFormat`. */
-    setColorTargetFormat(format: GPUTextureFormat): void {
-        if (format === this.colorFormat) return;
-        this.colorFormat = format;
+    /** Select the formats of the attachments the next draw will use. */
+    setColorTargetFormat(colorFormat: GPUTextureFormat, depthFormat: GPUTextureFormat = "depth24plus-stencil8"): void {
+        if (colorFormat === this.colorFormat && depthFormat === this.depthFormat) return;
+        this.colorFormat = colorFormat;
+        this.depthFormat = depthFormat;
         // The last-config fast paths memoise a pipeline for a config that no longer implies
         // this format; drop them so the next draw re-keys.
         this.lastGetPipelineConfig = null;
@@ -473,7 +474,7 @@ export class PipelineFactory {
 
         // sampleCount prefix keeps MSAA and non-MSAA pipelines distinct without touching the
         // shared PipelineKeyConfig in types.ts (sampleCount is a factory-global, not per-draw).
-        const key = this.sampleCount + "|" + this.colorFormat + "|" + generatePipelineKey(keyConfig);
+        const key = this.sampleCount + "|" + this.colorFormat + "|" + this.depthFormat + "|" + generatePipelineKey(keyConfig);
 
         // Check cache
         let pipeline = this.pipelineCache.get(key);
@@ -657,7 +658,7 @@ export class PipelineFactory {
 
         // Use MegaBatch key generator (excludes alphaTest/alphaFunc - they're dynamic uniforms).
         // sampleCount prefix segregates MSAA pipelines (see getOrCreatePipeline).
-        const key = "mb_" + this.sampleCount + "|" + this.colorFormat + "|" + generateMegaBatchPipelineKey(keyConfig);
+        const key = "mb_" + this.sampleCount + "|" + this.colorFormat + "|" + this.depthFormat + "|" + generateMegaBatchPipelineKey(keyConfig);
 
         // Check cache
         let pipeline = this.megaBatchPipelineCache.get(key);
@@ -709,6 +710,19 @@ export class PipelineFactory {
         this.megaBatchKeyIdx ^= 1;
         Logger.verbose(LogCategory.SYSTEM, `PipelineFactory: Created MegaBatch pipeline with key: ${key}`);
         return pipeline;
+    }
+
+    private depthBiasState(zEnable: number, zBias: number, coplanarPass: number) {
+        if (zEnable !== 0 && zBias > 0) {
+            // D3D8 ZBIAS is expressed in units of a D16 depth buffer. WebGPU uses
+            // integer units of the actual UNORM attachment for the constant term.
+            return this.depthFormat === "depth16unorm"
+                ? { depthBias: -zBias, depthBiasSlopeScale: 0 }
+                : { depthBias: -zBias * 4, depthBiasSlopeScale: -1 };
+        }
+        // Only the coplanar-overlay fallback needs the extra slope term.
+        const fallback = coplanarPass ? -1 : 0;
+        return { depthBias: fallback, depthBiasSlopeScale: fallback };
     }
 
     private createMegaBatchPipeline(
@@ -864,35 +878,30 @@ export class PipelineFactory {
                     : {}),
             },
             depthStencil: {
-                format: "depth24plus-stencil8",
+                format: this.depthFormat,
                 depthWriteEnabled: (zEnable !== 0 && !this.debugFlags.forceDisableZTest && !this.debugFlags.forceDisableZWrite) && (zWrite !== 0),
                 depthCompare:
                     (zEnable !== 0 && !this.debugFlags.forceDisableZTest)
                         ? mapDepthCompareFunction(zFunc)
                         : "always",
-                // Coplanar overlay pass (see effectiveZFunc): nudge it toward the camera so it
-                // survives the depth compare. The SLOPE term carries grazing-angle surfaces,
-                // where dz/dx across a pixel dwarfs any constant. Keyed on coplanarPass, never
-                // on writes-off alone — every blended particle and HUD quad is writes-off, and
-                // biasing those would pull them through geometry that occludes them. A
-                // game-supplied ZBIAS still wins.
-                depthBias: (zEnable !== 0 && zBias > 0) ? -zBias * 4 : (coplanarPass !== 0 ? -1 : 0),
-                depthBiasSlopeScale: (zEnable !== 0 && zBias > 0) || coplanarPass !== 0 ? -1.0 : 0,
+                ...this.depthBiasState(zEnable, zBias, coplanarPass),
                 depthBiasClamp: 0,
-                stencilFront: stencilEnable !== 0 ? {
-                    compare: mapDepthCompareFunction(stencilFunc),
-                    failOp: mapStencilOperation(stencilFail),
-                    depthFailOp: mapStencilOperation(stencilZFail),
-                    passOp: mapStencilOperation(stencilPass),
-                } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilBack: stencilEnable !== 0 ? {
-                    compare: mapDepthCompareFunction(stencilFunc),
-                    failOp: mapStencilOperation(stencilFail),
-                    depthFailOp: mapStencilOperation(stencilZFail),
-                    passOp: mapStencilOperation(stencilPass),
-                } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilReadMask: stencilMask,
-                stencilWriteMask: stencilEnable !== 0 ? stencilWriteMask : 0,
+                ...(this.depthFormat.includes("stencil") ? {
+                    stencilFront: stencilEnable !== 0 ? {
+                        compare: mapDepthCompareFunction(stencilFunc),
+                        failOp: mapStencilOperation(stencilFail),
+                        depthFailOp: mapStencilOperation(stencilZFail),
+                        passOp: mapStencilOperation(stencilPass),
+                    } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+                    stencilBack: stencilEnable !== 0 ? {
+                        compare: mapDepthCompareFunction(stencilFunc),
+                        failOp: mapStencilOperation(stencilFail),
+                        depthFailOp: mapStencilOperation(stencilZFail),
+                        passOp: mapStencilOperation(stencilPass),
+                    } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+                    stencilReadMask: stencilMask,
+                    stencilWriteMask: stencilEnable !== 0 ? stencilWriteMask : 0,
+                } : {}),
             },
         });
     }
@@ -1067,40 +1076,31 @@ export class PipelineFactory {
                     : {}),
             },
             depthStencil: {
-                format: "depth24plus-stencil8",
+                format: this.depthFormat,
                 // Enable depth test/write for both XYZ and XYZRHW when app sets Z (RHW vertices pass depth 0..1 in pos.z)
                 depthWriteEnabled: (zEnable !== 0 && !this.debugFlags.forceDisableZTest && !this.debugFlags.forceDisableZWrite) && (zWrite !== 0),
                 depthCompare:
                     (zEnable !== 0 && !this.debugFlags.forceDisableZTest)
                         ? mapDepthCompareFunction(zFunc)
                         : "always",
-                // D3DRENDERSTATE_ZBIAS: 0-16, used to reduce z-fighting for coplanar polygons
-                // Negative depthBias pushes geometry toward camera (smaller Z values)
-                // D3D ZBIAS is integer 0-16; we scale it appropriately for 24-bit depth buffer
-                // Each unit of D3D ZBIAS approximately corresponds to 1/65536 of depth range
-                // Coplanar overlay pass (see effectiveZFunc): nudge it toward the camera so it
-                // survives the depth compare. The SLOPE term carries grazing-angle surfaces,
-                // where dz/dx across a pixel dwarfs any constant. Keyed on coplanarPass, never
-                // on writes-off alone — every blended particle and HUD quad is writes-off, and
-                // biasing those would pull them through geometry that occludes them. A
-                // game-supplied ZBIAS still wins.
-                depthBias: (zEnable !== 0 && zBias > 0) ? -zBias * 4 : (coplanarPass !== 0 ? -1 : 0),
-                depthBiasSlopeScale: (zEnable !== 0 && zBias > 0) || coplanarPass !== 0 ? -1.0 : 0,
+                ...this.depthBiasState(zEnable, zBias, coplanarPass),
                 depthBiasClamp: 0,
-                stencilFront: stencilEnable !== 0 ? {
-                    compare: mapDepthCompareFunction(stencilFunc),
-                    failOp: mapStencilOperation(stencilFail),
-                    depthFailOp: mapStencilOperation(stencilZFail),
-                    passOp: mapStencilOperation(stencilPass),
-                } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilBack: stencilEnable !== 0 ? {
-                    compare: mapDepthCompareFunction(stencilFunc),
-                    failOp: mapStencilOperation(stencilFail),
-                    depthFailOp: mapStencilOperation(stencilZFail),
-                    passOp: mapStencilOperation(stencilPass),
-                } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-                stencilReadMask: stencilMask,
-                stencilWriteMask: stencilEnable !== 0 ? stencilWriteMask : 0,
+                ...(this.depthFormat.includes("stencil") ? {
+                    stencilFront: stencilEnable !== 0 ? {
+                        compare: mapDepthCompareFunction(stencilFunc),
+                        failOp: mapStencilOperation(stencilFail),
+                        depthFailOp: mapStencilOperation(stencilZFail),
+                        passOp: mapStencilOperation(stencilPass),
+                    } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+                    stencilBack: stencilEnable !== 0 ? {
+                        compare: mapDepthCompareFunction(stencilFunc),
+                        failOp: mapStencilOperation(stencilFail),
+                        depthFailOp: mapStencilOperation(stencilZFail),
+                        passOp: mapStencilOperation(stencilPass),
+                    } : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+                    stencilReadMask: stencilMask,
+                    stencilWriteMask: stencilEnable !== 0 ? stencilWriteMask : 0,
+                } : {}),
             },
         });
     }

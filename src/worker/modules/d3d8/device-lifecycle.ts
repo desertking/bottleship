@@ -146,7 +146,7 @@ export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresen
     destroyImplicitDepthStencil(devicePtr);
 
     if (!enableAutoDS) {
-        device.depthStencilSurfacePtr = 0;
+        device.setDepthStencilSurface(0);
         deviceBoundDepthStencil.delete(devicePtr);
         return;
     }
@@ -178,7 +178,7 @@ export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresen
     };
     surfaceInfo.set(surfPtr, info);
 
-    device.depthStencilSurfacePtr = surfPtr;
+    device.setDepthStencilSurface(surfPtr, format);
     deviceBoundDepthStencil.set(devicePtr, surfPtr);
     implicitDepthStencils.add(surfPtr);
     Logger.log(LogCategory.SYSTEM, `D3D8 auto depth-stencil ${w}x${h} fmt=${format} -> 0x${surfPtr.toString(16)}`);
