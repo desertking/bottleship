@@ -110,6 +110,10 @@ export function publishCreateDeviceHostView(view: DataView, pPresParams: number,
 // device.ts's BeginScene/EndScene need a two-line call into them (see the parity report).
 const deviceInScene = new Map<number, boolean>();
 
+export function d3d8SceneState(): Map<number, boolean> {
+    return deviceInScene;
+}
+
 /** Returns false (D3DERR_INVALIDCALL) if a scene is already open for this device. */
 export function tryBeginScene(devicePtr: number): boolean {
     if (deviceInScene.get(devicePtr) === true) return false;

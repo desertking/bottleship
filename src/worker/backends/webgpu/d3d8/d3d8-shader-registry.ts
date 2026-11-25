@@ -43,6 +43,11 @@ export interface D3D8PsObject {
     compiled: CompiledPs;
 }
 
+export interface D3D8ShaderConstantsState {
+    nextId: number; activeVsHandle: number; activePsHandle: number;
+    vsConstants: Float32Array; psConstants: Float32Array; vsConstantsVersion: number; psConstantsVersion: number;
+}
+
 export class D3D8ShaderRegistry {
     private vsObjects = new Map<number, D3D8VsObject>();
     private psObjects = new Map<number, D3D8PsObject>();
@@ -57,6 +62,28 @@ export class D3D8ShaderRegistry {
     private readonly psConstantBits = new Uint32Array(this.psConstants.buffer);
     vsConstantsVersion = 0;
     psConstantsVersion = 0;
+
+    hasShaderObjects(): boolean {
+        return this.vsObjects.size > 0 || this.psObjects.size > 0;
+    }
+
+    constantsForSavestate(): D3D8ShaderConstantsState {
+        return {
+            nextId: this.nextId, activeVsHandle: this.activeVsHandle, activePsHandle: this.activePsHandle,
+            vsConstants: this.vsConstants.slice(), psConstants: this.psConstants.slice(),
+            vsConstantsVersion: this.vsConstantsVersion, psConstantsVersion: this.psConstantsVersion,
+        };
+    }
+
+    restoreConstantsFromSavestate(s: D3D8ShaderConstantsState): void {
+        this.nextId = s.nextId;
+        this.activeVsHandle = s.activeVsHandle;
+        this.activePsHandle = s.activePsHandle;
+        this.vsConstants.set(s.vsConstants);
+        this.psConstants.set(s.psConstants);
+        this.vsConstantsVersion = s.vsConstantsVersion;
+        this.psConstantsVersion = s.psConstantsVersion;
+    }
 
     private allocHandle(): number {
         const id = this.nextId++;

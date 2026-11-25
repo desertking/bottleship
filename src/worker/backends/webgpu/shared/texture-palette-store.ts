@@ -7,6 +7,15 @@ export class TexturePaletteStore {
     private readonly palettes = new Map<number, Uint32Array>();
     currentTexturePalette = 0;
 
+    entriesForSavestate(): Array<[number, Uint32Array]> {
+        return [...this.palettes].map(([k, v]) => [k, v.slice()]);
+    }
+
+    restoreFromSavestate(entries: Array<[number, Uint32Array]>): void {
+        this.palettes.clear();
+        for (const [k, v] of entries) this.palettes.set(k, new Uint32Array(v));
+    }
+
     setPaletteEntries(paletteNumber: number, pEntries: number, mem: Uint8Array): void {
         if (!pEntries || pEntries + 256 * 4 > mem.length) return;
         const pal = new Uint32Array(256);

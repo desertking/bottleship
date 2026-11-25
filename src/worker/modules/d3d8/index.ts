@@ -13,6 +13,8 @@ import { createResourcesExports } from './resources';
 import { assignStubsOnce } from '../../core/thunking/stub-merge';
 import { registerFastPathD3D8Functions } from './fast-path';
 import { resetD3D8SharedState } from './shared-state';
+import { savestatesEnabled } from '../../savestate/participant';
+import { registerD3D8Participant } from './savestate';
 
 export class D3D8 implements IModule {
     name = 'd3d8';
@@ -32,6 +34,7 @@ export class D3D8 implements IModule {
         // on every D3DX API call. Without this stub, GetProcAddress returns 0,
         // preventing the game from caching the result → 294 repeated lookups.
         this.exports['DebugSetMute'] = () => 0;
+        if (savestatesEnabled()) registerD3D8Participant();
     }
 
     reset(): void {

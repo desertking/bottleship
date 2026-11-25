@@ -449,6 +449,12 @@ function ensureTextureLevelSurface(
     return surfPtr;
 }
 
+const openBitmapLocks = new Map<number, boolean>();
+
+export function d3d8OpenBitmapLocks(): number {
+    return openBitmapLocks.size;
+}
+
 export function createResourcesExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const releaseTextureStorage = (pTex: number): void => {
@@ -785,7 +791,8 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     // and out of scope here, so the flag is tracked keyed by the surface COM ptr instead.
     // Missing entry (no Lock recorded, or a non-bitmap surface) means "not read-only" —
     // the conservative choice, since a wrongly-skipped upload is silent corruption.
-    const bitmapLockReadOnly = new Map<number, boolean>();
+    openBitmapLocks.clear();
+    const bitmapLockReadOnly = openBitmapLocks;
 
     exports['IDirect3DTexture8_LockRect'] = (ctx, mem, args) => {
         const pTex = args[0];

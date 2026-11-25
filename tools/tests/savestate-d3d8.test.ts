@@ -1,0 +1,67 @@
+import { describe, expect, it } from 'bun:test';
+import { D3D8DeviceAdapter } from '../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter';
+import { D3D8_DEVICE_FIELDS, captureD3D8State, restoreD3D8State } from '../../src/worker/modules/d3d8/savestate';
+import {
+    d3d8ComRefCounts, devices, resetD3D8SharedState, resourceToDevice, surfaceInfo, textureLevelSurfaces, textureMeta,
+} from '../../src/worker/modules/d3d8/shared-state';
+import { d3d8SceneState } from '../../src/worker/modules/d3d8/device-lifecycle';
+import type { DirectDrawSurfaceState } from '../../src/worker/modules/ddraw/com-objects';
+
+const renderer = () => ({ setFfpFilterVocabulary() {}, setGuestRequestedMsaa() {} }) as never;
+
+function texture(w: number, h: number, seed: number): DirectDrawSurfaceState {
+    const rgba = new Uint8Array(w * h * 4).map((_, i) => (i * seed) & 255);
+    return {
+        surfaceType: 'bitmap_texture', width: w, height: h, pitch: w * 4, caps: 0x1000, format: { bpp: 32 }, surfacePtr: 0x500000 + seed * 0x1000,
+        rgbaScratch: rgba, contentVersion: seed, d3dFormat: 21, mipMapCount: 1,
+    } as unknown as DirectDrawSurfaceState;
+}
+
+function scene(): void {
+    resetD3D8SharedState();
+    const dev = new D3D8DeviceAdapter(renderer(), 640, 480);
+    const tex = texture(8, 8, 3);
+    const mip = texture(4, 4, 5);
+    (tex as { mipSublevels?: DirectDrawSurfaceState[] }).mipSublevels = [mip];
+    dev.texSurfaces.set(0x7000, tex);
+    dev.textures[0] = tex;
+    dev.renderStates[7] = 1;
+    dev.textureStates[1] = 4;
+    dev.setTransform?.(256, new Float32Array(16).fill(2));
+    dev.vbData.set(0x7100, { guestPtr: 0x600000, size: 4096, fvf: 0x144, usage: 8, pool: 0 });
+    dev.streamSources[0] = { vb: 0x7100, stride: 28 };
+    devices.set(0x8000, dev);
+    resourceToDevice.set(0x7000, dev);
+    surfaceInfo.set(0x7200, { texturePtr: 0x7000, level: 1, surface: mip, d3dFormat: 21 });
+    textureLevelSurfaces.set(0x7000, new Map([[1, 0x7200]]));
+    textureMeta.set(0x7000, { width: 8, height: 8, levels: 2, usage: 0, pool: 1, format: 21 });
+    d3d8ComRefCounts().set(0x8000, 1).set(0x7000, 2).set(0x7200, 1);
+    d3d8SceneState().set(0x8000, false);
+}
+
+describe('d3d8 savestate participant', () => {
+    it('gives every device field a policy', () => {
+        const keys = Object.keys(new D3D8DeviceAdapter(renderer(), 64, 64)).sort();
+        expect(keys).toEqual(Object.keys(D3D8_DEVICE_FIELDS).sort());
+    });
+
+    it('restores devices, textures, mip links and tables so that a second capture is identical', async () => {
+        scene();
+        const first = captureD3D8State();
+        resetD3D8SharedState();
+        await restoreD3D8State(structuredClone(first), async () => ({ renderer: renderer(), backend: undefined as never }));
+        const dev = devices.get(0x8000)!;
+        expect(dev.textures[0]).toBe(dev.texSurfaces.get(0x7000)!);
+        expect(dev.textures[0]!.mipSublevels![0]).toBe(surfaceInfo.get(0x7200)!.surface);
+        expect(resourceToDevice.get(0x7000)).toBe(dev);
+        const second = captureD3D8State();
+        for (const st of first.surfaces) if (st.mode === 'GPU_ONLY') st.mode = 'CPU';
+        expect(second).toEqual(first);
+    });
+
+    it('refuses inside BeginScene', () => {
+        scene();
+        d3d8SceneState().set(0x8000, true);
+        expect(() => captureD3D8State()).toThrow('inside BeginScene');
+    });
+});

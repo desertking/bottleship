@@ -130,7 +130,7 @@ import { RGBA } from '../ddraw/types';
 import { computeFvfStride } from '../ddraw/compute/vertex-converter';
 import type { VertexBlendInput } from '../ddraw/compute/vertex-converter';
 import { MAX_FFP_SAMPLED_STAGES } from '../ddraw/ffp-stages';
-import { D3D8ShaderRegistry, D3D8VsObject } from './d3d8-shader-registry';
+import { D3D8ShaderRegistry, D3D8VsObject, type D3D8ShaderConstantsState } from './d3d8-shader-registry';
 import { D3D8ProgrammableRenderer } from './d3d8-programmable-draw';
 import { retainBuffer, releaseBuffer } from "../../../modules/d3d8/buffer-lifetime";
 import { KeyedStateBlockRecorder } from '../shared/state-block-recorder';
@@ -289,6 +289,21 @@ export function createD3D8DefaultTextureStates(): Int32Array {
         }
 
     return states;
+}
+
+export interface D3D8SavedDevice {
+    width: number; height: number; deviceIsWindowed: boolean; presentWindow: number;
+    renderStates: Int32Array; textureStates: Int32Array; transforms: Array<[number, Float32Array]>;
+    viewport: Viewport; fvf: number; activeVertexShaderHandle: number;
+    streamSources: Array<{ vb: number; stride: number }>; indexIB: number; baseVertexIndex: number;
+    palettes: Array<[number, Uint32Array]>; currentTexturePalette: number; textures: number[]; textureHandles: number[]; pixelShaderHandle: number;
+    shaderState: D3D8ShaderConstantsState; depthStencilSurfacePtr: number; renderTarget: number; rtOverride: number;
+    frameIdCounter: number; presentCount: number;
+    vbData: Array<[number, { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number }]>;
+    ibData: Array<[number, { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number }]>;
+    texSurfaces: Array<[number, number]>; material: D3DMaterial7Data; lights: Array<[number, D3DLight7Data]>;
+    lightsEnabled: number[]; ffpLightingAmbient: number; presentInterval: number; presentMultiSampleType: number;
+    clipPlanes: Array<[number, Float32Array]>; stateBlocks: Array<[number, D3D8StateBlockEntry[]]>; nextStateBlockToken: number;
 }
 
 export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
@@ -1001,8 +1016,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
      * back-buffer MSAA gets it even when quality.msaa is 1. NONE/NONMASKABLE/other → 1 keeps
      * the guest-NONE default byte-identical. Device-global (matches our single-count backend).
      */
+    private presentMultiSampleType = 0;
+
     applyPresentMultiSampleType(multiSampleType: number): boolean {
         const t = multiSampleType >>> 0;
+        this.presentMultiSampleType = t;
         const policy = resolveDxMsaaPolicy(8, t);
         if (!policy.supported) {
             this.renderer.setGuestRequestedMsaa(1);
@@ -2767,6 +2785,83 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     getFrameSnapshot() {
         return { ...this.frameSnapshot };
     }
+
+    savestateRefusal(): string | null {
+        if (this.stateBlockRecorder.isRecording()) return 'd3d8: a state block is being recorded';
+        if (this.shaders.hasShaderObjects()) return 'd3d8: vertex or pixel shaders are not part of a v1 savestate';
+        if (this.programmable && this.activeVertexShaderHandle & 1) return 'd3d8: a vertex shader handle is active';
+        return null;
+    }
+
+    captureSavestate(surface: (st: DirectDrawSurfaceState) => number): D3D8SavedDevice {
+        const ref = (st: DirectDrawSurfaceState | null) => (st ? surface(st) : -1);
+        return {
+            width: this.renderTarget.width, height: this.renderTarget.height,
+            deviceIsWindowed: this.deviceIsWindowed, presentWindow: this.presentWindow,
+            renderStates: this.renderStates.slice(), textureStates: this.textureStates.slice(),
+            transforms: [...this.transforms].map(([k, m]) => [k, m.slice()]),
+            viewport: { ...this.viewport }, fvf: this.fvf, activeVertexShaderHandle: this.activeVertexShaderHandle,
+            streamSources: this.streamSources.map(x => ({ ...x })), indexIB: this.indexIB, baseVertexIndex: this.baseVertexIndex,
+            palettes: this.texturePalettes.entriesForSavestate(), currentTexturePalette: this.texturePalettes.currentTexturePalette,
+            textures: this.textures.map(ref), textureHandles: [...this.textureHandles], pixelShaderHandle: this.pixelShaderHandle,
+            shaderState: this.shaders.constantsForSavestate(),
+            depthStencilSurfacePtr: this.depthStencilSurfacePtr,
+            renderTarget: ref(this.renderTarget), rtOverride: ref(this.rtOverride),
+            frameIdCounter: this.frameIdCounter, presentCount: this.presentCount,
+            vbData: [...this.vbData].map(([k, v]) => [k, { ...v }]), ibData: [...this.ibData].map(([k, v]) => [k, { ...v }]),
+            texSurfaces: [...this.texSurfaces].map(([k, st]) => [k, ref(st)]),
+            material: structuredClone(this.material), lights: [...this.lights].map(([k, l]) => [k, structuredClone(l)]),
+            lightsEnabled: [...this.lightsEnabled], ffpLightingAmbient: this.ffpLightingAmbient,
+            presentInterval: this.presentInterval, presentMultiSampleType: this.presentMultiSampleType,
+            clipPlanes: [...this.clipPlanes].map(([k, v]) => [k, v.slice()]),
+            stateBlocks: [...this.stateBlocks].map(([k, v]) => [k, structuredClone(v)]), nextStateBlockToken: this.nextStateBlockToken,
+        };
+    }
+
+    restoreSavestate(d: D3D8SavedDevice, surface: (id: number) => DirectDrawSurfaceState): void {
+        const get = (id: number) => (id < 0 ? null : surface(id));
+        this.deviceIsWindowed = d.deviceIsWindowed;
+        this.presentWindow = d.presentWindow;
+        this.renderStates.set(d.renderStates);
+        this.textureStates.set(d.textureStates);
+        this.transforms = new Map(d.transforms.map(([k, m]) => [k, new Float32Array(m)]));
+        this.mvpDirty = true;
+        this.cachedMVP = null;
+        this.viewport = { ...d.viewport };
+        this.fvf = d.fvf;
+        this.activeVertexShaderHandle = d.activeVertexShaderHandle;
+        d.streamSources.forEach((x, i) => { this.streamSources[i] = { ...x }; });
+        this.indexIB = d.indexIB;
+        this.baseVertexIndex = d.baseVertexIndex;
+        this.texturePalettes.restoreFromSavestate(d.palettes);
+        this.texturePalettes.currentTexturePalette = d.currentTexturePalette;
+        d.textures.forEach((id, i) => { this.textures[i] = get(id); });
+        d.textureHandles.forEach((h, i) => { this.textureHandles[i] = h; });
+        this.pixelShaderHandle = d.pixelShaderHandle;
+        this.shaders.restoreConstantsFromSavestate(d.shaderState);
+        this.depthStencilSurfacePtr = d.depthStencilSurfacePtr;
+        this.renderTarget = get(d.renderTarget) as RenderSurface;
+        this.rtOverride = get(d.rtOverride) as RenderSurface | null;
+        this.frameIdCounter = d.frameIdCounter;
+        this.presentCount = d.presentCount;
+        for (const [k, v] of d.vbData) { this.vbData.set(k, { ...v }); this.markBufferAllDirty("vb", k, v.size); }
+        for (const [k, v] of d.ibData) { this.ibData.set(k, { ...v }); this.markBufferAllDirty("ib", k, v.size); }
+        for (const [k, id] of d.texSurfaces) this.texSurfaces.set(k, surface(id));
+        this.material = structuredClone(d.material);
+        this.lights = new Map(d.lights.map(([k, l]) => [k, structuredClone(l)]));
+        this.lightsEnabled = new Set(d.lightsEnabled);
+        this.ffpLighting = undefined;
+        this.ffpLightingAmbient = d.ffpLightingAmbient;
+        this.ffpWorld = undefined;
+        this.ffpView = undefined;
+        this.ffpWorldView = null;
+        this.presentInterval = d.presentInterval;
+        this.applyPresentMultiSampleType(d.presentMultiSampleType);
+        this.clipPlanes = new Map(d.clipPlanes.map(([k, v]) => [k, new Float32Array(v)]));
+        for (const [k, v] of d.stateBlocks) this.stateBlocks.set(k, structuredClone(v));
+        this.nextStateBlockToken = d.nextStateBlockToken;
+    }
+
 }
 
 // ---------------------------------------------------------------

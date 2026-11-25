@@ -174,6 +174,10 @@ export function releaseComRef(ptr: number, retainAtZero = false): number | undef
     return next;
 }
 
+export function d3d8ComRefCounts(): Map<number, number> {
+    return comRefCounts;
+}
+
 export function getComRefCount(ptr: number): number | undefined {
     return comRefCounts.get(ptr);
 }
