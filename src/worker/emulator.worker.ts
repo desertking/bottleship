@@ -3144,6 +3144,12 @@ const initV86 = async (canvas: OffscreenCanvas) => {
             setDelphiMoveFusion(delphiMoveFusion ? 1 : 0);
             if (delphiMoveFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi Move fusion on");
           }
+          const gm8LookupLoops = (globalThis as { __gm8LookupLoops?: boolean }).__gm8LookupLoops === true;
+          const setGm8LookupLoops = (cpu.wm.exports as { set_jit_gm8_lookup_loops?: (on: number) => void }).set_jit_gm8_lookup_loops;
+          if (typeof setGm8LookupLoops === "function") {
+            setGm8LookupLoops(gm8LookupLoops ? 1 : 0);
+            if (gm8LookupLoops) Logger.log(LogCategory.SYSTEM, "[JIT] GM8 lookup loops native");
+          }
           const gm8NameLookup = (globalThis as { __gm8NameLookupHle?: boolean }).__gm8NameLookupHle === true;
           const setGm8NameLookup = (cpu.wm.exports as { set_jit_gm8_name_lookup?: (on: number) => void }).set_jit_gm8_name_lookup;
           if (typeof setGm8NameLookup === "function") {
