@@ -13,7 +13,7 @@ import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
 import { gameBaseUrl } from '../../deployment-config';
-import { exportStartImage, markStartImageFailed, stageStartImage, startImageKey, type StartImageExport, type StartImageOutcome } from './start-image';
+import { exportStartImage, markStartImageFailed, stageStartImage, startImageKey, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
 
 declare const __BUILD_SHA__: string;
 
@@ -373,7 +373,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
             writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
             now: () => performance.now(),
             build: currentBuildSha(),
-            overlayEmpty: () => { const o = System.getInstance().fileSystem.listOverlayEntries(); return o.entries.length === 0 && o.shadowed.length === 0; },
+            overlayFits,
             importFiles: importOverlayFiles,
         }, key, overlay));
     } catch (e) {
@@ -412,6 +412,21 @@ export async function checkStartImageAfterLoad(presents: () => number | null, cr
 let stagedAfterLoad: string | null = null;
 
 const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, OPEN_EXISTING = 3, CREATE_ALWAYS = 2;
+
+async function overlayFits(files: StartImageFile[]): Promise<string | null> {
+    const vfs = System.getInstance().fileSystem;
+    const image = new Map(files.map(f => [f.path.toLowerCase(), f]));
+    for (const e of vfs.listOverlayEntries().entries) {
+        const f = image.get(e.path.toLowerCase());
+        if (!f || f.kind !== e.kind) return `${e.path} is not in the start image`;
+        if (e.kind === 'dir') continue;
+        if (f.size !== e.size) return `${e.path} differs from the start image`;
+        const h = await vfs.open(e.path, GENERIC_READ, OPEN_EXISTING);
+        const bytes = h && e.size > 0 ? await vfs.read(h, e.size) : new Uint8Array(0);
+        if ((await sha256Hex(bytes)) !== f.hash) return `${e.path} differs from the start image`;
+    }
+    return null;
+}
 
 async function importOverlayFiles(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void> {
     const vfs = System.getInstance().fileSystem;

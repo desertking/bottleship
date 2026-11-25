@@ -40,7 +40,7 @@ export interface StartImageIo {
     writePending(slot: string): Promise<void>;
     now(): number;
     build?: string;
-    overlayEmpty?(): boolean;
+    overlayFits?(files: StartImageFile[]): Promise<string | null>;
     importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
 }
 
@@ -85,7 +85,10 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     let m: StartImageManifest;
     try { m = parseManifest(raw, key); } catch (e) { return { kind: 'none', reason: String((e as Error).message ?? e) }; }
     const carriesFiles = Array.isArray(m.files);
-    if (carriesFiles ? !(io.overlayEmpty?.() ?? false) : m.overlay !== overlay) {
+    if (carriesFiles) {
+        const misfit = io.overlayFits ? await io.overlayFits(m.files!) : 'this boot cannot compare its game files';
+        if (misfit) return { kind: 'skipped', reason: `own game files: ${misfit}` };
+    } else if (m.overlay !== overlay) {
         return { kind: 'skipped', reason: 'the game files differ from the start image (own saves or settings)' };
     }
     const existing = await io.store.read(START_IMAGE_SLOT);
