@@ -7,47 +7,56 @@
  * which caused colorkey blits (DDBLT_KEYSRC) to fall back to slow CPU path.
  */
 
+import { DDPF_FOURCC } from "../../../modules/ddraw/constants";
+import { detectPixelFormat, PixelFormat, type FormatInfo } from "../../../modules/ddraw/gpu-texture-utils";
 import { Logger, LogCategory } from "../../../core/logger";
 import { generateColorKeyBlitShaderCode } from "./shader-generator";
 
-/**
- * Configuration for a colorkey blit operation
- */
-export interface ColorKeyBlitConfig {
-    /** Source texture view */
-    srcView: GPUTextureView;
-    /** Source texture dimensions */
-    srcWidth: number;
-    srcHeight: number;
-    /** Destination texture view */
-    dstView: GPUTextureView;
-    /** Destination texture format */
-    dstFormat: GPUTextureFormat;
-    /** Destination texture dimensions */
-    dstWidth: number;
-    dstHeight: number;
-    /** Source rectangle (in pixels) */
-    srcRect: { left: number; top: number; right: number; bottom: number };
-    /** Destination rectangle (in pixels) */
-    dstRect: { left: number; top: number; right: number; bottom: number };
-    /** Colorkey low value (normalized RGBA, 0-1) */
-    colorKeyLow: { r: number; g: number; b: number; a: number };
-    /** Colorkey high value (normalized RGBA, 0-1) */
-    colorKeyHigh: { r: number; g: number; b: number; a: number };
-    /** Enable colorkey discard (default true) */
-    enableColorKey?: boolean;
-    /** Texture filtering used while scaling. DirectDraw defaults to point sampling. */
-    filter?: GPUFilterMode;
+export interface PackedBlitColorKey {
+    low: number;
+    high: number;
+    /** R, G and B fields, each encoded as (channel maximum << 5) | bit shift. */
+    channels: readonly [number, number, number];
 }
 
-/**
- * Uniform buffer layout (48 bytes):
- * - vec4f srcRect (normalized 0-1): left, top, right, bottom (16 bytes)
- * - vec4f colorKeyLow: r, g, b, epsilon (16 bytes)
- * - vec4f colorKeyHigh: r, g, b, unused (16 bytes)
- */
-const UNIFORM_SIZE = 48;
-const UNIFORM_FLOATS = UNIFORM_SIZE / 4;
+function blitColorField(mask: number): number {
+    if (!mask) return 0;
+    const shift = 31 - Math.clz32(mask & -mask);
+    const max = mask >>> shift;
+    return max <= 255 && (max & (max + 1)) === 0 ? (max << 5) | shift : 0;
+}
+
+export function packBlitColorKey(format: FormatInfo, key: { low: number; high: number }): PackedBlitColorKey {
+    const pixelFormat = detectPixelFormat(format);
+    if (pixelFormat === PixelFormat.LUMINANCE8) {
+        return { ...key, channels: [255 << 5, 0, 0] };
+    }
+    const r = blitColorField(format.rMask);
+    const g = blitColorField(format.gMask);
+    const b = blitColorField(format.bMask);
+    if (format.bpp > 8 && r && g && b && !((format.flags ?? 0) & DDPF_FOURCC)) {
+        const mask = format.rMask | format.gMask | format.bMask;
+        return { low: (key.low & mask) >>> 0, high: (key.high & mask) >>> 0, channels: [r, g, b] };
+    }
+
+    // Expanded indexed/block textures do not retain their native codes. Preserve
+    // the legacy magenta fallback for these GPU-only blits.
+    return { low: 0xff00ff, high: 0xff00ff, channels: [blitColorField(0xff0000), blitColorField(0xff00), blitColorField(0xff)] };
+}
+
+export interface ColorKeyBlitConfig {
+    srcView: GPUTextureView;
+    dstView: GPUTextureView;
+    dstFormat: GPUTextureFormat;
+    srcRect: { left: number; top: number; right: number; bottom: number };
+    dstRect: { left: number; top: number; right: number; bottom: number };
+    colorKey?: PackedBlitColorKey;
+}
+
+// Four vec4u uniforms: source XYWH, destination XYWH, RGB fields + key enable,
+// inclusive packed key bounds + padding.
+const UNIFORM_SIZE = 64;
+const UNIFORM_WORDS = UNIFORM_SIZE / 4;
 
 /**
  * Blits between two submits each read their own slot of the uniform ring, addressed by a
@@ -56,14 +65,6 @@ const UNIFORM_FLOATS = UNIFORM_SIZE / 4;
  * blit, submits when it is false, and reports every submit through slotsSubmitted().
  */
 const RING_SLOTS = 256;
-
-/** Epsilon for colorkey comparison (1/255 for quantization tolerance). */
-const COLOR_KEY_EPSILON = 1.0 / 255.0;
-
-interface CachedBindGroups {
-    point: GPUBindGroup | null;
-    linear: GPUBindGroup | null;
-}
 
 /**
  * Colorkey blit pipeline manager.
@@ -80,8 +81,6 @@ export class ColorKeyBlitPipeline {
     private shaderModule: GPUShaderModule | null = null;
     private bindGroupLayout: GPUBindGroupLayout | null = null;
     private pipelineLayout: GPUPipelineLayout | null = null;
-    private pointSampler: GPUSampler | null = null;
-    private linearSampler: GPUSampler | null = null;
     private uniformBuffer: GPUBuffer | null = null;
     private vertexBuffer: GPUBuffer | null = null;
 
@@ -92,11 +91,11 @@ export class ColorKeyBlitPipeline {
     /** Slots written since the caller's last submit. */
     private unsubmittedSlots = 0;
     /** One blit's uniforms; written to the ring slot and reused by the next blit. */
-    private readonly uniformScratch = new Float32Array(UNIFORM_FLOATS);
+    private readonly uniformScratch = new Uint32Array(UNIFORM_WORDS);
     private readonly dynamicOffset = [0];
     /** Bind groups by source view. They hold the view, so the map must not: an entry
      *  goes when the surface's view is replaced or destroyed. */
-    private bindGroups = new WeakMap<GPUTextureView, CachedBindGroups>();
+    private bindGroups = new WeakMap<GPUTextureView, GPUBindGroup>();
 
     constructor(device: GPUDevice, queue: GPUQueue) {
         this.device = device;
@@ -115,20 +114,14 @@ export class ColorKeyBlitPipeline {
                 // binding 0: uniform buffer
                 {
                     binding: 0,
-                    visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+                    visibility: GPUShaderStage.FRAGMENT,
                     buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: UNIFORM_SIZE },
                 },
                 // binding 1: source texture
                 {
                     binding: 1,
                     visibility: GPUShaderStage.FRAGMENT,
-                    texture: { sampleType: "float" },
-                },
-                // binding 2: sampler
-                {
-                    binding: 2,
-                    visibility: GPUShaderStage.FRAGMENT,
-                    sampler: { type: "filtering" },
+                    texture: { sampleType: "unfilterable-float" },
                 },
             ],
         });
@@ -136,20 +129,6 @@ export class ColorKeyBlitPipeline {
         // Create pipeline layout
         this.pipelineLayout = this.device.createPipelineLayout({
             bindGroupLayouts: [this.bindGroupLayout],
-        });
-
-        // Create nearest-neighbor sampler (pixel-perfect blit without interpolation)
-        this.pointSampler = this.device.createSampler({
-            magFilter: "nearest",
-            minFilter: "nearest",
-            addressModeU: "clamp-to-edge",
-            addressModeV: "clamp-to-edge",
-        });
-        this.linearSampler = this.device.createSampler({
-            magFilter: "linear",
-            minFilter: "linear",
-            addressModeU: "clamp-to-edge",
-            addressModeV: "clamp-to-edge",
         });
 
         // Uniform ring: one slot per blit, so blits recorded into the same encoder do not
@@ -239,51 +218,42 @@ export class ColorKeyBlitPipeline {
 
     /** Encode one blit into an open pass on `config.dstView`. */
     encode(pass: GPURenderPassEncoder, config: ColorKeyBlitConfig): void {
-        if (!this.uniformBuffer || !this.vertexBuffer || !this.pointSampler ||
-            !this.linearSampler || !this.bindGroupLayout) {
-            Logger.warn(LogCategory.DDRAW, `ColorKeyBlitPipeline: Not initialized`);
-            return;
-        }
+        if (!this.uniformBuffer || !this.vertexBuffer || !this.bindGroupLayout) return;
 
         const pipeline = this.getPipelineForFormat(config.dstFormat);
-
-        // This blit's uniforms, in its own ring slot.
+        const src = config.srcRect;
+        const dst = config.dstRect;
+        const rectWidth = dst.right - dst.left;
+        const rectHeight = dst.bottom - dst.top;
+        const key = config.colorKey;
         const u = this.uniformScratch;
-        // srcRect (UV coordinates)
-        u[0] = config.srcRect.left / config.srcWidth;
-        u[1] = config.srcRect.top / config.srcHeight;
-        u[2] = config.srcRect.right / config.srcWidth;
-        u[3] = config.srcRect.bottom / config.srcHeight;
-        // colorKeyLow (r, g, b, epsilon)
-        u[4] = config.colorKeyLow.r; u[5] = config.colorKeyLow.g; u[6] = config.colorKeyLow.b;
-        u[7] = COLOR_KEY_EPSILON;
-        // colorKeyHigh (r, g, b, enableFlag)
-        u[8] = config.colorKeyHigh.r; u[9] = config.colorKeyHigh.g; u[10] = config.colorKeyHigh.b;
-        u[11] = config.enableColorKey !== false ? 1 : 0;
+        u[0] = src.left; u[1] = src.top;
+        u[2] = src.right - src.left; u[3] = src.bottom - src.top;
+        u[4] = dst.left; u[5] = dst.top;
+        u[6] = rectWidth; u[7] = rectHeight;
+        u[8] = key?.channels[0] ?? 0;
+        u[9] = key?.channels[1] ?? 0;
+        u[10] = key?.channels[2] ?? 0;
+        u[11] = key ? 1 : 0;
+        u[12] = key?.low ?? 0;
+        u[13] = key?.high ?? 0;
         const offset = this.nextSlot * this.slotStride;
         this.nextSlot = (this.nextSlot + 1) % RING_SLOTS;
         this.unsubmittedSlots++;
         this.queue.writeBuffer(this.uniformBuffer, offset, u);
         this.dynamicOffset[0] = offset;
 
-        const bindGroup = this.bindGroupFor(config.srcView, config.filter === "linear");
+        const bindGroup = this.bindGroupFor(config.srcView);
 
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup, this.dynamicOffset);
         pass.setVertexBuffer(0, this.vertexBuffer);
 
         // Set viewport and scissor to destination rect for correct clipping
-        const rectWidth = config.dstRect.right - config.dstRect.left;
-        const rectHeight = config.dstRect.bottom - config.dstRect.top;
         pass.setViewport(config.dstRect.left, config.dstRect.top, rectWidth, rectHeight, 0, 1);
         pass.setScissorRect(config.dstRect.left, config.dstRect.top, rectWidth, rectHeight);
 
         pass.draw(4, 1, 0, 0);
-
-        Logger.verbose(LogCategory.DDRAW,
-            `ColorKeyBlitPipeline: ${config.srcWidth}x${config.srcHeight} -> ${config.dstWidth}x${config.dstHeight} ` +
-            `colorkey=RGB[${config.colorKeyLow.r.toFixed(3)},${config.colorKeyLow.g.toFixed(3)},${config.colorKeyLow.b.toFixed(3)}]`
-        );
     }
 
     /** One blit in a pass of its own. */
@@ -307,24 +277,19 @@ export class ColorKeyBlitPipeline {
         this.unsubmittedSlots = 0;
     }
 
-    private bindGroupFor(srcView: GPUTextureView, linear: boolean): GPUBindGroup {
-        let cached = this.bindGroups.get(srcView);
-        if (!cached) {
-            cached = { point: null, linear: null };
-            this.bindGroups.set(srcView, cached);
+    private bindGroupFor(srcView: GPUTextureView): GPUBindGroup {
+        let group = this.bindGroups.get(srcView);
+        if (!group) {
+            group = this.device.createBindGroup({
+                layout: this.bindGroupLayout!,
+                entries: [
+                    { binding: 0, resource: { buffer: this.uniformBuffer!, size: UNIFORM_SIZE } },
+                    { binding: 1, resource: srcView },
+                ],
+            });
+            this.bindGroups.set(srcView, group);
         }
-        const existing = linear ? cached.linear : cached.point;
-        if (existing) return existing;
-        const created = this.device.createBindGroup({
-            layout: this.bindGroupLayout!,
-            entries: [
-                { binding: 0, resource: { buffer: this.uniformBuffer!, size: UNIFORM_SIZE } },
-                { binding: 1, resource: srcView },
-                { binding: 2, resource: linear ? this.linearSampler! : this.pointSampler! },
-            ],
-        });
-        if (linear) cached.linear = created; else cached.point = created;
-        return created;
+        return group;
     }
 
     /**
@@ -339,8 +304,6 @@ export class ColorKeyBlitPipeline {
             this.vertexBuffer.destroy();
             this.vertexBuffer = null;
         }
-        this.pointSampler = null;
-        this.linearSampler = null;
         // The cached bind groups reference the ring that was just destroyed.
         this.bindGroups = new WeakMap();
         this.shaderModule = null;

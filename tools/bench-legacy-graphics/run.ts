@@ -2,9 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const browser = process.argv[2];
+const [browser, entry = "bench.ts"] = process.argv.slice(2);
 if (!browser) throw new Error("Pass the path to a Chromium executable");
-const built = await Bun.build({ entrypoints: [join(import.meta.dir, "bench.ts")], target: "browser", define: { "import.meta.env": "{}", "import.meta.glob": "(() => ({}))" } });
+const built = await Bun.build({ entrypoints: [join(import.meta.dir, entry)], target: "browser", define: { "import.meta.env": "{}", "import.meta.glob": "(() => ({}))" } });
 if (!built.success) throw new Error(built.logs.join("\n"));
 
 const { promise, resolve } = Promise.withResolvers<string>();

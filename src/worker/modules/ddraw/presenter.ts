@@ -21,7 +21,8 @@ import {
     decodeSurfaceFormatToRgba8,
     getSurfaceFormatLayout,
 } from "../../backends/webgpu/shared/texture-formats";
-import { DDSCAPS_TEXTURE } from "./constants";
+import { DDSCAPS_3DDEVICE, DDSCAPS_TEXTURE } from "./constants";
+import { ensureGpuTextureForBlt } from "./surface-blt-flip";
 import type { DDrawContext } from "./context";
 import { isDDrawExclusiveFullscreen } from "./gdi-visibility";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
@@ -64,7 +65,7 @@ export class DDrawPresenter implements RenderActive {
     private process: Process;
     private canvas: OffscreenCanvas | null = null;
     /** Last frame handed to the canvas — the source captureFrame() reads back. */
-    private lastPresented: { view: GPUTextureView; width: number; height: number } | null = null;
+    private lastPresented: { view: GPUTextureView; width: number; height: number; nearest: boolean } | null = null;
     private ctx: OffscreenCanvasRenderingContext2D | null = null;
     private counters: Record<string, number> = { frames: 0 };
     private lastPresentLog = 0;
@@ -241,7 +242,7 @@ export class DDrawPresenter implements RenderActive {
             undefined,
             undefined,
             EmulatorConfig.getInstance().screenBackgroundColor,
-            undefined,
+            last.nearest,
             { srcW: last.width, srcH: last.height, outW: canvasTex.width, outH: canvasTex.height, toCanvas: true },
         );
         queue.submit([encoder.finish()]);
@@ -678,6 +679,7 @@ export class DDrawPresenter implements RenderActive {
                     const targetView = canvasTex.createView();
 
                     const clearColor = EmulatorConfig.getInstance().screenBackgroundColor;
+                    const nearest = (surface.caps & DDSCAPS_3DDEVICE) === 0;
                     webgpu.drawTexture(
                         presentTextureView,
                         targetView,
@@ -686,12 +688,12 @@ export class DDrawPresenter implements RenderActive {
                         undefined,
                         undefined,
                         clearColor,
-                        undefined,
+                        nearest,
                         // Source (guest) + output (canvas) dims → post-fx chain does
                         // integer/aspect scaling + FXAA texel sizing.
                         primaryPresentGeometry(surface.width, surface.height, canvasTex.width, canvasTex.height, system.ddrawContext)
                     );
-                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height };
+                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height, nearest };
 
                     // Composite overlays (video plane → GDI → worker FPS). Shared with presentBlend.
                     this.compositeFrameOverlays(webgpu, targetView, encoder, false);
@@ -825,8 +827,11 @@ export class DDrawPresenter implements RenderActive {
                 if (screenCtx) {
                     // No WebGPU: this 2D path is the present, so it owes the same stretch the
                     // GPU one does — the canvas is host-sized and the scratch is guest-sized.
+                    screenCtx.save();
+                    screenCtx.imageSmoothingEnabled = (surface.caps & DDSCAPS_3DDEVICE) !== 0;
                     screenCtx.drawImage(
                         this.canvas, 0, 0, this.process.canvas.width, this.process.canvas.height);
+                    screenCtx.restore();
                 }
             }
 

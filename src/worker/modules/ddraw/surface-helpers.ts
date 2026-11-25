@@ -425,7 +425,8 @@ export const copySurfaceRegionWithColorKey = (
     dst: DirectDrawSurfaceState,
     srcRectInput: Rect,
     dstRectInput: Rect,
-    colorKey: { low: number; high: number }
+    colorKey: { low: number; high: number },
+    stretch = false,
 ): void => {
     // Plain (JIT-fast) view for this synchronous copy — see copySurfaceRegion note.
     mem = toPlainGuestMemory(mem);
@@ -461,6 +462,19 @@ export const copySurfaceRegionWithColorKey = (
         dstRect.bottom += delta;
         srcRect.top += delta;
         srcRect.bottom += delta;
+    }
+
+    if (stretch) {
+        const srcWidth = Math.min(srcRect.right, src.width) - srcRect.left;
+        const srcHeight = Math.min(srcRect.bottom, src.height) - srcRect.top;
+        const dstWidth = Math.min(dstRect.right, dst.width) - dstRect.left;
+        const dstHeight = Math.min(dstRect.bottom, dst.height) - dstRect.top;
+        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0) return;
+        if (srcWidth !== dstWidth || srcHeight !== dstHeight) {
+            stretchSurfaceWithColorKey(mem, src, dst, srcRect, dstRect,
+                srcWidth, srcHeight, dstWidth, dstHeight, colorKey);
+            return;
+        }
     }
 
     const maxWidth = Math.min(src.width - srcRect.left, dst.width - dstRect.left);
@@ -595,6 +609,43 @@ export const copySurfaceRegionWithColorKey = (
         }
     }
 };
+
+function stretchSurfaceWithColorKey(
+    mem: Uint8Array,
+    src: DirectDrawSurfaceState,
+    dst: DirectDrawSurfaceState,
+    srcRect: Rect,
+    dstRect: Rect,
+    srcWidth: number,
+    srcHeight: number,
+    dstWidth: number,
+    dstHeight: number,
+    key: { low: number; high: number },
+): void {
+    const srcBpp = Math.max(1, Math.floor(src.format.bpp / 8));
+    const dstBpp = Math.max(1, Math.floor(dst.format.bpp / 8));
+    const copyBpp = Math.min(srcBpp, dstBpp);
+    const mask = (src.format.rMask | src.format.gMask | src.format.bMask) || -1;
+    const low = (key.low & mask) >>> 0;
+    const high = (key.high & mask) >>> 0;
+    const samples = stretchSamples(srcWidth, dstWidth);
+    for (let y = 0; y < dstHeight; y++) {
+        const sy = srcRect.top + Math.floor(y * srcHeight / dstHeight);
+        const si = absToRel(mem, src.surfacePtr + sy * src.pitch + srcRect.left * srcBpp);
+        const di = absToRel(mem, dst.surfacePtr + (dstRect.top + y) * dst.pitch + dstRect.left * dstBpp);
+        if (si < 0 || di < 0 || si + srcWidth * srcBpp > mem.length || di + dstWidth * dstBpp > mem.length) continue;
+        for (let x = 0; x < dstWidth; x++) {
+            const sx = samples?.[x] ?? Math.floor(x * srcWidth / dstWidth);
+            const srcPixel = si + sx * srcBpp;
+            const dstPixel = di + x * dstBpp;
+            let packed = 0;
+            for (let b = 0; b < srcBpp; b++) packed |= mem[srcPixel + b] << (b * 8);
+            const color = (packed & mask) >>> 0;
+            if (color >= low && color <= high) continue;
+            for (let b = 0; b < copyBpp; b++) mem[dstPixel + b] = mem[srcPixel + b];
+        }
+    }
+}
 
 /**
  * Copy pixel data between two DirectDraw surfaces using a simple ROP3 operation.

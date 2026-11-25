@@ -1029,77 +1029,46 @@ export function generateClearShaderCode(): string {
         `;
 }
 
-/**
- * Generate WGSL shader code for colorkey blit operation.
- * This shader renders a full-screen quad that samples from a source texture
- * and discards pixels that match the colorkey range.
- *
- * The quad fills the viewport, which is set to the destination rect.
- * UVs are interpolated to sample from the source rect.
- *
- * Uniform buffer layout (48 bytes):
- * - vec4f srcRect: UV coordinates (left, top, right, bottom) normalized 0-1
- * - vec4f colorKeyLow: (r, g, b, epsilon) - low bound and tolerance
- * - vec4f colorKeyHigh: (r, g, b, enableFlag) - high bound + enable flag
- */
+/** Point-sampled DirectDraw blit with an optional packed source colour key. */
 export function generateColorKeyBlitShaderCode(): string {
     return `
         struct Uniforms {
-            srcRect: vec4f,      // UV: left, top, right, bottom (0-1)
-            colorKeyLow: vec4f,  // r, g, b, epsilon
-            colorKeyHigh: vec4f, // r, g, b, enableFlag
+            srcRect: vec4u,
+            dstRect: vec4u,
+            fieldsAndEnable: vec4u,
+            key: vec4u,
         }
 
         @group(0) @binding(0) var<uniform> uniforms: Uniforms;
         @group(0) @binding(1) var srcTexture: texture_2d<f32>;
-        @group(0) @binding(2) var srcSampler: sampler;
-
-        struct VertexOutput {
-            @builtin(position) position: vec4f,
-            @location(0) uv: vec2f,
-        }
 
         @vertex
-        fn vs_main(@location(0) pos: vec2f) -> VertexOutput {
-            var out: VertexOutput;
-
-            // Pass through position - viewport handles destination positioning
-            out.position = vec4f(pos, 0.0, 1.0);
-
-            // Map vertex position (-1 to 1) to normalized (0 to 1) for UV interpolation
-            let t = (pos + 1.0) * 0.5;
-
-            // Interpolate source UV from srcRect
-            // NDC Y=-1 is at screen bottom, Y=+1 is at screen top
-            // Texture V=0 is at top, V=1 is at bottom
-            // So we flip: screen top (t.y=1) should sample from texture top (srcRect.y)
-            let srcU = mix(uniforms.srcRect.x, uniforms.srcRect.z, t.x);
-            let srcV = mix(uniforms.srcRect.w, uniforms.srcRect.y, t.y); // Flipped: w->y as t.y goes 0->1
-            out.uv = vec2f(srcU, srcV);
-
-            return out;
+        fn vs_main(@location(0) pos: vec2f) -> @builtin(position) vec4f {
+            return vec4f(pos, 0.0, 1.0);
         }
 
         @fragment
-        fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-            let texColor = textureSample(srcTexture, srcSampler, in.uv);
+        fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+            // Position is at the destination pixel centre. Truncate first so scaling
+            // uses the same floor(dstPixel * srcSize / dstSize) rule as CPU Blt.
+            let local = vec2u(pos.xy) - uniforms.dstRect.xy;
+            let texel = uniforms.srcRect.xy + local * uniforms.srcRect.zw / uniforms.dstRect.zw;
+            let color = textureLoad(srcTexture, vec2i(texel), 0);
 
-            // Extract colorkey bounds and epsilon
-            let ckLow = uniforms.colorKeyLow.rgb;
-            let ckHigh = uniforms.colorKeyHigh.rgb;
-            let eps = uniforms.colorKeyLow.w;
-            let ckEnabled = uniforms.colorKeyHigh.w;
-
-            if (ckEnabled > 0.5) {
-                // Check if pixel color is within colorkey range (inclusive, with epsilon tolerance)
-                let inRange = all(texColor.rgb >= ckLow - eps) && all(texColor.rgb <= ckHigh + eps);
-
-                if (inRange) {
+            if (uniforms.fieldsAndEnable.w != 0u) {
+                let fields = uniforms.fieldsAndEnable.xyz;
+                let maxima = fields >> vec3u(5u);
+                let shifts = fields & vec3u(31u);
+                // Undo expansion to UNORM (including RGB565 and RGB555), then
+                // compare the unsigned packed RGB value. Alpha is independent.
+                let channels = vec3u(round(clamp(color.rgb, vec3f(0.0), vec3f(1.0)) * vec3f(maxima))) << shifts;
+                let packed = channels.r | channels.g | channels.b;
+                if (packed >= uniforms.key.x && packed <= uniforms.key.y) {
                     discard;
                 }
             }
 
-            return texColor;
+            return color;
         }
     `;
 }

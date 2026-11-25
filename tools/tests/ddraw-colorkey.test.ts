@@ -127,6 +127,23 @@ describe("CPU colour-key blit compares only the key's colour bits", () => {
         const dst = new Uint32Array(mem.buffer, dstPtr, w * h);
         for (let i = 0; i < w * h; i++) expect(dst[i] >>> 0).toBe(0xff00ff00);
     });
+    test("a stretched colour-key blit expands visible texels and preserves the background", () => {
+        const srcPtr = 0x1000, dstPtr = 0x2000;
+        const mem = new Uint8Array(0x4000);
+        new Uint32Array(mem.buffer, srcPtr, 3).set([0xffff00ff, 0xfffe00ff, 0xff00ff00]);
+        fill(mem, dstPtr, 5, 2, 0xff112233);
+
+        copySurfaceRegionWithColorKey(
+            mem, surface(srcPtr, 3, 1), surface(dstPtr, 5, 2),
+            { left: 0, top: 0, right: 3, bottom: 1 },
+            { left: 0, top: 0, right: 5, bottom: 2 },
+            MAGENTA_KEY, true,
+        );
+
+        const row = [0xff112233, 0xff112233, 0xfffe00ff, 0xfffe00ff, 0xff00ff00];
+        expect(Array.from(new Uint32Array(mem.buffer, dstPtr, 10))).toEqual([...row, ...row]);
+    });
+
     test("a key range keeps texels with the top bit set inside and outside the range apart", () => {
         const w = 4, h = 1;
         const srcPtr = 0x1000, dstPtr = 0x2000;

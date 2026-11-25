@@ -1004,7 +1004,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             } else if (rop3 !== undefined) {
                 copySurfaceRegionWithRop(mem, srcState, dstState, effSrcRect, effDstRect, rop3);
             } else if (useColorKey && colorKey) {
-                copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey);
+                copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey, isStretch);
             } else {
                 copySurfaceRegion(mem, srcState, dstState, effSrcRect, effDstRect);
             }
@@ -1087,7 +1087,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 recordSurfaceOp("blt", "skip:lease", dstState, srcState, effDstRect, effSrcRect, colorKey);
             } else {
                 if (useColorKey && colorKey) {
-                    copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey);
+                    copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey, isStretch);
                 } else {
                     copySurfaceRegion(mem, srcState, dstState, effSrcRect, effDstRect);
                 }
@@ -1174,7 +1174,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 let needSrcReadback = surfaceSyncManager.needsCPUSync(srcState).needed;
                 const isPartial = (effDstRect.left > 0 || effDstRect.top > 0 ||
                     effDstRect.right < dstState.width || effDstRect.bottom < dstState.height);
-                let needDstReadback = isPartial && surfaceSyncManager.needsCPUSync(dstState).needed;
+                let needDstReadback = (isPartial || useColorKey) && surfaceSyncManager.needsCPUSync(dstState).needed;
 
                 if (needSrcReadback && context.executor.syncSurfaceToMemoryFromScratch(srcState, mem)) {
                     needSrcReadback = false;
@@ -1318,7 +1318,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             let needSrcReadback = surfaceSyncManager.needsCPUSync(srcState).needed;
             const isPartial = (dstRect.left > 0 || dstRect.top > 0 ||
                 dstRect.right < dstState.width || dstRect.bottom < dstState.height);
-            let needDstReadback = isPartial && surfaceSyncManager.needsCPUSync(dstState).needed;
+            let needDstReadback = (isPartial || useColorKey) && surfaceSyncManager.needsCPUSync(dstState).needed;
 
             if (needSrcReadback && context.executor.syncSurfaceToMemoryFromScratch(srcState, mem)) {
                 needSrcReadback = false;

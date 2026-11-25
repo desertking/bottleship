@@ -167,7 +167,7 @@ import { ShaderGenerator } from "./shader-generator";
 import { PipelineFactory } from "./pipeline-factory";
 import { ClearPipeline, clipClearRectsToViewport } from "./clear-pipeline";
 import { MsaaColorManager } from "./msaa-color-manager";
-import { ColorKeyBlitPipeline } from "./colorkey-blit-pipeline";
+import { ColorKeyBlitPipeline, packBlitColorKey } from "./colorkey-blit-pipeline";
 import { VertexConverter, GPU_VERTEX_THRESHOLD, GpuVertexConversionResult, computeFvfStride, OUTPUT_VERTEX_BYTES, OUTPUT_VERTEX_U32S } from "./compute/vertex-converter";
 import type { VertexBlendInput } from "./compute/vertex-converter";
 import { TextureConverter, applyTextureConverterDebugPaintCPU } from "../shared/texture-converter";
@@ -2208,10 +2208,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.syncSurfaceFromMemory(dstState);
         }
 
-        // Decode colorkey to normalized RGBA based on source surface pixel format
-        const srcFormat = detectPixelFormat(srcState.format);
-        const colorKeyLow = decodeColorKeyToRGBA(colorKey.low, srcFormat);
-        const colorKeyHigh = decodeColorKeyToRGBA(colorKey.high, srcFormat);
+        const packedKey = packBlitColorKey(srcState.format, colorKey);
 
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
@@ -2220,17 +2217,11 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // Perform the blit
         this.colorKeyBlitPipeline.encode(this.openBlitPass(dstState), {
             srcView,
-            srcWidth: srcState.width,
-            srcHeight: srcState.height,
             dstView: dstState.gpuTextureView,
             dstFormat: this.resolveSurfaceTextureFormat(dstState),
-            dstWidth: dstState.width,
-            dstHeight: dstState.height,
             srcRect,
             dstRect,
-            colorKeyLow,
-            colorKeyHigh,
-            enableColorKey: true,
+            colorKey: packedKey,
         });
 
         // Mark destination as GPU authoritative
@@ -2309,22 +2300,13 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
         this.noteRecordedTexture(dstState.gpuTexture);
-        // Dummy colorkey values; discard disabled by enableColorKey=false
-        const zero = { r: 0, g: 0, b: 0, a: 0 };
         const srcView = this.blitSourceView(srcState, dstState, srcRect);
         this.colorKeyBlitPipeline.encode(this.openBlitPass(dstState), {
             srcView,
-            srcWidth: srcState.width,
-            srcHeight: srcState.height,
             dstView: dstState.gpuTextureView,
             dstFormat: this.resolveSurfaceTextureFormat(dstState),
-            dstWidth: dstState.width,
-            dstHeight: dstState.height,
             srcRect,
             dstRect,
-            colorKeyLow: zero,
-            colorKeyHigh: zero,
-            enableColorKey: false,
         });
 
         setAuthorityGpu(dstState);
