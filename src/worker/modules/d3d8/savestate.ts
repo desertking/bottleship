@@ -89,7 +89,7 @@ export async function readBackD3D8Surfaces(): Promise<number> {
 }
 
 export function captureD3D8State(): D3D8State {
-    if (d3d8OpenBitmapLocks() > 0) throw new CaptureRefusal('d3d8: a texture or surface is locked');
+    if (d3d8OpenBitmapLocks().size > 0) throw new CaptureRefusal('d3d8: a texture or surface is locked');
     for (const [ptr, open] of d3d8SceneState()) {
         if (open) throw new CaptureRefusal(`d3d8: device 0x${ptr.toString(16)} is inside BeginScene`);
     }

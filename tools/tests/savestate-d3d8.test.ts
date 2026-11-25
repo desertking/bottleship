@@ -5,6 +5,7 @@ import {
     d3d8ComRefCounts, devices, resetD3D8SharedState, resourceToDevice, surfaceInfo, textureLevelSurfaces, textureMeta,
 } from '../../src/worker/modules/d3d8/shared-state';
 import { d3d8SceneState } from '../../src/worker/modules/d3d8/device-lifecycle';
+import { d3d8OpenBitmapLocks } from '../../src/worker/modules/d3d8/resources';
 import type { DirectDrawSurfaceState } from '../../src/worker/modules/ddraw/com-objects';
 
 const renderer = () => ({ setFfpFilterVocabulary() {}, setGuestRequestedMsaa() {} }) as never;
@@ -63,5 +64,15 @@ describe('d3d8 savestate participant', () => {
         scene();
         d3d8SceneState().set(0x8000, true);
         expect(() => captureD3D8State()).toThrow('inside BeginScene');
+    });
+
+    it('refuses while a texture or surface is locked', () => {
+        scene();
+        d3d8OpenBitmapLocks().set(0x7200, false);
+        try {
+            expect(() => captureD3D8State()).toThrow('locked');
+        } finally {
+            d3d8OpenBitmapLocks().clear();
+        }
     });
 });

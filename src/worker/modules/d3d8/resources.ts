@@ -452,8 +452,8 @@ function ensureTextureLevelSurface(
 // @refuse(a texture or surface is locked)
 const openBitmapLocks = new Map<number, boolean>();
 
-export function d3d8OpenBitmapLocks(): number {
-    return openBitmapLocks.size;
+export function d3d8OpenBitmapLocks(): Map<number, boolean> {
+    return openBitmapLocks;
 }
 
 export function createResourcesExports(): Record<string, ThunkImplementation> {
