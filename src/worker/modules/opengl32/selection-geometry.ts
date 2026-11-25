@@ -120,7 +120,7 @@ export function createArraySelectionCache() {
     // @transient(bounded, and every cache lookup checks all live positions)
     const geometry = new Map<number[], { mesh: SelectionGeometry; words: Uint32Array }>();
     let scratch: Float32Array | undefined;
-    let words = new Uint32Array(0);
+    let words: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
 
     return (ctx: OpenGLContext, args: number[], src: Float32Array, count: number): boolean => {
         if (count > MAX_ARRAY_VERTICES) return false;
