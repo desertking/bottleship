@@ -82,7 +82,7 @@ const comBase = (o: BaseComObject) => BaseComObject.captureComBase(o);
 
 describe("surface state", () => {
     test("capture → restore → capture is byte-identical for a render surface and a bitmap texture", () => {
-        for (const st of [renderSurface(), bitmapTexture()]) {
+        for (const st of [renderSurface({ gpuDepthFormat: "depth16unorm" }), bitmapTexture()]) {
             const first = captureSurfaceState(st);
             expect(bytes(captureSurfaceState(restoreSurfaceState(structuredClone(first))))).toBe(bytes(first));
         }

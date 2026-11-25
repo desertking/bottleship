@@ -405,7 +405,7 @@ export const SURFACE_FIELDS = {
     width: 'save', height: 'save', pitch: 'save', caps: 'save', caps2: 'save', caps3: 'save', caps4: 'save',
     surfacePtr: 'save', format: 'save', attachedSurfaceAddr: 'save', attachedSurfaceAddrs: 'save',
     implicitChainMember: 'save', attachRefOwner: 'save', zOwnerSurfaces: 'save',
-    gpuTexture: 'host', gpuTextureView: 'host', gpuMipLevels: 'host', gpuTextureFormat: 'host',
+    gpuTexture: 'host', gpuTextureView: 'host', gpuMipLevels: 'host', gpuTextureFormat: 'host', gpuDepthFormat: 'save',
     gpuTextureRGB565: 'host', gpuTextureRGB565View: 'host', rgbaPaddedScratch: 'transient',
     spriteBatchEligible: 'save', surfacePtrAllocated: 'save', vidMemSize: 'save',
     activeLeaseId: 'transient', activeLeaseSnapshot: 'transient', activeLeaseSnapshotBase: 'transient', activeLeaseSnapshotSize: 'transient',
