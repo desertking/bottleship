@@ -1,4 +1,4 @@
-import { loadDeploymentConfig } from "../deployment-config";
+import { deploymentWorkerFlags, loadDeploymentConfig } from "../deployment-config";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { V86 } from "v86";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
@@ -2137,6 +2137,12 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     }
 
     const deployment = await loadDeploymentConfig();
+    for (const [name, value] of deploymentWorkerFlags(deployment)) {
+      if ((globalThis as Record<string, unknown>)[name] !== undefined) continue;
+      (globalThis as Record<string, unknown>)[name] = value;
+      noteAppliedWorkerFlag(name);
+      Logger.log(LogCategory.SYSTEM, `Deployment worker flag ${name}=${String(value)}`);
+    }
     preemptionManager.setDeploymentCodegenSwitches(deployment.codegenSwitches);
     const deploymentRegistry = deployment.registry;
     if (Array.isArray(deploymentRegistry) && deploymentRegistry.length > 0) {

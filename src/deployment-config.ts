@@ -23,6 +23,15 @@ export interface DeploymentConfig {
     codegenSwitches?: Record<string, number>;
     /** Set false to disable background AOT page seeding for this deployment. */
     aotPageSeed?: boolean;
+    /** Worker flags set before the game boots, as names (true) or a name→value map. */
+    workerFlags?: string[] | Record<string, unknown>;
+}
+
+export function deploymentWorkerFlags(config: DeploymentConfig): Array<[string, unknown]> {
+    const flags = config.workerFlags;
+    if (Array.isArray(flags)) return flags.filter((name): name is string => typeof name === "string" && /^__\w+$/.test(name)).map(name => [name, true]);
+    if (flags && typeof flags === "object") return Object.entries(flags).filter(([name]) => /^__\w+$/.test(name));
+    return [];
 }
 
 let cached: DeploymentConfig | null = null;
