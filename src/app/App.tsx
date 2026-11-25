@@ -1648,7 +1648,9 @@ export default function App() {
       }
       if (event.data?.type === "perf_hint") {
         const { jit, reason, mips } = event.data as PerfHint;
-        setPerfHint({ jit, reason, mips });
+        (window as { __bsLastPerfHint?: unknown }).__bsLastPerfHint = { jit, reason, mips, t: Math.round(performance.now()) };
+        if (jit === "off") setPerfHint({ jit, reason, mips });
+        else console.info(`[bs] perf hint not shown (jit=${jit}, ${mips} MIPS)`);
       }
       if (event.data?.type === "first_present") {
         // The guest composited its first real frame — crossfade the launch overlay out.
