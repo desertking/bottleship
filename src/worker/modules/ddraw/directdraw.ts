@@ -1745,7 +1745,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
 
     const DDERR_INVALIDMODE = 0x8876005A;
     const rejectsUnlistedDepth = (bpp: number): boolean =>
-        (globalThis as { __ddrawEnumeratedDepthsOnly?: boolean }).__ddrawEnumeratedDepthsOnly === true
+        (globalThis as { __ddrawEnumeratedDepthsOnly?: boolean }).__ddrawEnumeratedDepthsOnly !== false
         && bpp !== 16 && bpp !== 32
         && !(bpp === 8 && EmulatorConfig.getInstance().supportedResolutions.some(m => m.bpp === 8));
 
