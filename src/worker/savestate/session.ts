@@ -3,6 +3,7 @@ import { copyRam, hashRamCopy, restoreRam, validateRamManifest, type RamCaptureS
 import type { ChunkStore } from './chunk-store';
 import {
     decodeSavestate, encodeSavestateSections, incompatibilities, type CompatibilityKey, type Savestate,
+    bindingPolicy,
 } from './container';
 import { encodeValue, type EncodedValue, type SaveValue } from './value-codec';
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from './object-codecs';
@@ -169,7 +170,10 @@ async function restoreWritten(
     const ctx = restoreObjectGraph((state.sections.get(OBJECTS) ?? []) as unknown as Array<[string, SaveValue]>, blobs);
     for (const p of participants.all()) {
         const value = state.sections.get(p.id);
-        if (value === undefined) throw new Error(`savestate: no section for participant ${p.id}`);
+        if (value === undefined) {
+            if (bindingPolicy() === 'schema' && !Object.prototype.hasOwnProperty.call(state.header.key.participants, p.id)) continue;
+            throw new Error(`savestate: no section for participant ${p.id}`);
+        }
         await p.restore(value, ctx);
     }
 }

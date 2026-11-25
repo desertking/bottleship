@@ -1573,6 +1573,12 @@ export default function App() {
           crashed: !!event.data.crashed,
           fault: event.data.fault ?? undefined,
         };
+        const startImageFailed = info.crashed && /^\[STARTIMAGE\]/.test(String(info.fault?.reason ?? ""));
+        if (startImageFailed && (globalThis as { __startImage?: boolean }).__startImage !== false) {
+          let first = false;
+          try { first = sessionStorage.getItem("bs-startimage-reload") !== "1"; sessionStorage.setItem("bs-startimage-reload", "1"); } catch { first = false; }
+          if (first) { location.reload(); return; }
+        }
         exitInfoRef.current = info;
         setExitInfo(info);
         // The worker is gone but the worklet keeps rendering whatever ring/legacy

@@ -153,9 +153,16 @@ export function decodeSavestate(bytes: Uint8Array): Savestate {
     }
 }
 
-export function incompatibilities(saved: CompatibilityKey, current: CompatibilityKey): string[] {
+export type BindingPolicy = 'build' | 'schema';
+
+export function bindingPolicy(): BindingPolicy {
+    return (globalThis as { __savestateSchemaBinding?: boolean }).__savestateSchemaBinding === true ? 'schema' : 'build';
+}
+
+export function incompatibilities(saved: CompatibilityKey, current: CompatibilityKey, policy: BindingPolicy = bindingPolicy()): string[] {
     const out: string[] = [];
-    for (const field of ['buildSha', 'contentHash', 'configHash', 'bootLayout'] as const) {
+    const fields = policy === 'schema' ? ['contentHash', 'configHash', 'bootLayout'] as const : ['buildSha', 'contentHash', 'configHash', 'bootLayout'] as const;
+    for (const field of fields) {
         if (saved[field] !== current[field]) out.push(`${field} differs`);
     }
     for (const [name, then] of Object.entries(saved.participants)) {
@@ -164,8 +171,10 @@ export function incompatibilities(saved: CompatibilityKey, current: Compatibilit
         else if (now.version !== then.version) out.push(`participant ${name} is v${now.version}, snapshot has v${then.version}`);
         else if (now.schemaHash !== then.schemaHash) out.push(`participant ${name} has a different schema`);
     }
-    for (const name of Object.keys(current.participants)) {
-        if (!Object.prototype.hasOwnProperty.call(saved.participants, name)) out.push(`participant ${name} is missing from the snapshot`);
+    if (policy === 'build') {
+        for (const name of Object.keys(current.participants)) {
+            if (!Object.prototype.hasOwnProperty.call(saved.participants, name)) out.push(`participant ${name} is missing from the snapshot`);
+        }
     }
     return out;
 }

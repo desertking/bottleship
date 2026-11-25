@@ -3,7 +3,8 @@ import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship
 import { V86 } from "v86";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BundleEntryKey } from "./savestate/host";
+import { checkStartImageAfterLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BundleEntryKey } from "./savestate/host";
+import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerCoreParticipants } from "./savestate/core-participants";
 import { Process } from "./core/process";
@@ -2341,6 +2342,12 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
         savestateStep = "restore";
         const outcome = await restorePendingAtEntry(bootsInThisWorker === 1);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;
+        if (outcome.kind === "restored") {
+          const presents = () => { let n = 0, any = false; for (const d of d3d8Devices.values()) { any = true; n += d.getCounters().presents ?? 0; } return any ? n : null; };
+          void checkStartImageAfterLoad(presents, () => system.crashReported, (ms) => new Promise((r) => setTimeout(r, ms))).then((ok) => {
+            if (!ok) system.reportGuestCrash({ reason: "[STARTIMAGE] the start image did not run after loading; the next start boots normally", eip: 0, threadId: null });
+          });
+        }
       } catch (e) {
         const message = e instanceof Error ? (e.stack ?? e.message) : String(e);
         Logger.error(LogCategory.SYSTEM, `[SAVESTATE] ${savestateStep} at entry failed: ${message}`);
@@ -2354,7 +2361,8 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
         aotController?.abort();
         aotPageSeed.reset();
         startAotSeed?.(false);
-        system.reportGuestCrash({ reason: `Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
+        const fromImage = ((globalThis as Record<string, unknown>).__bsStartImage as { kind?: string } | undefined)?.kind === "staged";
+        system.reportGuestCrash({ reason: `${fromImage ? "[STARTIMAGE] " : ""}Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
         return;
       }
     }

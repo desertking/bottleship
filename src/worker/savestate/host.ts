@@ -372,6 +372,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
             gameDir: await opfsStorage.gameDir(game),
             writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
             now: () => performance.now(),
+            build: currentBuildSha(),
         }, key, overlay));
     } catch (e) {
         startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
@@ -380,6 +381,33 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
     Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key}: ${JSON.stringify(startImageOutcome)}`);
     return startImageOutcome;
 }
+
+function currentBuildSha(): string {
+    return typeof __BUILD_SHA__ === 'string' ? __BUILD_SHA__ : 'dev';
+}
+
+export const START_IMAGE_CHECK_MS = 6000;
+
+export async function checkStartImageAfterLoad(presents: () => number | null, crashed: () => boolean, wait: (ms: number) => Promise<void>): Promise<boolean> {
+    const key = stagedAfterLoad;
+    stagedAfterLoad = null;
+    if (!key) return true;
+    const before = presents();
+    await wait(START_IMAGE_CHECK_MS);
+    const after = presents();
+    const reason = crashed() ? 'the guest faulted right after the load'
+        : before !== null && after !== null && after <= before ? `no frame was presented within ${START_IMAGE_CHECK_MS} ms after the load` : null;
+    if (!reason) {
+        Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key} passed the check after the load (${(after ?? 0) - (before ?? 0)} presents)`);
+        return true;
+    }
+    await markStartImageFailed(await opfsStorage.gameDir(gameDir()), key, reason, currentBuildSha()).catch(() => undefined);
+    if (startImageOutcome?.kind === 'staged') startImageOutcome = { kind: 'skipped', reason };
+    return false;
+}
+
+/** @transient(start image that was restored in this worker and still awaits its check) */
+let stagedAfterLoad: string | null = null;
 
 export async function exportStartImageSlot(slot: string): Promise<StartImageExport> {
     const identity = requireBoot();
@@ -401,6 +429,8 @@ export async function restorePendingAtEntry(freshWorker: boolean): Promise<Pendi
     try {
         const outcome = await runPendingLoad({ storage: opfsStorage, game: gameDir(), target: target(await overlayDigest()), freshWorker, now: Date.now() });
         lastLoadOutcome = outcome;
+        if (outcome.kind === 'restored' && stagedStartImage) stagedAfterLoad = stagedStartImage;
+        stagedStartImage = null;
         if (outcome.kind === 'restored') Logger.log(LogCategory.SYSTEM, `[SAVESTATE] restored ${outcome.name} in ${outcome.ms} ms`);
         return outcome;
     } catch (e) {
@@ -415,7 +445,7 @@ export async function restorePendingAtEntry(freshWorker: boolean): Promise<Pendi
         if (stagedStartImage) {
             const key = stagedStartImage;
             stagedStartImage = null;
-            await markStartImageFailed(await opfsStorage.gameDir(gameDir()), key, error).catch(() => undefined);
+            await markStartImageFailed(await opfsStorage.gameDir(gameDir()), key, error, currentBuildSha()).catch(() => undefined);
         }
         throw e;
     }

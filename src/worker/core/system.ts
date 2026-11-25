@@ -664,6 +664,8 @@ export class System {
      *
      * Idempotent: the first caller wins; storming traps after teardown are dropped.
      */
+    get crashReported(): boolean { return this._crashReported; }
+
     reportGuestCrash(opts: {
         reason: string;
         eip: number;

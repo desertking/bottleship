@@ -1,7 +1,7 @@
 import { Logger, LogCategory } from '../core/logger';
 import { sha256Hex, isChunkHash } from './chunk-store';
 import { inLanes } from './ram';
-import { decodeSavestate, type CompatibilityKey } from './container';
+import { bindingPolicy, decodeSavestate, type BindingPolicy, type CompatibilityKey } from './container';
 import { referencedChunks } from './ram';
 import { savedBlobs } from './blobs';
 import type { SlotStore, Dir } from './slots';
@@ -36,14 +36,17 @@ export interface StartImageIo {
     gameDir: Dir;
     writePending(slot: string): Promise<void>;
     now(): number;
+    build?: string;
 }
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const dec = (b: Uint8Array) => new TextDecoder().decode(b);
 
-export async function startImageKey(key: CompatibilityKey): Promise<string> {
+export async function startImageKey(key: CompatibilityKey, policy: BindingPolicy = bindingPolicy()): Promise<string> {
     const participants = Object.keys(key.participants).sort().map(id => [id, key.participants[id]!.version, key.participants[id]!.schemaHash]);
-    const canonical = JSON.stringify([key.buildSha, key.contentHash, key.configHash, key.bootLayout, participants]);
+    const canonical = policy === 'schema'
+        ? JSON.stringify(['schema', key.contentHash, key.configHash, key.bootLayout])
+        : JSON.stringify([key.buildSha, key.contentHash, key.configHash, key.bootLayout, participants]);
     return (await sha256Hex(enc(canonical))).slice(0, 16);
 }
 
@@ -67,7 +70,11 @@ function parseManifest(bytes: Uint8Array, key: string): StartImageManifest {
 export async function stageStartImage(io: StartImageIo, key: string, overlay: string): Promise<StartImageOutcome> {
     const t0 = io.now();
     const failed = await io.gameDir.read(FAILED_MARK);
-    if (failed && dec(failed).includes(key)) return { kind: 'skipped', reason: 'this start image failed to load here before' };
+    if (failed) {
+        let mark: { key?: string; build?: string } = {};
+        try { mark = JSON.parse(dec(failed)) as typeof mark; } catch { mark = {}; }
+        if (mark.key === key && (mark.build ?? '') === (io.build ?? '')) return { kind: 'skipped', reason: 'this start image failed to load here before' };
+    }
     const raw = await io.fetchBytes(`${key}.json`, MAX_MANIFEST_BYTES);
     if (!raw) return { kind: 'none', reason: 'no start image for this boot' };
     let m: StartImageManifest;
@@ -103,8 +110,8 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     return { kind: 'staged', key, downloaded, reused, bytes, ms: Math.round(io.now() - t0) };
 }
 
-export async function markStartImageFailed(gameDir: Dir, key: string, error: string): Promise<void> {
-    await gameDir.write(FAILED_MARK, enc(JSON.stringify({ key, error: error.slice(0, 400), at: Date.now() })));
+export async function markStartImageFailed(gameDir: Dir, key: string, error: string, build = ''): Promise<void> {
+    await gameDir.write(FAILED_MARK, enc(JSON.stringify({ key, build, error: error.slice(0, 400), at: Date.now() })));
     Logger.warn(LogCategory.SYSTEM, `[STARTIMAGE] ${key} failed to load; later boots of this game start normally: ${error}`);
 }
 

@@ -83,3 +83,21 @@ describe('start image', () => {
         expect(await v.store.read(START_IMAGE_SLOT)).toBeNull();
     });
 });
+
+describe('binding policy', () => {
+    const now: CompatibilityKey = { ...KEY, buildSha: 'other', participants: { cpu: { version: 1, schemaHash: 'x' }, d3d8: { version: 1, schemaHash: 'y' } } };
+    it('build binding refuses another build and a participant the snapshot lacks', async () => {
+        const { incompatibilities } = await import('../../src/worker/savestate/container');
+        expect(incompatibilities(KEY, now, 'build')).toEqual(['buildSha differs', 'participant d3d8 is missing from the snapshot']);
+    });
+    it('schema binding ignores the build and new participants, but not a changed schema', async () => {
+        const { incompatibilities } = await import('../../src/worker/savestate/container');
+        expect(incompatibilities(KEY, now, 'schema')).toEqual([]);
+        expect(incompatibilities(KEY, { ...now, participants: { cpu: { version: 2, schemaHash: 'x' } } }, 'schema')).toEqual(['participant cpu is v2, snapshot has v1']);
+        expect(incompatibilities(KEY, { ...now, contentHash: 'z' }, 'schema')).toEqual(['contentHash differs']);
+    });
+    it('the start image key does not change with the build under schema binding', async () => {
+        expect(await startImageKey(KEY, 'schema')).toBe(await startImageKey(now, 'schema'));
+        expect(await startImageKey(KEY, 'build')).not.toBe(await startImageKey(now, 'build'));
+    });
+});
