@@ -79,6 +79,7 @@ async function run(name: string, format: typeof RGB565, hud: boolean, sprites: b
     };
     const front = make(0x10000, DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP, BACK, WIDTH, HEIGHT, true);
     const back = make(0x210000, DDSCAPS_BACKBUFFER | DDSCAPS_FLIP, FRONT, WIDTH, HEIGHT, true);
+    if (format.bpp === 24 && !sprites) front.srcColorKey = { low: 0, high: 0 };
     const atlas = make(0x410000, 0, 0, 128, 128, false);
     const atlas2 = make(0x510000, 0, 0, 137, 129, false);
     for (const [index, source] of [atlas, atlas2].entries()) {
@@ -132,6 +133,9 @@ async function run(name: string, format: typeof RGB565, hud: boolean, sprites: b
                 setAuthorityGpu(back);
             } else {
                 mem.fill(frame % 2 ? 0xb4 : 0x21, back.surfacePtr, back.surfacePtr + back.height * back.pitch);
+                if (front.srcColorKey) {
+                    mem.fill(0, back.surfacePtr + 3 * back.pitch, back.surfacePtr + 9 * back.pitch);
+                }
                 setAuthorityCpu(back);
             }
 
@@ -174,7 +178,7 @@ async function run(name: string, format: typeof RGB565, hud: boolean, sprites: b
 }
 
 await run("RGB888 alternating padded atlases + flip", RGB888, false, true);
-await run("RGB888 CPU flip", RGB888, false, false);
+await run("RGB888 CPU flip with exact black key", RGB888, false, false);
 await run("RGB565 sprites + flip", RGB565, false, true);
 await run("XRGB8888 sprites + flip (CPU fallback)", XRGB, false, true);
 await run("GPU HUD sprites + flip", RGB565, true, true);

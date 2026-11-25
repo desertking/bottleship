@@ -612,8 +612,15 @@ export class DDrawPresenter implements RenderActive {
 
                     // Full 24- and 32-bit CPU frames can take the executor's packed GPU
                     // upload instead of expanding/swizzling every pixel on the worker.
+                    // In packed RGB888 the legacy CPU upload also clears alpha
+                    // for raw black whenever keying is enabled. An exact black
+                    // key has the same result in the packed GPU converter.
+                    const key = surface.srcColorKey;
+                    const exactBlackRgb888 = surface.format.bpp === 24 && key &&
+                        ((key.low | key.high) & 0xffffff) === 0;
                     if (appendFlip && isRenderSurface(surface) && surface.gpuDirty && surface.gpuTexture &&
-                        !commit && !surface.srcColorKey && (!surface.dirtyRegion || rectCoversSurface(surface.dirtyRegion, surface)) &&
+                        !commit && (!key || exactBlackRgb888) &&
+                        (!surface.dirtyRegion || rectCoversSurface(surface.dirtyRegion, surface)) &&
                         (surface.format.bpp === 24 || surface.format.bpp === 32) && surface.format.rMask === 0xff0000 &&
                         surface.format.gMask === 0xff00 && surface.format.bMask === 0xff &&
                         !surface.format.fourCC) {
