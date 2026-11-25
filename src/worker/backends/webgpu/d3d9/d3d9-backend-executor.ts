@@ -4726,21 +4726,13 @@ export class D3D9BackendExecutor {
             this.readbackResolveView = this.readbackResolveTexture.createView();
         }
         this.stretchRectPipeline ??= new ColorKeyBlitPipeline(device, queue);
-        const zero = { r: 0, g: 0, b: 0, a: 0 };
         const encoder = device.createCommandEncoder();
         this.stretchRectPipeline.blit(encoder, {
             srcView: source.createView(),
-            srcWidth: source.width,
-            srcHeight: source.height,
             dstView: this.readbackResolveView!,
             dstFormat: format,
-            dstWidth: guest.width,
-            dstHeight: guest.height,
             srcRect: { left: 0, top: 0, right: source.width, bottom: source.height },
             dstRect: { left: 0, top: 0, right: guest.width, bottom: guest.height },
-            colorKeyLow: zero,
-            colorKeyHigh: zero,
-            enableColorKey: false,
             filter: "linear",
         });
         queue.submit([encoder.finish()]);
@@ -5111,23 +5103,15 @@ export class D3D9BackendExecutor {
         if (!this.stretchRectPipeline) {
             this.stretchRectPipeline = new ColorKeyBlitPipeline(device, queue);
         }
-        const zero = { r: 0, g: 0, b: 0, a: 0 };
         const encoder = device.createCommandEncoder();
         this.stretchRectPipeline.blit(encoder, {
             srcView: source.view,
-            srcWidth: source.width,
-            srcHeight: source.height,
             dstView: destination.view,
             // The blit pipeline must be built for the ATTACHMENT it writes; an HDR target
             // is not the backend's color format.
             dstFormat: destination.format ?? format,
-            dstWidth: destination.width,
-            dstHeight: destination.height,
             srcRect,
             dstRect,
-            colorKeyLow: zero,
-            colorKeyHigh: zero,
-            enableColorKey: false,
             filter: linear ? "linear" : "nearest",
         });
         queue.submit([encoder.finish()]);

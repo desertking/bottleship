@@ -1,3 +1,4 @@
+import { ColorKeyBlitPipeline } from "../../src/worker/backends/webgpu/ddraw/colorkey-blit-pipeline";
 import { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor";
 import { createRenderTarget } from "../../src/worker/backends/webgpu/shared/surface-factory";
 import { decodeSurfaceFormatToRgba8 } from "../../src/worker/backends/webgpu/shared/texture-formats";
@@ -29,6 +30,58 @@ const cases = [
 async function hash(bytes: Uint8Array) {
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function readPixels(device: GPUDevice, texture: GPUTexture): Promise<Uint8Array> {
+    const { width, height } = texture;
+    const rowBytes = width * 4;
+    const pitch = Math.ceil(rowBytes / 256) * 256;
+    const buffer = device.createBuffer({ size: pitch * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    try {
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: pitch }, [width, height]);
+        device.queue.submit([encoder.finish()]);
+        const validation = await device.popErrorScope();
+        if (validation) throw new Error(validation.message);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const mapped = new Uint8Array(buffer.getMappedRange());
+        const pixels = new Uint8Array(rowBytes * height);
+        for (let y = 0; y < height; y++) pixels.set(mapped.subarray(y * pitch, y * pitch + rowBytes), y * rowBytes);
+        return pixels;
+    } finally {
+        buffer.destroy();
+    }
+}
+
+async function checkD3D9Filters(device: GPUDevice) {
+    const pipe = new ColorKeyBlitPipeline(device, device.queue);
+    const src = device.createTexture({ size: [2, 1], format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const dst = device.createTexture({ size: [4, 1], format: "rgba8unorm",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    device.queue.writeTexture({ texture: src }, new Uint8Array([0, 0, 0, 255, 255, 255, 255, 255]), {}, [2, 1]);
+    const results = [];
+    for (const filter of ["nearest", "linear"] as const) {
+        device.pushErrorScope("validation");
+        const encoder = device.createCommandEncoder();
+        const zero = { r: 0, g: 0, b: 0, a: 0 };
+        // The old and new shared pipeline both receive the same filter and rectangles.
+        const config = {
+            srcView: src.createView(), srcWidth: 2, srcHeight: 1,
+            dstView: dst.createView(), dstWidth: 4, dstHeight: 1, dstFormat: dst.format,
+            srcRect: { left: 0, top: 0, right: 2, bottom: 1 }, dstRect: { left: 0, top: 0, right: 4, bottom: 1 },
+            filter, colorKeyLow: zero, colorKeyHigh: zero, enableColorKey: false,
+        };
+        pipe.blit(encoder, config);
+        device.queue.submit([encoder.finish()]);
+        pipe.slotsSubmitted();
+        const pixels = await readPixels(device, dst);
+        results.push({ filter, samples: [pixels[0], pixels[4], pixels[8], pixels[12]], sha256: await hash(pixels) });
+    }
+    pipe.destroy();
+    src.destroy();
+    dst.destroy();
+    return results;
 }
 
 async function run() {
@@ -90,28 +143,17 @@ async function run() {
             if (!fixture.keyed[sample]) want.set(rgba.subarray((sample + 1) * 4, (sample + 2) * 4), (y * W + x + 2) * 4);
         }
 
-        const pitch = 256;
-        const buffer = device.createBuffer({ size: pitch * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-        const encoder = device.createCommandEncoder();
-        encoder.copyTextureToBuffer({ texture: dst.gpuTexture }, { buffer, bytesPerRow: pitch }, [W, H]);
-        device.queue.submit([encoder.finish()]);
-        const validation = await device.popErrorScope();
-        if (validation) throw new Error(validation.message);
-        await buffer.mapAsync(GPUMapMode.READ);
-        const mapped = new Uint8Array(buffer.getMappedRange());
-        const actual = new Uint8Array(want.length);
-        for (let y = 0; y < H; y++) actual.set(mapped.subarray(y * pitch, y * pitch + W * 4), y * W * 4);
+        const actual = await readPixels(device, dst.gpuTexture);
         const differencePixels = Array.from({ length: W * H }, (_, i) => i * 4).filter(offset =>
             actual.subarray(offset, offset + 4).some((byte, i) => byte !== want[offset + i])).length;
         results.push({ case: fixture.name, differencePixels, actual: await hash(actual), expected: await hash(want) });
         tile.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(actual), W, H), 0, 0);
         ctx.drawImage(tile, 0, index * H * 24, W * 24, H * 24);
-        buffer.destroy();
         src.gpuTexture.destroy();
         dst.gpuTexture.destroy();
     }
     const png = new Uint8Array(await (await preview.convertToBlob()).arrayBuffer());
-    return { adapter: { vendor: device.adapterInfo.vendor, architecture: device.adapterInfo.architecture, device: device.adapterInfo.device, description: device.adapterInfo.description }, results, pngBase64: btoa(String.fromCharCode(...png)) };
+    return { adapter: { vendor: device.adapterInfo.vendor, architecture: device.adapterInfo.architecture, device: device.adapterInfo.device, description: device.adapterInfo.description }, results, d3d9Filters: await checkD3D9Filters(device), pngBase64: btoa(String.fromCharCode(...png)) };
 }
 
 try {

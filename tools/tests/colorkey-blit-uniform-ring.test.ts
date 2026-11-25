@@ -35,6 +35,7 @@ function makeHarness(alignment = 256) {
         createShaderModule: () => ({}),
         createBindGroupLayout: (d: any) => (layout = d),
         createPipelineLayout: () => ({}),
+        createSampler: () => ({}),
         createBuffer: (d: any) => { const b = { size: d.size, usage: d.usage, destroyed: false, destroy() { this.destroyed = true; } }; buffers.push(b); return b; },
         createRenderPipeline: () => ({}),
         createBindGroup: (d: any) => { bindGroupsCreated.push(d); return d; },

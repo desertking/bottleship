@@ -1041,6 +1041,7 @@ export function generateColorKeyBlitShaderCode(): string {
 
         @group(0) @binding(0) var<uniform> uniforms: Uniforms;
         @group(0) @binding(1) var srcTexture: texture_2d<f32>;
+        @group(0) @binding(2) var linearSampler: sampler;
 
         @vertex
         fn vs_main(@location(0) pos: vec2f) -> @builtin(position) vec4f {
@@ -1051,9 +1052,20 @@ export function generateColorKeyBlitShaderCode(): string {
         fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             // Position is at the destination pixel centre. Truncate first so scaling
             // uses the same floor(dstPixel * srcSize / dstSize) rule as CPU Blt.
+            let dimensions = textureDimensions(srcTexture);
+            let origin = vec2i(uniforms.srcRect.xy);
+            if (uniforms.key.z == 2u) {
+                let local = pos.xy - vec2f(uniforms.dstRect.xy);
+                let srcPixel = vec2f(origin) + local * vec2f(uniforms.srcRect.zw) / vec2f(uniforms.dstRect.zw);
+                return textureSample(srcTexture, linearSampler, srcPixel / vec2f(dimensions));
+            }
             let local = vec2u(pos.xy) - uniforms.dstRect.xy;
-            let texel = uniforms.srcRect.xy + local * uniforms.srcRect.zw / uniforms.dstRect.zw;
-            let color = textureLoad(srcTexture, vec2i(texel), 0);
+            var offset = local * uniforms.srcRect.zw / uniforms.dstRect.zw;
+            if (uniforms.key.z == 1u) {
+                offset = (local * 2u + vec2u(1u)) * uniforms.srcRect.zw / (uniforms.dstRect.zw * 2u);
+            }
+            let texel = clamp(origin + vec2i(offset), vec2i(0), vec2i(dimensions) - vec2i(1));
+            let color = textureLoad(srcTexture, texel, 0);
 
             if (uniforms.fieldsAndEnable.w != 0u) {
                 let fields = uniforms.fieldsAndEnable.xyz;

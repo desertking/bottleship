@@ -51,10 +51,12 @@ export interface ColorKeyBlitConfig {
     srcRect: { left: number; top: number; right: number; bottom: number };
     dstRect: { left: number; top: number; right: number; bottom: number };
     colorKey?: PackedBlitColorKey;
+    /** D3D9 copies use the API filter and sample at destination pixel centres. */
+    filter?: GPUFilterMode;
 }
 
 // Four vec4u uniforms: source XYWH, destination XYWH, RGB fields + key enable,
-// inclusive packed key bounds + padding.
+// inclusive packed key bounds + optional D3D9 sampler mode.
 const UNIFORM_SIZE = 64;
 const UNIFORM_WORDS = UNIFORM_SIZE / 4;
 
@@ -81,6 +83,7 @@ export class ColorKeyBlitPipeline {
     private shaderModule: GPUShaderModule | null = null;
     private bindGroupLayout: GPUBindGroupLayout | null = null;
     private pipelineLayout: GPUPipelineLayout | null = null;
+    private linearSampler: GPUSampler | null = null;
     private uniformBuffer: GPUBuffer | null = null;
     private vertexBuffer: GPUBuffer | null = null;
 
@@ -121,10 +124,12 @@ export class ColorKeyBlitPipeline {
                 {
                     binding: 1,
                     visibility: GPUShaderStage.FRAGMENT,
-                    texture: { sampleType: "unfilterable-float" },
+                    texture: { sampleType: "float" },
                 },
+                { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
             ],
         });
+        this.linearSampler = this.device.createSampler({ minFilter: "linear", magFilter: "linear" });
 
         // Create pipeline layout
         this.pipelineLayout = this.device.createPipelineLayout({
@@ -237,6 +242,7 @@ export class ColorKeyBlitPipeline {
         u[11] = key ? 1 : 0;
         u[12] = key?.low ?? 0;
         u[13] = key?.high ?? 0;
+        u[14] = config.filter === "linear" ? 2 : config.filter === "nearest" ? 1 : 0;
         const offset = this.nextSlot * this.slotStride;
         this.nextSlot = (this.nextSlot + 1) % RING_SLOTS;
         this.unsubmittedSlots++;
@@ -285,6 +291,7 @@ export class ColorKeyBlitPipeline {
                 entries: [
                     { binding: 0, resource: { buffer: this.uniformBuffer!, size: UNIFORM_SIZE } },
                     { binding: 1, resource: srcView },
+                    { binding: 2, resource: this.linearSampler! },
                 ],
             });
             this.bindGroups.set(srcView, group);
@@ -306,6 +313,7 @@ export class ColorKeyBlitPipeline {
         }
         // The cached bind groups reference the ring that was just destroyed.
         this.bindGroups = new WeakMap();
+        this.linearSampler = null;
         this.shaderModule = null;
         this.bindGroupLayout = null;
         this.pipelineLayout = null;
