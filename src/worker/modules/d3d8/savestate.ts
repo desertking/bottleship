@@ -38,6 +38,7 @@ interface SavedSurfaceInfo { ptr: number; texturePtr: number; level: number; sur
 
 export interface D3D8State {
     surfaces: Array<Record<string, unknown>>;
+    droppedGpuContents: number[];
     devices: Array<{ ptr: number; device: D3D8SavedDevice }>;
     resourceToDevice: Array<[number, number]>;
     surfaceInfo: SavedSurfaceInfo[];
@@ -58,7 +59,7 @@ export interface D3D8State {
 export const D3D8_SCHEMA = {
     device: D3D8_DEVICE_FIELDS,
     state: ['comRefCounts', 'deviceBackBufferSurfaces', 'deviceBoundDepthStencil', 'deviceClipStatus', 'deviceCreationParams',
-        'deviceRenderTargetOverride', 'deviceWindowed', 'devices', 'implicitDepthStencils', 'resourceToDevice', 'sceneOpen',
+        'deviceRenderTargetOverride', 'deviceWindowed', 'devices', 'droppedGpuContents', 'implicitDepthStencils', 'resourceToDevice', 'sceneOpen',
         'surfaceInfo', 'surfaces', 'textureD3DFormat', 'textureLevelSurfaces', 'textureMeta'],
 } as const;
 
@@ -115,7 +116,14 @@ export function captureD3D8State(): D3D8State {
         if (id === undefined) throw new CaptureRefusal('d3d8: a surface is not reachable from the device tables');
         return id;
     };
-    const surfaces = order.map(st => captureSurfaceState(st, m => table.get(m) ?? null));
+    const droppedGpuContents: number[] = [];
+    const surfaces = order.map((st, id) => {
+        if (st.surfacePtr === 0 && gpuHoldsLatest(st)) {
+            droppedGpuContents.push(id);
+            return captureSurfaceState({ ...st, cpuSyncedVersion: (st as { version: number }).version } as DirectDrawSurfaceState, m => table.get(m) ?? null);
+        }
+        return captureSurfaceState(st, m => table.get(m) ?? null);
+    });
     const devicePtrOf = new Map<D3D8DeviceAdapter, number>();
     for (const [ptr, d] of devices) devicePtrOf.set(d, ptr);
     const deviceRef = (d: D3D8DeviceAdapter) => {
@@ -125,6 +133,7 @@ export function captureD3D8State(): D3D8State {
     };
     return {
         surfaces,
+        droppedGpuContents,
         devices: [...devices].map(([ptr, d]) => ({ ptr, device: d.captureSavestate(ref) })),
         resourceToDevice: [...resourceToDevice].map(([k, d]) => [k, deviceRef(d)]),
         surfaceInfo: [...surfaceInfo].map(([ptr, i]) => ({

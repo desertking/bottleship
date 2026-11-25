@@ -75,4 +75,13 @@ describe('d3d8 savestate participant', () => {
             d3d8OpenBitmapLocks().clear();
         }
     });
+
+    it('names a GPU-only back buffer whose contents are not kept instead of refusing', () => {
+        scene();
+        const rt = devices.get(0x8000)!.renderTarget as unknown as Record<string, unknown>;
+        Object.assign(rt, { gpuTexture: {}, gpuWrittenVersion: 3, version: 3, cpuSyncedVersion: 1 });
+        const s = captureD3D8State();
+        expect(s.droppedGpuContents.length).toBe(1);
+        expect(s.surfaces[s.droppedGpuContents[0]!]!.surfacePtr).toBe(0);
+    });
 });
