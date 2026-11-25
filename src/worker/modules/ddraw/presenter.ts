@@ -4,7 +4,7 @@ import { Process } from "../../core/process";
 import { System } from "../../core/system";
 import { profiler } from "../../core/profiler";
 import { recordGpuError } from "../../core/gpu-error-log";
-import { DirectDrawSurfaceState, awaitsTextureAfterRestore, isRenderSurface, textureCreatedAfterRestore } from "./com-objects";
+import { DirectDrawSurfaceState, isRenderSurface, textureCreatedAfterRestore } from "./com-objects";
 import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { FrameInterpolator } from "../../backends/webgpu/frame-interpolator";
 import { Logger, LogCategory } from "../../core/logger";
@@ -22,7 +22,6 @@ import {
     getSurfaceFormatLayout,
 } from "../../backends/webgpu/shared/texture-formats";
 import { DDSCAPS_TEXTURE } from "./constants";
-import { ensureGpuTextureForBlt } from "./surface-blt-flip";
 import type { DDrawContext } from "./context";
 import { isDDrawExclusiveFullscreen } from "./gdi-visibility";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
@@ -584,9 +583,20 @@ export class DDrawPresenter implements RenderActive {
                             this.uploadPalette8SurfaceToGPU(surface, commit ?? mem, device, queue, commit ? 0 : surface.surfacePtr);
                             profiler.end("present:palette8Upload");
                         }
-                    } else if (isRenderSurface(surface) && !surface.gpuTexture && awaitsTextureAfterRestore(surface)) {
-                        const ddrawContext = (system.process?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
-                        if (ddrawContext && ensureGpuTextureForBlt(surface, ddrawContext, mem, webgpu.getFormat() ?? "bgra8unorm")) {
+                    } else if (isRenderSurface(surface) && surface.mode === "CPU" && !surface.gpuTexture && !presentTextureView) {
+                        // A CPU image can reach scanout before it has ever been used on the GPU.
+                        // Upload the full image through the normal batch, including any committed pixels.
+                        const format = webgpu.getFormat() ?? "bgra8unorm";
+                        const result = createGPUTexture(device, queue, surface.width, surface.height,
+                            GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC |
+                            GPUTextureUsage.RENDER_ATTACHMENT, format);
+                        if (result) {
+                            surface.gpuTexture = result.texture;
+                            surface.gpuTextureView = result.view;
+                            surface.gpuTextureFormat = format;
+                            surface.gpuDirty = true;
+                            surface.lastUploadVersion = -1;
+                            surface.dirtyRegion = undefined;
                             textureCreatedAfterRestore(surface);
                         }
                     }
