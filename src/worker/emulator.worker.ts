@@ -3138,6 +3138,12 @@ const initV86 = async (canvas: OffscreenCanvas) => {
             setDelphiLeafFusion(delphiLeafFusion ? 1 : 0);
             if (delphiLeafFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi leaf fusion on");
           }
+          const gm8ModelVertexHle = (globalThis as { __gm8ModelVertexHle?: boolean }).__gm8ModelVertexHle === true;
+          const setGm8VertexHle = (cpu.wm.exports as { set_jit_gm8_vertex_hle?: (on: number) => void }).set_jit_gm8_vertex_hle;
+          if (typeof setGm8VertexHle === "function") {
+            setGm8VertexHle(gm8ModelVertexHle ? 1 : 0);
+            if (gm8ModelVertexHle) Logger.log(LogCategory.SYSTEM, "[JIT] GM8 model vertex HLE on");
+          }
           const delphiRtlFusion = (globalThis as { __jitDelphiRtlFusion?: boolean }).__jitDelphiRtlFusion === true;
           const setDelphiRtlFusion = (cpu.wm.exports as { set_jit_delphi_rtl_fusion?: (on: number) => void }).set_jit_delphi_rtl_fusion;
           if (typeof setDelphiRtlFusion === "function") {
