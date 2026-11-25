@@ -31,6 +31,7 @@ export type ListMeshDraw = {
     instances: number;
 };
 
+// @transient(constant command name table)
 const arrayCommands = new Set([
     "glVertexPointer", "glNormalPointer", "glTexCoordPointer", "glEnableClientState", "glDisableClientState",
 ]);

@@ -54,6 +54,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
     const compilePrimitive = createListPrimitiveCompiler(ctx);
     // @transient(opt-in GPU geometry is disabled for sessions with savestates)
     const meshes = new WeakMap<GLDisplayList, ListMesh>();
+    // @transient(GPU mesh byte budget per display-list table, rebuilt when lists are replayed after a restore)
     const meshBytes = new WeakMap<OpenGLContext["displayLists"], number>();
 
     function dropMesh(list: GLDisplayList): void {

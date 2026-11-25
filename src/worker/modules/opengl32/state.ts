@@ -379,7 +379,9 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     }
 
+    // @transient(scratch view over guest memory for glMaterial reads)
     let materialView: DataView | undefined;
+    // @transient(scratch for one glMaterial call)
     const materialValues = new Float32Array(4);
 
     function materialColor(pname: number, front: boolean): Float32Array {
