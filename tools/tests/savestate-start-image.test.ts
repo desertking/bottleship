@@ -1,0 +1,85 @@
+import { describe, expect, it } from 'bun:test';
+import { MemoryChunkStore, sha256Hex } from '../../src/worker/savestate/chunk-store';
+import { MemoryDir, SlotStore } from '../../src/worker/savestate/slots';
+import { encodeSavestate, type CompatibilityKey } from '../../src/worker/savestate/container';
+import {
+    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, stageStartImage, startImageKey, type StartImageIo,
+} from '../../src/worker/savestate/start-image';
+
+const KEY: CompatibilityKey = { buildSha: 'b', contentHash: 'c', configHash: 'f', bootLayout: 'l', participants: { cpu: { version: 1, schemaHash: 'x' } } };
+const h = (n: number) => n.toString(16).padStart(64, '0');
+
+async function source() {
+    const chunks = new MemoryChunkStore();
+    const store = new SlotStore(new MemoryDir(), chunks);
+    const files = [h(1), h(2), h(3)];
+    for (const [i, f] of files.entries()) await chunks.put(f, new Uint8Array(100 + i).fill(i + 1));
+    const state = encodeSavestate({
+        header: { key: KEY, overlay: 'ov', createdAt: 1, gameId: 'g', ram: { chunkSize: 65536, length: 3 * 65536, chunks: [[0, h(1)], [1, h(2)]] } },
+        sections: new Map([['$blobs', [[h(3), 102]]]]),
+    });
+    await store.save('startabbild', state, 303);
+    return { store, chunks, state };
+}
+
+async function visitor(served: Map<string, Uint8Array>) {
+    const chunks = new MemoryChunkStore();
+    const gameDir = new MemoryDir();
+    const store = new SlotStore(await gameDir.dir('slots', true) as never, chunks);
+    const pending: string[] = [];
+    const fetched: string[] = [];
+    const io: StartImageIo = {
+        fetchBytes: async (file) => { fetched.push(file); return served.get(file)?.slice() ?? null; },
+        store, gameDir, writePending: async (slot) => { pending.push(slot); }, now: () => 0,
+    };
+    return { io, store, chunks, pending, fetched, gameDir };
+}
+
+async function serve() {
+    const src = await source();
+    const key = await startImageKey(KEY);
+    const out = await exportStartImage(src.store, 'startabbild', key, 'g', 'ov', 5);
+    const served = new Map<string, Uint8Array>([[`${key}.json`, new TextEncoder().encode(JSON.stringify(out.manifest))], [`${key}.bss`, out.slot]]);
+    for (const [hash] of out.manifest.chunks) served.set(`chunks/${hash}`, (await src.chunks.get(hash))!);
+    return { key, out, served, src };
+}
+
+describe('start image', () => {
+    it('exports every chunk the state needs and stages them into a fresh store', async () => {
+        const { key, out, served, src } = await serve();
+        expect(out.manifest.chunks.map(([hash]) => hash)).toEqual([h(1), h(2), h(3)]);
+        expect(out.manifest.slotHash).toBe(await sha256Hex(src.state));
+        const v = await visitor(served);
+        const r = await stageStartImage(v.io, key, 'ov');
+        expect(r).toMatchObject({ kind: 'staged', downloaded: 3, reused: 0 });
+        expect(v.pending).toEqual([START_IMAGE_SLOT]);
+        expect(await v.store.read(START_IMAGE_SLOT)).toEqual(src.state);
+        for (const [hash] of out.manifest.chunks) expect(await v.chunks.get(hash)).toEqual(await src.chunks.get(hash));
+        const again = await stageStartImage(v.io, key, 'ov');
+        expect(again).toMatchObject({ kind: 'staged', downloaded: 0 });
+    });
+
+    it('boots normally when there is no image, the visitor has own files, or the image failed before', async () => {
+        const { key, served } = await serve();
+        expect((await stageStartImage((await visitor(new Map())).io, key, 'ov')).kind).toBe('none');
+        const own = await visitor(served);
+        expect(await stageStartImage(own.io, key, 'other')).toMatchObject({ kind: 'skipped' });
+        expect(own.pending).toEqual([]);
+        const failed = await visitor(served);
+        await markStartImageFailed(failed.gameDir, key, 'boom');
+        expect(await stageStartImage(failed.io, key, 'ov')).toMatchObject({ kind: 'skipped' });
+        expect(failed.pending).toEqual([]);
+    });
+
+    it('refuses a manifest for another key and a chunk of the wrong size', async () => {
+        const { key, served } = await serve();
+        const other = await visitor(served);
+        expect((await stageStartImage(other.io, 'ffffffffffffffff', 'ov')).kind).toBe('none');
+        const bad = new Map(served);
+        bad.set(`chunks/${h(2)}`, new Uint8Array(3));
+        const v = await visitor(bad);
+        await expect(stageStartImage(v.io, key, 'ov')).rejects.toThrow('wrong size');
+        expect(v.pending).toEqual([]);
+        expect(await v.store.read(START_IMAGE_SLOT)).toBeNull();
+    });
+});

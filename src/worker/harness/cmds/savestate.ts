@@ -11,7 +11,7 @@ import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
 import { videoEngine } from "../../../video/video-engine";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
-import { deleteSlot, lastLoad, listSlots, requestLoadOnNextBoot, saveToSlot } from "../../savestate/host";
+import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, requestLoadOnNextBoot, saveToSlot, startImageStatus } from "../../savestate/host";
 import { haltAtSafePoint, type HaltIo } from "../../savestate/halt";
 
 export function registerSavestateCommands(svc: HarnessService): void {
@@ -24,6 +24,12 @@ export function registerSavestateCommands(svc: HarnessService): void {
         return { pending: String(args[0] ?? "quick"), reloadRequired: true, note: "the load runs when the game boots in a fresh worker: reload the tab" };
     });
     svc.register("savestateLastLoad", () => lastLoad());
+    svc.register("startImageStatus", () => startImageStatus());
+    svc.register("startImageExport", async (args) => {
+        const out = await exportStartImageSlot(String(args[0] ?? "startabbild"));
+        return { manifest: out.manifest, slot: toBase64(out.slot) };
+    });
+    svc.register("savestateChunk", async (args) => toBase64(await readSavestateChunk(String(args[0] ?? ""))));
 }
 
 function readiness(): Readiness {
@@ -63,4 +69,10 @@ function permanentBlockers(): string[] {
     if (liveChildProcessCount() > 0) out.push('a child process is running');
     if (videoEngine.activeSessionCount() > 0) out.push('a video is playing');
     return out;
+}
+
+function toBase64(bytes: Uint8Array): string {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
 }

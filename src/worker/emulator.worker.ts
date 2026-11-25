@@ -3,7 +3,7 @@ import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship
 import { V86 } from "v86";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
+import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BundleEntryKey } from "./savestate/host";
 import { RestoreFailed } from "./savestate/session";
 import { registerCoreParticipants } from "./savestate/core-participants";
 import { Process } from "./core/process";
@@ -2336,6 +2336,8 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
           gameId, manifest: bundle.manifest, entries,
           config: EmulatorConfig.getInstance().snapshotForChild(), layout,
         });
+        savestateStep = "start image";
+        (globalThis as Record<string, unknown>).__bsStartImage = await stageStartImageAtEntry(bootsInThisWorker === 1);
         savestateStep = "restore";
         const outcome = await restorePendingAtEntry(bootsInThisWorker === 1);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;

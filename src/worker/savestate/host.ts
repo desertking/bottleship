@@ -12,6 +12,8 @@ import { incompatibilities, type CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
+import { gameBaseUrl } from '../../deployment-config';
+import { exportStartImage, markStartImageFailed, stageStartImage, startImageKey, type StartImageExport, type StartImageOutcome } from './start-image';
 
 declare const __BUILD_SHA__: string;
 
@@ -324,6 +326,76 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
     });
 }
 
+/** @transient(start image staged for this worker's entry-point load, named when that load fails) */
+let stagedStartImage: string | null = null;
+
+/** @transient(outcome of this worker's start image staging, reported by startImageStatus) */
+let startImageOutcome: StartImageOutcome | null = null;
+
+export function startImageStatus(): StartImageOutcome | null {
+    return startImageOutcome;
+}
+
+function startImageFileUrl(gameId: string, file: string): string | null {
+    const gameBase = gameBaseUrl();
+    const base = gameBase ?? globalThis.location?.href;
+    if (!base) return null;
+    const path = `startabbild/${gameIdToContainerDir(gameId)}/${file}`;
+    try { return new URL(gameBase ? path : `../${path}`, base).href; } catch { return null; }
+}
+
+async function fetchStartImageFile(gameId: string, file: string, limit: number): Promise<Uint8Array | null> {
+    const url = startImageFileUrl(gameId, file);
+    if (!url) return null;
+    const r = await fetch(url, { cache: 'no-cache', signal: AbortSignal.timeout(60_000) });
+    if (r.status === 404) return null;
+    if (!r.ok || r.redirected || /text\/html/i.test(r.headers.get('content-type') ?? '')) {
+        await r.body?.cancel().catch(() => undefined);
+        return null;
+    }
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    if (bytes.length > limit) throw new Error(`start image file ${file} is larger than announced`);
+    return bytes;
+}
+
+export async function stageStartImageAtEntry(freshWorker: boolean): Promise<StartImageOutcome> {
+    stagedStartImage = null;
+    if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
+    const identity = requireBoot();
+    const game = gameDir();
+    const overlay = await overlayDigest();
+    const key = await startImageKey(target(overlay).compatibilityKey());
+    try {
+        startImageOutcome = await withGameLock(game, async () => stageStartImage({
+            fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
+            store: await gameStore(game),
+            gameDir: await opfsStorage.gameDir(game),
+            writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
+            now: () => performance.now(),
+        }, key, overlay));
+    } catch (e) {
+        startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
+    }
+    if (startImageOutcome.kind === 'staged') stagedStartImage = key;
+    Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key}: ${JSON.stringify(startImageOutcome)}`);
+    return startImageOutcome;
+}
+
+export async function exportStartImageSlot(slot: string): Promise<StartImageExport> {
+    const identity = requireBoot();
+    const game = gameDir();
+    const overlay = await overlayDigest();
+    const key = await startImageKey(target(overlay).compatibilityKey());
+    return withGameLock(game, async () => exportStartImage(await gameStore(game), checkSlotName(slot), key, identity.gameId, overlay, Date.now()));
+}
+
+export async function readSavestateChunk(hash: string): Promise<Uint8Array> {
+    const game = gameDir();
+    const bytes = await (await gameStore(game)).chunkStore.get(hash);
+    if (!bytes) throw new Error(`savestate: chunk ${hash} is not stored`);
+    return bytes;
+}
+
 export async function restorePendingAtEntry(freshWorker: boolean): Promise<PendingLoadOutcome> {
     lastLoadOutcome = null;
     try {
@@ -339,6 +411,11 @@ export async function restorePendingAtEntry(freshWorker: boolean): Promise<Pendi
             bootError = `the load failed after it started writing, so this session cannot be saved: ${error}`;
         } else {
             lastLoadOutcome = { kind: 'refused', error };
+        }
+        if (stagedStartImage) {
+            const key = stagedStartImage;
+            stagedStartImage = null;
+            await markStartImageFailed(await opfsStorage.gameDir(gameDir()), key, error).catch(() => undefined);
         }
         throw e;
     }

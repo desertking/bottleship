@@ -1,0 +1,133 @@
+import { Logger, LogCategory } from '../core/logger';
+import { sha256Hex, isChunkHash } from './chunk-store';
+import { inLanes } from './ram';
+import { decodeSavestate, type CompatibilityKey } from './container';
+import { referencedChunks } from './ram';
+import { savedBlobs } from './blobs';
+import type { SlotStore, Dir } from './slots';
+
+export const START_IMAGE_SLOT = 'startabbild';
+const FAILED_MARK = 'startabbild-failed.json';
+const MANIFEST_VERSION = 1;
+const MAX_MANIFEST_BYTES = 4 << 20;
+const MAX_FILE_BYTES = 256 << 20;
+const FETCH_LANES = 6;
+
+export interface StartImageManifest {
+    version: number;
+    key: string;
+    gameId: string;
+    overlay: string;
+    slotHash: string;
+    slotBytes: number;
+    chunks: Array<[hash: string, bytes: number]>;
+    createdAt: number;
+}
+
+export type StartImageOutcome =
+    | { kind: 'off' }
+    | { kind: 'none'; reason: string }
+    | { kind: 'skipped'; reason: string }
+    | { kind: 'staged'; key: string; downloaded: number; reused: number; bytes: number; ms: number };
+
+export interface StartImageIo {
+    fetchBytes(file: string, limit: number): Promise<Uint8Array | null>;
+    store: SlotStore;
+    gameDir: Dir;
+    writePending(slot: string): Promise<void>;
+    now(): number;
+}
+
+const enc = (s: string) => new TextEncoder().encode(s);
+const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+
+export async function startImageKey(key: CompatibilityKey): Promise<string> {
+    const participants = Object.keys(key.participants).sort().map(id => [id, key.participants[id]!.version, key.participants[id]!.schemaHash]);
+    const canonical = JSON.stringify([key.buildSha, key.contentHash, key.configHash, key.bootLayout, participants]);
+    return (await sha256Hex(enc(canonical))).slice(0, 16);
+}
+
+export function slotChunks(bytes: Uint8Array): string[] {
+    const state = decodeSavestate(bytes);
+    const keep = referencedChunks([state.header.ram]);
+    for (const [hash] of savedBlobs(state)) keep.add(hash);
+    return [...keep].sort();
+}
+
+function parseManifest(bytes: Uint8Array, key: string): StartImageManifest {
+    const m = JSON.parse(dec(bytes)) as StartImageManifest;
+    if (m.version !== MANIFEST_VERSION) throw new Error(`manifest version ${m.version}`);
+    if (m.key !== key) throw new Error(`manifest is for ${m.key}, this boot is ${key}`);
+    if (!isChunkHash(m.slotHash) || !Array.isArray(m.chunks) || !m.chunks.every(([h, n]) => isChunkHash(h) && Number.isInteger(n) && n > 0)) {
+        throw new Error('manifest malformed');
+    }
+    return m;
+}
+
+export async function stageStartImage(io: StartImageIo, key: string, overlay: string): Promise<StartImageOutcome> {
+    const t0 = io.now();
+    const failed = await io.gameDir.read(FAILED_MARK);
+    if (failed && dec(failed).includes(key)) return { kind: 'skipped', reason: 'this start image failed to load here before' };
+    const raw = await io.fetchBytes(`${key}.json`, MAX_MANIFEST_BYTES);
+    if (!raw) return { kind: 'none', reason: 'no start image for this boot' };
+    let m: StartImageManifest;
+    try { m = parseManifest(raw, key); } catch (e) { return { kind: 'none', reason: String((e as Error).message ?? e) }; }
+    if (m.overlay !== overlay) return { kind: 'skipped', reason: 'the game files differ from the start image (own saves or settings)' };
+    const existing = await io.store.read(START_IMAGE_SLOT);
+    if (existing && (await sha256Hex(existing)) === m.slotHash) {
+        const missing = [];
+        for (const [hash] of m.chunks) if (!(await io.store.chunkStore.has(hash))) missing.push(hash);
+        if (missing.length === 0) {
+            await io.writePending(START_IMAGE_SLOT);
+            return { kind: 'staged', key, downloaded: 0, reused: m.chunks.length, bytes: 0, ms: Math.round(io.now() - t0) };
+        }
+    }
+    let downloaded = 0, reused = 0, bytes = 0;
+    await inLanes(m.chunks, FETCH_LANES, async ([hash, size]) => {
+        if (await io.store.chunkStore.has(hash)) { reused++; return; }
+        const file = await io.fetchBytes(`chunks/${hash}`, Math.min(MAX_FILE_BYTES, size));
+        if (!file || file.length !== size) throw new Error(`start image chunk ${hash} is missing or has the wrong size`);
+        await io.store.chunkStore.put(hash, file);
+        downloaded++;
+        bytes += file.length;
+    });
+    const slot = await io.fetchBytes(`${key}.bss`, Math.min(MAX_FILE_BYTES, m.slotBytes));
+    if (!slot || (await sha256Hex(slot)) !== m.slotHash) throw new Error('start image state is missing or does not match its manifest');
+    const needed = slotChunks(slot);
+    const listed = new Set(m.chunks.map(([h]) => h));
+    const absent = needed.filter(h => !listed.has(h));
+    if (absent.length > 0) throw new Error(`start image manifest omits ${absent.length} chunk(s) the state needs`);
+    await io.store.save(START_IMAGE_SLOT, slot, m.chunks.reduce((n, [, s]) => n + s, 0));
+    bytes += slot.length;
+    await io.writePending(START_IMAGE_SLOT);
+    return { kind: 'staged', key, downloaded, reused, bytes, ms: Math.round(io.now() - t0) };
+}
+
+export async function markStartImageFailed(gameDir: Dir, key: string, error: string): Promise<void> {
+    await gameDir.write(FAILED_MARK, enc(JSON.stringify({ key, error: error.slice(0, 400), at: Date.now() })));
+    Logger.warn(LogCategory.SYSTEM, `[STARTIMAGE] ${key} failed to load; later boots of this game start normally: ${error}`);
+}
+
+export interface StartImageExport {
+    manifest: StartImageManifest;
+    slot: Uint8Array;
+}
+
+export async function exportStartImage(store: SlotStore, slot: string, key: string, gameId: string, overlay: string, now: number): Promise<StartImageExport> {
+    const bytes = await store.read(slot);
+    if (!bytes) throw new Error(`savestate: slot ${slot} is empty`);
+    const chunks: Array<[string, number]> = [];
+    for (const hash of slotChunks(bytes)) {
+        const size = await store.chunkStore.size(hash);
+        if (!(size > 0)) throw new Error(`savestate: chunk ${hash} of slot ${slot} is missing`);
+        chunks.push([hash, size]);
+    }
+    const header = decodeSavestate(bytes).header;
+    return {
+        manifest: {
+            version: MANIFEST_VERSION, key, gameId, overlay: header.overlay ?? overlay, slotHash: await sha256Hex(bytes),
+            slotBytes: bytes.length, chunks, createdAt: now,
+        },
+        slot: bytes,
+    };
+}
