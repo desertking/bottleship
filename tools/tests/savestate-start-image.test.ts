@@ -130,3 +130,25 @@ describe('start image game files', () => {
         expect(b.pending).toEqual([]);
     });
 });
+
+describe('start image packs', () => {
+    it('fetches chunks from a few packs instead of one request per chunk', async () => {
+        const { key, out, served, src } = await serve();
+        const bodies = await Promise.all(out.manifest.chunks.map(async ([hash]) => (await src.chunks.get(hash))!));
+        const pack = new Uint8Array(bodies.reduce((n, b) => n + b.length, 0));
+        const items: Array<[string, number, number]> = [];
+        let o = 0;
+        out.manifest.chunks.forEach(([hash], i) => { pack.set(bodies[i]!, o); items.push([hash, o, bodies[i]!.length]); o += bodies[i]!.length; });
+        const packHash = await sha256Hex(pack);
+        const s = new Map([...served].filter(([k]) => !k.startsWith('chunks/')));
+        s.set(`${key}.json`, new TextEncoder().encode(JSON.stringify({ ...out.manifest, packs: [{ hash: packHash, bytes: pack.length, items }] })));
+        s.set(`packs/${packHash}`, pack);
+        const v = await visitor(s);
+        expect(await stageStartImage(v.io, key, 'ov')).toMatchObject({ kind: 'staged', downloaded: 3 });
+        expect(v.fetched.filter(f => f.startsWith('chunks/'))).toEqual([]);
+        for (const [hash] of out.manifest.chunks) expect(await v.chunks.get(hash)).toEqual(await src.chunks.get(hash));
+        const bad = new Map(s);
+        bad.set(`packs/${packHash}`, pack.map((b, i) => (i === 0 ? b ^ 1 : b)));
+        await expect(stageStartImage((await visitor(bad)).io, key, 'ov')).rejects.toThrow('does not match');
+    });
+});

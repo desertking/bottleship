@@ -23,7 +23,10 @@ export interface StartImageManifest {
     chunks: Array<[hash: string, bytes: number]>;
     createdAt: number;
     files?: StartImageFile[];
+    packs?: StartImagePack[];
 }
+
+export interface StartImagePack { hash: string; bytes: number; items: Array<[hash: string, offset: number, bytes: number]> }
 
 export interface StartImageFile { path: string; kind: 'file' | 'dir'; size: number; hash?: string }
 
@@ -101,7 +104,29 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         }
     }
     let downloaded = 0, reused = 0, bytes = 0;
-    await inLanes(m.chunks, FETCH_LANES, async ([hash, size]) => {
+    const packed = new Set<string>();
+    if (Array.isArray(m.packs)) {
+        const sizes = new Map(m.chunks);
+        await inLanes(m.packs, FETCH_LANES, async (pack) => {
+            const missing = [];
+            for (const item of pack.items) if (!(await io.store.chunkStore.has(item[0]))) missing.push(item);
+            if (missing.length === 0) { reused += pack.items.length; for (const [h] of pack.items) packed.add(h); return; }
+            const body = await io.fetchBytes(`packs/${pack.hash}`, Math.min(MAX_FILE_BYTES, pack.bytes));
+            if (!body || body.length !== pack.bytes || (await sha256Hex(body)) !== pack.hash) throw new Error(`start image pack ${pack.hash} is missing or does not match`);
+            bytes += body.length;
+            const items: Array<[string, Uint8Array]> = [];
+            for (const [hash, offset, size] of pack.items) {
+                if (sizes.get(hash) !== size || offset + size > body.length) throw new Error(`start image pack ${pack.hash} lists chunk ${hash} wrongly`);
+                packed.add(hash);
+                if (await io.store.chunkStore.has(hash)) { reused++; continue; }
+                items.push([hash, body.slice(offset, offset + size)]);
+            }
+            if (io.store.chunkStore.putMany) await io.store.chunkStore.putMany(items);
+            else for (const [hash, file] of items) await io.store.chunkStore.put(hash, file);
+            downloaded += items.length;
+        });
+    }
+    await inLanes(m.chunks.filter(([hash]) => !packed.has(hash)), FETCH_LANES, async ([hash, size]) => {
         if (await io.store.chunkStore.has(hash)) { reused++; return; }
         const file = await io.fetchBytes(`chunks/${hash}`, Math.min(MAX_FILE_BYTES, size));
         if (!file || file.length !== size) throw new Error(`start image chunk ${hash} is missing or has the wrong size`);
