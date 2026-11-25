@@ -869,6 +869,10 @@ export class AotCache {
             const timeout = AbortSignal.timeout(15_000);
             const r = await fetch(url, { cache: "no-cache", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
             if (!r.ok) return { error: `no shipped units (HTTP ${r.status} ${new URL(url).pathname})`, key };
+            if (r.redirected || /text\/html/i.test(r.headers.get("content-type") ?? "")) {
+                await r.body?.cancel().catch(() => {});
+                return { error: `no shipped units (redirected ${new URL(url).pathname})`, key };
+            }
             data = new Uint8Array(await r.arrayBuffer());
             if (data.length > 2 && data[0] === 0x1f && data[1] === 0x8b) {
                 data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());

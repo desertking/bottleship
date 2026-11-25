@@ -3132,6 +3132,12 @@ const initV86 = async (canvas: OffscreenCanvas) => {
             setDelphiLeafFusion(delphiLeafFusion ? 1 : 0);
             if (delphiLeafFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi leaf fusion on");
           }
+          const delphiSiteCache = (globalThis as { __jitDelphiSiteCache?: boolean }).__jitDelphiSiteCache === true;
+          const setDelphiSiteCache = (cpu.wm.exports as { set_jit_delphi_site_cache?: (on: number) => void }).set_jit_delphi_site_cache;
+          if (typeof setDelphiSiteCache === "function") {
+            setDelphiSiteCache(delphiSiteCache ? 1 : 0);
+            if (delphiSiteCache) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi call-site cache on");
+          }
           const gm8CollisionHle = (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle === true;
           const setGm8CollisionHle = (cpu.wm.exports as { set_jit_gm8_collision_hle?: (on: number) => void }).set_jit_gm8_collision_hle;
           if (typeof setGm8CollisionHle === "function") {

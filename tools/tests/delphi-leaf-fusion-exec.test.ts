@@ -132,9 +132,9 @@ async function withoutWindow<T>(fn: () => Promise<T>): Promise<T> {
     }
 }
 
-interface Arm { jit: boolean; relaxed: boolean; fusion: boolean; m80?: boolean }
+interface Arm { jit: boolean; relaxed: boolean; fusion: boolean; m80?: boolean; siteCache?: boolean }
 
-async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; hits: number; lean: number }> {
+async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; hits: number; lean: number; cached: number }> {
     const { V86 } = await import(LIB);
     const { SHIPPING_JIT, applyCodegenSwitches } = await import('../jit-config/shipping.mjs');
     const em = new V86({ autostart: false, memory_size: 16 << 20, wasm_path: WASM, log_level: 0, ...(arm.jit ? {} : { disable_jit: 1 }) });
@@ -147,6 +147,7 @@ async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; 
     }
     if (typeof w.set_jit_delphi_call_fusion === 'function') w.set_jit_delphi_call_fusion(arm.fusion ? 1 : 0);
     if (arm.m80) w.set_jit_x87_m80_inline(1);
+    if (arm.siteCache) w.set_jit_delphi_site_cache(1);
     w.set_relaxed_fpu(arm.relaxed ? 1 : 0);
     try {
         await new Promise<void>((resolve, reject) => {
@@ -159,8 +160,9 @@ async function runArm(arm: Arm, bytes: Uint8Array): Promise<{ rec: Uint32Array; 
         for (let i = 0; i < n; i++) rec[i] = c.read32s(RES + i * 4) >>> 0;
         const hits = typeof w.jit_delphi_call_sites_get_hits === 'function' ? w.jit_delphi_call_sites_get_hits() >>> 0 : 0;
         const lean = typeof w.jit_delphi_call_lean_hits === 'function' ? w.jit_delphi_call_lean_hits() >>> 0 : 0;
+        const cached = typeof w.jit_delphi_site_cache_hits === 'function' ? w.jit_delphi_site_cache_hits() >>> 0 : 0;
         for (let i = 0; i < rec.length; i += REC / 4) for (const k of [3, 4, 5, 6]) rec[i + 12 + k] = 0;
-        return { rec, hits, lean };
+        return { rec, hits, lean, cached };
     } finally {
         await em.destroy();
         await new Promise(r => setTimeout(r, 0));
@@ -205,6 +207,9 @@ describe.skipIf(!HAVE_V86)('Delphi Trunc/Frac/Floor call fusion', () => {
                     expect(diff(plain.rec, fused.rec)).toEqual([]);
                     if (!relaxed) expect(diff(reference.rec, fused.rec)).toEqual([]);
                 }
+                const cached = await runArm({ jit: true, relaxed, fusion: true, siteCache: true }, bytes);
+                expect(cached.cached).toBeGreaterThan(0);
+                expect(diff(plain.rec, cached.rec)).toEqual([]);
             }
         });
     }, 600000);

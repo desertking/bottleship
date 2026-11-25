@@ -143,6 +143,14 @@ export function createComObject(vtableAddress: number): number {
     return objPtr;
 }
 
+/** Release that cannot reach zero, for the dispatcher fast path. Undefined declines. */
+export function releaseComRefAboveOne(ptr: number): number | undefined {
+    const current = comRefCounts.get(ptr);
+    if (current === undefined || current <= 1) return undefined;
+    comRefCounts.set(ptr, current - 1);
+    return current - 1;
+}
+
 export function addComRef(ptr: number): number | undefined {
     const current = comRefCounts.get(ptr);
     if (current === undefined) return undefined;

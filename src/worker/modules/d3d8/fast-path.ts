@@ -23,7 +23,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
-import { devices, resourceToDevice } from './shared-state';
+import { addComRef, devices, releaseComRefAboveOne, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
 import { readD3DLight8 } from './state';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
@@ -75,6 +75,15 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                     view.getUint32(esp + 8, true), view.getUint32(esp + 12, true), view.getUint32(esp + 16, true),
                     view.getUint32(esp + 20, true), view.getUint32(esp + 24, true));
             }, { trivial: true });
+    }
+
+    if ((globalThis as { __d3d8RefcountFastPath?: boolean }).__d3d8RefcountFastPath === true) {
+        dispatcher.registerFastPath('d3d8', 'IDirect3DTexture8_AddRef',
+            (esp: number, view: DataView): number | null => addComRef(view.getUint32(esp + 4, true)) ?? null,
+            { trivial: true });
+        dispatcher.registerFastPath('d3d8', 'IDirect3DTexture8_Release',
+            (esp: number, view: DataView): number | null => releaseComRefAboveOne(view.getUint32(esp + 4, true)) ?? null,
+            { trivial: true });
     }
 
     // IDirect3DDevice8_SetRenderState(this, State, Value)
