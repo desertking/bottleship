@@ -86,3 +86,63 @@ Physische Seite und Hash können nach einer anderen Gast-Speicherbelegung, Relok
 - 21 fokussierte Tests für Format, Mapping-/Hashprüfung, ältere Pakete, späte Publikation und Spielpfade bestanden. TypeScript und JIT-Exportprüfung bestanden.
 - Der Sitzungszustands-Validator meldet auf dieser Basis weiterhin die bereits vorhandene Bindung `POLL_BACKOFF_HANDLERS`. Die Seed-Arbeit und der Paketabruf werden beim Spielwechsel beendet und sind als transient markiert.
 - Kern- und Player-Builds, fokussierte Tests und Browserläufe liefen mit `systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=2G nice -n 19`. Spiele und Player wurden lokal bedient. Die fremden Pakete wurden vorab lesend kopiert. Der Import der aotmeta-Aggregatform wurde mit einer lokalen Testdatei geprüft. Live blieb unverändert.
+
+---
+
+# GM8-Kollisions-HLE mit Rotation
+
+## Grundlage und Implementierung
+
+Der Player-Zweig `perf/gm8-rotation` basiert auf `ab682f2f` (`kern/b51-buendel`). Der dort eingecheckte v86-Gitlink `19f73da8` und das Standard-WASM enthalten den GM8-HLE-Export noch nicht. Die Vorher-Messung verwendet den lokalen Bündelkern `8296795c` (`kern/bundle-b51`) mit der vorhandenen achsenparallelen HLE. Dessen Rust-Quellen liegen nach dem Merge `1c0dd204` auch im isolierten v86-Worktree vor. Die Rotation liegt im v86-Commit `13f3e474`, einschließlich des für diesen Versuch gebauten WASM.
+
+Die drei Runner-Ausschnitte des Test-Fixtures stimmen byteweise mit der lokalen Crime-Life-3-EXE aus dem Profilrekorder überein. Der Profilbericht vom 24.11. weist für die Sitzung `ffb71fb2` 209 ms Bildzeit und 88,9 % Gast-CPU im aggregierten Gameplay aus. Die Zensus-Signatur ergibt fünf gleich positionierte Kandidaten und zwei Treffer an anderen Offsets. Der Ausführungsnachweis dieser Arbeit verwendet den Crime-Life-3-Runner.
+
+Der native Laufzeithelfer folgt der x87-Reihenfolge des Runners. Er negiert den Winkel, multipliziert mit dem im relaxed-JIT verwendeten f64-Wert von π und dividiert durch 180. Sinus und Kosinus stammen aus derselben WASM-Mathematikbibliothek wie die emulierten Delphi-Blätter bei `0x403454` und `0x403444`. Die Maskenkoordinaten entstehen aus der inversen Rotation der Ganzzahldifferenzen, danach folgen Skalendivision, Ursprung und Delphi-Floor. Die Arithmetik verwendet getrennte f64-Operationen. Die Schnittfläche wird wie im Runner inklusive ihrer Grenzen in X/Y-Reihenfolge gescannt. [OpenGMK check_collision](https://github.com/OpenGMK/OpenGMK/blob/master/gm8emulator/src/game.rs#L2351), [OpenGMK Maskenkoordinaten](https://github.com/OpenGMK/OpenGMK/blob/master/gm8emulator/src/asset/sprite.rs#L303)
+
+Die Runtime prüft die bei der Runner-Signatur ausgesparten Adressen und relativen Aufrufziele auf die erwarteten Konstanten, Sin/Cos und Delphi-Floor inklusive Trunc/Frac. `fallback_reason 6` zählt bei Rotation eine Abweichung dieser Prüfung. Numerische Sonderfälle wie Nullskalen, nicht normale Rotationsskalen, subnormale Winkel in Radiant oder nicht darstellbare Floor-Eingaben gehen über Grund 5 zum Gast. Die bestehenden FPU- und Speicherprüfungen gelten weiterhin.
+
+## Schalter und AOT
+
+`__gm8CollisionHle` ist standardmäßig **AUS**. Die Rotation verwendet im Versuchskern den bestehenden Schalter und den bestehenden JIT-Aufruf. Der neue Pfad sitzt vollständig im nativen Helper. Die Messung unten prüft den JIT-Fingerprint bei gleichen Schalterstellungen direkt gegen die Baseline.
+
+Der Standardpfad verwendet weiterhin `public/v86.wasm` mit SHA-256 `a71ee757d218e5119846758df7f58fca58610eb109c6e2361b97bdc6974675b9`. BSAOT1 bindet neben dem JIT-Fingerprint auch die konkreten Engine- und Worker-Bytes. Ein regulärer Neubau kann über die eingebettete `__BUILD_SHA__` den Worker-Hash ändern. Der Versuch setzt deshalb auf den vorhandenen DEV-Laborpfad mit eigenem WASM und frischem JIT. So bleiben vorhandene Pakete in ihren bisherigen Deployments verwendbar.
+
+Für einen lokalen DEV-Start mit `?bs=gm8-rotation` kann `vendor/v86/build/v86.wasm` nach `public/apps/source-pair-lab/engines/71e57c91f428ad1472748a0546b91c65ebc93b9b90d2a1194a385375fdcf8da4.wasm` kopiert werden. Vor dem Start des Gasts die folgenden Worker-Flags im sitzungsspezifischen Local Storage setzen und neu laden. Der Offline-Test lädt dasselbe WASM direkt.
+
+```js
+localStorage.setItem("bs_debug_flags:gm8-rotation", JSON.stringify({
+  __v86LabWasmPath: "/apps/source-pair-lab/engines/71e57c91f428ad1472748a0546b91c65ebc93b9b90d2a1194a385375fdcf8da4.wasm",
+  __gm8CollisionHle: true,
+  __aotNoAutoLoad: true,
+}));
+```
+
+## Differenztest
+
+400 achsenparallele und 418 rotierte Fälle vergleichen den Interpreter und den relaxed Gast-JIT mit dem relaxed JIT samt GM8-HLE. Die übrige Delphi-Leaf-Fusion ist dabei aus. Verglichen werden `EAX`, alle erhaltenen GPRs (`EBX`, `ESI`, `EDI`, `EBP`), `ESP` und der komplette Masken- und Rechteckspeicher. Die Fälle enthalten Winkel 0°, 45°, 90°, 180°, 360° und freie Winkel bis 10¹²°, negative und anisotrope Skalen, leere Schnitte sowie Einpixelproben unmittelbar an Masken- und Rundungsgrenzen. Bei geändertem Sinus-Blatt und geändertem Divisor folgt die HLE in beiden Proben dem Gastpfad, mit identischen Ergebnissen.
+
+Die Gleichheit bezieht sich auf den ABI-Rückgabewert, die angegebenen Register und den Datenspeicher. Der x87-Status und temporäre Gast-Stackslots liegen außerhalb dieses Nachweises. Ein Spieltest mit Bildzeiten war nicht Teil der Offline-Messung. Die anderen Zensus-Treffer sind weitere Runner-Kandidaten für einen späteren Laufzeittest.
+
+## Offline-Mikrobench
+
+Fünf Vorher/Nachher-Paare in wechselnder Reihenfolge, Intel i7-7700T und Bun 1.4.4. Jeder Arm wiederholt denselben Satz aus Runner-Aufrufen 240-mal mit JIT, relaxed FPU, Delphi-Leaf-Fusion und GM8-HLE. Gemessen wurde Prozess-CPU-Zeit vom Gaststart bis HLT, einschließlich der JIT-Aufwärmphase. Kleinere CPU-Zeiten sind besser.
+
+| Festes Arbeitspensum | Vorher Median (Min–Max) | Nachher Median (Min–Max) | Änderung Nachher gegenüber Vorher |
+| --- | ---: | ---: | ---: |
+| 96.000 achsenparallele Aufrufe | 1.372,2 ms (1.261,4–1.438,4) | 1.253,7 ms (1.188,8–1.434,5) | −8,6 % CPU-Zeit, überlappende Spannen |
+| 100.320 rotierte Aufrufe | 3.938,5 ms (3.359,2–5.030,6) | 1.874,5 ms (1.788,4–1.933,1) | **−52,4 % CPU-Zeit, 2,10× Durchsatz** |
+
+Im Rotationssatz hatte Vorher jeweils 92.592 Rückfälle mit Grund 6 und null native Treffer. Nachher waren es null Rückfälle und 92.433–92.592 native Treffer. Die übrigen Aufrufe liefen in der Aufwärmphase außerhalb des kompilierten HLE-Aufrufpfads. Alle gemessenen Arme lieferten die gleichen Kollisionsbits. Der JIT-Fingerprint blieb paarweise gleich, mit HLE `2897225451 / 1995285281` und ohne HLE `2471375636 / 2277848074`. Das Baseline-WASM hat SHA-256 `80954ec49077fdb318939b2a590aeb11885568506f71b3714884c7305f52108d`.
+
+Reproduktion im Player-Worktree mit `bun` im `PATH` und dem Kandidaten-WASM im Submodul.
+
+```bash
+baseline="$(mktemp --suffix=.wasm)"
+git -C vendor/v86 show 8296795c:build/v86.wasm > "$baseline"
+systemd-run --user --scope -p MemoryMax=3G -p MemorySwapMax=2G nice -n 19 \
+  env BS_GM8_BENCH=1 BS_GM8_BENCH_BASELINE="$baseline" \
+  bun test tools/tests/gm8-collision-hle-exec.test.ts tools/tests/delphi-leaf-fusion-exec.test.ts
+rm "$baseline"
+```
+
+Der gezielte Lauf einschließlich Mikrobench und Delphi-Leaf-Regression ergab **8 bestandene Tests**. Der WASM-Exportcheck, die sieben Tests für ausgelieferte AOT-Pakete, der AOT-Versionierungstest und der einmalige TypeScript-Check bestanden ebenfalls. Für Builds und Tests galten 3 GiB RAM, 2 GiB Swap und Nice 19.
