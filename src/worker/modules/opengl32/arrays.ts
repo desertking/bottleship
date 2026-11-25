@@ -1,18 +1,19 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext } from "./context";
+import { selectDraw } from "./selection";
 import { immediateMaterialIndex } from "./lighting";
 import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
 import {
-    guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch,
+    guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
     cvaLock, cvaUnlock, VertexSpace, validateClientArrayRange,
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
 import {
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_POLYGON, GL_QUADS, GL_QUAD_STRIP,
-    GL_INVALID_VALUE, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_INVALID_VALUE, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_SELECT,
     GL_FLOAT, GL_UNSIGNED_BYTE,
     GL_V2F, GL_V3F, GL_C4UB_V2F, GL_C4UB_V3F, GL_C3F_V3F, GL_N3F_V3F, GL_C4F_N3F_V3F,
     GL_T2F_V3F, GL_T4F_V4F, GL_T2F_C4UB_V3F, GL_T2F_C3F_V3F, GL_T2F_N3F_V3F,
@@ -76,17 +77,23 @@ function drawClientArrays(ctx: OpenGLContext, mode: number, idx: Uint32Array, co
         return;
     }
 
+    const selecting = ctx.renderMode === GL_SELECT;
+    if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
+        selectDraw(ctx, mode, gatherSelectionPositions(ctx, idx, count), 0, count, 4);
+        return;
+    }
+
     const direct = passThroughCount(mode, count);
     if (direct >= 0) {
         if (direct === 0) return;
         const base = arenaReserve(ctx, direct);
-        const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, ctx.renderMode !== 0x1c02 /* GL_SELECT */);
+        const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
         emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
         return;
     }
 
     const scratch = ensureGatherScratch(count);
-    const space = gatherVertices(ctx, idx, count, scratch, 0, ctx.renderMode !== 0x1c02 /* GL_SELECT */);
+    const space = gatherVertices(ctx, idx, count, scratch, 0, !selecting);
     emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
 }
 

@@ -297,9 +297,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
     // directions are ordinary integers and must not undergo this conversion.
     function lightingValues(ptr: number, count: number, integer: boolean, color: boolean): number[] {
         const mem = getMem();
+        const view = new DataView(mem.buffer, mem.byteOffset);
         const out: number[] = [];
         for (let i = 0; i < count; i++) {
-            const value = integer ? readU32(mem, ptr + i * 4) | 0 : readF32(mem, ptr + i * 4);
+            const offset = ptr + i * 4;
+            const value = integer ? view.getInt32(offset, true) : view.getFloat32(offset, true);
             out.push(integer && color ? Math.max(-1, value / 2147483647) : value);
         }
         return out;

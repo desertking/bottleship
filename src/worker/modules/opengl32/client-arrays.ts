@@ -713,6 +713,29 @@ export function ensureGatherScratch(vertCount: number): Float32Array {
     return _gatherScratch;
 }
 
+/** @transient(packed XYZW selection scratch, overwritten on each client-array draw) */
+let selectionPositions = new Float32Array(0);
+
+/** Selection consumes object-space positions exclusively. Read live RAM even on a CVA lock. */
+export function gatherSelectionPositions(ctx: OpenGLContext, idx: Uint32Array, count: number): Float32Array {
+    const need = count * 4;
+    if (selectionPositions.length < need) {
+        let length = Math.max(selectionPositions.length, 4096);
+        while (length < need) length *= 2;
+        selectionPositions = new Float32Array(length);
+    }
+    const arr = ctx.vertexArray;
+    if (arr.enabled && arr.pointer) {
+        gatherPosition(guestViews(ctx), arr, idx, count, selectionPositions, 0, 4);
+    } else {
+        for (let i = 0; i < need; i += 4) {
+            selectionPositions[i] = selectionPositions[i + 1] = selectionPositions[i + 2] = 0;
+            selectionPositions[i + 3] = 1;
+        }
+    }
+    return selectionPositions;
+}
+
 /** Coordinate space the position slots came back in. */
 export const enum VertexSpace { OBJECT = 0, CLIP = 1 }
 

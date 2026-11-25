@@ -118,6 +118,48 @@ describe("OpenGL selection records", () => {
         expect(s.end()).toBe(2);expect(s.words(8)).toEqual([1,depth(.5),depth(.5),7,1,depth(.5),depth(.5),8]);
         expect(s.ctx.vertArena.used).toBe(0);expect(s.ctx.commands.count).toBe(0);
     });
+    test("packed client-array selection matches the original path and rereads guest positions", () => {
+        const flags = globalThis as { __noGlSelectionPositionGather?: boolean };
+        const previous = flags.__noGlSelectionPositionGather;
+        try {
+            const run = (original: boolean) => {
+                flags.__noGlSelectionPositionGather = original;
+                const s = setup();
+                const positions = new Float32Array(s.mem().buffer, 1024, 20);
+                positions.set([
+                    -2, -1, -.6, 1, 0, 1, -1, .4, 1, 0,
+                    1, 2, .5, 2, 0, -1, 1, .3, 1, 0,
+                ]);
+                new Uint16Array(s.mem().buffer, 1200, 4).set([2, 1, 0, 3]);
+                s.call("glVertexPointer", 4, G.GL_FLOAT, 20, 1024);
+                s.call("glEnableClientState", G.GL_VERTEX_ARRAY);
+                s.call("glLockArraysEXT", 0, 4);
+                const select = () => {
+                    s.begin();
+                    s.call("glPushName", 17);
+                    s.call("glDrawElements", G.GL_QUADS, 4, G.GL_UNSIGNED_SHORT, 1200);
+                    const hits = s.end();
+                    expect(s.ctx.commands.count).toBe(0);
+                    expect(s.ctx.vertArena.used).toBe(0);
+                    return { hits, words: s.words(4) };
+                };
+                const hit = select();
+                for (let i = 0; i < positions.length; i += 5) positions[i] = 8;
+                const miss = select();
+                s.call("glColorPointer", 4, G.GL_FLOAT, 0, 8190);
+                s.call("glEnableClientState", G.GL_COLOR_ARRAY);
+                select();
+                return { hit, miss, error: s.ctx.error };
+            };
+            const before = run(true);
+            expect(before.hit.hits).toBe(1);
+            expect(before.miss.hits).toBe(0);
+            expect(before.error).toBe(G.GL_INVALID_OPERATION);
+            expect(run(false)).toEqual(before);
+        } finally {
+            flags.__noGlSelectionPositionGather = previous;
+        }
+    });
     test("display list selection replays original object primitives and names",()=>{
         const s=setup();
         // This matches the recorded command representation, including cached geometry.

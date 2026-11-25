@@ -91,14 +91,14 @@ function distance(ctx: OpenGLContext, v: Float64Array, b: number, plane: number)
     return q[p] * v[b + 4] + q[p + 1] * v[b + 5] + q[p + 2] * v[b + 6] + q[p + 3] * v[b + 7];
 }
 
-function primitive(ctx: OpenGLContext, src: Float32Array, base: number, i0: number, i1 = -1, i2 = -1, i3 = -1): void {
+function primitive(ctx: OpenGLContext, src: Float32Array, base: number, stride: number, i0: number, i1 = -1, i2 = -1, i3 = -1): void {
     let n = i1 < 0 ? 1 : i2 < 0 ? 2 : i3 < 0 ? 3 : 4;
     const polygon = n >= 3;
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
     const pr = ctx.projectionStack.stack[ctx.projectionStack.top];
     let input = clipA, output = clipB;
     for (let i = 0; i < n; i++) {
-        const s = base + (i === 0 ? i0 : i === 1 ? i1 : i === 2 ? i2 : i3) * VERT_FLOATS, d = i * 8;
+        const s = base + (i === 0 ? i0 : i === 1 ? i1 : i === 2 ? i2 : i3) * stride, d = i * 8;
         const x = src[s], y = src[s + 1], z = src[s + 2], w = src[s + 3];
         for (let r = 0; r < 4; r++) input[d + 4 + r] = mv[r] * x + mv[4 + r] * y + mv[8 + r] * z + mv[12 + r] * w;
         for (let r = 0; r < 4; r++) input[d + r] = pr[r] * input[d + 4] + pr[4 + r] * input[d + 5] + pr[8 + r] * input[d + 6] + pr[12 + r] * input[d + 7];
@@ -162,23 +162,23 @@ function primitive(ctx: OpenGLContext, src: Float32Array, base: number, i0: numb
 }
 
 /** Object-space vertices. Call before texgen, lighting, or primitive expansion. */
-export function selectDraw(ctx: OpenGLContext, mode: number, src: Float32Array, base: number, count: number): void {
+export function selectDraw(ctx: OpenGLContext, mode: number, src: Float32Array, base: number, count: number, stride = VERT_FLOATS): void {
     switch (mode) {
-        case GL.GL_POINTS: for (let i = 0; i < count; i++) primitive(ctx, src, base, i); break;
-        case GL.GL_LINES: for (let i = 0; i + 1 < count; i += 2) primitive(ctx, src, base, i, i + 1); break;
+        case GL.GL_POINTS: for (let i = 0; i < count; i++) primitive(ctx, src, base, stride, i); break;
+        case GL.GL_LINES: for (let i = 0; i + 1 < count; i += 2) primitive(ctx, src, base, stride, i, i + 1); break;
         case GL.GL_LINE_LOOP:
         case GL.GL_LINE_STRIP:
-            for (let i = 0; i + 1 < count; i++) primitive(ctx, src, base, i, i + 1);
-            if (mode === GL.GL_LINE_LOOP && count > 1) primitive(ctx, src, base, count - 1, 0);
+            for (let i = 0; i + 1 < count; i++) primitive(ctx, src, base, stride, i, i + 1);
+            if (mode === GL.GL_LINE_LOOP && count > 1) primitive(ctx, src, base, stride, count - 1, 0);
             break;
-        case GL.GL_TRIANGLES: for (let i = 0; i + 2 < count; i += 3) primitive(ctx, src, base, i, i + 1, i + 2); break;
+        case GL.GL_TRIANGLES: for (let i = 0; i + 2 < count; i += 3) primitive(ctx, src, base, stride, i, i + 1, i + 2); break;
         case GL.GL_TRIANGLE_STRIP:
-            for (let i = 0; i + 2 < count; i++) primitive(ctx, src, base, i + (i & 1), i + 1 - (i & 1), i + 2);
+            for (let i = 0; i + 2 < count; i++) primitive(ctx, src, base, stride, i + (i & 1), i + 1 - (i & 1), i + 2);
             break;
         case GL.GL_TRIANGLE_FAN:
-        case GL.GL_POLYGON: for (let i = 1; i + 1 < count; i++) primitive(ctx, src, base, 0, i, i + 1); break;
-        case GL.GL_QUADS: for (let i = 0; i + 3 < count; i += 4) primitive(ctx, src, base, i, i + 1, i + 2, i + 3); break;
-        case GL.GL_QUAD_STRIP: for (let i = 0; i + 3 < count; i += 2) primitive(ctx, src, base, i, i + 1, i + 3, i + 2); break;
+        case GL.GL_POLYGON: for (let i = 1; i + 1 < count; i++) primitive(ctx, src, base, stride, 0, i, i + 1); break;
+        case GL.GL_QUADS: for (let i = 0; i + 3 < count; i += 4) primitive(ctx, src, base, stride, i, i + 1, i + 2, i + 3); break;
+        case GL.GL_QUAD_STRIP: for (let i = 0; i + 3 < count; i += 2) primitive(ctx, src, base, stride, i, i + 1, i + 3, i + 2); break;
     }
 }
 
