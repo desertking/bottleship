@@ -295,9 +295,10 @@ function generateTextureConverterShader(format: PixelFormat, textureFormat: GPUT
 `;
             break;
 
+        case PixelFormat.RGB888:
         case PixelFormat.XRGB8888:
             conversionCode = `
-    // XRGB8888: 32-bit, ignore alpha
+    // Packed BGR or XRGB8888: ignore alpha
     let b8 = pixel & 0xFFu;
     let g8 = (pixel >> 8u) & 0xFFu;
     let r8 = (pixel >> 16u) & 0xFFu;
@@ -358,12 +359,14 @@ function generateTextureConverterShader(format: PixelFormat, textureFormat: GPUT
     }
 `
             : `
-    // 24-bit not yet optimized
-    let pixel = 0u;
-    let a8 = 255u;
-    let r8 = 0u;
-    let g8 = 0u;
-    let b8 = 0u;
+    let byteOffset = srcBase + y * params.srcPitch + x * 3u;
+    let byteIdx = byteOffset >> 2u;
+    let shift = (byteOffset & 3u) * 8u;
+    var word = srcData[byteIdx] >> shift;
+    if (shift >= 16u) {
+        word |= srcData[byteIdx + 1u] << (32u - shift);
+    }
+    let pixel = word & 0xffffffu;
 `;
 
     return `
@@ -1031,7 +1034,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         const srcRelOffset = srcAddr;
         const srcSize = pitch * height;
 
-        if (pixelFormat === PixelFormat.UNKNOWN || pixelFormat === PixelFormat.RGB888) {
+        if (pixelFormat === PixelFormat.UNKNOWN) {
             // Fall back to CPU for unsupported formats
             profiler.end("TextureConverter.convertToTexture");
             const rgba = this.convertCPU(memory, srcAddr, width, height, pitch, format, colorkey, undefined, textureFormat, palette);
@@ -1091,8 +1094,13 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
             profiler.end("TextureConverter.convertToTexture");
             return;
         }
-        this.queue.writeBuffer(tempSrc, 0, memory.buffer, memory.byteOffset + srcRelOffset, srcSize);
-        this.queue.writeBuffer(tempSrc, srcSize, new Uint8Array(8), 0, 8);
+        const alignedSize = srcSize & ~3;
+        const tail = new Uint8Array(8);
+        if (alignedSize !== srcSize) {
+            tail.set(new Uint8Array(memory.buffer, memory.byteOffset + srcRelOffset + alignedSize, srcSize - alignedSize));
+        }
+        if (alignedSize > 0) this.queue.writeBuffer(tempSrc, 0, memory.buffer, memory.byteOffset + srcRelOffset, alignedSize);
+        this.queue.writeBuffer(tempSrc, alignedSize, tail);
 
         const textureFormatFlag = textureFormat === "bgra8unorm" ? 1 : 0;
         const ckMask = colorkey 

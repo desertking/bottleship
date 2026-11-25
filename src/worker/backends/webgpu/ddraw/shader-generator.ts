@@ -1030,6 +1030,74 @@ export function generateClearShaderCode(): string {
 }
 
 /** Point-sampled DirectDraw blit with an optional packed source colour key. */
+const packedBlitKeyWGSL = `
+    fn packBlitColor(color: vec3f, fields: vec3u) -> u32 {
+        let maxima = fields >> vec3u(5u);
+        let shifts = fields & vec3u(31u);
+        let channels = vec3u(round(clamp(color, vec3f(0.0), vec3f(1.0)) * vec3f(maxima))) << shifts;
+        return channels.r | channels.g | channels.b;
+    }
+
+    fn matchesPackedKey(color: vec3f, fields: vec3u, key: vec2u) -> bool {
+        let packed = packBlitColor(color, fields);
+        return packed >= key.x && packed <= key.y;
+    }
+`;
+
+/** Point-sampled 1:1 sprites. The slot layout is the executor's existing blit ring. */
+export function generateSpriteBlitShaderCode(stride: number, sourceCount: number): string {
+    const sources = Array.from({ length: sourceCount }, (_, i) => i);
+    const declarations = sources.map(i => `@group(0) @binding(${i + 1}) var atlas${i}: texture_2d<f32>;`).join("\n");
+    const branches = sources.slice(1).map(i => `case ${i}u: { return textureLoad(atlas${i}, texel, 0); }`).join("\n");
+    return `
+        struct Sprite {
+            srcRect: vec4u,
+            dstRect: vec4u,
+            fields: vec4u,
+            @size(${stride - 48}) keyAndTargetSize: vec4u,
+        }
+        struct VertexOut {
+            @builtin(position) pos: vec4f,
+            @location(0) @interpolate(flat) sprite: u32,
+        }
+        @group(0) @binding(0) var<storage, read> sprites: array<Sprite>;
+        ${declarations}
+        fn loadSprite(source: u32, texel: vec2i) -> vec4f {
+            switch source {
+                ${branches}
+                default: { return textureLoad(atlas0, texel, 0); }
+            }
+        }
+        ${packedBlitKeyWGSL}
+
+        @vertex
+        fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> VertexOut {
+            let s = sprites[index];
+            let xy = s.dstRect.xy + s.dstRect.zw * vec2u(vertex & 1u, vertex >> 1u);
+            let uv = vec2f(xy) / vec2f(s.keyAndTargetSize.zw);
+            return VertexOut(vec4f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0), index);
+        }
+
+        @fragment
+        fn fs_main(in: VertexOut) -> @location(0) vec4f {
+            let s = sprites[in.sprite];
+            let texel = s.srcRect.xy + (vec2u(in.pos.xy) - s.dstRect.xy);
+            let color = loadSprite(s.fields.w & 3u, vec2i(texel));
+            let packed = packBlitColor(color.rgb, s.fields.xyz);
+            if (packed >= s.keyAndTargetSize.x && packed <= s.keyAndTargetSize.y) {
+                discard;
+            }
+            if ((s.fields.w & 4u) != 0u) {
+                // Match the CPU-frame RGB565 scanout's bit replication exactly.
+                let rgb = vec3u(packed >> 11u, packed >> 5u, packed) & vec3u(31u, 63u, 31u);
+                let expanded = (rgb << vec3u(3u, 2u, 3u)) | (rgb >> vec3u(2u, 4u, 2u));
+                return vec4f(vec3f(expanded) / 255.0, 1.0);
+            }
+            return vec4f(color.rgb, select(color.a, 1.0, (s.fields.w & 8u) != 0u));
+        }
+    `;
+}
+
 export function generateColorKeyBlitShaderCode(): string {
     return `
         struct Uniforms {
@@ -1042,6 +1110,7 @@ export function generateColorKeyBlitShaderCode(): string {
         @group(0) @binding(0) var<uniform> uniforms: Uniforms;
         @group(0) @binding(1) var srcTexture: texture_2d<f32>;
         @group(0) @binding(2) var linearSampler: sampler;
+        ${packedBlitKeyWGSL}
 
         @vertex
         fn vs_main(@location(0) pos: vec2f) -> @builtin(position) vec4f {
@@ -1067,17 +1136,9 @@ export function generateColorKeyBlitShaderCode(): string {
             let texel = clamp(origin + vec2i(offset), vec2i(0), vec2i(dimensions) - vec2i(1));
             let color = textureLoad(srcTexture, texel, 0);
 
-            if (uniforms.fieldsAndEnable.w != 0u) {
-                let fields = uniforms.fieldsAndEnable.xyz;
-                let maxima = fields >> vec3u(5u);
-                let shifts = fields & vec3u(31u);
-                // Undo expansion to UNORM (including RGB565 and RGB555), then
-                // compare the unsigned packed RGB value. Alpha is independent.
-                let channels = vec3u(round(clamp(color.rgb, vec3f(0.0), vec3f(1.0)) * vec3f(maxima))) << shifts;
-                let packed = channels.r | channels.g | channels.b;
-                if (packed >= uniforms.key.x && packed <= uniforms.key.y) {
-                    discard;
-                }
+            if (uniforms.fieldsAndEnable.w != 0u &&
+                matchesPackedKey(color.rgb, uniforms.fieldsAndEnable.xyz, uniforms.key.xy)) {
+                discard;
             }
 
             return color;

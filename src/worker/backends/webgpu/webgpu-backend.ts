@@ -73,8 +73,8 @@ export class WebGPUBackend implements RenderBackend {
     private nearestBindGroupCache = new WeakMap<GPUTextureView, GPUBindGroup>();
 
     // RGB565 conversion pipeline and resources
-    private rgb565Pipeline: GPURenderPipeline | null = null;
-    private rgb565BindGroupCache = new WeakMap<GPUTextureView, GPUBindGroup>();
+    private readonly rgb565Pipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
+    private rgb565BindGroupCaches = new WeakMap<GPURenderPipeline, WeakMap<GPUTextureView, GPUBindGroup>>();
 
     // Unified present / post-process chain (gamma, user color grade, FXAA, scaling, post-FX).
     // Owns what the old per-backend gamma pipeline used to. Created in initialize().
@@ -230,8 +230,8 @@ export class WebGPUBackend implements RenderBackend {
         this.statsVertexBuffer = null;
         this.bindGroupCache = new WeakMap();
         this.nearestBindGroupCache = new WeakMap();
-        this.rgb565Pipeline = null;
-        this.rgb565BindGroupCache = new WeakMap();
+        this.rgb565Pipelines.clear();
+        this.rgb565BindGroupCaches = new WeakMap();
         this.postFx = null;
         setD3D9MsaaCapabilityContract(null);
         setD3D9FloatCapabilityContract(null);
@@ -1152,8 +1152,8 @@ export class WebGPUBackend implements RenderBackend {
      * Create RGB565→RGBA conversion pipeline
      * Converts r16uint texture to rgba8unorm using GPU shader
      */
-    private createRGB565Pipeline(): void {
-        if (!this.device || !this.format) return;
+    private createRGB565Pipeline(format: GPUTextureFormat): GPURenderPipeline {
+        const device = this.device!;
 
         const shaderCode = `
             @vertex
@@ -1190,9 +1190,8 @@ export class WebGPUBackend implements RenderBackend {
             }
         `;
 
-        const shader = this.device.createShaderModule({ code: shaderCode });
-
-        this.rgb565Pipeline = this.device.createRenderPipeline({
+        const shader = device.createShaderModule({ code: shaderCode });
+        const pipeline = device.createRenderPipeline({
             layout: "auto",
             vertex: {
                 module: shader,
@@ -1202,13 +1201,15 @@ export class WebGPUBackend implements RenderBackend {
                 module: shader,
                 entryPoint: "fs_main",
                 targets: [{
-                    format: "rgba8unorm", // Always output RGBA (independent of canvas format!)
+                    format,
                 }],
             },
             primitive: { topology: "triangle-list" },
         });
 
-        Logger.log(LogCategory.SYSTEM, "RGB565 conversion pipeline created (rgba8unorm output)");
+        this.rgb565Pipelines.set(format, pipeline);
+        this.rgb565BindGroupCaches.set(pipeline, new WeakMap());
+        return pipeline;
     }
 
     /**
@@ -1220,30 +1221,19 @@ export class WebGPUBackend implements RenderBackend {
     convertRGB565ToRGBA(
         rgb565Texture: GPUTextureView,
         targetTexture: GPUTextureView,
-        encoder: GPUCommandEncoder
+        encoder: GPUCommandEncoder,
+        targetFormat: GPUTextureFormat = "rgba8unorm",
     ): void {
         if (!this.device) return;
-
-        // Ensure pipeline exists (only create once, format is always rgba8unorm)
-        if (!this.rgb565Pipeline) {
-            this.createRGB565Pipeline();
-        }
-
-        if (!this.rgb565Pipeline) {
-            Logger.error(LogCategory.SYSTEM, "RGB565 pipeline creation failed");
-            return;
-        }
-
-        // Cache bind group per texture view
-        let bindGroup = this.rgb565BindGroupCache.get(rgb565Texture);
+        const pipeline = this.rgb565Pipelines.get(targetFormat) ?? this.createRGB565Pipeline(targetFormat);
+        const groups = this.rgb565BindGroupCaches.get(pipeline)!;
+        let bindGroup = groups.get(rgb565Texture);
         if (!bindGroup) {
             bindGroup = this.device.createBindGroup({
-                layout: this.rgb565Pipeline.getBindGroupLayout(0),
-                entries: [
-                    { binding: 0, resource: rgb565Texture },
-                ],
+                layout: pipeline.getBindGroupLayout(0),
+                entries: [{ binding: 0, resource: rgb565Texture }],
             });
-            this.rgb565BindGroupCache.set(rgb565Texture, bindGroup);
+            groups.set(rgb565Texture, bindGroup);
         }
 
         const renderPass = encoder.beginRenderPass({
@@ -1255,7 +1245,7 @@ export class WebGPUBackend implements RenderBackend {
             }],
         });
 
-        renderPass.setPipeline(this.rgb565Pipeline);
+        renderPass.setPipeline(pipeline);
         renderPass.setBindGroup(0, bindGroup);
         renderPass.draw(3); // Fullscreen triangle
         renderPass.end();

@@ -63,7 +63,7 @@ import { ComObjectFactory } from "../../core/com/base-com-object";
 import { allocateComObject, checkComGuard } from "../../core/com/com-memory";
 
 import { convertRGBAToSurface, uploadToGPUTexture, convertSurfaceToRGBA } from "./gpu-texture-utils";
-import { setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
+import { setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, exposeSpriteStorage, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
 import { noteReadLockCandidate } from "./surface-readback-prefetch";
 import { lockCostProfiler, LP, LC, type LockClass } from "./lock-cost-profiler";
 import { decideLockSync, lockMustNotBlock, noteReadLockServedStale } from "./lock-flags";
@@ -462,7 +462,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
     };
 
     // IDirectDrawSurface4_GetSurfaceDesc - uses DDSURFACEDESC2 (same as Surface7)
-    exports["IDirectDrawSurface4_GetSurfaceDesc"] = (ctx, mem, args) => {
+    exports["IDirectDrawSurface4_GetSurfaceDesc"] = (ctx, mem, args): number | Promise<number> => {
         const thisPtr = args[0];
         const lpDDSurfaceDesc = args[1];
         if (!lpDDSurfaceDesc) return E_POINTER;
@@ -481,6 +481,9 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
             );
             return E_FAIL;
         }
+
+        const sync = exposeSpriteStorage(state, context.executor, mem);
+        if (sync) return sync.then(() => exports["IDirectDrawSurface4_GetSurfaceDesc"](ctx, context.process.getCurrentMemory(), args) as number | Promise<number>);
 
         // Read caller's dwSize to preserve it (caller fills it before call)
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -518,7 +521,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
     };
 
     // IDirectDrawSurface_GetSurfaceDesc - uses DDSURFACEDESC (v1 structure)
-    exports["IDirectDrawSurface_GetSurfaceDesc"] = (ctx, mem, args) => {
+    exports["IDirectDrawSurface_GetSurfaceDesc"] = (ctx, mem, args): number | Promise<number> => {
         const thisPtr = args[0];
         const lpDDSurfaceDesc = args[1];
         if (!lpDDSurfaceDesc) return E_POINTER;
@@ -537,6 +540,9 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
             );
             return E_FAIL;
         }
+
+        const sync = exposeSpriteStorage(state, context.executor, mem);
+        if (sync) return sync.then(() => exports["IDirectDrawSurface_GetSurfaceDesc"](ctx, context.process.getCurrentMemory(), args) as number | Promise<number>);
 
         // Read caller's dwSize to preserve it (caller fills it before call)
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -754,7 +760,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
         return 0;
     };
 
-    exports["IDirectDrawSurface7_GetSurfaceDesc"] = (ctx, mem, args) => {
+    exports["IDirectDrawSurface7_GetSurfaceDesc"] = (ctx, mem, args): number | Promise<number> => {
         const thisPtr = args[0];
         const lpDDSurfaceDesc = args[1];
         if (!lpDDSurfaceDesc) return E_POINTER;
@@ -773,6 +779,9 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
             );
             return E_FAIL;
         }
+
+        const sync = exposeSpriteStorage(state, context.executor, mem);
+        if (sync) return sync.then(() => exports["IDirectDrawSurface7_GetSurfaceDesc"](ctx, context.process.getCurrentMemory(), args) as number | Promise<number>);
 
         // Read caller's dwSize to preserve it (caller fills it before call)
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -2596,6 +2605,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
 
             // Update surface pointer (game provided new RAM — CPU is authority)
             state.surfacePtr = lpSurface;
+            state.spriteBatchEligible = false;
             setAuthorityCpu(state);
 
             if (isTexture || isSysMem) {

@@ -15,7 +15,7 @@ const saved: Record<string, unknown> = {};
 beforeAll(() => {
     for (const g of globals) saved[g] = (globalThis as Record<string, unknown>)[g];
     Object.assign(globalThis, {
-        GPUBufferUsage: { VERTEX: 1, COPY_DST: 2, UNIFORM: 4 },
+        GPUBufferUsage: { VERTEX: 1, COPY_DST: 2, UNIFORM: 4, STORAGE: 8 },
         GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
     });
 });
@@ -23,10 +23,11 @@ afterAll(() => { for (const g of globals) (globalThis as Record<string, unknown>
 
 interface Write { buffer: object; offset: number; data: number[]; sameArray: boolean }
 
-function makeHarness(alignment = 256) {
+function makeHarness(alignment = 256, batchUploads = false) {
     const writes: Write[] = [];
     const draws: Array<{ bindGroup: any; offsets: number[] }> = [];
     const bindGroupsCreated: any[] = [];
+    const instances: number[][] = [];
     const buffers: Array<{ size: number; usage: number; destroyed: boolean }> = [];
     let layout: any = null;
     let lastArray: unknown = null;
@@ -41,20 +42,20 @@ function makeHarness(alignment = 256) {
         createBindGroup: (d: any) => { bindGroupsCreated.push(d); return d; },
     };
     const queue: any = {
-        writeBuffer: (buffer: object, offset: number, data: Uint32Array) => {
-            writes.push({ buffer, offset, data: [...data], sameArray: data === lastArray });
+        writeBuffer: (buffer: object, offset: number, data: Uint32Array, first = 0, length = data.length) => {
+            writes.push({ buffer, offset, data: Array.from(data.subarray(first, first + length)), sameArray: data === lastArray });
             lastArray = data;
         },
     };
     const encoder: any = {
         beginRenderPass: () => ({
-            setPipeline() {}, setVertexBuffer() {}, setViewport() {}, setScissorRect() {}, draw() {}, end() {},
-            setBindGroup(_i: number, bindGroup: any, offsets: number[]) { draws.push({ bindGroup, offsets: [...offsets] }); },
+            setPipeline() {}, setVertexBuffer() {}, setViewport() {}, setScissorRect() {}, draw(...args: number[]) { instances.push(args); }, end() {},
+            setBindGroup(_i: number, bindGroup: any, offsets: number[]) { draws.push({ bindGroup, offsets: [...(offsets ?? [])] }); },
         }),
     };
-    const pipeline = new ColorKeyBlitPipeline(device, queue);
+    const pipeline = new ColorKeyBlitPipeline(device, queue, batchUploads);
     const uniformWrites = () => writes.filter((w) => w.data.length === 16);
-    return { pipeline, encoder, writes, uniformWrites, draws, bindGroupsCreated, buffers, layout: () => layout };
+    return { pipeline, encoder, writes, uniformWrites, draws, instances, bindGroupsCreated, buffers, layout: () => layout };
 }
 
 const view = (name: string) => ({ name }) as unknown as GPUTextureView;
@@ -118,6 +119,26 @@ describe("ColorKeyBlitPipeline uniform ring", () => {
         expect(h.bindGroupsCreated.length).toBe(2);
         expect(h.bindGroupsCreated.map((d) => d.entries[1].resource.name)).toEqual(["glyphs", "tiles"]);
         expect(h.draws[100]!.bindGroup).toBe(h.draws[103]!.bindGroup);
+    });
+
+    test("sprite runs retain atlas order and publish the frame's parameters together", () => {
+        const h = makeHarness(64, true);
+        const a = view("atlas-a"), b = view("atlas-b");
+        const pass = h.pipeline.beginPass(h.encoder, view("target"));
+        for (const [i, src] of [a, a, b, a].entries()) {
+            h.pipeline.encodeSprite(pass, config(src, i + 5, 0), 80, 60);
+        }
+        h.pipeline.finishSpriteRun();
+        h.pipeline.flushStagedUniforms();
+        expect(h.instances).toEqual([[4, 4, 0, 0]]);
+        const upload = h.writes.at(-1)!;
+        expect(upload.data.length).toBe(64);
+        expect([0, 16, 32, 48].map(i => upload.data[i])).toEqual([5, 6, 7, 8]);
+        expect([11, 27, 43, 59].map(i => upload.data[i])).toEqual([0, 0, 1, 0]);
+        h.pipeline.slotsSubmitted();
+        h.pipeline.encodeSprite(pass, config(a, 12, 1), 80, 60);
+        h.pipeline.finishSpriteRun();
+        expect(h.instances.at(-1)).toEqual([4, 1, 0, 0]);
     });
 
     test("destroy releases the ring and a destroyed pipeline records nothing", () => {

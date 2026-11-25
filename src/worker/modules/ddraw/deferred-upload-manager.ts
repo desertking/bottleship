@@ -325,8 +325,11 @@ export class DeferredUploadManager {
         this.dirtySurfaces.delete(surface);
     }
 
-    /** Membership describes the IMAGE, so a Flip must carry it with the storage it
-     *  renames — otherwise the batch uploads whichever buffer now sits in that slot. */
+    hasPendingUploads(): boolean {
+        return this.dirtySurfaces.size > 0;
+    }
+
+    /** Membership describes the image, so Flip carries it with the storage. */
     isPendingUpload(surface: DirectDrawSurfaceState): boolean {
         return this.dirtySurfaces.has(surface);
     }

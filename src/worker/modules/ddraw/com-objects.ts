@@ -205,6 +205,7 @@ export interface BaseSurfaceState {
     gpuTextureRGB565?: GPUTexture;
     gpuTextureRGB565View?: GPUTextureView;
     rgbaPaddedScratch?: Uint8Array; // Reused buffer for row-aligned padding inside uploadToGPUTexture
+    spriteBatchEligible?: boolean; // Owned storage whose address has not escaped through a descriptor.
     surfacePtrAllocated?: boolean; // Flag to track if surfacePtr was allocated via process.memory.alloc()
     vidMemSize?: number; // Size of VRAM allocated for this surface
     activeLeaseId?: number; // Active memory lease ID (for Lock/Unlock tracking)
@@ -404,7 +405,7 @@ export const SURFACE_FIELDS = {
     implicitChainMember: 'save', attachRefOwner: 'save', zOwnerSurfaces: 'save',
     gpuTexture: 'host', gpuTextureView: 'host', gpuMipLevels: 'host', gpuTextureFormat: 'host',
     gpuTextureRGB565: 'host', gpuTextureRGB565View: 'host', rgbaPaddedScratch: 'transient',
-    surfacePtrAllocated: 'save', vidMemSize: 'save',
+    spriteBatchEligible: 'save', surfacePtrAllocated: 'save', vidMemSize: 'save',
     activeLeaseId: 'transient', activeLeaseSnapshot: 'transient', activeLeaseSnapshotBase: 'transient', activeLeaseSnapshotSize: 'transient',
     srcColorKey: 'save', destColorKey: 'save', mipMapCount: 'save', mipSublevels: 'save', textureStage: 'save',
     alphaBitDepth: 'save', paletteHandle: 'save', clipperHandle: 'save', lastPaletteVersion: 'derive',

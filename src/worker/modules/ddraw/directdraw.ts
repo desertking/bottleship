@@ -1,4 +1,4 @@
-import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { ThunkImplementation, type ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { assignStubsOnce } from "../../core/thunking/stub-merge";
 import { Marshaler } from "../../core/memory/marshaler";
@@ -104,7 +104,7 @@ import { DirectDrawSurfaceObject, DirectDrawSurfaceState, DirectDrawPaletteObjec
 import { createGPUTexture, convertRGBAToSurface } from "./gpu-texture-utils";
 import { gpuDeviceUsable } from "../../core/gpu/gpu-device-lifecycle";
 import { restoreAllLostSurfaces } from "./surface-device-loss";
-import { setAuthorityCpu, setAuthorityGpu, syncActiveGdiContext } from "./surface-sync";
+import { setAuthorityCpu, setAuthorityGpu, syncActiveGdiContext, exposeSpriteStorage } from "./surface-sync";
 import { createDirectDrawStubsExports } from "./directdraw-stubs";
 import { createDirectDrawPaletteClipperExports } from "./directdraw-palette-clipper";
 import { registerDirectDraw2Exports } from "./directdraw-v2";
@@ -700,6 +700,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
             caps4: normalizedDesc.caps4,
             surfacePtr,
             surfacePtrAllocated: didAllocateSurface,
+            spriteBatchEligible: didAllocateSurface,
             format: normalizedDesc.pixelFormat!,
             attachedSurfaceAddr: 0,
             // CPU-First fields
@@ -1036,6 +1037,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                         | ((surfaceState.caps & DDSCAPS_PRIMARYSURFACE) ? DDSCAPS_VIDEOMEMORY : 0),
                     surfacePtr: backbufferSurfacePtr,
                     surfacePtrAllocated: true,
+                    spriteBatchEligible: true,
                     attachedSurfaceAddr: 0,
                     // A back buffer DirectDraw created for DDSD_BACKBUFFERCOUNT belongs to the
                     // chain, not to the app: no attachment reference, and it dies with the root.
@@ -1946,7 +1948,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
     // ========================================================================
     // useV1Desc=true for IDirectDraw/IDirectDraw2 (callback receives DDSURFACEDESC,
     // 108 bytes), false for IDirectDraw4/IDirectDraw7 (DDSURFACEDESC2, 124 bytes).
-    const enumSurfacesImpl = (ctx: any, mem: Uint8Array, args: number[], useV1Desc: boolean) => {
+    const enumSurfacesImpl = (ctx: any, mem: Uint8Array, args: number[], useV1Desc: boolean): number | ThunkResult | Promise<ThunkResult> => {
         const thisPtr = args[0];
         const dwFlags = args[1];
         const lpDDSD2 = args[2];
@@ -2023,6 +2025,15 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
 
         const callbackManager = context.process.dispatcher.callbackManager;
         if (!callbackManager) return { value: DD_OK, stackCleanup: STACK_CLEANUP_ENUMSURFACES };
+        const readbacks: Promise<void>[] = [];
+        for (const { state } of matchingSurfaces) {
+            const sync = exposeSpriteStorage(state, context.executor, mem);
+            if (sync) readbacks.push(sync);
+        }
+        if (readbacks.length > 0) {
+            // Restart on the owning guest thread so callback setup runs against its live stack.
+            return Promise.all(readbacks).then(() => ({ value: DD_OK, reissue: true }));
+        }
         callbackManager.saveSuspendedThunkContext(ctx, STACK_CLEANUP_ENUMSURFACES);
 
         let index = 0;

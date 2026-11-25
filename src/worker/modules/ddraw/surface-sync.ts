@@ -1490,3 +1490,22 @@ export const surfaceSyncManager = new SurfaceSyncManager();
 export function needsRenderTargetUploadBeforeDraw(state: DirectDrawSurfaceState): boolean {
     return surfaceSyncManager.needsGPUSync(state).needed;
 }
+
+
+/** Descriptors expose lpSurface outside Lock/Unlock. Once exposed, the guest RAM
+ * copy is the safe source of truth for future CPU-mode sprite operations. */
+export function exposeSpriteStorage(
+    state: DirectDrawSurfaceState,
+    executor: {
+        syncSurfaceToMemoryFromScratch(state: DirectDrawSurfaceState, mem: Uint8Array): boolean;
+        syncSurfaceToMemory(state: DirectDrawSurfaceState): Promise<void>;
+    } | undefined,
+    mem: Uint8Array,
+): Promise<void> | undefined {
+    if (!state.spriteBatchEligible) return;
+    state.spriteBatchEligible = false;
+    if (executor && isRenderSurface(state) && state.mode === "CPU" &&
+        surfaceSyncManager.needsCPUSync(state).needed && !executor.syncSurfaceToMemoryFromScratch(state, mem)) {
+        return executor.syncSurfaceToMemory(state);
+    }
+}

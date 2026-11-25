@@ -77,6 +77,8 @@ function executor(): DDrawWebGPUExecutor {
                 return { end: () => { passes.push("end"); } };
             },
             encode: (_p: unknown, cfg: { srcView: { n: string } }) => { ops.push("blit"); sampled.push(cfg.srcView.n); pending++; },
+            finishSpriteRun: () => {},
+            flushStagedUniforms: () => {},
             hasFreeSlot: () => pending < 256,
             slotsSubmitted: () => { pending = 0; },
         },
