@@ -35,6 +35,19 @@ export function resolveWindowsFontName(faceName: string): string {
     return mapped ?? faceName;
 }
 
+/** Preserve the pitch when a mapped or installed fixed face is unavailable to Canvas. */
+export function canvasFontFamily(faceName: string): string {
+    const name = faceName.toLowerCase();
+    const fixed = name === 'courier' || name === 'courier new' || name === 'liberation mono';
+    return `"${faceName}", ${fixed ? 'monospace' : 'sans-serif'}`;
+}
+
+/** Upgrade CSS stored by older saves, including fonts held in SaveDC frames. */
+export function restoreCanvasFont(css: string): string {
+    return css.replace(/"(Liberation Mono|Courier New|Courier)", sans-serif$/i,
+        (_, name: string) => canvasFontFamily(name));
+}
+
 /** Realised families; the dialog-manager substitution names are not physical families. */
 export function bundledFontFamilies(): string[] {
     return [...new Set([

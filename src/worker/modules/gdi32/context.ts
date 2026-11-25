@@ -31,6 +31,7 @@ import {
     getSelectedFontCharset as getSelectedFontCharsetImpl,
     getFontCss as getFontCssImpl,
 } from './gdi-objects';
+import { restoreCanvasFont } from './font-map';
 import { strokePolyline as strokePolylineImpl, lineTo as lineToImpl } from './gdi-lines';
 import { textOut as textOutImpl, drawText as drawTextImpl, type DrawTextLayout } from './gdi-text';
 import { bitBlt as bitBltImpl, stretchBlt as stretchBltImpl } from './gdi-blit';
@@ -2750,7 +2751,10 @@ export class GDIContext {
         }
         this.overlayHasContent = s.overlayHasContent;
         this.overlayDirty = true;
-        this.objects = new Map(s.objects.map(o => [o.handle, { ...o }]));
+        this.objects = new Map(s.objects.map(o => [o.handle, {
+            ...o,
+            data: o.type === 'FONT' && typeof o.data === 'string' ? restoreCanvasFont(o.data) : o.data,
+        }]));
         this.nextHdc = s.nextHdc;
         this.nextHgdiobj = s.nextHgdiobj;
         this.idleMemoryDCs.length = 0;
@@ -2763,6 +2767,8 @@ export class GDIContext {
             if (dc.bitmapHandle) (ctx as unknown as { __bitmapHandle?: number }).__bitmapHandle = dc.bitmapHandle;
             this.contexts.set(dc.hdc, ctx);
             const st = savedDcState(dc.state as DcState) as DcState;
+            st.font = restoreCanvasFont(st.font);
+            for (const frame of st.saved ?? []) frame.font = restoreCanvasFont(frame.font);
             st.appliedFont = '';
             st.appliedFillStyle = '';
             st.imageDataDirty = true;

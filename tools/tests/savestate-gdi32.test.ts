@@ -157,3 +157,31 @@ describe("user images", () => {
         expect(() => captureUserImage({ ...icon(), loading: true })).toThrow("still loading");
     });
 });
+
+test("Courier fallbacks keep fixed pitch in new and restored GDI fonts", () => {
+    const gdi = new GDIContext();
+    const dc = gdi.createSizedMemoryDC(8, 4);
+    const font = gdi.createFont(20, 10, 400, false, "Courier New");
+    gdi.selectObject(dc, font);
+    gdi.saveDcState(dc);
+
+    const fixed = 'normal normal 17px "Liberation Mono", monospace';
+    const old = fixed.replace("monospace", "sans-serif");
+    const snapshot = gdi.captureState();
+    expect(snapshot.objects.find(obj => obj.handle === font)?.data).toBe(fixed);
+    expect(snapshot.dcs[0].state.font).toBe(fixed);
+    snapshot.objects.find(obj => obj.handle === font)!.data = old;
+    snapshot.dcs[0].state.font = old;
+    snapshot.dcs[0].state.saved![0].font = old;
+
+    const restored = new GDIContext();
+    restored.restoreState(snapshot);
+    expect(restored.getMeasureContext(dc)?.font).toBe(fixed);
+    expect(restored.restoreDcState(dc, -1)).toBe(true);
+    expect(restored.hdcStates.get(dc)?.font).toBe(fixed);
+    expect(restored.createFont(20, 10, 400, false, "Courier")).toBe(font);
+    expect(restored.objects.get(font)?.data).toBe(fixed);
+
+    const proportional = restored.createFont(20, 10, 400, false, "Arial");
+    expect(restored.objects.get(proportional)?.data).toBe('normal normal 17px "Liberation Sans", sans-serif');
+});
