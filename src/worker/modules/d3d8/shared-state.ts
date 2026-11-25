@@ -13,10 +13,14 @@ import { resetDeviceCursor } from '../../core/device-cursor';
 import type { BitmapTextureSurface, DirectDrawSurfaceState } from '../../modules/ddraw/com-objects';
 import { registerDDrawSurfaceSource } from '../../modules/ddraw/surface-device-loss';
 
+// @transient(the thunk generator participant restores the stub addresses, so the tables are rebuilt on first use)
 let vtables: Record<string, VTableInfo> | null = null;
 
+// @participant(d3d8)
 export const devices: Map<number, D3D8DeviceAdapter> = new Map();
+// @participant(d3d8)
 export const resourceToDevice: Map<number, D3D8DeviceAdapter> = new Map();
+// @participant(d3d8)
 const comRefCounts: Map<number, number> = new Map();
 
 /**
@@ -24,6 +28,7 @@ const comRefCounts: Map<number, number> = new Map();
  * IDirect3DDevice8::GetCreationParameters (keyed by device COM ptr). The previous
  * hardcode 0x60 was an ILLEGAL flag combo (HARDWARE|SOFTWARE_VERTEXPROCESSING).
  */
+// @participant(d3d8)
 export const deviceCreationParams: Map<number, {
     adapter: number;
     deviceType: number;
@@ -63,18 +68,22 @@ export interface D3D8SurfaceInfo {
 }
 
 /** Device COM ptr -> cached IDirect3DSurface8 back-buffer wrapper. */
+// @participant(d3d8)
 export const deviceBackBufferSurfaces: Map<number, number> = new Map();
 
 /** Device COM ptr -> D3DPRESENT_PARAMETERS.Windowed, as last declared by CreateDevice/Reset.
  *  Absent = fullscreen, which is what a device that never declared otherwise runs as. */
+// @participant(d3d8)
 export const deviceWindowed: Map<number, boolean> = new Map();
 
 /** Device COM ptr -> explicit SetRenderTarget color surface (0 = use back buffer). */
+// @participant(d3d8)
 export const deviceRenderTargetOverride: Map<number, number> = new Map();
 
 /** Device COM ptr -> D3DCLIPSTATUS8 {ClipUnion, ClipIntersection}, as last written by
  *  SetClipStatus. Absent = the device default "nothing was clipped, full extents"
  *  (0 / 0xFFFFFFFF). Same contract as the D3D9 path — see modules/d3d9/shared-state.ts. */
+// @participant(d3d8)
 export const deviceClipStatus: Map<number, { clipUnion: number; clipIntersection: number }> = new Map();
 
 /** Resolve the live surface backing a LockRect/GetDesc call. */
@@ -86,6 +95,7 @@ export function resolveLockSurface(info: D3D8SurfaceInfo, device: D3D8DeviceAdap
 }
 
 /** Surface COM ptr -> surface info */
+// @participant(d3d8)
 export const surfaceInfo: Map<number, D3D8SurfaceInfo> = new Map();
 
 // Device loss: these surface states are reachable from nowhere else (a D3D8 surface is not a
@@ -95,11 +105,14 @@ registerDDrawSurfaceSource("d3d8-surfaces", function* () {
 });
 
 /** Texture COM ptr -> original D3DFMT (for GetDesc on texture-owned surfaces) */
+// @participant(d3d8)
 export const textureD3DFormat: Map<number, number> = new Map();
 /** Texture COM ptr -> creation metadata */
+// @participant(d3d8)
 export const textureMeta: Map<number, D3D8TextureMeta> = new Map();
 
 /** Texture COM ptr -> mip level -> stable IDirect3DSurface8 COM ptr (Wine/DXVK cache). */
+// @participant(d3d8)
 export const textureLevelSurfaces: Map<number, Map<number, number>> = new Map();
 
 /** If any device has surfPtr bound as its SetRenderTarget override, restore the back buffer. */
@@ -127,9 +140,11 @@ export function clearTextureLevelSurfaces(pTex: number): void {
 }
 
 /** Device COM ptr -> bound depth-stencil surface COM ptr (implicit or explicit). */
+// @participant(d3d8)
 export const deviceBoundDepthStencil: Map<number, number> = new Map();
 
 /** Surface ptrs of device-owned implicit depth-stencils we created (for teardown). */
+// @participant(d3d8)
 export const implicitDepthStencils: Set<number> = new Set();
 
 export function createComObject(vtableAddress: number): number {

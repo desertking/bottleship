@@ -108,6 +108,7 @@ export function publishCreateDeviceHostView(view: DataView, pPresParams: number,
 // open scene, both with D3DERR_INVALIDCALL. The actual thunk handlers live in device.ts
 // (owned by another agent for this pass) — these helpers are the complete mechanism;
 // device.ts's BeginScene/EndScene need a two-line call into them (see the parity report).
+// @participant(d3d8)
 const deviceInScene = new Map<number, boolean>();
 
 export function d3d8SceneState(): Map<number, boolean> {

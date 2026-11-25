@@ -449,6 +449,7 @@ function ensureTextureLevelSurface(
     return surfPtr;
 }
 
+// @refuse(a texture or surface is locked)
 const openBitmapLocks = new Map<number, boolean>();
 
 export function d3d8OpenBitmapLocks(): number {
@@ -784,6 +785,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
 
     // Scratch buffers for mip levels > 0 to prevent overwriting level 0 data.
     // Key: `${pTex}_${level}` → guest memory pointer
+    // @transient(scratch buffers reused across calls)
     const mipScratchBuffers = new Map<string, { ptr: number; pitch: number }>();
 
     // A plain-texture/image-surface Lock has no lease-style state to hang the flag on

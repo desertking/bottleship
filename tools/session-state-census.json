@@ -878,35 +878,6 @@
   "src/worker/modules/crt-scanf.ts": [
     "warnedUnsupported"
   ],
-  "src/worker/modules/d3d8/device-lifecycle.ts": [
-    "deviceInScene"
-  ],
-  "src/worker/modules/d3d8/factory.ts": [
-    "loggedD3D8AdapterIdentifier"
-  ],
-  "src/worker/modules/d3d8/resources.ts": [
-    "createResourcesExports.bitmapLockReadOnly",
-    "createResourcesExports.mipScratchBuffers"
-  ],
-  "src/worker/modules/d3d8/shared-state.ts": [
-    "comRefCounts",
-    "deviceBackBufferSurfaces",
-    "deviceBoundDepthStencil",
-    "deviceClipStatus",
-    "deviceRenderTargetOverride",
-    "deviceWindowed",
-    "devices",
-    "implicitDepthStencils",
-    "resourceToDevice",
-    "surfaceInfo",
-    "textureD3DFormat",
-    "textureLevelSurfaces",
-    "textureMeta",
-    "vtables"
-  ],
-  "src/worker/modules/d3d8/state.ts": [
-    "loggedViewportOverflow"
-  ],
   "src/worker/modules/d3d9/caps.ts": [
     "BASE_CAPS9_MAX_TEXTURE_ASPECT_RATIO",
     "BASE_CAPS9_MAX_TEXTURE_HEIGHT",

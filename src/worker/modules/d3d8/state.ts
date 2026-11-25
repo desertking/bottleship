@@ -140,6 +140,7 @@ export function readD3DLight8(view: DataView, pLight: number): D3DLight7Data {
  *  render target (see the handler below) instead of silently clamping it. That can newly
  *  surface a guest-side assert that expected native's D3DERR_INVALIDCALL here — this flag
  *  makes sure the FIRST occurrence is loud instead of the guest just asserting cold. */
+// @transient(log-once flag)
 let loggedViewportOverflow = false;
 
 /**
