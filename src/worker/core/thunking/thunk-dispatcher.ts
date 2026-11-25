@@ -84,13 +84,22 @@ export type ThunkImplementation = (
  * Return `null` to decline (the JS thunk runs instead) or `undefined` to signal that a
  * context switch has been arranged.
  */
-export type FastPathImplementation = (
+export type FastPathImplementation = ((
     esp: number,
     dataView: DataView,
     mem8: Uint8Array,
     mem32: Uint32Array,
     cpu: any,
-) => number | null | undefined;
+) => number | null | undefined) & { win32Args?: number };
+
+export type Win32FastPath = (
+    esp: number, view: DataView, mem: Uint8Array,
+) => number | null;
+
+/** True when an API's output would overwrite the live RET address. */
+export function overlapsThunkReturn(esp: number, address: number, size: number): boolean {
+    return address < esp + 4 && address + size > esp;
+}
 
 /**
  * The dispatcher as an HLE module's `registerFastPath*` entry point sees it.
@@ -2447,6 +2456,11 @@ export class ThunkDispatcher {
             if (this.cachedScheduler?.config?.pollBackoff) this.cachedScheduler.noteThunkWork(this.namesTable[functionId]);
             const fastImpl = this.fastPathTable[functionId];
             if (fastImpl) {
+                const win32Args = fastImpl.win32Args;
+                if (win32Args !== undefined && !this.canDispatchWin32Fast(functionId, win32Args)) {
+                    this._handlePortWriteSlow(functionId, false);
+                    return;
+                }
                 // Census for THIS tier. apiCensus.record() only runs on the JS-dispatch path
                 // below, so without this the busiest and most diagnostic calls a game makes —
                 // every d3d8/d3d9/ddraw draw and render-state setter is fast-pathed — read as
@@ -2495,7 +2509,9 @@ export class ThunkDispatcher {
                 if (doProfile) {
                     frameProfiler.markThunkStart();
                     const thunkStart = frameProfiler.startTimer();
-                    const res = fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu);
+                    const res = win32Args === undefined
+                        ? fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu)
+                        : this.invokeWin32Fast(fastImpl, functionId, win32Args, espArg, mem8Plain, cpu);
                     const grew = mem8Plain.length === 0;
                     if (grew) this.reportFastPathGrewMemory(functionId);
 
@@ -2523,6 +2539,7 @@ export class ThunkDispatcher {
                         const cachedCleanup = this.stackCleanupTable[functionId];
                         const fastArgCount = this.argCountsTable[functionId];
                         const cleanupBytes = cachedCleanup >= 0 ? cachedCleanup : ((fastArgCount >= 0 ? fastArgCount : 0) * 4);
+                        if (win32Args !== undefined) this.finishWin32Fast(functionId, cpu);
                         this.completeFastPathSync(functionId, espAtEntry, cleanupBytes, cpu);
                         return;
                     }
@@ -2530,7 +2547,9 @@ export class ThunkDispatcher {
                     frameProfiler.markThunkEnd();
                 } else {
                     // ZERO OVERHEAD PATH (no profiling)
-                    const res = fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu);
+                    const res = win32Args === undefined
+                        ? fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu)
+                        : this.invokeWin32Fast(fastImpl, functionId, win32Args, espArg, mem8Plain, cpu);
                     const grew = mem8Plain.length === 0;
                     if (grew) this.reportFastPathGrewMemory(functionId);
 
@@ -2544,6 +2563,7 @@ export class ThunkDispatcher {
                         const cachedCleanup = this.stackCleanupTable[functionId];
                         const fastArgCount = this.argCountsTable[functionId];
                         const cleanupBytes = cachedCleanup >= 0 ? cachedCleanup : ((fastArgCount >= 0 ? fastArgCount : 0) * 4);
+                        if (win32Args !== undefined) this.finishWin32Fast(functionId, cpu);
                         this.completeFastPathSync(functionId, espAtEntry, cleanupBytes, cpu);
                         return;
                     }
@@ -3027,14 +3047,7 @@ export class ThunkDispatcher {
             // virtual time by the deficit (capped at 16ms to avoid large jumps).
             // Also refresh the hypercall page so the WASM GetTickCount hypercall sees the
             // updated value within the same tick (it reads OFF_HC_TICK_COUNT directly).
-            const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());
-            const deficit = ts.wallMs() - ts.nowMs();
-            if (deficit > 0.5) {
-                ts.advanceVirtualTime(Math.min(deficit, 16));
-            }
-            // Always refresh the hypercall page so WASM GetTickCount sees current
-            // virtual time — even when deficit ≈ 0 (e.g. right after reanchorToWallClock).
-            hypercallDataManager.refreshTimeAfterThunk(cpu);
+            this.refreshTimeAfterSyncThunk(cpu);
         }
 
         if (isAsync || (typeof result === 'object' && result !== null && result.suspendedForCallback)) {
@@ -3050,6 +3063,67 @@ export class ThunkDispatcher {
         }
     }
 
+
+    private refreshTimeAfterSyncThunk(cpu: any): void {
+        const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());
+        const deficit = ts.wallMs() - ts.nowMs();
+        if (deficit > 0.5) ts.advanceVirtualTime(Math.min(deficit, 16));
+        // Keep clocks served by the WASM hypercall page in step with JS thunks.
+        hypercallDataManager.refreshTimeAfterThunk(cpu);
+    }
+
+    private canDispatchWin32Fast(id: number, argCount: number): boolean {
+        if (System.getInstance().isExiting || this.isWaitingForEipDump || this.checkCalleeSaved ||
+            this.profileSlowPathEnabled || debugSession.isEnabled() || harnessApiBreaks.active) return false;
+        if (!this.ensureValidMemory() || !this.cachedCpu || !this.dispatchTable[id]) return false;
+        const regs = this.cachedReg32Raw ?? this.cachedReg32 ?? this.cachedCpu.reg32;
+        const esp = regs[4];
+        if (esp < 0 || esp + 4 + 4 * argCount > this.memLength ||
+            this.argCountsTable[id] !== argCount ||
+            this.stackCleanupTable[id] !== 4 * argCount) return false;
+
+        // Preserve the slow dispatcher's repair when a caller jumps to the middle of a stub.
+        const eip = (this.cachedIpRaw ?? this.cachedCpu.instruction_pointer)?.[0] >>> 0;
+        const view = this.cachedDataView!;
+        const start = eip - 11;
+        if (start >= 0 && eip < this.memLength && view.getUint8(start) === 0xB8 &&
+            view.getUint8(start + 5) === 0xBA && view.getUint8(start + 10) === 0xEF &&
+            view.getUint32(start + 1, true) !== id) return false;
+
+        const ret = view.getUint32(esp, true);
+        return !(ret >= STACK_REGION_START && ret < STACK_REGION_END) && this.validateReturnAddrFast(esp);
+    }
+
+    private invokeWin32Fast(
+        handler: FastPathImplementation, id: number, argCount: number, esp: number, mem: Uint8Array, cpu: any,
+    ): number | null | undefined {
+        // A thrown handler has already started executing. Complete the error as a single
+        // failed call, since running the generic implementation could repeat a guest write.
+        const view = this.cachedDataView!;
+        try {
+            const ret = view.getUint32(esp, true);
+            const arg0 = argCount ? view.getUint32(esp + 4, true) : 0;
+            const value = handler(esp, view, mem, this.cachedMem32!, cpu);
+            if (value !== null && value !== undefined) {
+                this.winApiRing.record(id, esp, arg0, ret, this.currentThreadId);
+                this.winApiRing.recordReturnValue(value >>> 0);
+            }
+            return value;
+        } catch (error) {
+            const name = this.namesTable[id] ?? "unknown";
+            this._slowPathHandleThunkError(id, name, error, cpu);
+            this.completeFailedSyncCall(id, name, cpu, esp, argCount);
+            return undefined;
+        }
+    }
+
+    private finishWin32Fast(id: number, cpu: any): void {
+        const name = this.namesTable[id] ?? "unknown";
+        this.lastThunkId = id;
+        this.lastThunkName = name;
+        this.lastThunkNameAfterReturn = name;
+        this.refreshTimeAfterSyncThunk(cpu);
+    }
 
     private shouldProfileThunk(thunkName: string): boolean {
         const key = thunkName.toLowerCase();
@@ -4753,6 +4827,17 @@ export class ThunkDispatcher {
                 this.pollFastPathTable[stub.functionId] = options?.poll ?? PollKind.None;
                 Logger.verbose(LogCategory.THUNK, `Registered fast-path [${stub.functionId}] ${dllName}:${functionName}${options?.trivial ? ' (trivial)' : ''}`);
             }
+        }
+    }
+
+    /** Session opt-in for fixed-arity stdcall handlers with a synchronous numeric result. */
+    registerWin32FastPath(dllName: string, name: string, argCount: number, impl: Win32FastPath): void {
+        if ((globalThis as { __win32FastDispatch?: boolean }).__win32FastDispatch === true) {
+            const handler: FastPathImplementation = (esp, view, mem) => impl(esp, view, mem);
+            handler.win32Args = argCount;
+            this.registerFastPath(dllName, name, handler);
+        } else {
+            this.unregisterFastPath(dllName, name);
         }
     }
 

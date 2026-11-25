@@ -4,7 +4,7 @@
  * math (AdjustWindowRect/Ex, GetWindowInfo) and the WINDOWPLACEMENT store.
  * Z-order / focus / capture / SetWindowPos core stays in window.ts.
  */
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type ThunkDispatcher, type ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -358,6 +358,132 @@ function writeWindowPlacement(
     );
 }
 
+/**
+ * The desktop window is a real window on Windows and is how a great many programs read
+ * the screen size (GetDesktopWindow → GetWindowRect). It has no entry in `windows`, so
+ * without this both rect calls returned FALSE and left the caller's RECT untouched —
+ * i.e. stack garbage read as a resolution ("Cannot find 6016347x4x32 video mode").
+ * Both rects are the virtual screen: the desktop's client area has no non-client frame.
+ */
+function writeDesktopRect(mem: Uint8Array, lpRect: number, screenCoords: boolean): number {
+    const screen = getVirtualScreenRect();
+    const ok = screenCoords
+        ? writeRectChecked(mem, lpRect, screen.left, screen.top, screen.right, screen.bottom)
+        : writeRectChecked(mem, lpRect, 0, 0, screen.right - screen.left, screen.bottom - screen.top);
+    return ok ? 1 : 0;
+}
+
+function getClientRect(mem: Uint8Array, hWnd: number, lpRect: number): number {
+    if (lpRect) {
+        if (hWnd === DESKTOP_HWND) return writeDesktopRect(mem, lpRect, false);
+        const window = windows.get(hWnd);
+        if (window && writeRectChecked(mem, lpRect, 0, 0, window.width, window.height)) {
+            Logger.verboseLazy(LogCategory.USER32, () =>
+                `GetClientRect(0x${hWnd.toString(16)}) -> (0, 0, ${window.width}, ${window.height})`);
+            return 1; // TRUE
+        }
+    }
+
+    return 0; // FALSE
+}
+
+function getWindowRect(mem: Uint8Array, hWnd: number, lpRect: number): number {
+    if (lpRect) {
+        if (hWnd === DESKTOP_HWND) return writeDesktopRect(mem, lpRect, true);
+        const window = windows.get(hWnd);
+        if (window) {
+            // GetWindowRect returns SCREEN coordinates (Win32 contract). For a child
+            // window, window.x/y are parent-client-relative, so walk the parent chain
+            // to the screen origin. Returning the raw local coords here makes the
+            // common GetWindowRect → ScreenToClient → MoveWindow re-centering idiom
+            // subtract the parent offset twice, shifting child controls off-position.
+            const { x: absX, y: absY } = getAbsoluteWindowPosition(window);
+            const r = windowRectFromClientRect(window, absX, absY);
+            if (writeRectChecked(mem, lpRect, r.left, r.top, r.right, r.bottom)) {
+                Logger.verboseLazy(LogCategory.USER32, () =>
+                    `GetWindowRect(0x${hWnd.toString(16)}) -> ` +
+                    `(${r.left}, ${r.top}, ${r.right}, ${r.bottom})`);
+                return 1; // TRUE
+            }
+        }
+    }
+
+    return 0; // FALSE
+}
+
+function clientToScreen(mem: Uint8Array, view: DataView, hWnd: number, lpPoint: number): number {
+    Logger.verboseLazy(LogCategory.USER32, () => `ClientToScreen(0x${hWnd.toString(16)}, 0x${lpPoint.toString(16)})`);
+
+    const hasPoint = !!lpPoint && (lpPoint + 8 <= mem.length);
+    let inX = 0;
+    let inY = 0;
+    if (hasPoint) {
+        inX = view.getInt32(lpPoint, true);
+        inY = view.getInt32(lpPoint + 4, true);
+    }
+
+    const window = windows.get(hWnd);
+    if (!window || !hasPoint) {
+        return 0;
+    }
+
+    // Wine get_windows_offset: the client→screen offset accumulates EVERY ancestor's
+    // client origin, not just the window's own (parent-relative) x/y. Using the raw
+    // x/y drops the offset of every grandparent, so a nested control's own x/y of
+    // (0,0) mapped "to screen" stays (0,0) — and the standard
+    // ClientToScreen/ScreenToClient → SetWindowPos re-positioning idiom then places
+    // the window off by the grandparent chain's origin. GetWindowRect and
+    // MapWindowPoints already walk the chain; these two must agree with them.
+    const origin = getAbsoluteWindowPosition(window);
+    const ox = origin.x + inX;
+    const oy = origin.y + inY;
+    view.setInt32(lpPoint, ox, true);
+    view.setInt32(lpPoint + 4, oy, true);
+    Logger.verboseLazy(LogCategory.USER32, () => `ClientToScreen(0x${hWnd.toString(16)}) (${inX},${inY}) + origin(${origin.x},${origin.y}) -> (${ox},${oy})`);
+    return 1;
+}
+
+function screenToClient(mem: Uint8Array, view: DataView, hWnd: number, lpPoint: number): number {
+    const hasPoint = !!lpPoint && (lpPoint + 8 <= mem.length);
+    if (!hasPoint) {
+        return 0;
+    }
+    const win = windows.get(hWnd);
+    const sx = view.getInt32(lpPoint, true);
+    const sy = view.getInt32(lpPoint + 4, true);
+    if (!win) {
+        return 0;
+    }
+    // Same full-ancestor-chain origin as ClientToScreen (Wine get_windows_offset).
+    const origin = getAbsoluteWindowPosition(win);
+    const ox = sx - origin.x;
+    const oy = sy - origin.y;
+    view.setInt32(lpPoint, ox, true);
+    view.setInt32(lpPoint + 4, oy, true);
+    Logger.verboseLazy(LogCategory.USER32,
+        () => `ScreenToClient(0x${hWnd.toString(16)}) (${sx},${sy}) - origin(${origin.x},${origin.y}) -> (${ox},${oy})`);
+    return 1;
+}
+
+export function registerWin32GeometryFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("user32", "GetClientRect", 2, (esp, view, mem) => {
+        const rect = view.getUint32(esp + 8, true);
+        return overlapsThunkReturn(esp, rect, 16) ? null : getClientRect(mem, view.getUint32(esp + 4, true), rect);
+    });
+    dispatcher.registerWin32FastPath("user32", "GetWindowRect", 2, (esp, view, mem) => {
+        const rect = view.getUint32(esp + 8, true);
+        return overlapsThunkReturn(esp, rect, 16) ? null : getWindowRect(mem, view.getUint32(esp + 4, true), rect);
+    });
+    dispatcher.registerWin32FastPath("user32", "ClientToScreen", 2, (esp, view, mem) => {
+        const point = view.getUint32(esp + 8, true);
+        return overlapsThunkReturn(esp, point, 8) ? null : clientToScreen(mem, view, view.getUint32(esp + 4, true), point);
+    });
+    dispatcher.registerWin32FastPath("user32", "ScreenToClient", 2, (esp, view, mem) => {
+        const point = view.getUint32(esp + 8, true);
+        return overlapsThunkReturn(esp, point, 8) ? null : screenToClient(mem, view, view.getUint32(esp + 4, true), point);
+    });
+}
+
 export function registerWindowGeometryExports(
     exports: Record<string, ThunkImplementation>,
     host: WindowGeometryHost,
@@ -426,64 +552,9 @@ export function registerWindowGeometryExports(
         }
     }
 
-    /**
-     * The desktop window is a real window on Windows and is how a great many programs read
-     * the screen size (GetDesktopWindow → GetWindowRect). It has no entry in `windows`, so
-     * without this both rect calls returned FALSE and left the caller's RECT untouched —
-     * i.e. stack garbage read as a resolution ("Cannot find 6016347x4x32 video mode").
-     * Both rects are the virtual screen: the desktop's client area has no non-client frame.
-     */
-    function writeDesktopRect(mem: Uint8Array, lpRect: number, screenCoords: boolean): number {
-        const screen = getVirtualScreenRect();
-        const ok = screenCoords
-            ? writeRectChecked(mem, lpRect, screen.left, screen.top, screen.right, screen.bottom)
-            : writeRectChecked(mem, lpRect, 0, 0, screen.right - screen.left, screen.bottom - screen.top);
-        return ok ? 1 : 0;
-    }
+    exports['GetClientRect'] = (_ctx, mem, args) => getClientRect(mem, args[0], args[1]);
 
-    exports['GetClientRect'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const lpRect = args[1];
-
-        if (lpRect) {
-            if (hWnd === DESKTOP_HWND) return writeDesktopRect(mem, lpRect, false);
-            const window = windows.get(hWnd);
-            if (window && writeRectChecked(mem, lpRect, 0, 0, window.width, window.height)) {
-                Logger.verboseLazy(LogCategory.USER32, () =>
-                    `GetClientRect(0x${hWnd.toString(16)}) -> (0, 0, ${window.width}, ${window.height})`);
-                return 1; // TRUE
-            }
-        }
-
-        return 0; // FALSE
-    };
-
-    exports['GetWindowRect'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const lpRect = args[1];
-
-        if (lpRect) {
-            if (hWnd === DESKTOP_HWND) return writeDesktopRect(mem, lpRect, true);
-            const window = windows.get(hWnd);
-            if (window) {
-                // GetWindowRect returns SCREEN coordinates (Win32 contract). For a child
-                // window, window.x/y are parent-client-relative, so walk the parent chain
-                // to the screen origin. Returning the raw local coords here makes the
-                // common GetWindowRect → ScreenToClient → MoveWindow re-centering idiom
-                // subtract the parent offset twice, shifting child controls off-position.
-                const { x: absX, y: absY } = getAbsoluteWindowPosition(window);
-                const r = windowRectFromClientRect(window, absX, absY);
-                if (writeRectChecked(mem, lpRect, r.left, r.top, r.right, r.bottom)) {
-                    Logger.verboseLazy(LogCategory.USER32, () =>
-                        `GetWindowRect(0x${hWnd.toString(16)}) -> ` +
-                        `(${r.left}, ${r.top}, ${r.right}, ${r.bottom})`);
-                    return 1; // TRUE
-                }
-            }
-        }
-
-        return 0; // FALSE
-    };
+    exports['GetWindowRect'] = (_ctx, mem, args) => getWindowRect(mem, args[0], args[1]);
 
     exports['GetWindowInfo'] = (ctx, mem, args) => {
         const hWnd = args[0] >>> 0;
@@ -670,67 +741,9 @@ export function registerWindowGeometryExports(
         );
     };
 
-    exports['ClientToScreen'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const lpPoint = args[1];
+    exports['ClientToScreen'] = (_ctx, mem, args) => clientToScreen(mem, guestView(mem), args[0], args[1]);
 
-        Logger.verbose(LogCategory.USER32, `ClientToScreen(0x${hWnd.toString(16)}, 0x${lpPoint.toString(16)})`);
-
-        const hasPoint = !!lpPoint && (lpPoint + 8 <= mem.length);
-        let inX = 0;
-        let inY = 0;
-        if (hasPoint) {
-            const inView = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            inX = inView.getInt32(lpPoint, true);
-            inY = inView.getInt32(lpPoint + 4, true);
-        }
-
-        const window = windows.get(hWnd);
-        if (!window || !hasPoint) {
-            return 0;
-        }
-
-        // Wine get_windows_offset: the client→screen offset accumulates EVERY ancestor's
-        // client origin, not just the window's own (parent-relative) x/y. Using the raw
-        // x/y drops the offset of every grandparent, so a nested control's own x/y of
-        // (0,0) mapped "to screen" stays (0,0) — and the standard
-        // ClientToScreen/ScreenToClient → SetWindowPos re-positioning idiom then places
-        // the window off by the grandparent chain's origin. GetWindowRect and
-        // MapWindowPoints already walk the chain; these two must agree with them.
-        const origin = getAbsoluteWindowPosition(window);
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const ox = origin.x + inX;
-        const oy = origin.y + inY;
-        view.setInt32(lpPoint, ox, true);
-        view.setInt32(lpPoint + 4, oy, true);
-        Logger.verbose(LogCategory.USER32, `ClientToScreen(0x${hWnd.toString(16)}) (${inX},${inY}) + origin(${origin.x},${origin.y}) -> (${ox},${oy})`);
-        return 1;
-    };
-
-    exports['ScreenToClient'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const lpPoint = args[1];
-        const hasPoint = !!lpPoint && (lpPoint + 8 <= mem.length);
-        if (!hasPoint) {
-            return 0;
-        }
-        const win = windows.get(hWnd);
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const sx = view.getInt32(lpPoint, true);
-        const sy = view.getInt32(lpPoint + 4, true);
-        if (!win) {
-            return 0;
-        }
-        // Same full-ancestor-chain origin as ClientToScreen (Wine get_windows_offset).
-        const origin = getAbsoluteWindowPosition(win);
-        const ox = sx - origin.x;
-        const oy = sy - origin.y;
-        view.setInt32(lpPoint, ox, true);
-        view.setInt32(lpPoint + 4, oy, true);
-        Logger.verbose(LogCategory.USER32,
-            `ScreenToClient(0x${hWnd.toString(16)}) (${sx},${sy}) - origin(${origin.x},${origin.y}) -> (${ox},${oy})`);
-        return 1;
-    };
+    exports['ScreenToClient'] = (_ctx, mem, args) => screenToClient(mem, guestView(mem), args[0], args[1]);
 
     exports['AdjustWindowRect'] = (ctx, mem, args) => {
         const lpRect = args[0];

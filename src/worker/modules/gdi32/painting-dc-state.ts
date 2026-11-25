@@ -3,7 +3,7 @@
  * queries, and the printing/doc spool stubs. Mapping/clip/print handlers (mostly
  * faithful stubs) with no rendering.
  */
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import type { ThunkDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { isValidAddress } from '../../core/memory/address-guard';
@@ -308,6 +308,15 @@ export function applyDcOriginToExports(exports: Record<string, ThunkImplementati
             return ok;
         }) as ThunkImplementation;
     }
+}
+
+function gdiFlush(): number {
+    Logger.verbose(LogCategory.GDI32, 'GdiFlush()');
+    return 1;
+}
+
+export function registerWin32GdiFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("gdi32", "GdiFlush", 0, gdiFlush);
 }
 
 export function registerPaintingDcStateExports(exports: Record<string, ThunkImplementation>): void {
@@ -642,11 +651,7 @@ export function registerPaintingDcStateExports(exports: Record<string, ThunkImpl
         return 0;
     };
 
-    exports['GdiFlush'] = (ctx, mem, args): number => {
-        // Flush GDI batched operations - always succeeds in our emulator
-        Logger.verbose(LogCategory.GDI32, 'GdiFlush()');
-        return 1; // TRUE
-    };
+    exports['GdiFlush'] = (_ctx, _mem, _args) => gdiFlush();
 
     exports['RectInRegion'] = (ctx, mem, args): number => {
         const hRgn = args[0];

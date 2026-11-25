@@ -5,7 +5,7 @@
  */
 
 import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
-import { type HleDispatcher, ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type ThunkDispatcher, type HleDispatcher, ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import type { DeferredWrite, FastPathImplementation } from '../../core/thunking/thunk-dispatcher';
 import { PollKind } from '../../core/thunking/poll-spin-detector';
 import { Logger, LogCategory } from '../../core/logger';
@@ -575,14 +575,13 @@ const syncModule = (() => {
         return { value: 0, stackCleanup: 4 };
     };
 
-    exports['TryEnterCriticalSection'] = (ctx, mem, args) => {
-        const lpCriticalSection = args[0];
+    const tryEnterCriticalSection = (lpCriticalSection: number, mem: Uint8Array): number => {
         const sched = getScheduler();
         const currentThreadId = sched.getCurrentThreadId();
 
         if (lpCriticalSection === 0 || lpCriticalSection + CS_SIZE > mem.length) {
             Logger.warn(LogCategory.KERNEL32, `TryEnterCriticalSection: invalid lpCriticalSection=0x${lpCriticalSection.toString(16)}`);
-            return { value: 0, stackCleanup: 4 };
+            return 0;
         }
 
         const { lockCount, recursionCount, ownerThread } =
@@ -595,7 +594,7 @@ const syncModule = (() => {
 
         if (ownerThread === currentThreadId) {
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, (recursionCount + 1) >>> 0);
-            return { value: 1, stackCleanup: 4 };
+            return 1;
         }
 
         if (lockCount === -1) {
@@ -603,11 +602,15 @@ const syncModule = (() => {
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 1);
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_OWNER) >>> 0, currentThreadId >>> 0);
             registerCsOwner(lpCriticalSection, currentThreadId);
-            return { value: 1, stackCleanup: 4 };
+            return 1;
         }
 
-        return { value: 0, stackCleanup: 4 };
+        return 0;
     };
+
+    exports['TryEnterCriticalSection'] = (_ctx, mem, args) => ({
+        value: tryEnterCriticalSection(args[0], mem), stackCleanup: 4,
+    });
 
     exports['EnterCriticalSection'] = (ctx, mem, args) => {
         const lpCriticalSection = args[0];
@@ -875,20 +878,17 @@ const syncModule = (() => {
         return { value: newValue >>> 0, stackCleanup: 4 };
     };
 
-    exports['InterlockedExchangeAdd'] = (ctx, mem, args) => {
-        const Addend = args[0];
-        const Value = args[1];
+    const interlockedExchangeAdd = (view: DataView, addend: number, value: number): number => {
+        const oldValue = view.getInt32(addend, true);
+        view.setInt32(addend, (oldValue + (value | 0)) | 0, true);
+        return oldValue >>> 0;
+    };
 
-        if (Addend === 0 || Addend + 4 > mem.length) {
-            return 0;
-        }
-
+    exports['InterlockedExchangeAdd'] = (_ctx, mem, args) => {
+        const addend = args[0];
+        if (addend === 0 || addend + 4 > mem.length) return 0;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const oldValue = view.getInt32(Addend, true);
-        const newValue = (oldValue + (Value | 0)) | 0;
-        view.setInt32(Addend, newValue, true);
-
-        return { value: oldValue >>> 0, stackCleanup: 8 };
+        return { value: interlockedExchangeAdd(view, addend, args[1]), stackCleanup: 8 };
     };
 
     exports['CreateEventA'] = (ctx, mem, args) => {
@@ -1166,15 +1166,17 @@ const syncModule = (() => {
         return ok ? 1 : 0;
     };
 
-    exports['ResetEvent'] = (ctx, mem, args) => {
-        const hEvent = args[0];
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const returnAddr = view.getUint32(ctx.esp >>> 0, true) >>> 0;
-        recordSyncEvent("resetGuest", hEvent, System.getInstance().scheduler.getCurrentThreadId() ?? 0,
-            `ret=0x${returnAddr.toString(16)}`);
-        const ok = System.getInstance().scheduler.resetEvent(hEvent, true);
+    const resetEvent = (hEvent: number, returnAddr: number): number => {
+        const sched = System.getInstance().scheduler;
+        recordSyncEvent("resetGuest", hEvent, sched.getCurrentThreadId() ?? 0, `ret=0x${returnAddr.toString(16)}`);
+        const ok = sched.resetEvent(hEvent, true);
         logResetEvent(hEvent, ok, returnAddr);
         return ok ? 1 : 0;
+    };
+
+    exports['ResetEvent'] = (ctx, mem, args) => {
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        return resetEvent(args[0], view.getUint32(ctx.esp >>> 0, true));
     };
 
     exports['PulseEvent'] = (ctx, mem, args) => {
@@ -2184,6 +2186,20 @@ const syncModule = (() => {
     return {
         exports,
         reset,
+        registerWin32SyncFastPaths: (dispatcher: ThunkDispatcher) => {
+            dispatcher.registerWin32FastPath("kernel32", "TryEnterCriticalSection", 1, (esp, view, mem) => {
+                const ptr = view.getUint32(esp + 4, true);
+                return overlapsThunkReturn(esp, ptr, CS_SIZE) ? null : tryEnterCriticalSection(ptr, mem);
+            });
+            dispatcher.registerWin32FastPath("kernel32", "InterlockedExchangeAdd", 2, (esp, view, mem) => {
+                const addend = view.getUint32(esp + 4, true);
+                if (addend === 0 || addend + 4 > mem.length) return 0;
+                if (overlapsThunkReturn(esp, addend, 4)) return null;
+                return interlockedExchangeAdd(view, addend, view.getUint32(esp + 8, true));
+            });
+            dispatcher.registerWin32FastPath("kernel32", "ResetEvent", 1, (esp, view) =>
+                resetEvent(view.getUint32(esp + 4, true), view.getUint32(esp, true)));
+        },
         registerFastPathSyncFunctions: (dispatcher: HleDispatcher) => {
             if (dispatcher && typeof dispatcher.registerFastPath === 'function') {
                 dispatcher.registerFastPath('kernel32', 'EnterCriticalSection', fastPathEnterCriticalSection, { poll: PollKind.Neutral });
@@ -2203,3 +2219,5 @@ export const exports: Record<string, ThunkImplementation> = syncModule.exports;
 export function resetSyncState(): void {
     syncModule.reset();
 }
+
+export const registerWin32SyncFastPaths = syncModule.registerWin32SyncFastPaths;

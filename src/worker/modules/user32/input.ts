@@ -4,7 +4,7 @@
  * Atomic implementation for input operations
  */
 
-import { type HleDispatcher, FastPathImplementation, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { type ThunkDispatcher, type HleDispatcher, FastPathImplementation, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Mem } from '../../core/memory/mem-accessor';
 import { PollKind } from '../../core/thunking/poll-spin-detector';
@@ -83,6 +83,19 @@ export interface User32InputState {
     cursor: CursorState;
     ddeInstances: number[];
     ddeConversations: number[];
+}
+
+function windowFromPoint(x: number, y: number): number {
+    // Faithful Win32: walk the top-level Z-order front→back (skip invisible /
+    // WS_DISABLED), first containing window wins, then descend into its children.
+    const found = System.getInstance().windowManager.windowFromPoint(x, y);
+    Logger.verboseLazy(LogCategory.USER32, () => `WindowFromPoint(${x}, ${y}) -> 0x${found.toString(16)}`);
+    return found;
+}
+
+export function registerWin32InputFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("user32", "WindowFromPoint", 2, (esp, view) =>
+        windowFromPoint(view.getInt32(esp + 4, true), view.getInt32(esp + 8, true)));
 }
 
 export function createInputExports(): Record<string, ThunkImplementation> {
@@ -329,16 +342,7 @@ export function createInputExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    exports['WindowFromPoint'] = (ctx, mem, args) => {
-        // POINT passed by value = 2 DWORDs on the stack (args[0]=x, args[1]=y).
-        const x = args[0] | 0;
-        const y = args[1] | 0;
-        // Faithful Win32: walk the top-level Z-order front→back (skip invisible /
-        // WS_DISABLED), first containing window wins, then descend into its children.
-        const found = System.getInstance().windowManager.windowFromPoint(x, y);
-        Logger.verbose(LogCategory.USER32, `WindowFromPoint(${x}, ${y}) -> 0x${found.toString(16)}`);
-        return found;
-    };
+    exports['WindowFromPoint'] = (_ctx, mem, args) => windowFromPoint(args[0] | 0, args[1] | 0);
 
     // HWND ChildWindowFromPoint(HWND hWndParent, POINT pt)
     // POINT passed by value = 2 DWORDs on stack (args[1]=x, args[2]=y)

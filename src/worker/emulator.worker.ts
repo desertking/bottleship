@@ -202,6 +202,7 @@ import { ThreadState } from "./core/scheduler/types";
 import { libHleManager } from "./core/hle-lib/lib-hle-manager";
 import { hookRegistry } from "./core/hooks";
 import { Galaxy } from "./modules/galaxy";
+import { registerWin32FastDispatch } from "./modules/win32-fast-dispatch";
 import { registerFastPathMessageFunctions } from "./modules/user32/message";
 import { registerFastPathFileIOFunctions } from "./modules/kernel32/file-io";
 import { registerFastPathSyncFunctions } from "./modules/kernel32/sync";
@@ -3209,6 +3210,8 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       registerFastPathProcessFunctions(process.dispatcher);
       registerFastPathThreadInformation(process.dispatcher);
       registerFastPathModuleFunctions(process.dispatcher);
+
+      registerWin32FastDispatch(process.dispatcher);
 
       // Tick hooks for time data sync + onTickHook compensation
       if (hypercallDataManager.isInitialized()) {

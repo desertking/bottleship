@@ -4,13 +4,33 @@
  * IsWindow-style state queries. These only read/reparent the shared window map —
  * Z-order / focus / capture core stays in window.ts.
  */
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type ThunkDispatcher, type ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { WindowInfo, windows, getChildZOrderSibling, getZOrderWindow } from './shared-state';
 import { getWindowClass } from './class';
 import { System } from '../../core/system';
 import { VIRTUAL_CURRENT_PROCESS_ID } from '../kernel32/process/virtual-process-manager';
+
+function getWindowThreadProcessId(hWnd: number, lpdwProcessId: number, mem: Uint8Array, view?: DataView): number {
+    const wmWin = System.getInstance().windowManager.getWindow(hWnd);
+    const own = windows.has(hWnd) || !!wmWin;
+    const pid = own ? VIRTUAL_CURRENT_PROCESS_ID >>> 0 : 1;
+    const tid = own ? ((wmWin?.creatorThreadId || System.getInstance().scheduler.getCurrentThreadId()) >>> 0) : 1;
+    if (lpdwProcessId && lpdwProcessId + 4 <= mem.length) {
+        view ??= new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        view.setUint32(lpdwProcessId, pid, true);
+    }
+    return tid;
+}
+
+export function registerWin32WindowQueryFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("user32", "GetWindowThreadProcessId", 2, (esp, view, mem) => {
+        const outPid = view.getUint32(esp + 8, true);
+        if (overlapsThunkReturn(esp, outPid, 4)) return null;
+        return getWindowThreadProcessId(view.getUint32(esp + 4, true), outPid, mem, view);
+    });
+}
 
 export function registerWindowQueryExports(exports: Record<string, ThunkImplementation>): void {
     const getClassFilter = (memory: Uint8Array, ptr: number, isWide: boolean): string | number | null => {
@@ -263,19 +283,7 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         return result;
     };
 
-    exports['GetWindowThreadProcessId'] = (ctx, mem, args) => {
-        const hWnd = args[0] >>> 0;
-        const lpdwProcessId = args[1] >>> 0;
-        const wmWin = System.getInstance().windowManager.getWindow(hWnd);
-        const own = windows.has(hWnd) || !!wmWin;
-        const pid = own ? VIRTUAL_CURRENT_PROCESS_ID >>> 0 : 1;
-        const tid = own ? ((wmWin?.creatorThreadId || System.getInstance().scheduler.getCurrentThreadId()) >>> 0) : 1;
-        if (lpdwProcessId && lpdwProcessId + 4 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setUint32(lpdwProcessId, pid, true);
-        }
-        return tid;
-    };
+    exports['GetWindowThreadProcessId'] = (_ctx, mem, args) => getWindowThreadProcessId(args[0] >>> 0, args[1] >>> 0, mem);
 
     // SetParent - changes the parent of a child window
     exports['SetParent'] = (ctx, mem, args) => {
