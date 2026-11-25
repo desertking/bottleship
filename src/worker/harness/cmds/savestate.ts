@@ -11,7 +11,7 @@ import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
 import { videoEngine } from "../../../video/video-engine";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
-import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, requestLoadOnNextBoot, saveToSlot, startImageStatus } from "../../savestate/host";
+import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, readStartImageFile, requestLoadOnNextBoot, saveToSlot, startImageFileList, startImageStatus } from "../../savestate/host";
 import { haltAtSafePoint, type HaltIo } from "../../savestate/halt";
 import { dispatchFrameSavestates } from "../../core/thunking/callback-resume";
 
@@ -31,6 +31,8 @@ export function registerSavestateCommands(svc: HarnessService): void {
         return { manifest: out.manifest, slot: toBase64(out.slot) };
     });
     svc.register("savestateChunk", async (args) => toBase64(await readSavestateChunk(String(args[0] ?? ""))));
+    svc.register("startImageFiles", () => startImageFileList());
+    svc.register("startImageFile", async (args) => toBase64(await readStartImageFile(String(args[0] ?? ""))));
 }
 
 function readiness(): Readiness {

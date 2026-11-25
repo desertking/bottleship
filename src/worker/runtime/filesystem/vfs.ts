@@ -364,6 +364,10 @@ export class VirtualFileSystem {
     /** The disc's volume label, as GetVolumeInformation reports it for D:\. See manifest emulator.cdLabel. */
     private cdVolumeLabel: string | null = null;
 
+    listOverlayEntries(): { entries: Array<{ path: string; kind: VfsEntryKind; size: number }>; shadowed: string[] } {
+        return this.overlay ? this.overlay.listEntries() : { entries: [], shadowed: [] };
+    }
+
     async describeOverlay(): Promise<string[]> {
         return this.overlay ? this.overlay.describeEntries() : [];
     }
@@ -2518,6 +2522,12 @@ class OpfsOverlay {
      */
     private policy: PathPolicy = DEFAULT_PATH_POLICY;
     private ephemeralFiles = new Map<string, Uint8Array>();
+
+    listEntries(): { entries: Array<{ path: string; kind: VfsEntryKind; size: number }>; shadowed: string[] } {
+        const entries = [...this.entries.values()].map(e => ({ path: e.path, kind: e.kind, size: e.size }));
+        entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        return { entries, shadowed: [...this.shadowed].sort() };
+    }
 
     async describeEntries(): Promise<string[]> {
         const rows: string[] = [];

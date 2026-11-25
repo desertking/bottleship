@@ -101,3 +101,32 @@ describe('binding policy', () => {
         expect(await startImageKey(KEY, 'build')).not.toBe(await startImageKey(now, 'build'));
     });
 });
+
+describe('start image game files', () => {
+    it('writes the files the game had before the save into an empty overlay, and skips a visitor with own files', async () => {
+        const { key, out, served } = await serve();
+        const body = new TextEncoder().encode('temp sound');
+        const hash = await sha256Hex(body);
+        const manifest = { ...out.manifest, files: [{ path: 'C:\\TEMP\\gm', kind: 'dir' as const, size: 0 }, { path: 'C:\\TEMP\\gm\\snd.wav', kind: 'file' as const, size: body.length, hash }] };
+        const s = new Map(served);
+        s.set(`${key}.json`, new TextEncoder().encode(JSON.stringify(manifest)));
+        s.set(`files/${hash}`, body);
+        const written: unknown[] = [];
+        const v = await visitor(s);
+        v.io.overlayEmpty = () => true;
+        v.io.importFiles = async (files) => { written.push(...files.map(f => [f.path, f.kind, f.bytes ? new TextDecoder().decode(f.bytes) : null])); };
+        expect((await stageStartImage(v.io, key, 'anything')).kind).toBe('staged');
+        expect(written).toEqual([['C:\\TEMP\\gm', 'dir', null], ['C:\\TEMP\\gm\\snd.wav', 'file', 'temp sound']]);
+        const own = await visitor(s);
+        own.io.overlayEmpty = () => false;
+        own.io.importFiles = async () => { throw new Error('must not write'); };
+        expect((await stageStartImage(own.io, key, 'ov')).kind).toBe('skipped');
+        const bad = new Map(s);
+        bad.set(`files/${hash}`, new TextEncoder().encode('temp sounX'));
+        const b = await visitor(bad);
+        b.io.overlayEmpty = () => true;
+        b.io.importFiles = async () => undefined;
+        await expect(stageStartImage(b.io, key, 'ov')).rejects.toThrow('does not match');
+        expect(b.pending).toEqual([]);
+    });
+});

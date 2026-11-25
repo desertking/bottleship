@@ -373,6 +373,8 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
             writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
             now: () => performance.now(),
             build: currentBuildSha(),
+            overlayEmpty: () => { const o = System.getInstance().fileSystem.listOverlayEntries(); return o.entries.length === 0 && o.shadowed.length === 0; },
+            importFiles: importOverlayFiles,
         }, key, overlay));
     } catch (e) {
         startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
@@ -408,6 +410,37 @@ export async function checkStartImageAfterLoad(presents: () => number | null, cr
 
 /** @transient(start image that was restored in this worker and still awaits its check) */
 let stagedAfterLoad: string | null = null;
+
+const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, OPEN_EXISTING = 3, CREATE_ALWAYS = 2;
+
+async function importOverlayFiles(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void> {
+    const vfs = System.getInstance().fileSystem;
+    for (const f of files.filter(x => x.kind === 'dir')) await vfs.createDirectory(f.path);
+    for (const f of files.filter(x => x.kind === 'file')) {
+        vfs.ensureParentDirsSync(f.path);
+        const h = await vfs.open(f.path, (GENERIC_READ | GENERIC_WRITE) >>> 0, CREATE_ALWAYS);
+        if (!h) throw new Error(`start image: cannot create ${f.path}`);
+        if (f.bytes && f.bytes.length > 0) await vfs.write(h, f.bytes);
+        await vfs.flushFile(f.path);
+    }
+}
+
+export function startImageFileList(): { entries: Array<{ path: string; kind: 'file' | 'dir'; size: number }>; shadowed: string[] } {
+    requireBoot();
+    return System.getInstance().fileSystem.listOverlayEntries();
+}
+
+export async function readStartImageFile(path: string): Promise<Uint8Array> {
+    requireBoot();
+    const vfs = System.getInstance().fileSystem;
+    const entry = vfs.listOverlayEntries().entries.find(e => e.path === path && e.kind === 'file');
+    if (!entry) throw new Error(`start image: ${path} is not a file in the game's overlay`);
+    const h = await vfs.open(path, GENERIC_READ, OPEN_EXISTING);
+    if (!h) throw new Error(`start image: cannot open ${path}`);
+    const bytes = entry.size > 0 ? await vfs.read(h, entry.size) : new Uint8Array(0);
+    if (bytes.length !== entry.size) throw new Error(`start image: ${path} read ${bytes.length} of ${entry.size} bytes`);
+    return bytes;
+}
 
 export async function exportStartImageSlot(slot: string): Promise<StartImageExport> {
     const identity = requireBoot();

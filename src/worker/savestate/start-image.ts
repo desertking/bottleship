@@ -22,7 +22,10 @@ export interface StartImageManifest {
     slotBytes: number;
     chunks: Array<[hash: string, bytes: number]>;
     createdAt: number;
+    files?: StartImageFile[];
 }
+
+export interface StartImageFile { path: string; kind: 'file' | 'dir'; size: number; hash?: string }
 
 export type StartImageOutcome =
     | { kind: 'off' }
@@ -37,6 +40,8 @@ export interface StartImageIo {
     writePending(slot: string): Promise<void>;
     now(): number;
     build?: string;
+    overlayEmpty?(): boolean;
+    importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
 }
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -79,7 +84,10 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     if (!raw) return { kind: 'none', reason: 'no start image for this boot' };
     let m: StartImageManifest;
     try { m = parseManifest(raw, key); } catch (e) { return { kind: 'none', reason: String((e as Error).message ?? e) }; }
-    if (m.overlay !== overlay) return { kind: 'skipped', reason: 'the game files differ from the start image (own saves or settings)' };
+    const carriesFiles = Array.isArray(m.files);
+    if (carriesFiles ? !(io.overlayEmpty?.() ?? false) : m.overlay !== overlay) {
+        return { kind: 'skipped', reason: 'the game files differ from the start image (own saves or settings)' };
+    }
     const existing = await io.store.read(START_IMAGE_SLOT);
     if (existing && (await sha256Hex(existing)) === m.slotHash) {
         const missing = [];
@@ -98,6 +106,19 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         downloaded++;
         bytes += file.length;
     });
+    if (carriesFiles && m.files!.length > 0) {
+        if (!io.importFiles) throw new Error('start image carries game files, but this boot cannot write them');
+        const files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }> = [];
+        for (const f of m.files!) {
+            if (f.kind === 'dir') { files.push({ path: f.path, kind: 'dir' }); continue; }
+            if (!f.hash || !isChunkHash(f.hash)) throw new Error(`start image file ${f.path} has no content hash`);
+            const body = f.size === 0 ? new Uint8Array(0) : await io.fetchBytes(`files/${f.hash}`, Math.min(MAX_FILE_BYTES, f.size));
+            if (!body || body.length !== f.size || (await sha256Hex(body)) !== f.hash) throw new Error(`start image file ${f.path} is missing or does not match`);
+            files.push({ path: f.path, kind: 'file', bytes: body });
+            bytes += body.length;
+        }
+        await io.importFiles(files);
+    }
     const slot = await io.fetchBytes(`${key}.bss`, Math.min(MAX_FILE_BYTES, m.slotBytes));
     if (!slot || (await sha256Hex(slot)) !== m.slotHash) throw new Error('start image state is missing or does not match its manifest');
     const needed = slotChunks(slot);
