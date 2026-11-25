@@ -125,6 +125,7 @@ interface SavedDcState {
     textColor: string;
     textColorValue: number;
     bkMode: number;
+    stretchMode?: number;
     bkColor: string;
     font: string;
     fontSize: number;
@@ -140,6 +141,7 @@ export interface DcState {
     textColor: string;
     textColorValue: number;
     bkMode: number;
+    stretchMode?: number;
     bkColor: string;
     font: string;
     fontSize: number; // Cached font size to avoid regex parsing
@@ -185,7 +187,7 @@ export const GDI_OBJECT_FIELDS = {
 } as const satisfies Record<keyof GDIObject, FieldPolicy>;
 
 export const DC_STATE_FIELDS = {
-    brushColor: 'save', textColor: 'save', textColorValue: 'save', bkMode: 'save', bkColor: 'save', font: 'save',
+    brushColor: 'save', textColor: 'save', textColorValue: 'save', bkMode: 'save', stretchMode: 'save', bkColor: 'save', font: 'save',
     fontSize: 'save', fontQuality: 'save', textEscapement: 'save', textAlign: 'save', appliedFont: 'derive',
     appliedFillStyle: 'derive', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', cachedImageData: 'derive',
     cachedPixels32: 'derive', imageDataDirty: 'derive', dirty: 'save', dirtyRect: 'save', windowBlit: 'save', hwnd: 'save',
@@ -194,7 +196,7 @@ export const DC_STATE_FIELDS = {
 
 export const SAVED_DC_FIELDS = {
     clip: 'save', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', brushColor: 'save', textColor: 'save',
-    textColorValue: 'save', bkMode: 'save', bkColor: 'save', font: 'save', fontSize: 'save', fontQuality: 'save',
+    textColorValue: 'save', bkMode: 'save', stretchMode: 'save', bkColor: 'save', font: 'save', fontSize: 'save', fontQuality: 'save',
     textEscapement: 'save', textAlign: 'save', posX: 'save', posY: 'save',
 } as const satisfies Record<keyof SavedDcState, FieldPolicy>;
 
@@ -1189,7 +1191,7 @@ export class GDIContext {
             hBrush: state.hBrush, hPen: state.hPen, hFont: state.hFont, hBitmap: state.hBitmap,
             brushColor: state.brushColor, textColor: state.textColor,
             textColorValue: state.textColorValue,
-            bkMode: state.bkMode, bkColor: state.bkColor,
+            bkMode: state.bkMode, stretchMode: state.stretchMode, bkColor: state.bkColor,
             font: state.font, fontSize: state.fontSize, fontQuality: state.fontQuality,
             textEscapement: state.textEscapement, textAlign: state.textAlign,
             posX: pos.x, posY: pos.y,
@@ -1227,6 +1229,7 @@ export class GDIContext {
         state.textColor = saved.textColor;
         state.textColorValue = saved.textColorValue;
         state.bkMode = saved.bkMode;
+        state.stretchMode = saved.stretchMode;
         state.bkColor = saved.bkColor;
         state.font = saved.font;
         state.fontSize = saved.fontSize;

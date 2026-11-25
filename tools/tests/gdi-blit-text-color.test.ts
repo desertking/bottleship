@@ -25,3 +25,28 @@ for (const stretch of [false, true]) for (const rop of [0x42, 0xff0062]) {
         expect(colors).toEqual(['#ff0000', '#ff0000']);
     });
 }
+
+test('StretchBlt preserves key colours unless the destination DC requests HALFTONE', () => {
+    const usedSmoothing: boolean[] = [];
+    const src = { canvas: {} };
+    const dst = {
+        canvas: {},
+        imageSmoothingEnabled: true,
+        drawImage() { usedSmoothing.push(this.imageSmoothingEnabled); },
+    };
+    const state: { stretchMode?: number } = {};
+    const gdi = {
+        contexts: new Map([[1, dst], [2, src]]),
+        hdcStates: new Map([[1, state]]),
+        getLinkedSurface() { return 0; },
+        clipCopyRect(_h: number, x: number, y: number, w: number, h: number) { return { x, y, w, h }; },
+        beginClipOn() { return false; },
+        markDirty() {}, expandDirtyRect() {}, invalidateImageDataCache() {},
+    } as never;
+    for (const mode of [undefined, 3, 4]) {
+        state.stretchMode = mode;
+        expect(stretchBlt(gdi, 1, 0, 0, 100, 20, 2, 0, 0, 50, 10, 0xcc0020)).toBe(true);
+        expect(dst.imageSmoothingEnabled).toBe(true);
+    }
+    expect(usedSmoothing).toEqual([false, false, true]);
+});

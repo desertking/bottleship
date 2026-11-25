@@ -17,7 +17,7 @@ import { SystemResourceProvider } from '../../core/resources/system-resource-pro
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
 import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss } from './gdi-objects';
 import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
-import { patBlt } from './gdi-blit';
+import { drawStretchedBitmap, patBlt, STRETCH_BLACKONWHITE, STRETCH_HALFTONE } from './gdi-blit';
 import { extTextOut } from './ext-text-out';
 import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths } from './text-extent-cache';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -550,7 +550,7 @@ function dibToCanvas(
         const tmpCtx = tmpCanvas.getContext('2d')!;
         tmpCtx.putImageData(imgData, 0, 0);
         const clipped = gdi.beginClipOn(hdc, dcCtx);
-        dcCtx.drawImage(tmpCanvas, xSrc, 0, srcW, drawHeight, xDest, yDest, outW, outH);
+        drawStretchedBitmap(gdi, hdc, dcCtx, tmpCanvas, xSrc, 0, srcW, drawHeight, xDest, yDest, outW, outH);
         if (clipped) dcCtx.restore();
     }
 
@@ -1539,13 +1539,18 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return setPixel(args[0], args[1] | 0, args[2] | 0, args[3] >>> 0) === 0xFFFFFFFF ? 0 : 1;
     };
 
-    // SetStretchBltMode - sets bitmap stretching mode
-    exports['SetStretchBltMode'] = (ctx, mem, args): number => {
-        const hdc = args[0];
+    exports['GetStretchBltMode'] = (_ctx, _mem, args): number => {
+        const dc = System.getInstance().gdiContext.hdcStates.get(args[0]);
+        return dc ? (dc.stretchMode ?? STRETCH_BLACKONWHITE) : 0;
+    };
+
+    exports['SetStretchBltMode'] = (_ctx, _mem, args): number => {
+        const dc = System.getInstance().gdiContext.hdcStates.get(args[0]);
         const mode = args[1];
-        Logger.verbose(LogCategory.GDI32, `SetStretchBltMode(hdc=0x${hdc.toString(16)}, mode=${mode})`);
-        // Return previous mode (stub: return BLACKONWHITE=1)
-        return 1;
+        if (!dc || mode < STRETCH_BLACKONWHITE || mode > STRETCH_HALFTONE) return 0;
+        const previous = dc.stretchMode ?? STRETCH_BLACKONWHITE;
+        dc.stretchMode = mode;
+        return previous;
     };
 
     // PatBlt - pattern block transfer

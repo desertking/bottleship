@@ -444,6 +444,26 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
     }
 }
 
+export const STRETCH_BLACKONWHITE = 1;
+export const STRETCH_HALFTONE = 4;
+
+/** Keep source colours exact for GDI bitmap magnification, including pixels
+ * that will later be compared against a DirectDraw colour key. */
+export function drawStretchedBitmap(
+    gdi: GDIContext,
+    hdc: number,
+    ctx: OffscreenCanvasRenderingContext2D,
+    ...args: Parameters<OffscreenCanvasRenderingContext2D["drawImage"]>
+): void {
+    const smoothing = ctx.imageSmoothingEnabled;
+    ctx.imageSmoothingEnabled = gdi.hdcStates.get(hdc)?.stretchMode === STRETCH_HALFTONE;
+    try {
+        ctx.drawImage(...args);
+    } finally {
+        ctx.imageSmoothingEnabled = smoothing;
+    }
+}
+
 export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDest: number, wDest: number, hDest: number,
            hdcSrc: number, xSrc: number, ySrc: number, wSrc: number, hSrc: number, rop: number): boolean {
 
@@ -559,7 +579,7 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
         if (isOverlayDest) {
             // Use native Canvas scaling (much faster!)
             if (rop === 0x00CC0020) { // SRCCOPY
-                destCtx.drawImage(srcCanvas, xSrc, ySrc, wSrc, hSrc, xDest, yDest, wDest, hDest);
+                drawStretchedBitmap(gdi, hdcDest, destCtx, srcCanvas, xSrc, ySrc, wSrc, hSrc, xDest, yDest, wDest, hDest);
                 gdi.setOverlayDirty(true);
                 const destState = gdi.hdcStates.get(hdcDest);
                 if (destState) {
@@ -622,12 +642,14 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
                                 // Textures: canvas + CPU memory (may be read via Lock/Unlock)
 
                                 // Update dest canvas directly with scaled source (always fast!)
-                                destCtx.drawImage(srcCanvas, xSrc, ySrc, wSrc, hSrc, xDest, yDest, wDest, hDest);
+                                drawStretchedBitmap(gdi, hdcDest, destCtx, srcCanvas, xSrc, ySrc, wSrc, hSrc, xDest, yDest, wDest, hDest);
 
                                 const isSysMem = (surfaceState.caps & DDSCAPS_SYSTEMMEMORY) !== 0;
                                 const isPrimary = (surfaceState.caps & DDSCAPS_PRIMARYSURFACE) !== 0;
                                 const isBackBuffer = (surfaceState.caps & DDSCAPS_BACKBUFFER) !== 0;
-                                const needsCpuCopy = isSysMem;
+                                const needsCpuCopy = isSysMem && xSrc === 0 && ySrc === 0 && xDest === 0 && yDest === 0 &&
+                                    wSrc === wDest && hSrc === hDest && wSrc === userObj.width && hSrc === userObj.height &&
+                                    wDest === surfaceState.width && hDest === surfaceState.height;
                                 if (needsCpuCopy && surfaceHasActiveWriteLease(surfaceState)) {
                                     // Lease guard: the SYSMEM CPU copy writes surface pixel
                                     // memory. Skip while the guest holds a writable Lock lease on
@@ -762,7 +784,7 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
 
         if (rop === SRCCOPY) {
             // Simple copy (default behavior)
-            destCtx.drawImage(
+            drawStretchedBitmap(gdi, hdcDest, destCtx,
                 srcCanvas,
                 xSrc, ySrc, wSrc, hSrc,  // Source rectangle
                 xDest, yDest, wDest, hDest // Destination rectangle
@@ -808,7 +830,7 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
         } else {
             // Unknown ROP code - fallback to SRCCOPY
             Logger.warn(LogCategory.GDI32, `stretchBlt: Unknown ROP code 0x${rop.toString(16)}, using SRCCOPY`);
-            destCtx.drawImage(
+            drawStretchedBitmap(gdi, hdcDest, destCtx,
                 srcCanvas,
                 xSrc, ySrc, wSrc, hSrc,
                 xDest, yDest, wDest, hDest
