@@ -195,6 +195,39 @@ async function d3dCases() {
         }, pixels);
     };
     await measureDraw("DrawPrimitiveUP FFP strip", false, 5);
+    {
+        const n = 96, stride = 16;
+        adapter.setFVF(0x42);
+        for (const s of [2, 3, 256]) adapter.setTransform(s, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
+        const strips = Array.from({ length: 16 }, (_, k) => {
+            const data = new Uint8Array(n * stride);
+            const view = new DataView(data.buffer);
+            for (let j = 0; j < n; j++) {
+                const x = -0.95 + (j >> 1) * (1.9 / (n / 2)), y = 0.9 - k * 0.11 - (j & 1) * 0.08;
+                view.setFloat32(j * stride, x, true);
+                view.setFloat32(j * stride + 4, y, true);
+                view.setFloat32(j * stride + 8, 0.5, true);
+                view.setUint32(j * stride + 12, (0xff204080 + k * 0x0a0b0c) >>> 0, true);
+            }
+            return data;
+        });
+        await measure("DrawPrimitiveUP FFP 96-vertex strip", strips.length * frames, async () => {
+            let elapsed = 0;
+            for (let frame = 0; frame < frames; frame++) {
+                adapter.clear(1, 0xff112233, 1, 0);
+                const start = performance.now();
+                for (const strip of strips) {
+                    mem.set(strip, VERTICES);
+                    check(draw(thunkContext, mem, [DEVICE, 5, n - 2, VERTICES, stride]));
+                }
+                elapsed += performance.now() - start;
+                check(await present(full));
+                await device.queue.onSubmittedWorkDone();
+            }
+            return elapsed;
+        }, pixels);
+        adapter.setFVF(0x44);
+    }
 
     const shaderWords = new Uint32Array(mem.buffer);
     shaderWords.set([0x20000000, 0x40020000, 0x40040005, 0xffffffff], 0x6000 / 4);
@@ -295,6 +328,7 @@ async function d3dCases() {
 }
 
 Logger.setGlobalEnabled(false);
+if (location.search.includes("cpuup")) (globalThis as { __d3dUpCpuConvert?: boolean }).__d3dUpCpuConvert = true;
 Mem.bind(() => mem);
 try {
     await bltCases();

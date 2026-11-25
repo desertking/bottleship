@@ -170,7 +170,7 @@ import { PipelineFactory } from "./pipeline-factory";
 import { ClearPipeline, clipClearRectsToViewport } from "./clear-pipeline";
 import { MsaaColorManager } from "./msaa-color-manager";
 import { ColorKeyBlitPipeline, packBlitColorKey } from "./colorkey-blit-pipeline";
-import { VertexConverter, GPU_VERTEX_THRESHOLD, GpuVertexConversionResult, computeFvfStride, OUTPUT_VERTEX_BYTES, OUTPUT_VERTEX_U32S } from "./compute/vertex-converter";
+import { VertexConverter, GPU_VERTEX_THRESHOLD, upGpuVertexThreshold, GpuVertexConversionResult, computeFvfStride, OUTPUT_VERTEX_BYTES, OUTPUT_VERTEX_U32S } from "./compute/vertex-converter";
 import type { VertexBlendInput } from "./compute/vertex-converter";
 import { TextureConverter, applyTextureConverterDebugPaintCPU } from "../shared/texture-converter";
 import { FFPLightingState } from "../../../modules/ddraw/d3d/ffp-lighting";
@@ -2552,7 +2552,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
         const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
-            ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
+            ? Number.MAX_SAFE_INTEGER : upGpuVertexThreshold();
 
 
         // Calculate required buffer sizes
@@ -3027,7 +3027,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
         const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
-            ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
+            ? Number.MAX_SAFE_INTEGER : upGpuVertexThreshold();
 
 
         const _tIScan = drawCostProfiler.now();

@@ -30,7 +30,7 @@ const server = Bun.serve({
 const profile = await mkdtemp(join(tmpdir(), "legacy-graphics-"));
 const proc = Bun.spawn([browser, "--headless", "--mute-audio", "--disable-dev-shm-usage",
     "--no-first-run", "--disable-background-networking", "--disable-sync", "--disable-features=PushMessaging,Translate", "--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-    `--user-data-dir=${profile}`, server.url.href], { stderr: "inherit", stdout: "inherit" });
+    `--user-data-dir=${profile}`, server.url.href + (process.env.BENCH_QUERY ?? "")], { stderr: "inherit", stdout: "inherit" });
 let timeout: Timer | undefined;
 try {
     const raw = await Promise.race([
