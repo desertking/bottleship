@@ -190,7 +190,10 @@ const rowSpanValid = (mem: Uint8Array, base: number, pitch: number, rows: number
 
 // @transient(synchronous CPU stretch scratch)
 let stretchSampleMap = new Int32Array(0);
-let stretchSourceWidth = 0, stretchDestWidth = 0;
+// @transient(key of the synchronous CPU stretch scratch)
+let stretchSourceWidth = 0;
+// @transient(key of the synchronous CPU stretch scratch)
+let stretchDestWidth = 0;
 function stretchSamples(srcWidth: number, dstWidth: number): Int32Array | null {
     if (dstWidth > 8192) return null;
     if (stretchSampleMap.length < dstWidth) stretchSampleMap = new Int32Array(dstWidth);
@@ -486,11 +489,14 @@ export const copySurfaceRegionWithColorKey = (
     const ckHigh = ((colorKey.high >>> 0) & ckMask) >>> 0;
 
     const ckRange = ckHigh - ckLow;
+    const singleKey = ckRange === 0;
+    const mask32 = ckMask | 0;
+    const key32 = ckLow | 0;
     const byteBase = mem.byteOffset;
     const view16 = bytesPerPixel === 2 && (byteBase & 1) === 0
         ? new Uint16Array(mem.buffer, byteBase, mem.length >>> 1) : null;
     const view32 = bytesPerPixel === 4 && (byteBase & 3) === 0
-        ? new Uint32Array(mem.buffer, byteBase, mem.length >>> 2) : null;
+        ? new Int32Array(mem.buffer, byteBase, mem.length >>> 2) : null;
 
     for (let y = 0; y < height; y++) {
         const srcAbsOffset = src.surfacePtr + (srcRect.top + y) * src.pitch + srcRect.left * bytesPerPixel;
@@ -514,6 +520,13 @@ export const copySurfaceRegionWithColorKey = (
         }
         if (view16 && ((srcRelOffset | dstRelOffset) & 1) === 0) {
             const s16 = srcRelOffset >>> 1, d16 = dstRelOffset >>> 1;
+            if (singleKey) {
+                for (let x = 0; x < width; x++) {
+                    const pixel = view16[s16 + x]!;
+                    if ((pixel & ckMask) !== ckLow) view16[d16 + x] = pixel;
+                }
+                continue;
+            }
             for (let x = 0; x < width; x++) {
                 const pixel = view16[s16 + x]!;
                 const keyOffset = ((pixel & ckMask) - ckLow) >>> 0;
@@ -524,9 +537,16 @@ export const copySurfaceRegionWithColorKey = (
         }
         if (view32 && ((srcRelOffset | dstRelOffset) & 3) === 0) {
             const s32 = srcRelOffset >>> 2, d32 = dstRelOffset >>> 2;
+            if (singleKey) {
+                for (let x = 0; x < width; x++) {
+                    const pixel = view32[s32 + x]!;
+                    if ((pixel & mask32) !== key32) view32[d32 + x] = pixel;
+                }
+                continue;
+            }
             for (let x = 0; x < width; x++) {
-                const pixel = view32[s32 + x]! >>> 0;
-                const keyOffset = ((pixel & ckMask) - ckLow) >>> 0;
+                const pixel = view32[s32 + x]!;
+                const keyOffset = ((pixel & mask32) - key32) >>> 0;
                 if (keyOffset <= ckRange) continue;
                 view32[d32 + x] = pixel;
             }
