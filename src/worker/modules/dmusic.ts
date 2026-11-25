@@ -157,8 +157,11 @@ function waveKey(bytes: Uint8Array): string {
     return `${bytes.length}:${h1 >>> 0}:${h2 >>> 0}`;
 }
 
+// @transient(host-side decode work for wave data already owned by loaded objects; rebuilt from source on restore)
 const pendingWaveSteps: Array<(maxBlocks: number) => boolean> = [];
+// @transient(host timer for the background wave decode)
 let waveStepTimer: ReturnType<typeof setTimeout> | null = null;
+// @transient(size bookkeeping of the host decode cache)
 const waveCacheBytes = new WeakMap<Map<string, WaveData>, number>();
 
 function scheduleWaveSteps(): void {
