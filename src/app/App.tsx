@@ -2111,7 +2111,7 @@ export default function App() {
           event.movementX, event.movementY,
         );
         inputDevice.setButtonsMask(event.buttons, "hw-mouse");
-        inputDevice.commit();
+        inputDevice.commitNow();
         recordSample(inputView, 0, 0, event.movementX, event.movementY);
         // The lock supplies motion directly; nothing here tracks an absolute host
         // position, so releasing it must re-seat rather than resume an old one.
@@ -2151,7 +2151,9 @@ export default function App() {
       const dinputDY = Math.round(event.movementY * scaleY);
       Atomics.add(inputView, INPUT_INDEX.dinputDX, dinputDX);
       Atomics.add(inputView, INPUT_INDEX.dinputDY, dinputDY);
-      inputDevice.commit();
+      // A stalled compositor can stop rAF while the guest keeps rendering and
+      // polling the SAB. Publish hardware motion as soon as the event arrives.
+      inputDevice.commitNow();
       recordSample(inputView, 0, 0, dinputDX, dinputDY);
     };
 
