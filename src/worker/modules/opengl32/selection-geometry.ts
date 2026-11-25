@@ -3,7 +3,7 @@ import { GL_CLIP_PLANE0, GL_CULL_FACE } from "./constants";
 import { selectDraw, selectionDepth } from "./selection";
 
 const MAX_TRANSFORMS = 8;
-const MAX_ARRAY_GEOMETRIES = 128;
+const MAX_ARRAY_GEOMETRIES = 256;
 const MAX_ARRAY_VERTICES = 4096;
 
 type Pick = {

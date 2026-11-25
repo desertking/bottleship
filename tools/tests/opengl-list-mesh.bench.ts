@@ -36,7 +36,7 @@ function rig(enabled: boolean) {
     const material = gl.exports.glMaterialfv.bind(null, null as never, mem);
     const materialA = [GL.GL_FRONT_AND_BACK, GL.GL_DIFFUSE, 256];
     const materialB = [GL.GL_FRONT_AND_BACK, GL.GL_DIFFUSE, 272];
-    call("glSelectBuffer", 4096, 65536);
+    call("glSelectBuffer", 4096, 1 << 19);
     function select(pickX: number, pickY: number, scale: number) {
         const projection = ctx.projectionStack.stack[0];
         projection[0] = projection[5] = scale;
