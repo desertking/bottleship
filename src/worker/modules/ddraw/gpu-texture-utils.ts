@@ -1952,6 +1952,44 @@ export function createRGB565Texture(
     }
 }
 
+/**
+ * Expand a packed BGR24 scanout directly to the texture's channel order.
+ * The legacy CPU scanout's exact black key checks the first byte of packed
+ * 24-bit pixels. Reproduce that alpha rule while leaving all RGB bytes intact.
+ */
+export function uploadPackedRgb888Scanout(
+    queue: GPUQueue,
+    texture: GPUTexture,
+    mem: Uint8Array,
+    ptr: number,
+    width: number,
+    height: number,
+    pitch: number,
+    scratch: Uint8Array,
+    exactBlackKey: boolean,
+): void {
+    mem = toPlainGuestMemory(mem);
+    const bytesPerRow = width * 4;
+    const output = new Uint32Array(scratch.buffer, scratch.byteOffset, width * height);
+    const isBgra = texture.format === "bgra8unorm";
+    let dst = 0;
+    for (let y = 0; y < height; y++) {
+        let src = ptr + y * pitch;
+        for (let x = 0; x < width; x++, src += 3) {
+            const b = mem[src], g = mem[src + 1], r = mem[src + 2];
+            const alpha = exactBlackKey && b === 0 ? 0 : 0xff000000;
+            output[dst++] = alpha | (g << 8) | (isBgra ? b | (r << 16) : r | (b << 16));
+        }
+    }
+    beforeQueueWrite(texture);
+    queue.writeTexture(
+        { texture },
+        scratch as GPUAllowSharedBufferSource,
+        { bytesPerRow, rowsPerImage: height },
+        { width, height },
+    );
+}
+
 export function uploadToGPUTexture(
     queue: GPUQueue,
     texture: GPUTexture,

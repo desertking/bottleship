@@ -135,6 +135,7 @@ async function run(name: string, format: typeof RGB565, hud: boolean, sprites: b
                 mem.fill(frame % 2 ? 0xb4 : 0x21, back.surfacePtr, back.surfacePtr + back.height * back.pitch);
                 if (front.srcColorKey) {
                     mem.fill(0, back.surfacePtr + 3 * back.pitch, back.surfacePtr + 9 * back.pitch);
+                    for (let x = 0; x < WIDTH; x++) mem[back.surfacePtr + 4 * back.pitch + x * 3 + 2] = 0xb4;
                 }
                 setAuthorityCpu(back);
             }

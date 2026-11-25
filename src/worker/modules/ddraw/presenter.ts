@@ -13,6 +13,7 @@ import { framePacer } from "../../core/frame-pacer";
 import {
     uploadToGPUTexture,
     uploadRGB565ToGPU,
+    uploadPackedRgb888Scanout,
     createRGB565Texture,
     createGPUTexture,
     resolvePalette,
@@ -610,21 +611,28 @@ export class DDrawPresenter implements RenderActive {
                         }
                     }
 
-                    // Full 24- and 32-bit CPU frames can take the executor's packed GPU
-                    // upload instead of expanding/swizzling every pixel on the worker.
-                    // In packed RGB888 the legacy CPU upload also clears alpha
-                    // for raw black whenever keying is enabled. An exact black
-                    // key has the same result in the packed GPU converter.
+                    // A CPU-backed BGR24 scanout (including Karomatix) already
+                    // holds the exact pixels. Expand straight into the upload's
+                    // channel order in one pass and keep the normal key alpha.
                     const key = surface.srcColorKey;
-                    const exactBlackRgb888 = surface.format.bpp === 24 && key &&
-                        ((key.low | key.high) & 0xffffff) === 0;
-                    if (appendFlip && isRenderSurface(surface) && surface.gpuDirty && surface.gpuTexture &&
-                        !commit && (!key || exactBlackRgb888) &&
+                    const exactBlackKey = !!key && ((key.low | key.high) & 0xffffff) === 0;
+                    const texture = surface.gpuTexture;
+                    if (options?.flip && isRenderSurface(surface) && surface.gpuDirty && texture &&
+                        !commit && (!key || exactBlackKey) &&
                         (!surface.dirtyRegion || rectCoversSurface(surface.dirtyRegion, surface)) &&
-                        (surface.format.bpp === 24 || surface.format.bpp === 32) && surface.format.rMask === 0xff0000 &&
+                        surface.format.bpp === 24 && surface.format.rMask === 0xff0000 &&
                         surface.format.gMask === 0xff00 && surface.format.bMask === 0xff &&
-                        !surface.format.fourCC) {
-                        executor.syncSurfaceFromMemory(surface);
+                        !surface.format.fourCC && surface.pitch >= surface.width * 3 &&
+                        surface.surfacePtr + surface.pitch * surface.height <= mem.length &&
+                        (texture.format === "rgba8unorm" || texture.format === "bgra8unorm")) {
+                        const size = surface.width * surface.height * 4;
+                        if (!surface.rgbaPaddedScratch || surface.rgbaPaddedScratch.length < size) {
+                            surface.rgbaPaddedScratch = new Uint8Array(size);
+                        }
+                        uploadPackedRgb888Scanout(queue, texture, mem, surface.surfacePtr,
+                            surface.width, surface.height, surface.pitch, surface.rgbaPaddedScratch, exactBlackKey);
+                        surface.dirtyRegion = undefined;
+                        markGpuSyncedFromCpu(surface);
                     }
                     if (uploads) {
                         if (isRenderSurface(surface) && surface.gpuDirty && !isRGB565 && !isPalette8) {
