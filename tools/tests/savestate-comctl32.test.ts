@@ -48,6 +48,7 @@ describe("comctl32 participant", () => {
         const values: Comctl32State = {
             nextImageListHandle: 7, nextIconHandle: 0x2010, nextPropPageHandle: 0x8010, propPageHandles: [[0x8005, 0x600000]],
             nextSheetId: 4, flatSb: { windows: [0x10002, 0x10003], props: [[0x10002, [[1, 2], [3, 4]]]] },
+            imageLists: [[2, { count: 3, bkColor: 0xffffffff, cx: 16, cy: 16, flags: 0x21, cGrow: 4, cInitial: 4 }]],
         };
         expect(Object.keys(values).sort()).toEqual(Object.keys(base).sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof Comctl32State, unknown]>) {
@@ -58,12 +59,11 @@ describe("comctl32 participant", () => {
         }
     });
 
-    test("refuses image lists by count and handle", () => {
+    test("saves image lists by handle", () => {
         const c = used();
-        (c.imageLists as Map<number, unknown>).set(1, {}).set(2, {});
-        expect(() => c.captureSavestate()).toThrow("comctl32: 2 image list(s) are not part of a v1 savestate (0x1, 0x2)");
-        (c.imageLists as Map<number, unknown>).clear();
-        expect(() => c.captureSavestate()).not.toThrow();
+        const list = { count: 1, bkColor: 0, cx: 32, cy: 32, flags: 1, cGrow: 1, cInitial: 1 };
+        (c.imageLists as Map<number, unknown>).set(1, list);
+        expect(c.captureSavestate().imageLists).toEqual([[1, list]]);
     });
 
     test("refuses an open property sheet by count", () => {
@@ -85,9 +85,9 @@ describe("comctl32 participant", () => {
         const undo = c.registerSavestate();
         try {
             expect(savestateParticipants.coveredModules().has("comctl32")).toBe(true);
-            expect(savestateParticipants.schemas().comctl32).toEqual({ version: 1, schemaHash: "32eba138abc2f340" });
-            (c.imageLists as Map<number, unknown>).set(1, {});
-            expect(() => savestateParticipants.all().find(p => p.id === "comctl32")!.capture({} as never)).toThrow(CaptureRefusal);
+            expect(savestateParticipants.schemas().comctl32).toEqual({ version: 2, schemaHash: "4f143ccad1e1a064" });
+            expect(() => savestateParticipants.all().find(p => p.id === "comctl32")!.capture({} as never)).not.toThrow();
+            expect(CaptureRefusal).toBeDefined();
         } finally {
             undo();
         }
