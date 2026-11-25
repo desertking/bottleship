@@ -1,3 +1,67 @@
+# Win32-Fast-Dispatch · Bündelkern B51
+
+Basis ist `ab682f2f` auf `kern/b51-buendel`. Die Implementierung liegt mit `3164bf44` auf `perf/win32-fastdispatch` im Worktree `wt-codex-w32fd`. Der Schalter gilt spielübergreifend und steht standardmäßig auf **AUS**. Im Harness vor dem Laden `setWorkerFlag("__win32FastDispatch", true)` setzen. Mit `false` und erneutem Laden werden die neuen Pfade abgemeldet.
+
+## Auswahl aus den Profilen
+
+Aus `~/tools/profil_auswertung/STAND.sqlite3` wurden 404 reguläre Profilfenster mit API-Zählern über elf Spiele verwendet. Die beiden Namensvarianten für Half-Life 2D wurden zusammengeführt. Gezählt wurde je kleingeschriebenem DLL-/API-Namen über alle Paket- und Kernvarianten. Die Summen stimmen mit `jp` in den entsprechenden lokalen Rohprofilen aus `~/tools/profil_rekorder/daten/` überein. `jp` enthält abgeschnittene Zeitlisten mit teils hochgerechneten Aufrufzahlen. APIs auf Gast-, WASM- und schnellen JS-Pfaden sind darin nur lückenhaft sichtbar. Die Zahlen geben die beobachtete Rangfolge der Kandidaten an. Die Profilzeit je Aufruf umfasst API-Arbeit, Messung und mögliche Wartezeit. Die Mikrobenchmarks unten messen den Dispatch-Pfad separat.
+
+Die ersten fünf Win32-Aufrufränge sind abgedeckt. `SwapBuffers` (522.641 Aufrufe) hat Renderarbeit und `SleepEx` (296.121) sowie `WaitForSingleObject` (111.427) können den Thread parken. `CallWindowProcA` (106.235), `DefWindowProcA` (100.341) und `DispatchMessageA` (49.393) können Gastcode aufrufen. Diese Aufrufe brauchen andere Ansätze. `TranslateMessage` und `SelectObject` haben eigene Queue- bzw. GDI-Zustandsarbeit. `InterlockedExchangeAdd` ist die einzige Interlocked-Variante mit einem ausgewiesenen Zähler. `TlsGetValue` deckt den synchronen JS-Rückfall der vorhandenen TLS-Gast- und WASM-Pfade ab.
+
+Der Bündelkern bringt bereits schnelle Pfade für `EnterCriticalSection`, `LeaveCriticalSection`, `QueryPerformanceCounter`, `GetTickCount`, `timeGetTime`, `PeekMessageA/W` und `GetAsyncKeyState` mit. Die niedrigen beobachteten Zähler für Enter (35), Leave (1) und PeekMessageA (60) erfassen nur einen Teil ihrer Nutzung. Die Messung unten verwendet die 15 neu angebundenen APIs.
+
+## Mikrobenchmark
+
+Bun 1.4.4 auf Intel Core i7-7700T. Vorher und nachher sind **AUS und EIN im selben Quellstand**. Beide Arme verwenden den produktiven OUT-Dispatcher und dieselben HLE-Implementierungen, mit RAM-/Register-Fixture und einem Scheduler-Adapter für die Übergänge. Der zweite Lauf enthält sieben abwechselnd angeordnete A/B-Paare mit je 100.000 Aufrufen pro Arm und Runde, nach 50.000 Aufrufen Aufwärmung pro Arm. `TryEnterCriticalSection` ist in der Messschleife von einem anderen Thread belegt. `joyGetPosEx` liest einen verbundenen Controller. Bei Rect- und POINT-Abfragen dient ein untergeordnetes Fenster als Ziel.
+
+| API | Profilaufrufe | Profilzeit ms | AUS µs/Aufruf | EIN µs/Aufruf | Änderung ↓ besser |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `user32:GetClientRect` | 1.843.390 | 8.826 | 1,482 | 0,931 | −37,2 % |
+| `user32:ClientToScreen` | 733.706 | 3.755 | 2,059 | 1,735 | −15,7 % |
+| `kernel32:GetLocalTime` | 634.198 | 8.111 | 0,980 | 0,643 | −34,4 % |
+| `user32:GetWindowRect` | 626.623 | 4.131 | 0,798 | 0,656 | −17,8 % |
+| `kernel32:GetSystemTime` | 574.740 | 3.166 | 1,118 | 0,605 | −45,9 % |
+| `gdi32:GdiFlush` | 432.172 | 1.790 | 0,600 | 0,462 | −23,0 % |
+| `kernel32:ResetEvent` | 281.996 | 3.149 | 1,277 | 0,933 | −27,0 % |
+| `kernel32:TryEnterCriticalSection` | 207.725 | 2.812 | 1,159 | 0,714 | −38,4 % |
+| `winmm:joyGetPosEx` | 185.366 | 1.698 | 1,034 | 0,705 | −31,8 % |
+| `user32:ScreenToClient` | 107.222 | 684 | 1,724 | 1,429 | −17,1 % |
+| `user32:WindowFromPoint` | 104.910 | 547 | 1,588 | 1,130 | −28,9 % |
+| `kernel32:GetThreadLocale` | 18.843 | 74 | 1,071 | 0,633 | −40,9 % |
+| `user32:GetWindowThreadProcessId` | 17.585 | 80 | 1,305 | 0,718 | −45,0 % |
+| `kernel32:InterlockedExchangeAdd` | 204 | 17 | 2,226 | 1,119 | −49,7 % |
+| `kernel32:TlsGetValue` | — | — | 1,061 | 0,643 | −39,4 % |
+
+Im ersten Lauf lagen die Medianzeiten ebenfalls bei allen APIs niedriger, um 14,2 bis 52,6 %. Die absoluten Zeiten schwankten zwischen den Läufen. Die Tabelle misst Aufrufkosten auf diesem Host. Spiel-FPS und Ladezeiten wurden nicht gemessen.
+
+```sh
+systemd-run --user --scope -p MemoryMax=3G -p MemorySwapMax=2G nice -n 19 \
+  bun tools/tests/win32-fast-dispatch.bench.ts
+```
+
+## Gastvertrag und Prüfung
+
+Der schnelle Pfad liest die festen stdcall-Argumente vom Gaststack und liefert EAX direkt. Er überspringt das Kopieren des CPU-Kontexts, das Materialisieren der Flags und die generische Behandlung von Ergebnisobjekten. Die Aufrufe durchlaufen weiterhin `onThunkEnter` und den synchronen `THUNK_STUB`-Übergang mit der RET-Bereinigung der jeweiligen API. Virtuelle Zeit und Hypercall-Zeitseite werden wie beim generischen Aufruf aktualisiert. `ResetEvent` verwendet den Scheduler-Pfad für Gastaufrufe und `TryEnterCriticalSection` dieselbe Besitzer- und Lock-Verwaltung wie mit ausgeschaltetem Schalter.
+
+Bei unpassendem RET, Stack-Überlappung, Abweichung der Aufrufkonvention, Einstieg mitten in den Stub sowie aktiven API-Breakpoints oder Registerprüfungen greift der generische Dispatcher. Das WinAPI-Crash-Ringprotokoll bleibt für erfolgreiche Aufrufe verfügbar. Die Aufrufe erscheinen im Fast-Path-Zensus und in dessen Zeitstichproben. Der Übersichtsbericht kann durch den Wechsel der Messstichprobe andere API-Zeitanteile zeigen. Die Mikro-Fixture erfasst weder das reale Zusammenspiel mehrerer Gastthreads und Callback-Ketten noch deren Leistung unter Spielbetrieb.
+
+Die A/B-Paritätsprüfungen vergleichen EAX, Gast-RAM, LastError, Lock-Ownership, ESP und Anzahl sowie Art der Scheduler-Übergänge. Sie decken zusätzlich veraltete und rekursive Lock-Besitzer, nullinitialisierte Locks, ungültige Rücksprünge, überlappende Ausgaben, korrigierte Stub-IDs und Handler-Fehler ab. Mit dem realen Ereignisobjekt prüft der Benchmark, dass `ResetEvent` die Signalisierung löscht. Zehn fokussierte Testdateien ergaben **250 bestanden, 2 übersprungen, 0 fehlgeschlagen**. Der einmalige TypeScript-Lauf meldete drei Nullable-Namen-Diagnosen an zwei Stellen. Beide Stellen verwenden jetzt den vorhandenen Fallback-Namen `unknown`. Die A/B- und Zieltests liefen nach der Korrektur. Die Vorgabe eines einzigen TypeScript-Laufs wurde eingehalten. Kein Browser war beteiligt. Die Profildaten wurden aus der lokalen Kopie gelesen.
+
+## Codegen und AOT
+
+`public/v86.wasm` ist bytegleich mit der Bündelbasis. SHA-256 ist `a71ee757d218e5119846758df7f58fca58610eb109c6e2361b97bdc6974675b9`. Das WASM meldet im Standardzustand JIT-Fingerprint `1830006486 / 3006966906` (lo/hi). Der Schalter registriert nur JS-Handler. Der JIT-Fingerprint, die Gast-Stubs und die BSAOT1-Ladeprüfungen bleiben bei beiden Schalterstellungen gleich.
+
+Der **Neubau des Workers** ändert den Host-Hash im vollständigen BSAOT1-Schlüssel. Für den Rollout kann das Werkzeug aus dem Vorgängerauftrag eine zum neuen Worker passende Paketkopie vorbereiten. Die bisherige Datei bleibt unter ihrem bisherigen Schlüssel nutzbar. Den vollständigen Zielversionssatz liefert `dbg.aot("version")` im Ziel-Worker für das betreffende Spiel.
+
+```sh
+bun tools/aot/rekey-reviewed-host.ts ALTES_PAKET GEPRUEFTER_ALTER_WORKER_SHA256 \
+  ZIELVERSION_JSON AUSGABEVERZEICHNIS
+```
+
+Das Werkzeug prüft den Quellschlüssel und die Gleichheit von Engine, ABI, JIT-Fingerprint und RAM-Layout. Die Kopie gehört beim späteren Rollout neben das Original im AOT-Verzeichnis desselben Containers. Reine OPFS-Aufnahmen müssen zuvor aus dem bisherigen Worker exportiert werden. Der lokale Test mit einem synthetischen gzip-BSAOT1-Paket bestätigte identische Nutzdaten und die Ablehnung eines falschen Quell-Workers, vorhandener Zielpfade sowie abweichender JIT- bzw. RAM-Identitäten. Ein Produktions-Worker und die tatsächlich auszuliefernden Spielepakete waren an diesem Test nicht beteiligt.
+
+---
+
 # Kernneutrale AOT-Pakete
 
 Basis ist der Live-Player `979e0eab` mit v86 `89d6df35`. Die Implementierung liegt auf `feat/aot-kernneutral` (Player `39178168`, v86 `6284a9d0`).
