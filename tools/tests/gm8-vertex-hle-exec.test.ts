@@ -71,6 +71,25 @@ function buildImage(repeat: number, startCount: number): Uint8Array {
         e(0xdf, 0xe0, 0x66, 0x89, 0x47, 0x14);
         e(0x83, 0xc7, 0x18);
     }
+    const MODEL = 0x220000, ENTRIES = 0x221000, MODEL_N = 40;
+    dv.setUint32(MODEL + 4, MODEL_N, true);
+    dv.setUint32(MODEL + 8, ENTRIES, true);
+    for (let i = 0; i < MODEL_N; i++) {
+        const e0 = ENTRIES + i * 88;
+        dv.setUint32(e0, 2 + (i * 5) % 8, true);
+        for (let f = 1; f < 11; f++) dv.setFloat64(e0 + f * 8, VALUES[(i + f) % VALUES.length] * f * 0.5, true);
+        const ty = 2 + (i * 5) % 8;
+        const colourAt = ty === 3 ? 0x20 : ty === 5 ? 0x30 : ty === 7 ? 0x38 : ty === 9 ? 0x48 : 0;
+        if (colourAt) {
+            dv.setFloat64(e0 + colourAt, (0x10203 * (i + 1)) & 0xffffff, true);
+            dv.setFloat64(e0 + colourAt + 8, ALPHAS[i % ALPHAS.length], true);
+        }
+    }
+    for (let i = 0; i < 3; i++) dv.setFloat64(0x222f00 + i * 8, [3.25, -1.5, 10][i], true);
+    for (let i = 2; i >= 0; i--) { e(0xff, 0x35); u(0x222f00 + i * 8 + 4); e(0xff, 0x35); u(0x222f00 + i * 8); }
+    e(0xb8); u(MODEL);
+    e(0xba); u(0);
+    e(0xe8); u(0x580148 - (p + 4));
     e(0xbf); u(RESULTS);
     e(0xff, 0x0d); u(REP);
     e(0x0f, 0x85); u(outer - (p + 4));
@@ -86,7 +105,7 @@ async function withoutWindow<T>(fn: () => Promise<T>): Promise<T> {
     try { return await fn(); } finally { if (had) g.window = saved; }
 }
 
-async function runArm(arm: { jit: boolean; hle: boolean; siteCache?: boolean }, bytes: Uint8Array) {
+async function runArm(arm: { jit: boolean; hle: boolean; siteCache?: boolean; run?: boolean }, bytes: Uint8Array) {
     const { V86 } = await import(LIB);
     const { SHIPPING_JIT, applyCodegenSwitches } = await import('../jit-config/shipping.mjs');
     const em = new V86({ autostart: false, memory_size: 16 << 20, wasm_path: WASM, log_level: 0, ...(arm.jit ? {} : { disable_jit: 1 }) });
@@ -100,6 +119,7 @@ async function runArm(arm: { jit: boolean; hle: boolean; siteCache?: boolean }, 
     w.set_relaxed_fpu(1);
     w.set_jit_gm8_vertex_hle(arm.hle ? 1 : 0);
     if (arm.siteCache) w.set_jit_delphi_site_cache(1);
+    if (arm.run) w.set_jit_gm8_model_run(1);
     try {
         await new Promise<void>((resolve, reject) => {
             const t = setTimeout(() => { em.stop(); reject(new Error('guest did not halt')); }, 120000);
@@ -107,9 +127,9 @@ async function runArm(arm: { jit: boolean; hle: boolean; siteCache?: boolean }, 
             em.run();
         });
         const out: number[] = [c.read32s(COUNT) >>> 0];
-        for (const first of [0, 0x7cf0]) for (let i = 0; i < 48 * 9; i++) out.push(c.read32s(ARRAY + first * 36 + 4 * i) >>> 0);
+        for (const first of [0, 0x7cf0]) for (let i = 0; i < 88 * 9; i++) out.push(c.read32s(ARRAY + first * 36 + 4 * i) >>> 0);
         for (let i = 0; i < 48 * 6; i++) out.push(c.read32s(RESULTS + 4 * i) >>> 0);
-        return { out, hits: w.jit_gm8_vertex_hits() >>> 0, falls: w.jit_gm8_vertex_fallbacks() >>> 0 };
+        return { out, hits: w.jit_gm8_vertex_hits() >>> 0, falls: w.jit_gm8_vertex_fallbacks() >>> 0, run: w.jit_gm8_model_run_vertices() >>> 0 };
     } finally {
         await em.destroy();
         await new Promise(r => setTimeout(r, 0));
@@ -128,6 +148,9 @@ describe.skipIf(!HAVE_V86)('GM8 model vertex HLE', () => {
                 expect(hle.hits).toBeGreaterThan(0);
                 expect(hle.out).toEqual(plain.out);
                 expect(cached.out).toEqual(plain.out);
+                const run = await runArm({ jit: true, hle: true, siteCache: true, run: true }, bytes);
+                expect(run.run).toBeGreaterThan(0);
+                expect(run.out).toEqual(plain.out);
             });
         }, 600000);
     }
