@@ -99,8 +99,13 @@ export class TimerWheel {
     /**
      * Add a timer. Returns timer ID for cancellation.
      */
-    add(delayMs: number, periodic: boolean, kind: TimerKind, owner: number, nowMs: number, arg = 0): number {
-        const clamped = this.clampDelay(delayMs, kind);
+    add(
+        delayMs: number, periodic: boolean, kind: TimerKind, owner: number, nowMs: number, arg = 0,
+        minimumDelayMs?: number,
+    ): number {
+        const clamped = minimumDelayMs === undefined
+            ? this.clampDelay(delayMs, kind)
+            : Math.max(delayMs, minimumDelayMs);
         const id = this.nextId++;
         const entry: TimerEntry = {
             id,

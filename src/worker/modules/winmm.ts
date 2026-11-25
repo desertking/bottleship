@@ -849,7 +849,16 @@ export class WinMM implements IModule {
 
     private armTimerWheel(timer: WinMMTimer, delayMs: number, periodic: boolean, now: number): void {
         this.timersByWheel.delete(timer.wheelId);
-        timer.wheelId = System.getInstance().scheduler.timerWheel.add(delayMs, periodic, TimerKind.WINMM_TIMER, 0, now);
+        const flags = globalThis as { __winmmPrecisePeriodicTimers?: boolean; __winmmTimerCoalesce?: boolean };
+        const resolution = TimeService.getInstance().timerResolutionMs;
+        // Only explicitly requested high-resolution periodic callbacks use the shorter floor.
+        // Require queue coalescing to avoid replaying an unbounded burst after a slow frame.
+        const precise = timer.isPeriodic && timer.mode === "function"
+            && flags.__winmmPrecisePeriodicTimers === true && flags.__winmmTimerCoalesce === true
+            && resolution <= delayMs;
+        timer.wheelId = System.getInstance().scheduler.timerWheel.add(
+            delayMs, periodic, TimerKind.WINMM_TIMER, 0, now, 0, precise ? resolution : undefined,
+        );
         this.timersByWheel.set(timer.wheelId, timer);
     }
 
