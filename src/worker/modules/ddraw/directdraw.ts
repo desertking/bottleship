@@ -1397,6 +1397,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
 
         Logger.log(LogCategory.DDRAW, `IDirectDraw_SetDisplayMode (v1): ${width}x${height} @ ${bpp}bpp ${refresh}Hz`);
 
+        if (rejectsUnlistedDepth(bpp)) return DDERR_INVALIDMODE;
         const system = System.getInstance();
         if (!applySetDisplayMode(system, context, width, height, bpp, refresh)) return DD_OK;
         return sendDisplayChange(ctx, mem, context.display, STACK_CLEANUP_SETDISPLAYMODE_V1, "IDirectDraw_SetDisplayMode", DD_OK);
@@ -1742,6 +1743,12 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
         return DD_OK;
     };
 
+    const DDERR_INVALIDMODE = 0x8876005A;
+    const rejectsUnlistedDepth = (bpp: number): boolean =>
+        (globalThis as { __ddrawEnumeratedDepthsOnly?: boolean }).__ddrawEnumeratedDepthsOnly === true
+        && bpp !== 16 && bpp !== 32
+        && !(bpp === 8 && EmulatorConfig.getInstance().supportedResolutions.some(m => m.bpp === 8));
+
     exports["IDirectDraw7_SetDisplayMode"] = (ctx, mem, args) => {
         const thisPtr = args[0];
         const width = args[1];
@@ -1756,6 +1763,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
         const retAddr = isValidAddress(mem, ctx.esp, 4) ? view.getUint32(ctx.esp, true) : 0;
         Logger.log(LogCategory.SYSTEM, `IDirectDraw7_SetDisplayMode: this=0x${thisPtr.toString(16)}, w=${width}, h=${height}, bpp=${bpp}, refresh=${refresh}, flags=0x${(flags ?? 0).toString(16)}, ret=0x${retAddr.toString(16)}`);
 
+        if (rejectsUnlistedDepth(bpp)) return DDERR_INVALIDMODE;
         const system = System.getInstance();
         if (!applySetDisplayMode(system, context, width, height, bpp, refresh)) return DD_OK;
         return sendDisplayChange(ctx, mem, context.display, STACK_CLEANUP_SETDISPLAYMODE, "IDirectDraw7_SetDisplayMode", DD_OK);
