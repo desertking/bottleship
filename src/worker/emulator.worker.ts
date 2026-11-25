@@ -3138,6 +3138,12 @@ const initV86 = async (canvas: OffscreenCanvas) => {
             setDelphiLeafFusion(delphiLeafFusion ? 1 : 0);
             if (delphiLeafFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi leaf fusion on");
           }
+          const delphiRtlFusion = (globalThis as { __jitDelphiRtlFusion?: boolean }).__jitDelphiRtlFusion === true;
+          const setDelphiRtlFusion = (cpu.wm.exports as { set_jit_delphi_rtl_fusion?: (on: number) => void }).set_jit_delphi_rtl_fusion;
+          if (typeof setDelphiRtlFusion === "function") {
+            setDelphiRtlFusion(delphiRtlFusion ? 1 : 0);
+            if (delphiRtlFusion) Logger.log(LogCategory.SYSTEM, "[JIT] Delphi RTL managed-type fusion on");
+          }
           const delphiSiteCache = (globalThis as { __jitDelphiSiteCache?: boolean }).__jitDelphiSiteCache !== false;
           const setDelphiSiteCache = (cpu.wm.exports as { set_jit_delphi_site_cache?: (on: number) => void }).set_jit_delphi_site_cache;
           if (typeof setDelphiSiteCache === "function") {
