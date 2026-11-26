@@ -51,6 +51,19 @@ export function deploymentConfigUrl(): string {
     return DEPLOYMENT_CONFIG_URL;
 }
 
+export async function peekDeploymentConfig(): Promise<DeploymentConfig | null> {
+    if (cached) return cached;
+    if (!gameBaseUrl()) return null;
+    try {
+        const resp = await fetch(deploymentConfigUrl());
+        if (!resp.ok || /text\/html/i.test(resp.headers.get("content-type") ?? "")) return null;
+        cached = await resp.json();
+        return cached;
+    } catch {
+        return null;
+    }
+}
+
 export async function loadDeploymentConfig(): Promise<DeploymentConfig> {
     if (cached) return cached;
     try {

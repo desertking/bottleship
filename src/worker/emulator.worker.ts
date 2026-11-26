@@ -1,4 +1,4 @@
-import { deploymentWorkerFlags, loadDeploymentConfig } from "../deployment-config";
+import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig } from "../deployment-config";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { V86 } from "v86";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
@@ -2550,6 +2550,19 @@ const requestSelfReExec = (commandLine: string, imagePath?: string, imagePatches
   return true;
 };
 
+let earlyDeploymentFlags: Promise<void> | null = null;
+
+async function applyEarlyDeploymentFlags(): Promise<void> {
+  const early = await peekDeploymentConfig();
+  Logger.log(LogCategory.SYSTEM, `Deployment config before module init: ${early ? "found" : "not available (game base " + String(gameBaseUrl()) + ")"}`);
+  for (const [name, value] of early ? deploymentWorkerFlags(early) : []) {
+    if ((globalThis as Record<string, unknown>)[name] !== undefined) continue;
+    (globalThis as Record<string, unknown>)[name] = value;
+    noteAppliedWorkerFlag(name);
+    Logger.log(LogCategory.SYSTEM, `Deployment worker flag ${name}=${String(value)} (before module init)`);
+  }
+}
+
 const initV86 = async (canvas: OffscreenCanvas) => {
   // Install the shared port registry before any guest can bind, including offline boots.
   getProcessNetworkNamespace();
@@ -2592,6 +2605,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       Logger.warn(LogCategory.SYSTEM, `EmulatorConfig: Failed to parse manifest for RAM config, using default`);
     }
   }
+  if (earlyDeploymentFlags) await earlyDeploymentFlags;
 
   // Streaming instantiation of the core module so V8's implicit wasm code cache can engage
   // across cold starts (it is keyed by URL and only fires for the *Streaming entry points —
@@ -3961,7 +3975,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
         requestAnimationFrame(drawPlaceholder);
       }
 
-      // Init emulator
+      earlyDeploymentFlags = applyEarlyDeploymentFlags().catch(() => undefined);
       initV86(canvas);
     }
   }
