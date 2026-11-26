@@ -10,7 +10,7 @@ import { SYNTH_STATE_KEYS } from "../core/audio/directmusic/synth";
 import type { SinkData } from "./dmusic-sink";
 import { prefetchGmBankSources } from "../core/audio/gm-bank";
 import { registerWinmmMciExports } from "./winmm-mci";
-import type { WinmmMci } from "./winmm-mci";
+import { MCI_SAVED_DEVICE_KEYS, type MciState, type SavedSequencer, type WinmmMci } from "./winmm-mci";
 import { TimeService } from "../runtime/time";
 import { Logger, LogCategory } from "../core/logger";
 import { System } from "../core/system";
@@ -430,6 +430,7 @@ export interface WinMMState {
     playSound: PlaySoundState | null;
     queued: QueuedCallbackState[];
     midiOut: MidiOutState | null;
+    mci: MciState | null;
 }
 
 export const WINMM_FIELDS = {
@@ -545,8 +546,11 @@ export const WINMM_SCHEMA = {
     state: stateKeys<WinMMState>({
         timers: true, nextTimerId: true, periodRefCounts: true, nextWaveOutId: true, nextMMIOHandle: true,
         nextPlaySoundId: true, timerThreadId: true, timerThreadHandle: true, timerWakeEvent: true, joystick: true,
-        waveOut: true, playSound: true, queued: true, midiOut: true,
+        waveOut: true, playSound: true, queued: true, midiOut: true, mci: true,
     }),
+    mci: stateKeys<MciState>({ nextDeviceId: true, aliases: true, devices: true }),
+    mciDevice: [...MCI_SAVED_DEVICE_KEYS].sort(),
+    mciSequencer: stateKeys<SavedSequencer>({ positionMs: true, playing: true, toMs: true, notifyHwnd: true }),
     joystick: stateKeys<JoystickState>({ thresholds: true, captures: true }),
     joyCapture: stateKeys<JoyCapture>({ hwnd: true, changedOnly: true, timerId: true, x: true, y: true, z: true, buttons: true, primed: true }),
     timer: WINMM_TIMER_FIELDS,
@@ -605,7 +609,6 @@ export class WinMM implements IModule {
 
     captureSavestate(): WinMMState {
         if (this.mmioHandles.size > 0) throw new Error('winmm: open MMIO handles are not part of a v1 savestate');
-        if ((this.mci?.openDeviceCount() ?? 0) > 0) throw new Error('winmm: open MCI devices are not part of a v1 savestate');
         const queued = this.pendingTimerCallbacks.slice(this.pendingTimerHead);
         const inCallback = this.dispatchingPosted ? [...queued, this.dispatchingPosted] : queued;
         if (inCallback.some(cb => cb.midi === true)) {
@@ -643,6 +646,7 @@ export class WinMM implements IModule {
                 };
             }),
             midiOut: this.midiOut?.captureState() ?? null,
+            mci: this.mci && this.mci.openDeviceCount() > 0 ? this.mci.captureState() : null,
         };
     }
 
@@ -790,6 +794,10 @@ export class WinMM implements IModule {
         System.getInstance().scheduler?.notifyWinmmTimerThread(this.timerThreadId, this.timerWakeEvent);
         if (s.queued.length > 0 && this.timerWakeEvent) System.getInstance().scheduler?.setEvent(this.timerWakeEvent);
         if (s.midiOut && s.midiOut.handles.length > 0 && !this.midiOut) throw new Error('winmm: MIDI output handles cannot be restored before the module is initialized');
+        if (s.mci) {
+            if (!this.mci) throw new Error('winmm: MCI devices cannot be restored before the module is initialized');
+            this.mci.restoreState(s.mci);
+        }
         return this.midiOut?.restoreState(s.midiOut ?? { nextHandle: MIDI_FIRST_HANDLE, handles: [], output: null });
     }
 
@@ -1713,7 +1721,7 @@ export class WinMM implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'winmm', version: 6, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            id: 'winmm', version: 7, order: 63, migrations: { 6: (v) => ({ ...(v as object), mci: null }) as SaveValue }, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
             capture: (ctx) => {
                 let state: WinMMState;
                 try {

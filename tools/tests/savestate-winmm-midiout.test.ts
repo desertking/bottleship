@@ -512,10 +512,12 @@ describe("winmm participant with MIDI output", () => {
         expect(w.captureSavestate().queued).toEqual([{ callback: 1, timerId: 0, dwUser: 0, args: [7, MOM_DONE, 0, 0, 0], timer: null, expired: null }]);
     });
 
-    test("an open MCI device still refuses", () => {
+    test("open MCI devices are saved through the MCI subsystem, and its refusal reaches the caller", () => {
         const w = module();
-        w.mci = { openDeviceCount: () => 1 };
-        expect(() => w.captureSavestate()).toThrow("winmm: open MCI devices are not part of a v1 savestate");
+        w.mci = { openDeviceCount: () => 1, captureState: () => ({ nextDeviceId: 2, aliases: [], devices: [] }) };
+        expect(w.captureSavestate().mci).toEqual({ nextDeviceId: 2, aliases: [], devices: [] });
+        w.mci = { openDeviceCount: () => 1, captureState: () => { throw new Error("winmm: MCI video device 1 is open; video playback is not part of a savestate"); } };
+        expect(() => w.captureSavestate()).toThrow("video playback is not part of a savestate");
     });
 
     test("an open MIDI handle and a queued waveOut completion are saved together and both come back through the participant", async () => {
@@ -548,12 +550,14 @@ describe("winmm participant with MIDI output", () => {
         }
     });
 
-    test("version 6 with a pinned schema", () => {
+    test("version 7 with a pinned schema and a migration from version 6", () => {
         const w = new WinMM();
         const off = w.registerSavestate();
         try {
-            expect(savestateParticipants.all().find(x => x.id === "winmm")!.version).toBe(6);
-            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("a0ad9024170c4f7c");
+            expect(savestateParticipants.all().find(x => x.id === "winmm")!.version).toBe(7);
+            expect(savestateParticipants.canMigrate("winmm", 6, 7)).toBe(true);
+            expect(savestateParticipants.migrate("winmm", 6, { timers: [] } as never)).toEqual({ timers: [], mci: null } as never);
+            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("eda6898cf0df14ee");
         } finally {
             off();
         }

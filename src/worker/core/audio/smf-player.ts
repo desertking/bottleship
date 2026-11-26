@@ -11,6 +11,10 @@ export class SmfPlayer {
 
     constructor(readonly song: SmfSong, private readonly router: MidiRouter) {}
 
+    endMs(): number {
+        return this.toMs;
+    }
+
     positionAt(now: number): number {
         if (!this.playing) return this.anchorMs;
         return Math.min(this.song.lengthMs, this.anchorMs + (now - this.anchorWall));
