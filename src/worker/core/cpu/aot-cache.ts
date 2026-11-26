@@ -204,7 +204,7 @@ async function sha256Page(mem: Uint8Array, addr: number): Promise<string> {
  * implements, and the failure would be silent (wrong FPU precision, a fastmem guard that no
  * longer matches the layout), not a crash. Hence: check BEFORE persistence is ever used.
  */
-interface AotVersion {
+export interface AotVersion {
     /** Contract version of this file's own format. Bump on any layout change. */
     abi: number;
     /** SHA-256 of the engine binary — the honest stand-in for "codegen commit". */
@@ -231,6 +231,36 @@ interface AotVersion {
      * in the key.
      */
     mem8Base: number;
+}
+
+export const AOT_CODEGEN_HOST = 1;
+
+export function aotCodegenKeyEnabled(): boolean {
+    return (globalThis as { __aotCodegenKey?: boolean }).__aotCodegenKey === true;
+}
+
+export function aotKeyIdentity(version: AotVersion): unknown {
+    if (!aotCodegenKeyEnabled()) return version;
+    return {
+        abi: version.abi,
+        engine: version.engine,
+        jitConfigAbi: version.jitConfigAbi,
+        jitConfigSupportedMask: version.jitConfigSupportedMask,
+        jitCodegenFingerprintLo: version.jitCodegenFingerprintLo,
+        jitCodegenFingerprintHi: version.jitCodegenFingerprintHi,
+        ramSize: version.ramSize,
+        mem8Base: version.mem8Base,
+        codegenHost: AOT_CODEGEN_HOST,
+    };
+}
+
+export async function aotVersionKey(version: AotVersion): Promise<string> {
+    const json = JSON.stringify(aotKeyIdentity(version));
+    return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json))).slice(0, 16);
+}
+
+export function aotSameVersion(a: AotVersion, b: AotVersion): boolean {
+    return JSON.stringify(aotKeyIdentity(a)) === JSON.stringify(aotKeyIdentity(b));
 }
 
 const AOT_ABI = 7;
@@ -731,12 +761,11 @@ export class AotCache {
     }
 
     private async versionKey(version: AotVersion): Promise<string> {
-        const json = JSON.stringify(version);
-        return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json))).slice(0, 16);
+        return aotVersionKey(version);
     }
 
     private sameVersion(a: AotVersion, b: AotVersion): boolean {
-        return JSON.stringify(a) === JSON.stringify(b);
+        return aotSameVersion(a, b);
     }
 
     /**
