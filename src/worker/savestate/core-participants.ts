@@ -190,6 +190,7 @@ export function registerCoreParticipants(): void {
         restore: (s) => {
             const p = process();
             p.addressSpace.restoreState(as(s));
+            p.pageTableManager?.adoptRestoredPaging();
             p.pageTableManager?.rebuildWriteMap(p.addressSpace.getFastWritableRanges());
         },
     });
