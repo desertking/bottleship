@@ -1990,6 +1990,81 @@ export function uploadPackedRgb888Scanout(
     );
 }
 
+export function nativeXrgbUploadEnabled(): boolean {
+    return (globalThis as { __ddrawNativeXrgbUpload?: boolean }).__ddrawNativeXrgbUpload === true;
+}
+
+export interface NativeXrgbUploadStats { uploads: number; bytes: number; fallbacks: number }
+
+// @transient(diagnostic counters of the native XRGB upload, read by the harness)
+export const nativeXrgbUploadStats: NativeXrgbUploadStats = { uploads: 0, bytes: 0, fallbacks: 0 };
+
+export function tryNativeXrgbUpload(
+    queue: GPUQueue,
+    texture: GPUTexture,
+    src: Uint8Array,
+    srcPtr: number,
+    width: number,
+    height: number,
+    pitch: number,
+    format: FormatInfo,
+    colorKey: { low: number; high: number } | undefined,
+    palette: Uint32Array | undefined,
+    dirtyRegion: { left: number; top: number; right: number; bottom: number } | undefined,
+    scratch: Uint8Array | undefined,
+    textureFormat: GPUTextureFormat | undefined,
+): boolean {
+    if (!nativeXrgbUploadEnabled()) return false;
+    const fourCC = (format as { fourCC?: number }).fourCC;
+    const eligible = fourCC === undefined && !colorKey && !palette && detectPixelFormat(format) === PixelFormat.XRGB8888
+        && (texture.format ?? textureFormat) === "bgra8unorm" && textureFormat === "bgra8unorm"
+        && (texture.sampleCount ?? 1) === 1 && (texture.dimension ?? "2d") === "2d"
+        && texture.width === width && texture.height === height && width > 0 && height > 0
+        && Number.isInteger(pitch) && pitch >= width * 4 && srcPtr >= 0
+        && Number.isSafeInteger(srcPtr + pitch * (height - 1) + width * 4) && srcPtr + pitch * (height - 1) + width * 4 <= src.length;
+    if (!eligible) {
+        nativeXrgbUploadStats.fallbacks++;
+        return false;
+    }
+    if (dirtyRegion) {
+        const dw = dirtyRegion.right - dirtyRegion.left, dh = dirtyRegion.bottom - dirtyRegion.top;
+        if (dw > 0 && dh > 0 && dw * dh < width * height * 0.3) {
+            nativeXrgbUploadStats.fallbacks++;
+            return false;
+        }
+    }
+    const bytesPerRow = width * 4;
+    const size = bytesPerRow * height;
+    const out = scratch && scratch.length >= size ? scratch.subarray(0, size) : new Uint8Array(size);
+    if (out.buffer === src.buffer && out.byteOffset < src.byteOffset + src.length && src.byteOffset < out.byteOffset + size) {
+        nativeXrgbUploadStats.fallbacks++;
+        return false;
+    }
+    const plain = toPlainGuestMemory(src);
+    const out32 = (out.byteOffset & 3) === 0 ? new Uint32Array(out.buffer, out.byteOffset, width * height) : null;
+    for (let y = 0; y < height; y++) {
+        const row = srcPtr + y * pitch;
+        const dst = y * bytesPerRow;
+        out.set(plain.subarray(row, row + bytesPerRow), dst);
+        if (out32) {
+            const base = dst >> 2;
+            for (let x = 0; x < width; x++) out32[base + x] = (out32[base + x]! | 0xff000000) >>> 0;
+        } else {
+            for (let x = 3; x < bytesPerRow; x += 4) out[dst + x] = 0xff;
+        }
+    }
+    beforeQueueWrite(texture);
+    queue.writeTexture(
+        { texture },
+        out as GPUAllowSharedBufferSource,
+        { bytesPerRow, rowsPerImage: height },
+        { width, height },
+    );
+    nativeXrgbUploadStats.uploads++;
+    nativeXrgbUploadStats.bytes += size;
+    return true;
+}
+
 export function uploadToGPUTexture(
     queue: GPUQueue,
     texture: GPUTexture,

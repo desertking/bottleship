@@ -6,6 +6,7 @@
  * guest memory when they draw.
  */
 
+import { nativeXrgbUploadStats } from "../../src/worker/modules/ddraw/gpu-texture-utils";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
@@ -476,6 +477,74 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
             expect(fromCopy).toEqual(live41);
         });
     }
+
+    test("XRGB8888 to BGRA: committed colours and opaque alpha survive guest overwrite", async () => {
+        const format = { bpp: 32, flags: 0x40, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0 };
+        const s = primarySurface({
+            width: PITCH / 4, format, mode: "CPU", version: 2, lastUploadVersion: 1,
+            everLocked: true, caps: 0x200,
+            gpuTexture: { width: PITCH / 4, height: HEIGHT, destroy: () => {} },
+            gpuTextureView: {}, gpuTextureFormat: "bgra8unorm",
+        });
+        const p = presenter();
+        p.compositeFrameOverlays = () => {};
+        for (let i = 0; i < SIZE; i += 4) {
+            guest.set([i + 1, i + 2, i + 3, i], BITS + i);
+        }
+        const expected = [...guest.subarray(BITS, BITS + SIZE)];
+        for (let i = 3; i < SIZE; i += 4) expected[i] = 255;
+        const committed = p.copyCommittedPixels(s);
+        expect(committed).not.toBeNull();
+        const copyBefore = [...committed];
+        fill(0xee);
+        (ddrawContext.deferredUploadManager as DeferredUploadManager).markDirty(s);
+        await p.drawFrame(s, { throttle: true }, committed);
+        expect(presents).toBe(1);
+        expect(uploaded).toHaveLength(1);
+        expect(uploaded[0]).toEqual(expected);
+        expect([...committed]).toEqual(copyBefore);
+        expect([...guest.subarray(BITS, BITS + SIZE)]).toEqual(all(0xee));
+        expect(s.gpuDirty).toBe(false);
+        expect(s.lastUploadVersion).toBe(s.version);
+    });
+
+    test("XRGB8888 to BGRA, native upload: same bytes, one queue write, no RGBA cache published", async () => {
+        (globalThis as { __ddrawNativeXrgbUpload?: boolean }).__ddrawNativeXrgbUpload = true;
+        const before = nativeXrgbUploadStats.uploads;
+        try {
+        const format = { bpp: 32, flags: 0x40, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0 };
+        const s = primarySurface({
+            width: PITCH / 4, format, mode: "CPU", version: 2, lastUploadVersion: 1,
+            everLocked: true, caps: 0x200,
+            gpuTexture: { width: PITCH / 4, height: HEIGHT, destroy: () => {} },
+            gpuTextureView: {}, gpuTextureFormat: "bgra8unorm",
+        });
+        const p = presenter();
+        p.compositeFrameOverlays = () => {};
+        for (let i = 0; i < SIZE; i += 4) {
+            guest.set([i + 1, i + 2, i + 3, i], BITS + i);
+        }
+        const expected = [...guest.subarray(BITS, BITS + SIZE)];
+        for (let i = 3; i < SIZE; i += 4) expected[i] = 255;
+        const committed = p.copyCommittedPixels(s);
+        expect(committed).not.toBeNull();
+        const copyBefore = [...committed];
+        fill(0xee);
+        (ddrawContext.deferredUploadManager as DeferredUploadManager).markDirty(s);
+        await p.drawFrame(s, { throttle: true }, committed);
+        expect(presents).toBe(1);
+        expect(uploaded).toHaveLength(1);
+        expect(uploaded[0]).toEqual(expected);
+        expect([...committed]).toEqual(copyBefore);
+        expect([...guest.subarray(BITS, BITS + SIZE)]).toEqual(all(0xee));
+        expect(s.gpuDirty).toBe(false);
+        expect(s.lastUploadVersion).toBe(s.version);
+        expect(nativeXrgbUploadStats.uploads).toBe(before + 1);
+        expect(s.rgbaScratchVersion).toBeUndefined();
+        } finally {
+            delete (globalThis as { __ddrawNativeXrgbUpload?: boolean }).__ddrawNativeXrgbUpload;
+        }
+    });
 
     test("a CPU-only 24-bit image gets a full scanout texture on its first present", async () => {
         const format = { bpp: 24, flags: 0x40, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0 };

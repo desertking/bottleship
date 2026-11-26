@@ -18,7 +18,7 @@
 
 import type { DirectDrawSurfaceState } from "./com-objects";
 import { isRenderSurface, isBitmapTexture } from "./com-objects";
-import { uploadToGPUTexture, resolvePalette } from "./gpu-texture-utils";
+import { uploadToGPUTexture, resolvePalette, tryNativeXrgbUpload } from "./gpu-texture-utils";
 import { markGpuSyncedFromCpu } from "./surface-sync";
 import { Logger, LogCategory } from "../../core/logger";
 import { profiler } from "../../core/profiler";
@@ -99,8 +99,15 @@ export class DeferredUploadManager {
 
         profiler.start("DeferredUpload:immediate");
 
-        profiler.start("DeferredUpload:immediate:convert");
         const palette = resolvePalette(surface);
+        if (isRenderSurface(surface) && tryNativeXrgbUpload(queue, surface.gpuTexture, mem, surface.surfacePtr, surface.width, surface.height,
+            surface.pitch, surface.format, surface.srcColorKey, palette, surface.dirtyRegion, this.nativeScratchFor(surface), surface.gpuTextureFormat)) {
+            surface.dirtyRegion = undefined;
+            markGpuSyncedFromCpu(surface);
+            this.dirtySurfaces.delete(surface);
+            return;
+        }
+        profiler.start("DeferredUpload:immediate:convert");
         const rgbaData = decodeSurfaceFormatToRgba8(
             mem,
             surface.surfacePtr,
@@ -167,6 +174,12 @@ export class DeferredUploadManager {
      */
     /** `committed`: pixels of `surface` copied at its last commit point; they are uploaded
      *  instead of what guest memory holds now. */
+    private nativeScratchFor(surface: DirectDrawSurfaceState): Uint8Array {
+        const required = surface.width * surface.height * 4;
+        if (!surface.rgbaPaddedScratch || surface.rgbaPaddedScratch.length < required) surface.rgbaPaddedScratch = new Uint8Array(required);
+        return surface.rgbaPaddedScratch;
+    }
+
     async flushAll(queue: GPUQueue, mem: Uint8Array, committed?: { surface: DirectDrawSurfaceState; bytes: Uint8Array }): Promise<void> {
         if (this.dirtySurfaces.size === 0) return;
 
@@ -193,9 +206,22 @@ export class DeferredUploadManager {
                 continue;
             }
 
-            profiler.start("DeferredUpload:batch:convert");
             const palette = resolvePalette(surface);
             const fromCommit = committed !== undefined && committed.surface === surface;
+            if (isRenderSurface(surface)) {
+                const nativeScratch = this.nativeScratchFor(surface);
+                if (tryNativeXrgbUpload(queue, surface.gpuTexture, fromCommit ? committed.bytes : mem, fromCommit ? 0 : surface.surfacePtr,
+                    surface.width, surface.height, surface.pitch, surface.format, surface.srcColorKey, palette, surface.dirtyRegion, nativeScratch, surface.gpuTextureFormat)) {
+                    surface.dirtyRegion = undefined;
+                    markGpuSyncedFromCpu(surface);
+                    totalDirtyAreaPx += surface.width * surface.height;
+                    totalBytesUploaded += surface.width * surface.height * 4;
+                    fullUploads++;
+                    uploadedCount++;
+                    continue;
+                }
+            }
+            profiler.start("DeferredUpload:batch:convert");
             const rgbaData = decodeSurfaceFormatToRgba8(
                 fromCommit ? committed.bytes : mem,
                 fromCommit ? 0 : surface.surfacePtr,
