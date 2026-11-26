@@ -176,7 +176,7 @@ export function registerDDrawCodecs(): void {
 export function registerDDrawParticipant(host: DDrawHost): void {
     registerDDrawCodecs();
     savestateParticipants.add({
-        id: 'ddraw', version: 2, order: 60, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
+        id: 'ddraw', version: 3, order: 60, migrations: { 2: (v) => v }, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
         prepare: async () => { await readBackGpuLatest(host); },
         capture: () => refusing(() => captureDDrawState(host)) as unknown as SaveValue,
         restore: (s) => restoreDDrawState(host, s as unknown as DDrawState),
