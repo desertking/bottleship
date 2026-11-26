@@ -154,7 +154,8 @@ export async function restoreSession(
     const blob = restoreObjectGraph([], blobs).blob;
     for (const p of participants.all()) {
         const value = state.sections.get(p.id);
-        if (value !== undefined) await p.verify?.(value, blob);
+        const then = state.header.key.participants[p.id]?.version;
+        if (value !== undefined) await p.verify?.(then !== undefined && then < p.version ? participants.migrate(p.id, then, value) : value, blob);
     }
     try {
         await restoreWritten(target, state, store, participants, blobs);
@@ -174,6 +175,8 @@ async function restoreWritten(
             if (bindingPolicy() === 'schema' && !Object.prototype.hasOwnProperty.call(state.header.key.participants, p.id)) continue;
             throw new Error(`savestate: no section for participant ${p.id}`);
         }
-        await p.restore(value, ctx);
+        const then = state.header.key.participants[p.id]?.version;
+        const migrated = then !== undefined && then < p.version ? participants.migrate(p.id, then, value) : value;
+        await p.restore(migrated, ctx);
     }
 }

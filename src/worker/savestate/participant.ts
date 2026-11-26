@@ -1,5 +1,5 @@
 import { encodeValue, type SaveValue } from './value-codec';
-import type { ParticipantSchema } from './container';
+import { setMigrationCheck, type ParticipantSchema } from './container';
 import type { ParticipantId } from './participant-ids';
 
 export interface CpuOverride {
@@ -35,6 +35,7 @@ export interface Participant {
     readonly order?: number;
     readonly covers?: readonly string[];
     readonly schema?: SaveValue;
+    readonly migrations?: Readonly<Record<number, (state: SaveValue) => SaveValue>>;
     prepare?(): Promise<void>;
     verify?(state: SaveValue, blob: (hash: string) => Uint8Array): void | Promise<void>;
     capture(ctx: CaptureContext): SaveValue;
@@ -109,6 +110,25 @@ export class ParticipantRegistry {
         };
     }
 
+    canMigrate(id: string, from: number, to: number): boolean {
+        const p = this.list.find(x => x.id === id);
+        if (!p || p.version !== to || from >= to) return false;
+        for (let v = from; v < to; v++) if (!p.migrations?.[v]) return false;
+        return true;
+    }
+
+    migrate(id: string, from: number, state: SaveValue): SaveValue {
+        const p = this.list.find(x => x.id === id);
+        if (!p) throw new Error(`savestate: no participant ${id} to migrate`);
+        let out = state;
+        for (let v = from; v < p.version; v++) {
+            const step = p.migrations?.[v];
+            if (!step) throw new Error(`savestate: participant ${id} has no migration from v${v}`);
+            out = step(out);
+        }
+        return out;
+    }
+
     all(): readonly Participant[] {
         return [...this.list].sort((a, b) => (a.order ?? 50) - (b.order ?? 50));
     }
@@ -137,3 +157,4 @@ export class ParticipantRegistry {
 
 /** @transient(behaviour, not data: owners add their participant when they are created) */
 export const savestateParticipants = new ParticipantRegistry();
+setMigrationCheck((name, from, to) => savestateParticipants.canMigrate(name, from, to));

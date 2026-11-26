@@ -156,10 +156,21 @@ export function decodeSavestate(bytes: Uint8Array): Savestate {
 export type BindingPolicy = 'build' | 'schema';
 
 export function bindingPolicy(): BindingPolicy {
-    return (globalThis as { __savestateSchemaBinding?: boolean }).__savestateSchemaBinding === true ? 'schema' : 'build';
+    const g = globalThis as { __savestateSchemaBinding?: boolean; __savestateBuildBinding?: boolean };
+    return g.__savestateBuildBinding === true || g.__savestateSchemaBinding === false ? 'build' : 'schema';
 }
 
-export function incompatibilities(saved: CompatibilityKey, current: CompatibilityKey, policy: BindingPolicy = bindingPolicy()): string[] {
+export type MigrationCheck = (name: string, from: number, to: number) => boolean;
+
+let migrationCheck: MigrationCheck = () => false;
+
+export function setMigrationCheck(check: MigrationCheck): void {
+    migrationCheck = check;
+}
+
+export function incompatibilities(
+    saved: CompatibilityKey, current: CompatibilityKey, policy: BindingPolicy = bindingPolicy(), canMigrate: MigrationCheck = migrationCheck,
+): string[] {
     const out: string[] = [];
     const fields = policy === 'schema' ? ['contentHash', 'configHash', 'bootLayout'] as const : ['buildSha', 'contentHash', 'configHash', 'bootLayout'] as const;
     for (const field of fields) {
@@ -168,7 +179,11 @@ export function incompatibilities(saved: CompatibilityKey, current: Compatibilit
     for (const [name, then] of Object.entries(saved.participants)) {
         const now = Object.prototype.hasOwnProperty.call(current.participants, name) ? current.participants[name] : undefined;
         if (now === undefined) out.push(`participant ${name} is unknown to this build`);
-        else if (now.version !== then.version) out.push(`participant ${name} is v${now.version}, snapshot has v${then.version}`);
+        else if (now.version !== then.version) {
+            if (!(policy === 'schema' && then.version < now.version && canMigrate(name, then.version, now.version))) {
+                out.push(`participant ${name} is v${now.version}, snapshot has v${then.version}`);
+            }
+        }
         else if (now.schemaHash !== then.schemaHash) out.push(`participant ${name} has a different schema`);
     }
     if (policy === 'build') {
