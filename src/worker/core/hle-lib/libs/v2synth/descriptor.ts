@@ -164,15 +164,17 @@ function liveCwIs24(): number {
     return cw !== null && ((cw >> 8) & 3) === 0 ? 1 : 0;
 }
 
-function withAccel(memory: Uint8Array, fn: (base: number, s: V2Site, api: NonNullable<ReturnType<typeof v2AccelFor>>['api']) => void): number {
-    const accel = v2AccelFor(memory);
+function withAccel(fn: (base: number, s: V2Site, api: NonNullable<ReturnType<typeof v2AccelFor>>['api']) => void): number {
+    const mem = Mem.getView();
+    const accel = mem ? v2AccelFor(mem) : null;
     const s = site;
-    if (!accel || !s) {
-        Logger.error(LogCategory.SYSTEM, '[v2synth] hook ran without the WASM module — the music state is left as it was');
+    if (!mem || !accel || !s) {
+        v2Counters.noAccel++;
+        if (v2Counters.noAccel <= 4) Logger.error(LogCategory.SYSTEM, '[v2synth] hook ran without the WASM module bound to guest memory — call skipped');
         return 0;
     }
     const t0 = performance.now();
-    fn(memory.byteOffset, s, accel.api);
+    fn(mem.byteOffset, s, accel.api);
     v2Counters.ms += performance.now() - t0;
     return 0;
 }
@@ -191,24 +193,24 @@ export const v2SynthDescriptor: LibDescriptor = {
         [FN_GLOBALS]: { name: FN_GLOBALS, entryProbe: { kind: 'prologue', pattern: new Uint8Array(0), mask: '' }, externallyResolved: true, callingConvention: 'stdcall', argCount: 1, required: false },
     },
     handlers: {
-        [FN_INIT]: (_ctx, memory, args) => withAccel(memory, (base, s, api) => {
+        [FN_INIT]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.inits++;
             seed = (seed * 1664525 + 1013904223) >>> 0;
             api.v2_init(base, s.bss, s.dat, args[0] >>> 0, args[1] >>> 0, liveCwIs24(), seed);
         }),
-        [FN_RENDER]: (_ctx, memory, args) => withAccel(memory, (base, s, api) => {
+        [FN_RENDER]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.renders++;
             v2Counters.samples += args[1] >>> 0;
             api.v2_render(base, s.bss, s.dat, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0);
         }),
-        [FN_MIDI]: (_ctx, memory, args) => withAccel(memory, (base, s, api) => {
+        [FN_MIDI]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.midi++;
             seed = (seed * 1664525 + 1013904223) >>> 0;
             if (api.v2_midi(base, s.bss, s.dat, args[0] >>> 0, seed) !== 0) {
                 Logger.warn(LogCategory.SYSTEM, '[v2synth] MIDI stream did not advance (realtime message loop) — stopped');
             }
         }),
-        [FN_GLOBALS]: (_ctx, memory, args) => withAccel(memory, (base, s, api) => {
+        [FN_GLOBALS]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.globals++;
             api.v2_setglobals(base, s.bss, s.dat, args[0] >>> 0, liveCwIs24());
         }),

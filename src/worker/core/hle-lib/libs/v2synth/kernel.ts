@@ -22,7 +22,7 @@ export interface V2Accel {
     api: V2Exports;
 }
 
-export const v2Counters = { renders: 0, samples: 0, midi: 0, inits: 0, globals: 0, ronanCalls: 0, ronanFailures: 0, ms: 0 };
+export const v2Counters = { renders: 0, samples: 0, midi: 0, inits: 0, globals: 0, ronanCalls: 0, ronanFailures: 0, noAccel: 0, ms: 0 };
 
 let current: V2Accel | null = null;
 let loading: WebAssembly.Memory | null = null;
