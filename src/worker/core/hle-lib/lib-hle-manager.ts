@@ -187,6 +187,33 @@ class LibHleManager {
         return callGuestFunctionSync(effEnv, handle.trampolineAddress, callArgs, convention);
     }
 
+    callGuestSync(target: number, args: number[], convention: 'stdcall' | 'cdecl' = 'stdcall'): SyncCallResult {
+        const env = this.syncEnv();
+        if (!env) return { ok: false, reason: 'no-export' };
+        return callGuestFunctionSync(env, target, args, convention);
+    }
+
+    lateScan(libId: string): boolean {
+        if (!this.init) return false;
+        if (this.matches.get(libId)?.size) return true;
+        const desc = libRegistry.get(libId);
+        if (!desc) return false;
+        const cfg = EmulatorConfig.getInstance().hleLibs;
+        if (!cfg.enable) return false;
+        const exe = System.getInstance().process?.moduleRegistry?.getExecutableModule();
+        if (!exe || !exe.sections?.length) return false;
+        const pseudo = { ...exe, sections: exe.sections.map(s => ({ ...s, name: '.text' })) } as LoadedPEModule;
+        const match = runDetector(desc, pseudo);
+        if (!match || match.confidence < desc.minConfidence || match.functionMatches.length === 0) return false;
+        if (!this.matches.has(desc.id)) this.matches.set(desc.id, new Map());
+        this.matches.get(desc.id)!.set(exe.name, match);
+        Logger.log(LogCategory.SYSTEM, `[HLE-lib] late scan: '${desc.id}' in ${exe.name} — ` +
+            match.functionMatches.map(f => `${f.name}=0x${f.address.toString(16)}`).join(' '));
+        if (cfg.logOnly) return true;
+        this.applyMatch(match);
+        return true;
+    }
+
     /** Entry point from pe-loader. Safe to call before initialize — will no-op. */
     onModuleLoaded(module: LoadedPEModule): boolean {
         if (!this.init) {

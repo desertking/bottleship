@@ -234,6 +234,7 @@ import { bootMark, dumpBootTimeline } from "./core/boot-timer";
 import { setBootOverlayActive } from "./runtime/boot-status";
 import { ThreadState } from "./core/scheduler/types";
 import { libHleManager } from "./core/hle-lib/lib-hle-manager";
+import { prepareV2Synth, v2SynthReady } from "./core/hle-lib/libs/v2synth/descriptor";
 import { hookRegistry } from "./core/hooks";
 import { Galaxy } from "./modules/galaxy";
 import { registerWin32FastDispatch } from "./modules/win32-fast-dispatch";
@@ -3465,6 +3466,17 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         }
       }
       bootMark("hypercall-init-done");
+
+      if ((globalThis as { __v2SynthHle?: boolean }).__v2SynthHle === true) {
+        prepareV2Synth();
+        let v2Tries = 0;
+        const v2Timer = setInterval(() => {
+          v2Tries++;
+          if (v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
+          if (!v2SynthReady()) { prepareV2Synth(); return; }
+          if (libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
+        }, 2000);
+      }
 
       system.scheduler.config.pollBackoff = (globalThis as { __schedulerPollBackoff?: boolean }).__schedulerPollBackoff === true;
       hypercallDataManager.setPollBackoff(system.scheduler.config.pollBackoff);
