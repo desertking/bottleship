@@ -78,8 +78,15 @@ let loadSettledAt = 0;
 
 export function v2SynthReady(): boolean {
     if (!flagOn() || !v2AccelReady(cpuMemory())) return false;
-    const staged = startImageStatus()?.kind === 'staged';
-    const loaded = lastLoad();
+    let staged = false;
+    let loaded: ReturnType<typeof lastLoad> = null;
+    try {
+        staged = startImageStatus()?.kind === 'staged';
+        loaded = lastLoad();
+    } catch {
+        staged = false;
+        loaded = null;
+    }
     if (staged && !loaded) { loadSettledAt = 0; return false; }
     if (loaded && loadSettledAt === 0) { loadSettledAt = performance.now(); return false; }
     return loaded === null || performance.now() - loadSettledAt > 8000;
@@ -224,8 +231,24 @@ export const v2SynthDescriptor: LibDescriptor = {
         }),
     },
     resolveAdditionalFunctions: resolveV2,
-    onActivated() {
+    onActivated(match) {
         if (site) installRonan(site);
+        const entries = match.functionMatches.map(f => ({ name: f.name, address: f.address, id: libHleManager.patchFunctionId('v2synth', f.name, match.module.name) }));
+        let checks = 0;
+        const timer = setInterval(() => {
+            checks++;
+            for (const e of entries) {
+                const jmp = Mem.readUint8(e.address);
+                const rel = Mem.readUint32(e.address + 1);
+                const stub = rel === null ? null : (e.address + 5 + (rel | 0)) >>> 0;
+                const id = stub === null ? null : Mem.readUint32(stub + 1);
+                if (jmp !== 0xe9 || id !== e.id) {
+                    v2Counters.patchLost++;
+                    if (v2Counters.patchLost <= 4) Logger.error(LogCategory.SYSTEM, `[v2synth] patch of ${e.name} no longer reaches its stub (entry 0x${(jmp ?? 0).toString(16)}, stub id ${id} != ${e.id})`);
+                }
+            }
+            if (checks >= 12) clearInterval(timer);
+        }, 5000);
         (globalThis as Record<string, unknown>).__v2SynthStats = () => ({ ...v2Counters, wasm: v2AccelState(), site });
     },
     onReset() {
