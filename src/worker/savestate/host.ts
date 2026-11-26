@@ -419,10 +419,17 @@ let stagedAfterLoad: string | null = null;
 
 const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, OPEN_EXISTING = 3, CREATE_ALWAYS = 2;
 
+const SAVE_FILE = /(^|[\\/])[^\\/]*(save|spielstand|slot)[^\\/]*([\\/]|$)|\.(sav|sv[0-9]|sgm|ssv|sg[0-9])$/i;
+
+export function isGameSaveFile(path: string): boolean {
+    return SAVE_FILE.test(path);
+}
+
 async function overlayFits(files: StartImageFile[]): Promise<string | null> {
     const vfs = System.getInstance().fileSystem;
     const image = new Map(files.map(f => [f.path.toLowerCase(), f]));
     for (const e of vfs.listOverlayEntries().entries) {
+        if (!isGameSaveFile(e.path)) continue;
         const f = image.get(e.path.toLowerCase());
         if (!f || f.kind !== e.kind) return `${e.path} is not in the start image`;
         if (e.kind === 'dir') continue;
