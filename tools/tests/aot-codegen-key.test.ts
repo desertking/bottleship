@@ -15,10 +15,15 @@ const base: AotVersion = {
 const otherWorker: AotVersion = { ...base, host: 'b'.repeat(64) };
 const set = (on: boolean) => { (globalThis as { __aotCodegenKey?: boolean }).__aotCodegenKey = on; };
 
-afterEach(() => set(false));
+afterEach(() => { delete (globalThis as { __aotCodegenKey?: boolean }).__aotCodegenKey; });
 
-describe('AOT key from codegen only (__aotCodegenKey)', () => {
-    test('without the switch a worker-only change still mints a new key', async () => {
+describe('AOT key from codegen only (__aotCodegenKey, default on)', () => {
+    test('the default is the codegen key', async () => {
+        expect(await aotVersionKey(base)).toBe(await aotVersionKey(otherWorker));
+    });
+
+    test('switched off, a worker-only change still mints a new key', async () => {
+        set(false);
         expect(await aotVersionKey(base)).not.toBe(await aotVersionKey(otherWorker));
         expect(aotSameVersion(base, otherWorker)).toBe(false);
     });

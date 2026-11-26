@@ -236,7 +236,7 @@ export interface AotVersion {
 export const AOT_CODEGEN_HOST = 1;
 
 export function aotCodegenKeyEnabled(): boolean {
-    return (globalThis as { __aotCodegenKey?: boolean }).__aotCodegenKey === true;
+    return (globalThis as { __aotCodegenKey?: boolean }).__aotCodegenKey !== false;
 }
 
 export function aotKeyIdentity(version: AotVersion): unknown {
