@@ -45,6 +45,7 @@ export interface StartImageIo {
     build?: string;
     overlayFits?(files: StartImageFile[]): Promise<string | null>;
     importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
+    progress?(done: number, total: number): void;
 }
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -105,12 +106,19 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     }
     let downloaded = 0, reused = 0, bytes = 0;
     const packed = new Set<string>();
+    const inPacks = new Set<string>();
+    let total = 0;
+    for (const pack of Array.isArray(m.packs) ? m.packs : []) { total += pack.bytes; for (const [h] of pack.items) inPacks.add(h); }
+    for (const [h, size] of m.chunks) if (!inPacks.has(h)) total += size;
+    let progressed = 0;
+    const advance = (n: number) => { progressed += n; io.progress?.(Math.min(progressed, total), total); };
+    io.progress?.(0, total);
     if (Array.isArray(m.packs)) {
         const sizes = new Map(m.chunks);
         await inLanes(m.packs, FETCH_LANES, async (pack) => {
             const missing = [];
             for (const item of pack.items) if (!(await io.store.chunkStore.has(item[0]))) missing.push(item);
-            if (missing.length === 0) { reused += pack.items.length; for (const [h] of pack.items) packed.add(h); return; }
+            if (missing.length === 0) { reused += pack.items.length; for (const [h] of pack.items) packed.add(h); advance(pack.bytes); return; }
             const body = await io.fetchBytes(`packs/${pack.hash}`, Math.min(MAX_FILE_BYTES, pack.bytes));
             if (!body || body.length !== pack.bytes || (await sha256Hex(body)) !== pack.hash) throw new Error(`start image pack ${pack.hash} is missing or does not match`);
             bytes += body.length;
@@ -124,15 +132,17 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
             if (io.store.chunkStore.putMany) await io.store.chunkStore.putMany(items);
             else for (const [hash, file] of items) await io.store.chunkStore.put(hash, file);
             downloaded += items.length;
+            advance(pack.bytes);
         });
     }
     await inLanes(m.chunks.filter(([hash]) => !packed.has(hash)), FETCH_LANES, async ([hash, size]) => {
-        if (await io.store.chunkStore.has(hash)) { reused++; return; }
+        if (await io.store.chunkStore.has(hash)) { reused++; advance(size); return; }
         const file = await io.fetchBytes(`chunks/${hash}`, Math.min(MAX_FILE_BYTES, size));
         if (!file || file.length !== size) throw new Error(`start image chunk ${hash} is missing or has the wrong size`);
         await io.store.chunkStore.put(hash, file);
         downloaded++;
         bytes += file.length;
+        advance(size);
     });
     if (carriesFiles && m.files!.length > 0) {
         if (!io.importFiles) throw new Error('start image carries game files, but this boot cannot write them');

@@ -375,13 +375,19 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
             build: currentBuildSha(),
             overlayFits,
             importFiles: importOverlayFiles,
+            progress: (done, total) => postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`),
         }, key, overlay));
+    if (startImageOutcome?.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
     } catch (e) {
         startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
     }
     if (startImageOutcome.kind === 'staged') stagedStartImage = key;
     Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key}: ${JSON.stringify(startImageOutcome)}`);
     return startImageOutcome;
+}
+
+function postStartImageProgress(phase: string, percent: number, label: string): void {
+    try { (self as unknown as { postMessage(m: unknown): void }).postMessage({ type: "loading_progress", phase, percent, label }); } catch { return; }
 }
 
 function currentBuildSha(): string {

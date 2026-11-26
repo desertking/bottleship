@@ -253,12 +253,18 @@ const LOAD_STAGES = [
 function loadPhaseStageIndex(phase: string): number {
   switch (phase) {
     case "init": return 0;
-    case "downloading": case "caching": case "installing": case "loading": case "prefetch": return 1;
+    case "downloading": case "caching": case "installing": case "loading": case "prefetch": case "startimage": return 1;
     case "starting": case "booting": default: return 2;
   }
 }
+function pageText(de: string, en: string, es: string): string {
+  const lang = (typeof document !== "undefined" ? document.documentElement.lang : "").slice(0, 2).toLowerCase();
+  return lang === "de" ? de : lang === "es" ? es : en;
+}
 function loadPhaseStatus(phase: string, gameName: string): string {
   switch (phase) {
+    case "startimage": return pageText("Lade Spielstand …", "Loading saved game …", "Cargando partida …");
+    case "startimage-restore": return pageText("Starte …", "Starting …", "Iniciando …");
     case "init": return "Booting emulator";
     case "downloading": return "Downloading";
     case "caching": return "Caching to disk";
@@ -1648,7 +1654,7 @@ export default function App() {
         } else {
           // Byte-counted phases (downloading/caching/installing) show a real bar; the rest
           // (loading/starting) have no measurable progress → indeterminate shimmer.
-          const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch";
+          const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch" || phase === "startimage";
           setLoadingProgress({ phase, percent: percent ?? 0, label, indeterminate: !determinate });
         }
       }
