@@ -136,16 +136,16 @@ export function parseSfntFace(data: Uint8Array): SfntFace | null {
 }
 
 // The worker owns one guest process, so its FontFaceSet also scopes FR_PRIVATE fonts.
-interface InstalledFont { faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null }
-// @refuse(fonts added at run time are not part of a v1 savestate)
-const installedFonts = new Map<string, InstalledFont>();
-// @refuse(fonts added at run time are not part of a v1 savestate)
-const pendingFonts = new Map<string, Promise<InstalledFont | null>>();
+interface InstalledFont { bytes: Uint8Array; faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null }
 // @participant(gdi32)
+const installedFonts = new Map<string, InstalledFont>();
+// @refuse(a font registration is in progress)
+const pendingFonts = new Map<string, Promise<InstalledFont | null>>();
+// @transient(invalidates pending host font loads)
 let fontGeneration = 0;
-// @refuse(fonts added at run time are not part of a v1 savestate)
+// @participant(gdi32)
 const memoryFontResources = new Map<number, string>();
-// @transient(handle counter for memory fonts, which a save refuses while any exist)
+// @participant(gdi32)
 let nextMemoryFontResource = 0x6f000000;
 
 /** A new guest container must not inherit installed faces or pending loads from the old one. */
@@ -221,7 +221,8 @@ async function loadFontResource(resolvedPath: string, data: Uint8Array, generati
         if (generation !== fontGeneration) return null;
         Logger.log(LogCategory.GDI32,
             `AddFontResource: installed '${names.join("' / '")}' from "${resolvedPath}"`);
-        return { faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(new Uint8Array(buf)) };
+        const bytes = new Uint8Array(buf);
+        return { bytes, faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(bytes) };
     } catch (e) {
         Logger.warn(LogCategory.GDI32, `AddFontResource: FontFace load failed for "${resolvedPath}": ${e}`);
         return null;
@@ -322,14 +323,47 @@ export function removeFontResource(resolvedPath: string, flags = 0): boolean {
     return true;
 }
 
-export function runtimeFontCount(): number {
-    return installedFonts.size + pendingFonts.size;
+export interface SavedFontResource {
+    key: string;
+    bytes: Uint8Array;
+    references: Array<[number, number]>;
 }
 
-export function captureFontGeneration(): number {
-    return fontGeneration;
+export interface FontResourceState {
+    installed: SavedFontResource[];
+    memoryHandles: Array<[number, string]>;
+    nextMemoryHandle: number;
 }
 
-export function restoreFontGeneration(generation: number): void {
-    fontGeneration = generation;
+export const emptyFontResourceState = (): FontResourceState => ({
+    installed: [], memoryHandles: [], nextMemoryHandle: 0x6f000000,
+});
+
+export function captureFontResources(): FontResourceState {
+    if (pendingFonts.size > 0) throw new Error('gdi32: a font registration is in progress');
+    return {
+        installed: [...installedFonts].map(([key, font]) => ({
+            key, bytes: font.bytes.slice(), references: [...font.references],
+        })),
+        memoryHandles: [...memoryFontResources],
+        nextMemoryHandle: nextMemoryFontResource,
+    };
+}
+
+export async function restoreFontResources(saved: FontResourceState): Promise<void> {
+    resetFontResources();
+    const generation = fontGeneration;
+    const fonts = await Promise.all(saved.installed.map(async ({ key, bytes, references }) => {
+        const font = await loadFontResource(key, bytes, generation);
+        if (!font) throw new Error(`gdi32: could not restore font "${key}"`);
+        font.references = new Map(references);
+        return [key, font] as const;
+    }));
+    if (generation !== fontGeneration) throw new Error('gdi32: font restore was interrupted');
+    for (const [key, font] of fonts) {
+        for (const face of font.faces) (self as unknown as { fonts: FontFaceSet }).fonts.add(face);
+        installedFonts.set(key, font);
+    }
+    for (const [handle, key] of saved.memoryHandles) memoryFontResources.set(handle, key);
+    nextMemoryFontResource = saved.nextMemoryHandle;
 }
