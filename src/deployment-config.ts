@@ -19,6 +19,7 @@ export interface DeploymentConfig {
     reExecImages?: string[];
     registryOnce?: boolean;
     version?: string;
+    keyMap?: "physical";
     registry?: { root: string; path: string; values: { name: string; type: string; data: unknown }[] }[];
     codegenSwitches?: Record<string, number>;
     /** Set false to disable background AOT page seeding for this deployment. */
