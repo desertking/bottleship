@@ -1094,10 +1094,10 @@ export function resetUser32SharedState(): void {
 }
 
 /** Hit-test view of a window for the WindowManager — user32 owns both facts. */
-export function getWindowHitTestState(hwnd: number): { visible: boolean; disabled: boolean } | undefined {
+export function getWindowHitTestState(hwnd: number): { visible: boolean; disabled: boolean; style: number } | undefined {
     const win = windows.get(hwnd);
     if (!win) return undefined;
-    return { visible: !!win.visible, disabled: (win.style & 0x08000000 /* WS_DISABLED */) !== 0 };
+    return { visible: !!win.visible, style: win.style, disabled: (win.style & 0x08000000 /* WS_DISABLED */) !== 0 };
 }
 
 export const WINDOW_INFO_FIELDS = {

@@ -1,4 +1,5 @@
 import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig } from "../deployment-config";
+import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
@@ -2369,6 +2370,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
     await warm;
+    const movementGate = movementKeysGate(deployment.movementKeysWhen);
+    system.inputManager.setMovementKeysGate(movementGate
+      ? () => movementGate(system.process?.getCurrentMemory())
+      : null);
     const startupWwt = savestatesEnabled() && (globalThis as { __startImage?: boolean }).__startImage === true &&
       system.process?.v86 instanceof WwtEmulator ? system.process.v86.cpu : undefined;
     startupWwt?.deferStartupPeAot();

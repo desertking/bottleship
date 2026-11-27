@@ -10,6 +10,8 @@
  * Absent file = no policy, which is what the public build serves.
  */
 
+import type { MovementKeyCondition } from "./input/controls/move-keys";
+
 export interface DeploymentConfig {
     /** Browser names (as detectBrowserName reports them) allowed to run games here. */
     allowedBrowsers?: string[];
@@ -20,6 +22,7 @@ export interface DeploymentConfig {
     registryOnce?: boolean;
     version?: string;
     keyMap?: "physical";
+    movementKeysWhen?: MovementKeyCondition[];
     registry?: { root: string; path: string; values: { name: string; type: string; data: unknown }[] }[];
     codegenSwitches?: Record<string, number>;
     /** Set false to disable background AOT page seeding for this deployment. */

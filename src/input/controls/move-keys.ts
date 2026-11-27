@@ -85,3 +85,23 @@ export function layoutMoveKeys(layout: ControlLayout | null): MoveKeys | null {
     }
     return null;
 }
+
+export interface MovementKeyCondition {
+    address: number;
+    bytes: string;
+}
+
+export function movementKeysGate(profile: unknown): ((memory: Uint8Array | undefined) => boolean) | null {
+    if (profile === undefined) return null;
+    if (!Array.isArray(profile) || profile.length === 0 || profile.length > 16) return () => false;
+
+    const conditions: Array<{ address: number; bytes: number[] }> = [];
+    for (const condition of profile) {
+        const { address, bytes } = condition ?? {};
+        if (!Number.isInteger(address) || address <= 0 || address > 0xffffffff
+            || typeof bytes !== "string" || !/^(?:[0-9a-f]{2}){1,32}$/i.test(bytes)) return () => false;
+        conditions.push({ address, bytes: bytes.match(/../g)!.map(byte => Number.parseInt(byte, 16)) });
+    }
+    return memory => memory !== undefined && conditions.every(({ address, bytes }) =>
+        bytes.every((byte, index) => memory[address + index] === byte));
+}

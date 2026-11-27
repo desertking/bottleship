@@ -315,6 +315,7 @@ export class InputManager {
     private inputView: Int32Array | null = null;
     private keyTextView: Uint16Array | null = null;
     private windowManager: WindowManager;
+    private movementKeysAllowed: (() => boolean) | null = null;
     public readonly keyStates = new Uint8Array(256);
     private readonly toggleStates = new Uint8Array(KEY_STATE_BYTES);
     private readonly queuedKeyState = new Uint8Array(KEY_STATE_BYTES);
@@ -427,6 +428,10 @@ export class InputManager {
         windowManager.setRawInputDiscardCallback?.(handle => this.rawInput.release(handle));
     }
 
+    setMovementKeysGate(gate: (() => boolean) | null): void {
+        this.movementKeysAllowed = gate;
+    }
+
     setShouldEnqueueMessagesGetter(getter: () => boolean): void {
         this.shouldEnqueueMessages = getter;
     }
@@ -529,6 +534,12 @@ export class InputManager {
      */
     poll(forceEnqueue = false): void {
         if (!this.inputView) return;
+
+        const guestMovementKeys = !this.windowManager.hasTextInputFocus?.()
+            && (this.movementKeysAllowed?.() ?? true) ? 1 : 0;
+        if (this.inputView[INPUT_INDEX.guestMovementKeys] !== guestMovementKeys) {
+            Atomics.store(this.inputView, INPUT_INDEX.guestMovementKeys, guestMovementKeys);
+        }
 
         // Typematic is time-driven, not seq-driven: a held key produces no new SAB
         // record, so it must run BEFORE the seq gate below (which returns early on
@@ -1242,6 +1253,7 @@ export class InputManager {
      * Reset input manager state - clear all last state values
      */
     reset(): void {
+        this.movementKeysAllowed = null;
         this.rawInput.reset();
         this.rawInput.seedMouse(
             this.inputView?.[INPUT_INDEX.dinputDX] ?? 0,
@@ -1306,6 +1318,7 @@ export class InputManager {
             Atomics.store(this.inputView, INPUT_INDEX.guestGamepadSeq, 0);
             Atomics.store(this.inputView, INPUT_INDEX.guestInputSeq, 0);
             Atomics.store(this.inputView, INPUT_INDEX.guestInputFlags, 0);
+            Atomics.store(this.inputView, INPUT_INDEX.guestMovementKeys, 0);
             for (let w = 0; w < GUEST_POLLED_KEYS_COUNT; w++) {
                 Atomics.store(this.inputView, GUEST_POLLED_KEYS_BASE + w, 0);
             }

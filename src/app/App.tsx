@@ -1128,6 +1128,8 @@ export default function App() {
     });
     guestCursor.attach(cursorCanvasRef.current);
     ((window as any).__BS__ ??= {}).cursorOverlay = guestCursor.status;
+    ((window as any).__BS__ ??= {}).movementKeysAllowed = () =>
+      globalInputView !== null && Atomics.load(globalInputView, INPUT_INDEX.guestMovementKeys) !== 0;
     // Why the pointer is (not) locked, in one read. The decision spans three layers —
     // the guest's claim, this store, and the browser's gesture rules — and a screenshot
     // shows none of them: a title steering by motion with no lock looks exactly like one

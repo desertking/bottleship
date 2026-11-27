@@ -88,6 +88,8 @@ const WS_CHILD = 0x40000000;
 const WS_THICKFRAME = 0x00040000;
 const WS_DISABLED = 0x08000000;
 const WS_EX_TOPMOST = 0x00000008;
+const ES_READONLY = 0x0800;
+const EDIT_CONTROL_CLASS = /^(?:edit|richedit(?:20[aw]|50w|60w)?)$/i;
 
 // SetWindowPos / SetWindowZOrder special hWndInsertAfter values
 const HWND_TOP = 0;
@@ -143,7 +145,7 @@ export class WindowManager {
      * is drawn on top and clicked through.
      */
     private childZOrderProvider: ((parentHwnd: number) => number[] | undefined) | null = null;
-    private windowStateProvider: ((hwnd: number) => { visible: boolean; disabled: boolean } | undefined) | null = null;
+    private windowStateProvider: ((hwnd: number) => { visible: boolean; disabled: boolean; style?: number } | undefined) | null = null;
     private activationObservers: ((hwnd: number) => void)[] = [];
     private foregroundQueueObservers: ForegroundQueueObserver[] = [];
     private foregroundWindowObservers: (() => void)[] = [];
@@ -216,7 +218,7 @@ export class WindowManager {
      * one of those writers forgets to mirror it — which is invisible, because everything
      * except the MOUSE reads user32's copy.
      */
-    registerWindowStateProvider(provider: (hwnd: number) => { visible: boolean; disabled: boolean } | undefined): void {
+    registerWindowStateProvider(provider: (hwnd: number) => { visible: boolean; disabled: boolean; style?: number } | undefined): void {
         this.windowStateProvider = provider;
     }
 
@@ -614,6 +616,19 @@ export class WindowManager {
     /** Focus window (GetFocus) — may be a child. */
     getFocusHwnd(): number {
         return this.focusHwnd;
+    }
+
+    hasTextInputFocus(): boolean {
+        let win = this.windows.get(this.focusHwnd);
+        if (!win || !EDIT_CONTROL_CLASS.test(win.wndClass.name)) return false;
+        const style = this.windowStateProvider?.(win.hwnd)?.style ?? win.style;
+        if (style & ES_READONLY) return false;
+        while (win) {
+            if (!this.isHitTestable(win) || this.isDisabled(win)) return false;
+            if ((win.style & WS_CHILD) === 0) return true;
+            win = this.windows.get(win.parent);
+        }
+        return false;
     }
 
     /** Foreground top-level window (GetForegroundWindow). */

@@ -5,7 +5,7 @@
 //
 // Plain leaf module: no DOM, no worker imports, so it is unit-testable directly.
 
-/** Bytes. 1024 B = 256 Int32 slots; slots 0..34 and 64..191 (KEY_TEXT) are defined, the rest are spare. */
+/** Bytes. 1024 B = 256 Int32 slots; slots 0..35 and 64..191 (KEY_TEXT) are defined, the rest are spare. */
 export const INPUT_BUFFER_SIZE = 1024;
 
 export const INPUT_INDEX = {
@@ -40,6 +40,7 @@ export const INPUT_INDEX = {
     guestInputSeq: 33,
     /** GUEST_INPUT_FLAG_* — reads that carry no single VK to record. */
     guestInputFlags: 34,
+    guestMovementKeys: 35,
 } as const;
 
 /** Keyboard bitfield: 256 virtual keys as 8 x Int32 = 256 bits. Host → worker. */
