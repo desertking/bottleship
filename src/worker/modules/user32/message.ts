@@ -1959,7 +1959,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     return buttonCheckStates.get(hWnd) ?? 0;
                 default: {
                     // Listbox/Combobox/Static messages: route through handleSystemControlMessage
-                    if ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174) || (msg >= 0x0180 && msg <= 0x01A0)) {
+                    if ((!allowGuestDispatch || !targetWindow.wndProcSubclassed)
+                        && ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174)
+                            || (msg >= 0x0180 && msg <= 0x01A0))) {
                         return handleSystemControlMessage(targetWindow, msg, wParam, lParam, mem);
                     }
                     break;
