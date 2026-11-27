@@ -3467,7 +3467,10 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       }
       bootMark("hypercall-init-done");
 
-      if ((globalThis as { __v2SynthHle?: boolean }).__v2SynthHle === true) {
+      const v2Requested = (globalThis as { __v2SynthHle?: boolean }).__v2SynthHle === true;
+      if (v2Requested && typeof preemptionManager.getWasmExports()?.run_guest_until !== "function") {
+        Logger.warn(LogCategory.SYSTEM, "[v2synth] synchronous guest calls are unavailable on this CPU backend");
+      } else if (v2Requested) {
         prepareV2Synth();
         let v2Tries = 0;
         const v2Timer = setInterval(() => {
