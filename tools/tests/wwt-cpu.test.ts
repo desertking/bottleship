@@ -16,6 +16,7 @@ import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
 
 preserveSavestateParticipants();
 import { packMappedPe } from "../../src/worker/wwt/pe-aot";
+import type { PeAotCompileRequest } from "../../src/worker/wwt/pe-aot-compiler";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 let compilerBytes: ArrayBuffer;
@@ -338,7 +339,7 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
                 expect(host.lookup(entry)).toBe(0);
                 await core.finishStartupPeAot(true);
             }
-            expect(host.lookup(entry) > 0).toBe((fast && !off) || (training && run > 0));
+            expect(host.lookup(entry) > 0).toBe((fast && !off && typeof Worker === "undefined") || (training && run > 0));
             expect(host.lookup(dynamicEntry) > 0).toBe(training && run > (fast ? 1 : 0));
             core.instruction_pointer[0] = dynamicEntry;
             core.reg32[2] = 0x1234;
@@ -358,6 +359,57 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
         if (oldMode === undefined) delete globalOptions.__wwtPeAot;
         else globalOptions.__wwtPeAot = oldMode;
         if (previous) Object.defineProperty(globalThis, "navigator", previous);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
+});
+
+test("a cold ABI 11 PE returns before the background worker completes and warms the next load", async () => {
+    const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let complete: (() => void) | undefined;
+    class DeferredWorker {
+        onmessage?: (event: { data: { type: "done"; wasm: Uint8Array<ArrayBuffer> } }) => void;
+        postMessage(request: PeAotCompileRequest): void {
+            complete = () => {
+                complete = undefined;
+                const compiler = WwtCompiler.fromAbi11Module(request.module, request.cacheId);
+                const wasm = compiler.translatePe(request.file, request.profile, request.guestLimit, false, false);
+                this.onmessage?.({ data: { type: "done", wasm } });
+            };
+        }
+        terminate(): void {}
+    }
+    try {
+        installFakeOpfs();
+        Object.defineProperty(globalThis, "Worker", { configurable: true, value: DeferredWorker });
+        const binary = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+        const host = new BottleShipMachine(await WwtCompiler.fromBytes(binary, true), 4 << 20);
+        await host.init();
+        const base = 0x90000, entry = base + 0x1000, end = base + 0x3000;
+        const file = minimalPe(0x1000);
+        const image = new Uint8Array(end - base);
+        image.set([0xb8, 42, 0, 0, 0, 0xc3], entry - base);
+        const packed = packMappedPe(image, file, base);
+        const executable = (pc: number) => pc >= entry && pc < end;
+        host.canWriteCode = () => false;
+        const statuses: string[] = [];
+        const load = () => host.loadPeAot(packed, "cold.exe", executable, () => true, [],
+            { base, end, executableRanges: [{ start: entry, end }] }, status => statuses.push(status.phase));
+        await load();
+        expect(complete).toBeDefined();
+        expect(statuses).toEqual(["fallback"]);
+        expect(host.lookup(entry)).toBe(0);
+        complete?.();
+        await host.settlePeAotWrites();
+        expect(host.lookup(entry)).toBe(0);
+        await load();
+        expect(host.lookup(entry)).toBeGreaterThan(0);
+        expect(statuses).toEqual(["fallback", "finalizing", "ready"]);
+    } finally {
+        complete?.();
+        if (previousWorker) Object.defineProperty(globalThis, "Worker", previousWorker);
+        else Reflect.deleteProperty(globalThis, "Worker");
+        if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
         else Reflect.deleteProperty(globalThis, "navigator");
     }
 });

@@ -37,6 +37,7 @@ export function peAotStageLabel(event: PeAotProgress): string {
                 "error": "Compilation failed",
                 "ineligible": "Module is ineligible",
                 "image-changed": "Module or runtime state changed",
+                "cold-cache": "Using demand translation",
             }[event.reason];
             return `${reason}, using demand translation`;
         }

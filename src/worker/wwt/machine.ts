@@ -1,7 +1,7 @@
 import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow } from "./translator";
 import { notePeAotLookup, peAotKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
-import { compileAbi11Pe, startAbi11PeCompile } from "./pe-aot-compiler";
+import { compileAbi11Pe } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
 import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
 import { WwtWallClock } from "./wall-clock";
@@ -14,6 +14,7 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
+const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
 type WasmFn = (...args: number[]) => number;
 
 interface LinkedPeModule {
@@ -76,7 +77,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = { compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0 };
-    private peAotWrites: Promise<unknown>[] = [];
+    private peAotWrites = Promise.resolve();
     private warmPackage?: WwtWarmPackage;
     private warmRecorder?: WwtWarmRecorder;
 
@@ -92,10 +93,8 @@ export class BottleShipMachine implements WwtMachine {
     warmStats() { return this.warmPackage && { ...this.warmPackage.stats }; }
     closeWarmRecording() { return this.warmRecorder?.close(); }
 
-    settlePeAotWrites(): Promise<unknown[]> {
-        const pending = this.peAotWrites;
-        this.peAotWrites = [];
-        return Promise.all(pending);
+    settlePeAotWrites(): Promise<void> {
+        return this.peAotWrites;
     }
     private cursor: number;
     private guestMmio = false;
@@ -471,30 +470,33 @@ export class BottleShipMachine implements WwtMachine {
         }
         const plan = cacheOnly || portableModule ? "use" : planPeAot(cached?.seeds ?? null, profile, background);
         notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
-        let bytes: Uint8Array<ArrayBuffer>;
-        if (plan !== "rebuild") {
-            bytes = cached!.bytes;
-            if (key) recorder?.pe(key, cached!.seeds, bytes);
-            if (plan === "use-and-refresh") {
-                this.peAotWrites.push(startAbi11PeCompile({ module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit })
-                    .result.then(wasm => save(wasm, profile), () => undefined));
-            }
-        } else {
-            const start = performance.now();
-            if (this.wallClock && typeof Worker !== "undefined") {
-                onStatus?.({ phase: "starting" });
-                bytes = await compileAbi11Pe({
+        if (background && plan !== "use" &&
+            (recorder || typeof globalThis.navigator?.storage?.getDirectory === "function")) {
+            this.peAotWrites = this.peAotWrites.then(async () => {
+                const wasm = await compileAbi11Pe({
                     module: this.compiler.module,
                     cacheId: this.compiler.cacheId,
                     file,
                     profile,
                     guestLimit: this.guestLimit,
-                }, ({ startedAt, work }) => onStatus?.({ phase: "compiling", startedAt, work }),
-                wasm => { this.peAotWrites.push(save(wasm, profile)); });
-            } else {
-                onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
-                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage);
+                }, undefined, undefined, BACKGROUND_PE_COMPILE_BUDGET_MS);
+                await save(wasm, profile);
+            }).catch(error => {
+                console.warn(`[WWT AOT] ${name} (background): ${String(error)}`);
+            });
+        }
+        let bytes: Uint8Array<ArrayBuffer>;
+        if (plan !== "rebuild") {
+            bytes = cached!.bytes;
+            if (key) recorder?.pe(key, cached!.seeds, bytes);
+        } else {
+            if (background) {
+                onStatus?.({ phase: "fallback", reason: "cold-cache" });
+                return;
             }
+            const start = performance.now();
+            onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
+            bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage);
             translateMs = performance.now() - start;
             translated = true;
             onStatus?.({ phase: "output" });

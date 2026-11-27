@@ -25,15 +25,20 @@ export interface DeploymentConfig {
     /** Set false to disable background AOT page seeding for this deployment. */
     aotPageSeed?: boolean;
     wwtWarm?: string;
+    wwtAot?: "off";
     /** Worker flags set before the game boots, as names (true) or a name→value map. */
     workerFlags?: string[] | Record<string, unknown>;
 }
 
 export function deploymentWorkerFlags(config: DeploymentConfig): Array<[string, unknown]> {
     const flags = config.workerFlags;
-    if (Array.isArray(flags)) return flags.filter((name): name is string => typeof name === "string" && /^__\w+$/.test(name)).map(name => [name, true]);
-    if (flags && typeof flags === "object") return Object.entries(flags).filter(([name]) => /^__\w+$/.test(name));
-    return [];
+    const entries: Array<[string, unknown]> = config.wwtAot === "off" ? [["__wwtPeAot", false]] : [];
+    if (Array.isArray(flags)) {
+        entries.push(...flags.filter((name): name is string => typeof name === "string" && /^__\w+$/.test(name)).map((name): [string, boolean] => [name, true]));
+    } else if (flags && typeof flags === "object") {
+        entries.push(...Object.entries(flags).filter(([name]) => /^__\w+$/.test(name)));
+    }
+    return entries;
 }
 
 let cached: DeploymentConfig | null = null;
