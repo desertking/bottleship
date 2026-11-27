@@ -14,7 +14,7 @@ import type { ResourceProviderState } from '../core/resources/system-resource-pr
 import type { MemoryManagerState } from '../core/process';
 import type { ThunkGeneratorState, ThunkStub } from '../core/thunking/thunk-generator';
 import { captureKernel32Memory, restoreKernel32Memory, type Kernel32MemoryState } from '../modules/kernel32/memory';
-import { pickSaved, savestateParticipants, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
+import { pickSaved, savestateParticipants, schemaHash, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
 import { WwtEmulator } from '../wwt/emulator';
 import { CPU_FIELDS, captureCpu, restoreCpu, type V86Cpu } from './participants/cpu';
 import { MODULE_IMAGES_SCHEMA, moduleImagesHooks } from './participants/module-images';
@@ -191,7 +191,7 @@ export function registerCoreParticipants(): void {
         restore: (s) => {
             const p = process();
             p.addressSpace.restoreState(as(s));
-            p.pageTableManager?.adoptRestoredPaging();
+            p.pageTableManager?.adoptRestoredPaging(p.v86 instanceof WwtEmulator ? p.v86.cpu : undefined);
             p.pageTableManager?.rebuildWriteMap(p.addressSpace.getFastWritableRanges());
         },
     });
@@ -268,7 +268,13 @@ export function registerCoreParticipants(): void {
     const engine = System.getInstance().process?.v86;
     if (engine instanceof WwtEmulator) {
         savestateParticipants.add({
-            id: 'cpu', version: 2, order: 99, schema: { logical: ['format', 'memorySize', 'registers'] },
+            id: 'cpu', version: 3, order: 99, schema: { format: 'wwt-i386-2', logical: ['format', 'memorySize', 'registers', 'tsc'] },
+            migrations: {
+                2: {
+                    schemaHash: schemaHash({ logical: ['format', 'memorySize', 'registers'] }),
+                    migrate: (s) => engine.cpu.migrateRegisterSnapshot(s),
+                },
+            },
             capture: (ctx) => engine.cpu.saveRegisters(ctx.cpuOverride()),
             verify: (s) => { engine.cpu.validateRegisterSnapshot(s); },
             restore: (s) => engine.cpu.restoreRegisters(s),

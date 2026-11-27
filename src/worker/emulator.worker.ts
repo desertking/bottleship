@@ -2393,6 +2393,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         const outcome = await restorePendingAtEntry(bootsInThisWorker === 1);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;
         if (outcome.kind === "restored") {
+          const process = system.process;
+          if (process?.v86 instanceof WwtEmulator) {
+            await process.loader.replayWwtPeImages(process.v86.cpu, bundle.entrypointBytes);
+          }
           const presents = () => { let n = 0, any = false; for (const d of d3d8Devices.values()) { any = true; n += d.getCounters().presents ?? 0; } return any ? n : null; };
           void checkStartImageAfterLoad(presents, () => system.crashReported, (ms) => new Promise((r) => setTimeout(r, ms))).then((ok) => {
             if (!ok) system.reportGuestCrash({ reason: "[STARTIMAGE] the start image did not run after loading; the next start boots normally", eip: 0, threadId: null });
@@ -2403,7 +2407,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         Logger.error(LogCategory.SYSTEM, `[SAVESTATE] ${savestateStep} at entry failed: ${message}`);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = { error: String(e) };
         if (e instanceof RestoreFailed) loadFailed = e.message;
-        else noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
+        else if (savestateStep !== "restore") noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
         if (loadFailed === null) resumeEmulator();
       }

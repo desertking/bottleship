@@ -42,6 +42,7 @@ export interface StartImageIo {
     gameDir: Dir;
     writePending(slot: string): Promise<void>;
     now(): number;
+    verifySlot?(bytes: Uint8Array): void;
     build?: string;
     overlayFits?(files: StartImageFile[]): Promise<string | null>;
     importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
@@ -54,7 +55,7 @@ const dec = (b: Uint8Array) => new TextDecoder().decode(b);
 export async function startImageKey(key: CompatibilityKey, policy: BindingPolicy = bindingPolicy()): Promise<string> {
     const participants = Object.keys(key.participants).sort().map(id => [id, key.participants[id]!.version, key.participants[id]!.schemaHash]);
     const canonical = policy === 'schema'
-        ? JSON.stringify(['schema', key.contentHash, key.configHash, key.bootLayout])
+        ? JSON.stringify(['schema', key.contentHash, key.configHash, key.bootLayout, ...(key.cpuBackend ? [key.cpuBackend] : [])])
         : JSON.stringify([key.buildSha, key.contentHash, key.configHash, key.bootLayout, participants]);
     return (await sha256Hex(enc(canonical))).slice(0, 16);
 }
@@ -96,7 +97,15 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         return { kind: 'skipped', reason: 'the game files differ from the start image (own saves or settings)' };
     }
     const existing = await io.store.read(START_IMAGE_SLOT);
-    if (existing && (await sha256Hex(existing)) === m.slotHash) {
+    const local = existing && (await sha256Hex(existing)) === m.slotHash ? existing : null;
+    const slot = local ?? await io.fetchBytes(`${key}.bss`, Math.min(MAX_FILE_BYTES, m.slotBytes));
+    if (!slot || (!local && (await sha256Hex(slot)) !== m.slotHash)) throw new Error('start image state is missing or does not match its manifest');
+    io.verifySlot?.(slot);
+    const needed = slotChunks(slot);
+    const listed = new Set(m.chunks.map(([h]) => h));
+    const absent = needed.filter(h => !listed.has(h));
+    if (absent.length > 0) throw new Error(`start image manifest omits ${absent.length} chunk(s) the state needs`);
+    if (local) {
         const missing = [];
         for (const [hash] of m.chunks) if (!(await io.store.chunkStore.has(hash))) missing.push(hash);
         if (missing.length === 0) {
@@ -157,14 +166,8 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         }
         await io.importFiles(files);
     }
-    const slot = await io.fetchBytes(`${key}.bss`, Math.min(MAX_FILE_BYTES, m.slotBytes));
-    if (!slot || (await sha256Hex(slot)) !== m.slotHash) throw new Error('start image state is missing or does not match its manifest');
-    const needed = slotChunks(slot);
-    const listed = new Set(m.chunks.map(([h]) => h));
-    const absent = needed.filter(h => !listed.has(h));
-    if (absent.length > 0) throw new Error(`start image manifest omits ${absent.length} chunk(s) the state needs`);
     await io.store.save(START_IMAGE_SLOT, slot, m.chunks.reduce((n, [, s]) => n + s, 0));
-    bytes += slot.length;
+    if (!local) bytes += slot.length;
     await io.writePending(START_IMAGE_SLOT);
     return { kind: 'staged', key, downloaded, reused, bytes, ms: Math.round(io.now() - t0) };
 }

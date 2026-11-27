@@ -1,4 +1,5 @@
 import { System } from '../core/system';
+import { WwtEmulator } from '../wwt/emulator';
 import { Logger, LogCategory } from '../core/logger';
 import { OpfsPackDir, PackedChunkStore, sha256Hex } from './chunk-store';
 import { inLanes, STORE_LANES, writeRamChunks } from './ram';
@@ -97,6 +98,7 @@ function target(overlay: string): SavestateTarget {
         },
         compatibilityKey: (): CompatibilityKey => ({
             buildSha: typeof __BUILD_SHA__ === 'string' ? __BUILD_SHA__ : 'dev',
+            ...(System.getInstance().process?.v86 instanceof WwtEmulator ? { cpuBackend: 'wwt-i386' as const } : {}),
             contentHash: identity.contentHash,
             configHash: identity.configHash,
             bootLayout: identity.bootLayout,
@@ -163,6 +165,10 @@ const gameStore = (game: string) => openGameStore(opfsStorage, game);
 const PENDING = 'pending-load.json';
 export const PENDING_TTL_MS = 15 * 60 * 1000;
 
+function decodePendingLoad(bytes: Uint8Array): { slot?: unknown; at?: unknown } {
+    try { return JSON.parse(new TextDecoder().decode(bytes)) ?? {}; } catch { return {}; }
+}
+
 export async function writePendingLoad(storage: SavestateStorage, game: string, slot: string, now: number): Promise<void> {
     await (await storage.gameDir(game)).write(PENDING, text(JSON.stringify({ slot, at: now })));
 }
@@ -205,8 +211,7 @@ async function runPendingLoadLocked(input: PendingLoadInput): Promise<PendingLoa
     const dir = await input.storage.gameDir(input.game);
     const bytes = await dir.read(PENDING);
     if (!bytes) return { kind: 'none' };
-    let pending: { slot?: unknown; at?: unknown };
-    try { pending = JSON.parse(new TextDecoder().decode(bytes)) as typeof pending; } catch { pending = {}; }
+    const pending = decodePendingLoad(bytes);
     const slot = typeof pending.slot === 'string' ? pending.slot : '';
     if (!input.freshWorker) {
         Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] load of ${slot} needs a fresh worker (reload the tab); the request stays pending`);
@@ -364,20 +369,36 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
     const identity = requireBoot();
     const game = gameDir();
     const overlay = await overlayDigest();
-    const key = await startImageKey(target(overlay).compatibilityKey());
+    const bootTarget = target(overlay);
+    const key = await startImageKey(bootTarget.compatibilityKey());
     try {
-        startImageOutcome = await withGameLock(game, async () => stageStartImage({
-            fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
-            store: await gameStore(game),
-            gameDir: await opfsStorage.gameDir(game),
-            writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
-            now: () => performance.now(),
-            build: currentBuildSha(),
-            overlayFits,
-            importFiles: importOverlayFiles,
-            progress: (done, total) => postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`),
-        }, key, overlay));
-    if (startImageOutcome?.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
+        startImageOutcome = await withGameLock(game, async () => {
+            const dir = await opfsStorage.gameDir(game);
+            const pending = await dir.read(PENDING);
+            if (pending) {
+                const { slot, at } = decodePendingLoad(pending);
+                const age = typeof at === 'number' ? Date.now() - at : Infinity;
+                if (typeof slot === 'string' && SLOT_NAME.test(slot) && age >= 0 && age <= PENDING_TTL_MS) {
+                    return { kind: 'skipped', reason: 'a saved game was requested' };
+                }
+            }
+            return stageStartImage({
+              fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
+                store: await gameStore(game),
+                gameDir: dir,
+                verifySlot: (bytes) => {
+                    const check = checkSavestate(bootTarget, bytes);
+                    if (!check.ok) throw new Error(`start image does not fit this boot: ${check.reasons.join(', ')}`);
+                },
+                writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
+                now: () => performance.now(),
+                build: currentBuildSha(),
+                overlayFits,
+                importFiles: importOverlayFiles,
+                progress: (done, total) => postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`),
+            }, key, overlay);
+        });
+        if (startImageOutcome.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
     } catch (e) {
         startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
     }

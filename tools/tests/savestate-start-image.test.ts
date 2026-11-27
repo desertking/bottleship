@@ -71,6 +71,15 @@ describe('start image', () => {
         expect(failed.pending).toEqual([]);
     });
 
+    it('checks the CPU format before fetching chunks or importing game files', async () => {
+        const { key, served } = await serve();
+        const v = await visitor(served);
+        v.io.verifySlot = () => { throw new Error('incompatible CPU'); };
+        await expect(stageStartImage(v.io, key, 'ov')).rejects.toThrow('incompatible CPU');
+        expect(v.fetched).toEqual([`${key}.json`, `${key}.bss`]);
+        expect(v.pending).toEqual([]);
+    });
+
     it('refuses a manifest for another key and a chunk of the wrong size', async () => {
         const { key, served } = await serve();
         const other = await visitor(served);
@@ -99,6 +108,9 @@ describe('binding policy', () => {
     it('the start image key does not change with the build under schema binding', async () => {
         expect(await startImageKey(KEY, 'schema')).toBe(await startImageKey(now, 'schema'));
         expect(await startImageKey(KEY, 'build')).not.toBe(await startImageKey(now, 'build'));
+        const wwt: CompatibilityKey = { ...KEY, cpuBackend: 'wwt-i386' };
+        expect(await startImageKey(wwt, 'schema')).not.toBe(await startImageKey(KEY, 'schema'));
+        expect(await startImageKey(wwt, 'schema')).toBe(await startImageKey({ ...wwt, buildSha: 'other' }, 'schema'));
     });
 });
 

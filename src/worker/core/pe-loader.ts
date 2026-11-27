@@ -534,6 +534,14 @@ export class PELoader {
         const v86 = System.getInstance().process?.v86;
         const cpu = v86?.cpu ?? v86?.v86?.cpu;
         if (!cpu?.registerCodeRange) return;
+        this.registerWwtExecutableRanges(cpu, baseAddress, imageSize, sections);
+        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile);
+    }
+
+    private registerWwtExecutableRanges(
+        cpu: Pick<import('../wwt/cpu').WwtCpu, 'registerCodeRange'>, baseAddress: number, imageSize: number,
+        sections: readonly import('./module-registry').PESection[],
+    ): void {
         for (const section of sections) {
             if (!(section.characteristics & 0x20000000)) continue; // IMAGE_SCN_MEM_EXECUTE
             const size = Math.min(Math.max(section.virtualSize, section.rawSize), imageSize - section.virtualAddress);
@@ -542,7 +550,27 @@ export class PELoader {
                 cpu.registerCodeRange(start, start + size, Boolean(section.characteristics & 0x80000000));
             }
         }
-        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile);
+    }
+
+    async replayWwtPeImages(cpu: import('../wwt/cpu').WwtCpu, executable: Uint8Array): Promise<void> {
+        const images = (this.moduleRegistry?.getAllModules() ?? []).filter(m => m.sections?.length);
+        cpu.clearPeCodeRanges();
+        for (const m of images) this.registerWwtExecutableRanges(cpu, m.baseAddress, m.size, m.sections!);
+        const space = System.getInstance().process?.addressSpace;
+        for (const m of images) {
+            for (const region of space?.findRegionsIntersecting(m.baseAddress, m.size) ?? []) {
+                if (region.protection !== undefined) cpu.updateCodePermissions(region.base, region.size);
+            }
+        }
+        for (const m of images) {
+            try {
+                const file = m.isExecutable ? executable : m.imageBytes ?? await this.readImageFile(m.path);
+                const name = m.isExecutable ? System.getInstance().executableName : `${normalizeDllBaseName(m.path)}.dll`;
+                if (file) await cpu.registerPeImage(name, m.baseAddress, m.size, file, true);
+            } catch (error) {
+                Logger.warn(LogCategory.SYSTEM, `[WWT AOT] ${m.name}: ${String(error)}`);
+            }
+        }
     }
 
     async loadExecutable(peData: Uint8Array): Promise<LoadedModule> {

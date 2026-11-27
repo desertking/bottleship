@@ -11,6 +11,7 @@ export interface ParticipantSchema {
 
 export interface CompatibilityKey {
     buildSha: string;
+    cpuBackend?: 'wwt-i386';
     contentHash: string;
     configHash: string;
     bootLayout: string;
@@ -118,6 +119,7 @@ export function validateHeader(value: unknown): SavestateHeader {
     const key = value.key;
     if (!isRecord(key)) throw new SavestateFormatError('savestate: compatibility key is not an object');
     for (const field of ['buildSha', 'contentHash', 'configHash', 'bootLayout'] as const) checkString(key[field], field);
+    if (key.cpuBackend !== undefined && key.cpuBackend !== 'wwt-i386') throw new SavestateFormatError('savestate: unknown CPU backend');
     if (!isRecord(key.participants)) throw new SavestateFormatError('savestate: participants is not an object');
     for (const [name, p] of Object.entries(key.participants)) {
         if (!isRecord(p) || typeof p.version !== 'number' || !Number.isInteger(p.version) || typeof p.schemaHash !== 'string') {
@@ -175,6 +177,9 @@ export function incompatibilities(
     const fields = policy === 'schema' ? ['contentHash', 'configHash', 'bootLayout'] as const : ['buildSha', 'contentHash', 'configHash', 'bootLayout'] as const;
     for (const field of fields) {
         if (saved[field] !== current[field]) out.push(`${field} differs`);
+    }
+    if (current.participants.cpu && !Object.prototype.hasOwnProperty.call(saved.participants, 'cpu')) {
+        out.push('CPU state is missing from the snapshot');
     }
     for (const [name, then] of Object.entries(saved.participants)) {
         const now = Object.prototype.hasOwnProperty.call(current.participants, name) ? current.participants[name] : undefined;
