@@ -1,0 +1,71 @@
+import {expect, test} from 'bun:test';
+import {completeDefaultDialogPaint, repaintDialogOverlayIfVisible} from '../../src/worker/modules/user32/dialog-paint';
+import {armPaintTrace, clearPaintTrace, readPaintTrace} from '../../src/worker/modules/user32/paint-trace';
+import {clearWindowUpdate, hasPendingUpdate, validateWindow} from '../../src/worker/modules/user32/paint-region';
+import {windows, type WindowInfo} from '../../src/worker/modules/user32/shared-state';
+import {System} from '../../src/worker/core/system';
+
+import {createWindowExports} from '../../src/worker/modules/user32/window';
+import type {X86Context} from '../../src/worker/core/thunking/thunk-dispatcher';
+test('default dialog paint only falls back while an update region remains pending', async () => {
+    const validated = 0x17340;
+    const waiting = 0x17341;
+    const synchronous = 0x17342;
+    const handles = [validated, waiting, synchronous];
+    for (const handle of handles) {
+        windows.set(handle, {
+            handle, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
+            x: 0, y: 0, width: 100, height: 100, style: 0, children: [],
+        } as WindowInfo);
+    }
+    clearPaintTrace();
+    armPaintTrace(true, handles);
+    try {
+        for (const handle of handles) repaintDialogOverlayIfVisible(handle);
+        validateWindow(validated, null);
+        validateWindow(synchronous, null);
+        completeDefaultDialogPaint(synchronous);
+        await Bun.sleep(320);
+        const rows = readPaintTrace().entries;
+        expect(rows.find(row => row.hwnd === validated && row.detail.includes('update-region-validated'))).toBeDefined();
+        expect(rows.find(row => row.hwnd === waiting && row.detail.includes('fired: no paint cycle'))).toBeDefined();
+        expect(rows.some(row => row.hwnd === synchronous && row.detail.includes('default paint:'))).toBe(false);
+    } finally {
+        armPaintTrace(false);
+        clearPaintTrace();
+        for (const handle of handles) {
+            windows.delete(handle);
+            clearWindowUpdate(handle);
+            System.getInstance().windowManager.clearPaintMessage(handle);
+        }
+    }
+});
+
+test('invalidating and updating a hidden child keeps the repaint on that child', () => {
+    const parent = 0x17343;
+    const button = 0x17344;
+    windows.set(parent, {
+        handle: parent, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
+        x: 0, y: 0, width: 100, height: 100, style: 0, children: [button], overlayOnFlipScreen: true,
+    } as WindowInfo);
+    windows.set(button, {
+        handle: button, wndProc: 0x450010, visible: false, parent,
+        x: 0, y: 0, width: 50, height: 25, style: 0x4000000b, children: [],
+        isSystemControl: true, systemControlClass: 'Button', wndProcSubclassed: true,
+    } as WindowInfo);
+    const api = createWindowExports();
+    const memory = new Uint8Array(1024);
+    try {
+        expect(api.InvalidateRect!({} as X86Context, memory, [button, 0, 0])).toBe(1);
+        expect(hasPendingUpdate(button)).toBe(true);
+        expect(hasPendingUpdate(parent)).toBe(false);
+        expect(api.UpdateWindow!({} as X86Context, memory, [button])).toBe(1);
+        expect(System.getInstance().windowManager.hasMessages(0xf, 0xf)).toBe(false);
+    } finally {
+        for (const handle of [button, parent]) {
+            windows.delete(handle);
+            clearWindowUpdate(handle);
+            System.getInstance().windowManager.clearPaintMessage(handle);
+        }
+    }
+});

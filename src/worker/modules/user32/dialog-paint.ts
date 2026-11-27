@@ -160,6 +160,7 @@ function stampDefaultChromeIfPaintNeverCame(hwnd: number): void {
         : !isEffectivelyVisible(win) ? 'not-visible'
         : win.guestCustomPaint ? 'guest-painted'
         : win.paintCycleRan ? 'paint-cycle-ran'
+        : !hasPendingUpdate(hwnd) ? 'update-region-validated'
         : null;
     if (paintTraceEnabled) {
         logOverlayMutation('defaultChromeDeadline', hwnd,
@@ -206,7 +207,7 @@ export function completeDefaultDialogPaint(dialogHwnd: number): void {
     }
     const win = windows.get(dialogHwnd);
     if (!win || win.pendingDestroy || !isEffectivelyVisible(win)) return;
-    if (win.paintCycleRan || win.guestCustomPaint) return;
+    if (win.paintCycleRan || win.guestCustomPaint || !hasPendingUpdate(dialogHwnd)) return;
     if (paintTraceEnabled) {
         logOverlayMutation('updateWindow', dialogHwnd, 'default paint: the procedure drew nothing');
     }
