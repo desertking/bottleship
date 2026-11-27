@@ -3,6 +3,8 @@ import {completeDefaultDialogPaint, repaintDialogOverlayIfVisible} from '../../s
 import {eraseDialogOverlay} from '../../src/worker/modules/user32/dialog-overlay';
 import {armPaintTrace, clearPaintTrace, readPaintTrace} from '../../src/worker/modules/user32/paint-trace';
 import {clearWindowUpdate, hasPendingUpdate, validateWindow} from '../../src/worker/modules/user32/paint-region';
+import {handleSystemControlClassMouse, resetControlInteractionState} from '../../src/worker/modules/user32/control-interaction';
+import {captureScrollState, getScrollBarState, restoreScrollState, SB_CTL, setScrollBarState} from '../../src/worker/modules/user32/scroll-state';
 import {windows, type WindowInfo} from '../../src/worker/modules/user32/shared-state';
 import {System} from '../../src/worker/core/system';
 
@@ -144,25 +146,46 @@ test('erasing a dialog reveals the presented DirectDraw owner without stamping i
     }
 });
 
-test('a validated DirectDraw dialog keeps using its guest procedure after a completed paint cycle', () => {
+test('dragging a scrollbar in a validated DirectDraw dialog requests a guest repaint', () => {
     const dialog = 0x17348;
+    const scrollbar = 0x17349;
+    const bar: WindowInfo = {
+        handle: scrollbar, parent: dialog, visible: true, children: [],
+        x: 75, y: 8, width: 16, height: 84, style: 0x40000001,
+        isSystemControl: true, systemControlClass: 'ScrollBar',
+    } as WindowInfo;
     windows.set(dialog, {
         handle: dialog, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
-        x: 0, y: 0, width: 100, height: 100, style: 0, children: [],
+        x: 0, y: 0, width: 100, height: 100, style: 0, children: [scrollbar],
         overlayOnFlipScreen: true, guestValidatedPaint: true, paintCycleRan: true,
     } as WindowInfo);
+    windows.set(scrollbar, bar);
+    const scrollState = captureScrollState();
+    setScrollBarState(scrollbar, SB_CTL, {...getScrollBarState(scrollbar, SB_CTL), max: 100, page: 10});
+    const windowManager = System.getInstance().windowManager;
+    const postMessage = spyOn(windowManager, 'postMessage').mockImplementation(() => {});
     clearPaintTrace();
     armPaintTrace(true, [dialog]);
     try {
-        repaintDialogOverlayIfVisible(dialog);
+        expect(handleSystemControlClassMouse(bar, 0x0201, 1, (20 << 16) | 8)).toBe(true);
+        expect(windowManager.getCaptureHwnd()).toBe(scrollbar);
+        expect(handleSystemControlClassMouse(bar, 0x0200, 1, (45 << 16) | 8)).toBe(true);
         expect(hasPendingUpdate(dialog)).toBe(true);
         expect(readPaintTrace().entries.some(row => row.detail === 'posted')).toBe(true);
         expect(readPaintTrace().entries.some(row => row.detail.startsWith('paintDialogToOverlay'))).toBe(false);
+        expect(postMessage.mock.calls.some(([hwnd, message]) => hwnd === dialog && message === 0x000f)).toBe(true);
+        expect(postMessage.mock.calls.some(([hwnd, message, value]) =>
+            hwnd === dialog && message === 0x0115 && (value & 0xffff) === 5)).toBe(true);
+        expect(handleSystemControlClassMouse(bar, 0x0202, 0, (45 << 16) | 8)).toBe(true);
+        expect(windowManager.getCaptureHwnd()).toBe(0);
     } finally {
+        resetControlInteractionState();
+        restoreScrollState(scrollState);
+        postMessage.mockRestore();
         armPaintTrace(false);
         clearPaintTrace();
         windows.delete(dialog);
+        windows.delete(scrollbar);
         clearWindowUpdate(dialog);
-        System.getInstance().windowManager.clearPaintMessage(dialog);
     }
 });
