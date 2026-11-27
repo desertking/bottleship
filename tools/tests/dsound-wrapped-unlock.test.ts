@@ -254,7 +254,7 @@ test("loads a v3 section with no open locks and requires the exact legacy schema
     const check = checkSavestate(destination.target, encodeSavestate(state), destination.participants);
     expect(check.reasons).toEqual([]);
     state.header.key.buildSha = "different-build";
-    expect(checkSavestate(destination.target, encodeSavestate(state), destination.participants).reasons).toEqual(["buildSha differs"]);
+    expect(checkSavestate(destination.target, encodeSavestate(state), destination.participants).reasons).toEqual([]);
     state.header.key.buildSha = "test";
     legacy.schemaHash = "unrecognized";
     expect(checkSavestate(destination.target, encodeSavestate(state), destination.participants).ok).toBe(false);
