@@ -69,3 +69,33 @@ test('invalidating and updating a hidden child keeps the repaint on that child',
         }
     }
 });
+
+test('a DirectDraw dialog that validated its paint keeps ownership on the next update', async () => {
+    const dialog = 0x17345;
+    windows.set(dialog, {
+        handle: dialog, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
+        x: 0, y: 0, width: 100, height: 100, style: 0, children: [], overlayOnFlipScreen: true,
+    } as WindowInfo);
+    const api = createWindowExports();
+    const memory = new Uint8Array(1024);
+    const ctx = {} as X86Context;
+    clearPaintTrace();
+    armPaintTrace(true, [dialog]);
+    try {
+        repaintDialogOverlayIfVisible(dialog);
+        expect(api.ValidateRect!(ctx, memory, [dialog, 0])).toBe(1);
+        expect(hasPendingUpdate(dialog)).toBe(false);
+        repaintDialogOverlayIfVisible(dialog);
+        expect(hasPendingUpdate(dialog)).toBe(true);
+        await Bun.sleep(320);
+        const rows = readPaintTrace().entries;
+        expect(rows.some(row => row.detail.includes('guest-validated-paint'))).toBe(true);
+        expect(rows.some(row => row.detail.includes('fired: no paint cycle'))).toBe(false);
+    } finally {
+        armPaintTrace(false);
+        clearPaintTrace();
+        windows.delete(dialog);
+        clearWindowUpdate(dialog);
+        System.getInstance().windowManager.clearPaintMessage(dialog);
+    }
+});

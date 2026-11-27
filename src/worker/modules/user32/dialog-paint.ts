@@ -148,6 +148,11 @@ const DEFAULT_CHROME_DEADLINE_MS = 250;
  *  like a control the guest never drew. */
 // @refuse(a dialog is waiting for its first paint)
 const chromeDeadlines = new Map<number, ReturnType<typeof setTimeout>>();
+const guestValidatedPaint = new WeakSet<WindowInfo>();
+
+export function recordGuestDialogPaintValidation(win: WindowInfo): void {
+    if (win.overlayOnFlipScreen && getDialogProcedure(win)) guestValidatedPaint.add(win);
+}
 
 function stampDefaultChromeIfPaintNeverCame(hwnd: number): void {
     chromeDeadlines.delete(hwnd);
@@ -160,6 +165,7 @@ function stampDefaultChromeIfPaintNeverCame(hwnd: number): void {
         : !isEffectivelyVisible(win) ? 'not-visible'
         : win.guestCustomPaint ? 'guest-painted'
         : win.paintCycleRan ? 'paint-cycle-ran'
+        : guestValidatedPaint.has(win) ? 'guest-validated-paint'
         : !hasPendingUpdate(hwnd) ? 'update-region-validated'
         : null;
     if (paintTraceEnabled) {
@@ -207,7 +213,7 @@ export function completeDefaultDialogPaint(dialogHwnd: number): void {
     }
     const win = windows.get(dialogHwnd);
     if (!win || win.pendingDestroy || !isEffectivelyVisible(win)) return;
-    if (win.paintCycleRan || win.guestCustomPaint || !hasPendingUpdate(dialogHwnd)) return;
+    if (win.paintCycleRan || win.guestCustomPaint || guestValidatedPaint.has(win) || !hasPendingUpdate(dialogHwnd)) return;
     if (paintTraceEnabled) {
         logOverlayMutation('updateWindow', dialogHwnd, 'default paint: the procedure drew nothing');
     }
