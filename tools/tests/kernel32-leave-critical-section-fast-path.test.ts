@@ -49,7 +49,7 @@ describe("LeaveCriticalSection stays on the fast path once a lock event exists",
         expect(r.owner).toBe(0);
     });
 
-    test("a thread waits: the slow path hands the section over", async () => {
+    test("a thread waits: the slow path releases the section and wakes the waiter", async () => {
         const r = await leaveFastPath(true);
         expect(r.result).toBeNull();
         expect(r.owner).toBe(THREAD);

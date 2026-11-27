@@ -282,7 +282,7 @@ test("a mirrored zero-timeout event probe stays immediate and shortens only repe
     });
 });
 
-test("a real critical-section waiter receives ownership and the owner cannot barge back in", async () => {
+test("a critical-section release wakes the waiter and the running owner can reenter", async () => {
     await withScheduler(true, ({ scheduler, sync, threads, current, retire, boundary, call, fast, owner }) => {
         scheduler.requestSwitch();
         boundary();
@@ -305,10 +305,12 @@ test("a real critical-section waiter receives ownership and the owner cannot bar
 
         expect(fast("LeaveCriticalSection", LOCK)).toBeNull();
         call(sync, "LeaveCriticalSection", [LOCK]);
-        expect(owner()).toBe(3);
+        expect(owner()).toBe(0);
         expect(threads[2].state).toBe(ThreadState.READY);
-        expect(fast("EnterCriticalSection", LOCK)).toBeNull();
-        expect(stuckWait(call(sync, "EnterCriticalSection", [LOCK]))).toBe(true);
+        boundary();
+        expect(current()).toBe(2);
+        expect(fast("EnterCriticalSection", LOCK)).toBe(0);
+        expect(owner()).toBe(2);
     });
 });
 

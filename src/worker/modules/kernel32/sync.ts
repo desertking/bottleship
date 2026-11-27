@@ -411,26 +411,6 @@ const syncModule = (() => {
         }
     };
 
-    /** Lazily create or get the auto-reset event stored at CS+16 (LockSemaphore). */
-    const ensureLockSemaphore = (lpCriticalSection: number): number => {
-        const sched = getScheduler();
-        const existing = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
-        if (existing !== 0) {
-            if (isValidSyncHandle(existing)) {
-                // Keep the scheduler registry current even if the entry predates this session
-                (sched as any).registerCsLockSemaphore?.(lpCriticalSection, existing);
-                return existing;
-            }
-            // Uninitialized CS memory (e.g. 0xAAAAAAAA) — do not treat as a kernel handle
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
-        }
-        const handle = sched.createEvent(false /* manualReset=false → auto-reset */, false /* initialState=false */);
-        Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, handle >>> 0);
-        // Register so thread-termination sweep can find WASM-acquired ownership of this CS
-        (sched as any).registerCsLockSemaphore?.(lpCriticalSection, handle);
-        return handle;
-    };
-
     const setCriticalSectionUnlocked = (mem: Uint8Array, lpCriticalSection: number): void => {
         Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff); // -1
         Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
@@ -646,8 +626,6 @@ const syncModule = (() => {
             }
 
             // CONTENTION: CS is held by another thread — block until released.
-            // Use LockSemaphore event for proper auto-reset wake signaling.
-            const lockSemHandle = ensureLockSemaphore(lpCriticalSection);
             const system = System.getInstance();
             const cpu = system.process?.v86?.cpu || system.process?.v86?.v86?.cpu;
             if (cpu) {
@@ -655,26 +633,13 @@ const syncModule = (() => {
                 const returnAddr = view.getUint32(ctx.esp, true);
                 const postReturnEsp = ctx.esp + 8; // 4 (ret addr) + 4 (1 arg stdcall)
 
-                const blocked = sched.enterCriticalSectionWithContext(
+                sched.enterCriticalSectionWithContext(
                     lpCriticalSection,
-                    lockSemHandle,
                     returnAddr,
                     postReturnEsp,
                     { ecx: ctx.ecx, edx: ctx.edx, ebx: ctx.ebx, ebp: ctx.ebp, esi: ctx.esi, edi: ctx.edi, eflags: ctx.eflags }
                 );
 
-                if (blocked === false) {
-                    // No runnable peers — CS owner is sleeping. Thread is now WAITING;
-                    // redirect EIP to spin loop so guest code does not resume while
-                    // this thread's state is WAITING. The sleep timer will wake the
-                    // owner, which calls LeaveCriticalSection → setEvent(lockSem) →
-                    // wakeThread(this thread) → READY, at which point the scheduler
-                    // restores the saved context (returnAddr) on the next tick.
-                    return { value: 0, blockedNoSwitch: true, stackCleanup: 4 };
-                }
-
-                // blocked === true: thread is WAITING — same as WFSO with runnable peers:
-                // redirect stub RET to spin; performSwitch switches to the peer.
                 return { value: 0, blockedNoSwitch: true, stackCleanup: 4 };
             }
 
@@ -698,6 +663,26 @@ const syncModule = (() => {
         registerCsOwner(lpCriticalSection, currentThreadId);
 
         return { value: 0, stackCleanup: 4 };
+    };
+
+    const releaseCriticalSection = (address: number, ownerThread: number): void => {
+        const sched = getScheduler();
+        let lockSem = Mem.readUint32((address + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
+        if (lockSem !== 0 && !isValidSyncHandle(lockSem)) {
+            Mem.writeUint32((address + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
+            lockSem = 0;
+        }
+
+        Mem.writeUint32((address + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
+        Mem.writeUint32((address + CS_OFFSET_RECURSION) >>> 0, 0);
+        Mem.writeUint32((address + CS_OFFSET_OWNER) >>> 0, 0);
+        clearCsOwner(address, ownerThread);
+        if (lockSem !== 0 && sched.hasWaitersForHandle(lockSem)) {
+            if (sched.config?.pollBackoff) sched.noteThunkWork();
+            sched.setEvent(lockSem);
+        } else if (ownerThread !== 0) {
+            sched.noteCriticalSectionPoll?.(address);
+        }
     };
 
     exports['LeaveCriticalSection'] = (ctx, mem, args) => {
@@ -730,31 +715,7 @@ const syncModule = (() => {
             return { value: 0, stackCleanup: 4 };
         }
 
-        // LockSemaphore event at CS+16 persists across contentions. Check for actual
-        // WAITING threads, not just event existence, to decide release strategy.
-        let lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
-        if (lockSem !== 0 && !isValidSyncHandle(lockSem)) {
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
-            lockSem = 0;
-        }
-        const hasWaiters = lockSem !== 0 && sched.hasWaitersForHandle(lockSem);
-
-        if (hasWaiters) {
-            if (sched.config?.pollBackoff) sched.noteThunkWork();
-            // Active waiters — keep CS locked (don't write OwnerThread=0 or LockCount=-1).
-            // wakeThread does atomic ownership transfer: LockCount=0, RecursionCount=1, OwnerThread=waiter.
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
-            clearCsOwner(lpCriticalSection, ownerThread);
-            sched.setEvent(lockSem);
-        } else {
-            // No waiters — fully release
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_OWNER) >>> 0, 0);
-            clearCsOwner(lpCriticalSection, ownerThread);
-            if (ownerThread !== 0) sched.noteCriticalSectionPoll?.(lpCriticalSection);
-        }
-
+        releaseCriticalSection(lpCriticalSection, ownerThread);
         return { value: 0, stackCleanup: 4 };
     };
 
@@ -1767,27 +1728,10 @@ const syncModule = (() => {
         const sched = getScheduler();
         const currentThreadId = sched.getCurrentThreadId();
 
-        // Release the critical section (LeaveCriticalSection semantics) so the signalling
-        // thread can take it, change the predicate and Wake. Then block on the CV event;
-        // wakeThread re-takes the CS on wake (cvReacquireCs).
         if (csPtr && csPtr + CS_SIZE <= mem.length) {
             const ownerThread = Mem.readUint32((csPtr + CS_OFFSET_OWNER) >>> 0) ?? 0;
             if (ownerThread === currentThreadId || ownerThread === 0) {
-                let lockSem = Mem.readUint32((csPtr + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
-                if (lockSem !== 0 && !isValidSyncHandle(lockSem)) {
-                    Mem.writeUint32((csPtr + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
-                    lockSem = 0;
-                }
-                const hasWaiters = lockSem !== 0 && sched.hasWaitersForHandle(lockSem);
-                Mem.writeUint32((csPtr + CS_OFFSET_RECURSION) >>> 0, 0);
-                if (hasWaiters) {
-                    clearCsOwner(csPtr, ownerThread);
-                    sched.setEvent(lockSem);
-                } else {
-                    Mem.writeUint32((csPtr + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
-                    Mem.writeUint32((csPtr + CS_OFFSET_OWNER) >>> 0, 0);
-                    clearCsOwner(csPtr, ownerThread);
-                }
+                releaseCriticalSection(csPtr, ownerThread);
             }
         }
 
@@ -2081,7 +2025,7 @@ const syncModule = (() => {
         }
 
         // Check LockSemaphore BEFORE releasing — if event exists, waiters may be
-        // present. Fall to slow path for SetEvent + proper ownership transfer.
+        // present. Fall to slow path for release and signal.
         const lockSem = mem32[ptr32 + 4]; // offset 16: LockSemaphore
         if (lockSem !== 0) {
             if (typeof (sched as any).hasWaitersForHandle !== 'function' ||

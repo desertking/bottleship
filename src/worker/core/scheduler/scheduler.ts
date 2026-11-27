@@ -1987,7 +1987,10 @@ export class Scheduler {
         }
 
         // Pick next thread
-        const next = this.pickNextRunnable(current?.id, cpu);
+        let next = this.pickNextRunnable(current?.id, cpu);
+        while (next?.context && !this.retryCriticalSection(next, next.context)) {
+            next = this.pickNextRunnable(current?.id, cpu);
+        }
         if (!next) {
             this.roundTripStats.noRunnable++;
             if (current?.state === ThreadState.SUSPENDED && this.spinLoopBase > 0) {
@@ -3311,7 +3314,6 @@ export class Scheduler {
 
     enterCriticalSectionWithContext(
         lpCriticalSection: number,
-        lockSemHandle: number,
         returnAddr: number, postReturnEsp: number,
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number }
     ): boolean {
@@ -3319,30 +3321,13 @@ export class Scheduler {
         if (!thread) return false;
         if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
 
-        // In our cooperative model, no other thread runs between JS statements.
-        // Check if event is already signaled before blocking (avoids RUNNING→WAITING→READY→RUNNING dance).
-        const decision = this.syncObjects.checkWait(
-            [lockSemHandle], false, thread.id,
-            (tid) => this.threads.get(tid) ?? null
-        );
-        if (decision.ready) {
-            // Event already signaled — acquire CS directly, no state transitions needed
-            this.syncObjects.consumeWait(decision, thread.id);
-            Mem.writeUint32((lpCriticalSection + 4) >>> 0, 0);          // LockCount = 0 (locked)
-            Mem.writeUint32((lpCriticalSection + 8) >>> 0, 1);          // RecursionCount = 1
-            Mem.writeUint32((lpCriticalSection + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(lpCriticalSection, thread.id);
-            return true;
-        }
-
-        // Event not signaled — block and wait
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
                 `enterCriticalSectionWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
             return false; // Caller (EnterCriticalSection) treats false as "use spin loop"
         }
         const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSemHandle], false, null, false, lpCriticalSection, context);
+        this.blockOnCriticalSection(thread, lpCriticalSection, context);
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
             // No runnable peers (CS owner is sleeping) — yield to browser so
@@ -3471,14 +3456,36 @@ export class Scheduler {
         return WAIT_BLOCKED_NO_SWITCH;
     }
 
-    /**
-     * SleepConditionVariableCS: block on the CV event after the caller released the CS,
-     * re-acquiring the CS on wake. Mirrors sleepConditionVariableSrwWithContext, but blocks
-     * with reason=CRITICAL_SECTION so wakeThread's CS branch transfers ownership back to the
-     * woken thread. Re-acquire uses the uncontended fast path — under the cooperative model
-     * the CS is normally free at the wake instant. Returns 1 (TRUE) on signal, 0 on timeout;
-     * WAIT_BLOCKED_NO_SWITCH when parked.
-     */
+    private tryAcquireCriticalSection(address: number, threadId: number): boolean {
+        if (Mem.readUint32((address + 12) >>> 0) !== 0) return false;
+        Mem.writeUint32((address + 4) >>> 0, 0);
+        Mem.writeUint32((address + 8) >>> 0, 1);
+        Mem.writeUint32((address + 12) >>> 0, threadId >>> 0);
+        this.registerCriticalSectionOwner(address, threadId);
+        return true;
+    }
+
+    private retryCriticalSection(thread: Thread, context: CpuContext): boolean {
+        const info = thread.waitInfo;
+        if (!info || (info.reason !== WaitReason.CRITICAL_SECTION && !info.cvReacquireCs)) return true;
+        const address = info.csAddress;
+        if (this.tryAcquireCriticalSection(address, thread.id)) return true;
+
+        this.blockOnCriticalSection(thread, address, context);
+        return false;
+    }
+
+    private blockOnCriticalSection(thread: Thread, address: number, context: CpuContext): void {
+        let lockSem = Mem.readUint32((address + 16) >>> 0) ?? 0;
+        const lockEvent = this.resourceProvider.getKernelObject(lockSem);
+        if (lockEvent?.kind !== "event" || lockEvent.manualReset) {
+            lockSem = this.createEvent(false, false);
+            Mem.writeUint32((address + 16) >>> 0, lockSem);
+        }
+        this.registerCsLockSemaphore(address, lockSem);
+        this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSem], false, null, false, address, context);
+    }
+
     sleepConditionVariableCsWithContext(
         cvEvent: number,
         csPtr: number,
@@ -3489,47 +3496,32 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
 
-        const reacquireCs = (): void => {
-            Mem.writeUint32((csPtr + 4) >>> 0, 0);                 // LockCount = 0 (locked)
-            Mem.writeUint32((csPtr + 8) >>> 0, 1);                 // RecursionCount = 1
-            Mem.writeUint32((csPtr + 12) >>> 0, thread.id >>> 0);  // OwningThread
-            this.registerCriticalSectionOwner(csPtr, thread.id);
-        };
-
         const decision = this.syncObjects.checkWait(
             [cvEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null,
         );
-        if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
-            reacquireCs();
-            return 1;
-        }
-
-        if (timeoutMs === 0) {
-            reacquireCs();
-            return 0;
-        }
-
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
                 `sleepConditionVariableCsWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
-            reacquireCs();
+            this.tryAcquireCriticalSection(csPtr, thread.id);
             return 0;
         }
 
-        const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        // reason=SINGLE_OBJECT (registers on cvEvent); boolReturn + cvReacquireCs make
-        // wakeThread re-take the CS and normalise the BOOL result on wake.
-        this.blockThread(
-            thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
-            timeoutMs === INFINITE ? null : timeoutMs,
-            false, csPtr, context, false, true, true,
-        );
+        const result = decision.ready ? 1 : 0;
+        if (decision.ready) this.syncObjects.consumeWait(decision, thread.id);
+        const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, result);
+        if (decision.ready || timeoutMs === 0) {
+            if (this.tryAcquireCriticalSection(csPtr, thread.id)) return result;
+            this.blockOnCriticalSection(thread, csPtr, context);
+        } else {
+            this.blockThread(
+                thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
+                timeoutMs === INFINITE ? null : timeoutMs,
+                false, csPtr, context, false, true, true,
+            );
+        }
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
-            // Same park contract as the SRW variant: the thread is already blocked,
-            // so the guest must not run past the wait.
             this.requestYieldToHost(this.computeYieldMs(timeoutMs), "sleepCVcs");
             return WAIT_BLOCKED_NO_SWITCH;
         }
@@ -3542,8 +3534,7 @@ export class Scheduler {
      * Wake condition-variable waiters blocked on `cvEvent`. `all=false` wakes one
      * (WakeConditionVariable); `all=true` wakes every current waiter
      * (WakeAllConditionVariable) — a real broadcast the single auto-reset setEvent path
-     * cannot do. Each woken thread re-acquires its associated SRW lock / CS via wakeThread's
-     * reason-specific branch. The CV carries no persistent state, so the event is left
+     * cannot do. The CV carries no persistent state, so the event is left
      * unsignaled (a wake with no waiter is correctly lost, per the CV contract).
      */
     wakeConditionVariable(cvEvent: number, all: boolean): number {
@@ -5441,8 +5432,8 @@ export class Scheduler {
         // SetEvent falls through to JS), re-evaluate ONCE: checkWait reads the live WASM
         // mirror (_getEventState → readEventMirrorState), so it sees that latched signal.
         // If satisfied, consume + wake instead of blocking forever on an already-signalled
-        // object. Same primitives as wakeWaitingThreadsForHandle, so consume/CS-ownership
-        // semantics are identical. SLEEP/MESSAGE waits carry no handles → skipped.
+        // object. Same primitives as wakeWaitingThreadsForHandle, so signal consumption
+        // is identical. SLEEP/MESSAGE waits carry no handles → skipped.
         if (handles.length > 0 &&
             reason !== WaitReason.SLEEP && reason !== WaitReason.MESSAGE) {
             const recheck = this.syncObjects.checkWait(
@@ -5501,15 +5492,12 @@ export class Scheduler {
             this.timerWheel.cancel(thread.waitInfo.timeoutTimerId);
         }
 
-        // Transfer CS ownership BEFORE unregistering wait
         const reason = thread.waitInfo?.reason;
+        const csRetry = reason === WaitReason.CRITICAL_SECTION || thread.waitInfo?.cvReacquireCs;
+        const pendingCsWait = csRetry ? thread.waitInfo : null;
         if (this.config.pollBackoff && (reason !== WaitReason.SLEEP || result !== 0)) this.pollActivity.delete(thread.id);
-        if (reason === WaitReason.CRITICAL_SECTION && thread.waitInfo?.csAddress) {
-            const csAddr = thread.waitInfo.csAddress;
-            Mem.writeUint32((csAddr + 4) >>> 0, 0);          // LockCount = 0
-            Mem.writeUint32((csAddr + 8) >>> 0, 1);          // RecursionCount = 1
-            Mem.writeUint32((csAddr + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(csAddr, thread.id);
+        if (reason === WaitReason.CRITICAL_SECTION) {
+            result = thread.context.eax;
         } else if (reason === WaitReason.SRW_LOCK && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
             const exclusive = thread.waitInfo.srwWantExclusive;
@@ -5518,14 +5506,7 @@ export class Scheduler {
                 return;
             }
             if (thread.waitInfo.pendingEax !== undefined) result = thread.waitInfo.pendingEax;
-        } else if (thread.waitInfo?.cvReacquireCs && thread.waitInfo?.csAddress) {
-            // SleepConditionVariableCS wake: re-take the critical section (uncontended fast
-            // path) and return TRUE on signal / FALSE on timeout.
-            const csAddr = thread.waitInfo.csAddress;
-            Mem.writeUint32((csAddr + 4) >>> 0, 0);           // LockCount = 0 (locked)
-            Mem.writeUint32((csAddr + 8) >>> 0, 1);           // RecursionCount = 1
-            Mem.writeUint32((csAddr + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(csAddr, thread.id);
+        } else if (thread.waitInfo?.cvReacquireCs) {
             result = result === WAIT_OBJECT_0 ? 1 : 0;
         } else if (thread.waitInfo?.boolReturn && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
@@ -5557,19 +5538,19 @@ export class Scheduler {
         // ResumeThread releases it to READY. Nothing became runnable, so no switch is requested.
         if (thread.suspendCount > 0) {
             this.suspendWaitStats.wakeWhileSuspended++;
-            this.transitionTo(thread, ThreadState.SUSPENDED, null, thread.context);
+            this.transitionTo(thread, ThreadState.SUSPENDED, pendingCsWait, thread.context);
             Logger.verbose(LogCategory.THREAD,
                 `wakeThread: T${thread.id} ${reason !== undefined ? WAIT_REASON_NAMES[reason] : '?'} satisfied while suspended ` +
                 `(count=${thread.suspendCount}) -> SUSPENDED, result=0x${result.toString(16)}`);
             return;
         }
 
-        this.transitionTo(thread, ThreadState.READY, null, thread.context);
+        this.transitionTo(thread, ThreadState.READY, pendingCsWait, thread.context);
 
         Logger.verbose(LogCategory.THREAD,
             `wakeThread: T${thread.id} ${reason !== undefined ? WAIT_REASON_NAMES[reason] : '?'} -> READY, result=0x${result.toString(16)}`);
 
-        if (this.currentThreadId !== null && this.currentThreadId !== thread.id &&
+        if (!csRetry && this.currentThreadId !== null && this.currentThreadId !== thread.id &&
             !(globalThis as { __noWakePreempt?: boolean }).__noWakePreempt) {
             this.requestSwitch();
         }
@@ -5982,20 +5963,11 @@ export class Scheduler {
             if (memOwner !== null && memOwner === threadId) {
                 const lockSem = Mem.readUint32((addr + 16) >>> 0) ?? 0;
                 const hasWaiters = lockSem !== 0 && this.hasWaitersForHandle(lockSem);
-                if (hasWaiters) {
-                    // Active waiters — keep locked. wakeThread handles ownership transfer.
-                    Mem.writeUint32((addr + 8) >>> 0, 0);
-                    this.clearCriticalSectionOwner(addr, threadId);
-                    this.setEvent(lockSem);
-                    Logger.warn(LogCategory.THREAD,
-                        `releaseAllCriticalSectionsForThread: T${threadId} died owning CS 0x${addr.toString(16)} — transferred to waiter`);
-                } else {
-                    // No waiters — fully release
-                    Mem.writeUint32((addr + 4) >>> 0, 0xffffffff);
-                    Mem.writeUint32((addr + 8) >>> 0, 0);
-                    Mem.writeUint32((addr + 12) >>> 0, 0);
-                    this.clearCriticalSectionOwner(addr, threadId);
-                }
+                Mem.writeUint32((addr + 4) >>> 0, 0xffffffff);
+                Mem.writeUint32((addr + 8) >>> 0, 0);
+                Mem.writeUint32((addr + 12) >>> 0, 0);
+                this.clearCriticalSectionOwner(addr, threadId);
+                if (hasWaiters) this.setEvent(lockSem);
             }
         }
     }
