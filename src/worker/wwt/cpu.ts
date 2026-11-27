@@ -26,6 +26,8 @@ const FPU_STACK_TOP = 1032;
 const FPU_CONTROL = 1036;
 const FPU_STATUS = 1040;
 const XMM = 832;
+const X87_I64_BYTES = 8 * 8 + 1;
+const REGISTER_BYTES = FPU_ST_OFFSET + 8 * F80_SIZE + 8 * 8 + X87_I64_BYTES;
 // The existing BottleShip FPU helpers use this marker for binary64 values stored in an F80 slot.
 const RELAXED_TAG = 0x7ffe;
 
@@ -149,6 +151,7 @@ export class WwtCpu {
     readonly fpu_control_word: Uint16Array;
     readonly fpu_status_word: Uint16Array;
     readonly independentMmxRegisters: Uint8Array;
+    readonly exactX87Integers: Uint8Array;
 
     is_jumping = false;
     private readonly data: DataView;
@@ -226,6 +229,7 @@ export class WwtCpu {
         this.fpu_control_word = new Uint16Array(buffer, cpuStateBase + FPU_CONTROL, 1);
         this.fpu_status_word = new Uint16Array(buffer, cpuStateBase + FPU_STATUS, 1);
         this.independentMmxRegisters = new Uint8Array(buffer, cpuStateBase + FPU_ST_OFFSET + 8 * F80_SIZE, 8 * 8);
+        this.exactX87Integers = new Uint8Array(buffer, cpuStateBase + REGISTER_BYTES - X87_I64_BYTES, X87_I64_BYTES);
         this.cpu = machine.newCpu();
         const budgetAddress = machine.nativeAlloc(4, 4);
         this.cycleBudget = new Uint32Array(buffer, budgetAddress, 1);
@@ -270,6 +274,7 @@ export class WwtCpu {
     }
 
     private peAotGeneration = 0;
+    private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array }>;
     private wallDeadline = 0;
     private timerSliceMs = 0;
     private readCodePermission?: (address: number) => boolean;
@@ -365,7 +370,7 @@ export class WwtCpu {
     /** Captured between worker turns, after WWT has published its architectural registers. */
     saveRegisters(override: import("../savestate/participant").CpuOverride | null) {
         if (this.running) throw new Error("WWT register capture inside an active CPU slice");
-        const registers = this.bytes.slice(this.cpuStateBase, this.cpuStateBase + PAGE);
+        const registers = this.bytes.slice(this.cpuStateBase, this.cpuStateBase + REGISTER_BYTES);
         if (override) {
             const copy = cpuViewsForBuffer(registers.buffer);
             const {eax, ecx, edx, ebx, esp, ebp, esi, edi, eip, eflags} = override;
@@ -374,21 +379,37 @@ export class WwtCpu {
             copy.flags[0] = eflags;
             copy.flagsChanged[0] = 0;
         }
-        return {format: "wwt-i386-1", memorySize: this.mem8.length, registers};
+        const scratch = this.machine.abi.cpu.SCRATCH;
+        const tsc = scratch === undefined ? new Uint32Array(2) : this.words.slice((this.cpu + scratch) >>> 2, ((this.cpu + scratch) >>> 2) + 2);
+        return { format: "wwt-i386-2", memorySize: this.mem8.length, registers, tsc: new Uint32Array(tsc) };
     }
 
-    validateRegisterSnapshot(snapshot: unknown): Uint8Array {
-        const s = snapshot as Partial<ReturnType<WwtCpu["saveRegisters"]>> | null;
+    migrateRegisterSnapshot(snapshot: unknown): ReturnType<WwtCpu["saveRegisters"]> {
+        const s = snapshot as { format?: string; memorySize?: number; registers?: unknown } | null;
         if (!s || s.format !== "wwt-i386-1" || s.memorySize !== this.mem8.length ||
             !(s.registers instanceof Uint8Array) || s.registers.length !== PAGE) {
             throw new Error("Incompatible WWT register snapshot");
         }
-        return s.registers;
+        const registers = new Uint8Array(REGISTER_BYTES);
+        registers.set(s.registers.subarray(0, REGISTER_BYTES - X87_I64_BYTES));
+        return { format: "wwt-i386-2", memorySize: s.memorySize, registers, tsc: new Uint32Array(2) };
+    }
+
+    validateRegisterSnapshot(snapshot: unknown): ReturnType<WwtCpu["saveRegisters"]> {
+        const s = snapshot as Partial<ReturnType<WwtCpu["saveRegisters"]>> | null;
+        if (!s || s.format !== "wwt-i386-2" || s.memorySize !== this.mem8.length ||
+            !(s.registers instanceof Uint8Array) || s.registers.length !== REGISTER_BYTES ||
+            !(s.tsc instanceof Uint32Array) || s.tsc.length !== 2 ||
+            new DataView(s.registers.buffer, s.registers.byteOffset).getUint32(V.memorySize, true) !== this.mem8.length) {
+            throw new Error("Incompatible WWT register snapshot");
+        }
+        return s as ReturnType<WwtCpu["saveRegisters"]>;
     }
 
     restoreRegisters(snapshot: unknown): void {
         if (this.running) throw new Error("WWT register restore inside an active CPU slice");
-        this.bytes.set(this.validateRegisterSnapshot(snapshot), this.cpuStateBase);
+        const { registers, tsc } = this.validateRegisterSnapshot(snapshot);
+        this.bytes.set(registers, this.cpuStateBase);
         this.peAotGeneration++;
         this.invalidatePaging();
         // OSR ids, Wasm table slots and native call depths belong to the old run.
@@ -396,8 +417,13 @@ export class WwtCpu {
         this.machine.freeCpu(this.cpu);
         this.cpu = this.machine.newCpu();
         this.applyHostState(this.cpu);
-        const retired = this.machine.abi.cpu.RETIRED_INSNS;
-        if (retired !== undefined) this.setCpuWord(this.cpu, retired, this.instruction_counter[0]);
+        const { RETIRED_INSNS, SCRATCH } = this.machine.abi.cpu;
+        if (RETIRED_INSNS !== undefined) this.setCpuWord(this.cpu, RETIRED_INSNS, this.instruction_counter[0]);
+        if (SCRATCH !== undefined) {
+            this.setCpuWord(this.cpu, SCRATCH, tsc[0]);
+            this.setCpuWord(this.cpu, SCRATCH + 4, tsc[1]);
+            this.machine.wallClock?.reset(Math.floor((tsc[1] * 2 ** 32 + tsc[0]) / 3_000_000));
+        }
         this.yieldRequested = false;
     }
 
@@ -509,7 +535,27 @@ export class WwtCpu {
     cycle(): void { this.main_loop(); }
     do_many_cycles(): void { this.main_loop(); }
 
-    async registerPeImage(name: string, base: number, size: number, file: Uint8Array): Promise<void> {
+    clearPeCodeRanges(): void {
+        this.moduleRanges.length = 0;
+        this.codeWriteOverrides.clear();
+    }
+
+    deferStartupPeAot(): void {
+        this.deferredPeImages = [];
+    }
+
+    async finishStartupPeAot(useBootImages: boolean): Promise<void> {
+        const images = this.deferredPeImages;
+        this.deferredPeImages = undefined;
+        if (!useBootImages || !images) return;
+        for (const { name, base, size, file } of images) await this.registerPeImage(name, base, size, file);
+    }
+
+    async registerPeImage(name: string, base: number, size: number, file: Uint8Array, cacheOnly = false): Promise<void> {
+        if (this.deferredPeImages) {
+            this.deferredPeImages.push({ name, base, size, file });
+            return;
+        }
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -537,7 +583,7 @@ export class WwtCpu {
                 this.profileRecorder.watch(digest, base, ranges);
             }
             if (learnOnly) return;
-            const publish = this.beginPeAot?.(name);
+            const publish = cacheOnly ? undefined : this.beginPeAot?.(name);
             if (publish) {
                 onStatus = status => {
                     if (this.peAotGeneration === generation) publish(status);
@@ -551,7 +597,7 @@ export class WwtCpu {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus);
+            }, profile, imageBounds, onStatus, cacheOnly);
         } catch (error) {
             reportFailure(error);
             onStatus?.(error instanceof PeAotCompileTimeoutError
@@ -630,14 +676,18 @@ export class WwtCpu {
         this.data.setUint16(cpu + A.FPU_CW, this.fpu_control_word[0], true);
         this.data.setUint16(cpu + A.FPU_SW, this.fpu_status_word[0] & ~0x3800, true);
         this.bytes[cpu + A.FPU_TAG] = ~this.fpu_stack_empty[0];
-        let i64Valid = A.FPU_I64_VALID !== undefined ? this.bytes[cpu + A.FPU_I64_VALID] : 0;
+        let i64Valid = this.exactX87Integers[64];
         for (let i = 0; i < 8; i++) {
-            const at = cpu + A.FPU_ST + i * 8;
-            const before = this.data.getBigUint64(at, true);
-            this.data.setFloat64(at, this.readFpuSlot(i), true);
-            if (this.data.getBigUint64(at, true) !== before) i64Valid &= ~(1 << i);
+            const value = this.readFpuSlot(i);
+            this.data.setFloat64(cpu + A.FPU_ST + i * 8, value, true);
+            if ((i64Valid & (1 << i)) && Number(this.data.getBigInt64(this.exactX87Integers.byteOffset + i * 8, true)) !== value) {
+                i64Valid &= ~(1 << i);
+            }
         }
-        if (A.FPU_I64_VALID !== undefined) this.bytes[cpu + A.FPU_I64_VALID] = i64Valid;
+        if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
+            this.bytes.set(this.exactX87Integers.subarray(0, 64), cpu + A.FPU_I64);
+            this.bytes[cpu + A.FPU_I64_VALID] = i64Valid;
+        }
         this.setCpuWord(cpu, A.MXCSR, this.mxcsr[0]);
         this.bytes.copyWithin(cpu + A.XMM, this.reg_xmm.byteOffset, this.reg_xmm.byteOffset + 128);
         this.bytes.set(this.independentMmxRegisters, cpu + A.MMX);
@@ -661,6 +711,11 @@ export class WwtCpu {
             const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
             this.data.setFloat64(at, this.data.getFloat64(cpu + A.FPU_ST + i * 8, true), true);
             this.data.setUint16(at + 8, RELAXED_TAG, true);
+        }
+        if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
+            const valid = this.bytes[cpu + A.FPU_I64_VALID];
+            this.exactX87Integers[64] = valid;
+            if (valid) this.exactX87Integers.set(this.bytes.subarray(cpu + A.FPU_I64, cpu + A.FPU_I64 + 64));
         }
         this.mxcsr[0] = this.cpuWord(cpu, A.MXCSR);
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);

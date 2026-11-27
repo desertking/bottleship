@@ -1232,7 +1232,7 @@ const drawPlaceholder = () => {
  *  or the host is told the load succeeded and keeps its launch overlay up over the crash. */
 type PeLoadResult = "ok" | "queued" | "failed";
 
-const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunchId): Promise<PeLoadResult> => {
+const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunchId, startGuest = true): Promise<PeLoadResult> => {
   const system = System.getInstance();
   if (!system.process) {
     Logger.log(LogCategory.SYSTEM, "System not ready, queuing PE data");
@@ -1511,7 +1511,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
           writeGuestCode(system.process!.getCurrentMemory(), bytes, address);
         }
       }, startLoadedImage);
-    } else startLoadedImage();
+    } else if (startGuest) startLoadedImage();
     return "ok";
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -2365,7 +2365,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
     await warm;
-    if (await loadPeData(bundle.entrypointBytes, true) === "failed") {
+    const startupWwt = savestatesEnabled() && (globalThis as { __startImage?: boolean }).__startImage === true &&
+      system.process?.v86 instanceof WwtEmulator ? system.process.v86.cpu : undefined;
+    startupWwt?.deferStartupPeAot();
+    if (await loadPeData(bundle.entrypointBytes, true, peAotLaunchId, !startupWwt) === "failed") {
+      await startupWwt?.finishStartupPeAot(false);
       aotController?.abort();
       aotPageSeed.reset();
       startAotSeed?.(false);
@@ -2376,6 +2380,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       pauseEmulator();
       let savestateStep = "participants";
       let loadFailed: string | null = null;
+      let restored = false;
       try {
         registerCoreParticipants();
         savestateStep = "layout";
@@ -2398,6 +2403,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         const outcome = await restorePendingAtEntry(bootsInThisWorker === 1);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;
         if (outcome.kind === "restored") {
+          restored = true;
+          await startupWwt?.finishStartupPeAot(false);
+          const process = system.process;
+          if (process?.v86 instanceof WwtEmulator) {
+            await process.loader.replayWwtPeImages(process.v86.cpu, bundle.entrypointBytes);
+          }
           const presents = () => { let n = 0, any = false; for (const d of d3d8Devices.values()) { any = true; n += d.getCounters().presents ?? 0; } return any ? n : null; };
           void checkStartImageAfterLoad(presents, () => system.crashReported, (ms) => new Promise((r) => setTimeout(r, ms))).then((ok) => {
             if (!ok) system.reportGuestCrash({ reason: "[STARTIMAGE] the start image did not run after loading; the next start boots normally", eip: 0, threadId: null });
@@ -2408,9 +2419,13 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         Logger.error(LogCategory.SYSTEM, `[SAVESTATE] ${savestateStep} at entry failed: ${message}`);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = { error: String(e) };
         if (e instanceof RestoreFailed) loadFailed = e.message;
-        else noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
+        else if (savestateStep !== "restore") noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
-        if (loadFailed === null) resumeEmulator();
+        await startupWwt?.finishStartupPeAot(!restored && loadFailed === null);
+        if (loadFailed === null) {
+          resumeEmulator();
+          if (startupWwt) framePacer.start();
+        }
       }
       if (loadFailed !== null) {
         aotController?.abort();

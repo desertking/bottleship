@@ -8,7 +8,9 @@ import { System } from "../../src/worker/core/system";
 import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
 import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { writeRamChunks } from "../../src/worker/savestate/ram";
-import { ParticipantRegistry, savestateParticipants } from "../../src/worker/savestate/participant";
+import { ParticipantRegistry, savestateParticipants, schemaHash } from "../../src/worker/savestate/participant";
+import { encodeSavestate } from "../../src/worker/savestate/container";
+import { createDefaultFpuSnapshot, fpuRestore, fpuSnapshot } from "../../src/worker/core/fpu-helper";
 import { captureSession, checkSavestate, restoreSession } from "../../src/worker/savestate/session";
 import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
 
@@ -138,7 +140,7 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
         system.process = { v86: engine } as unknown as NonNullable<typeof system.process>;
         registerCoreParticipants();
         const participant = savestateParticipants.all().find(p => p.id === "cpu")!;
-        expect(participant.version).toBe(2);
+        expect(participant.version).toBe(3);
         registry.add(participant);
     } finally {
         system.process = processBefore;
@@ -152,13 +154,19 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
         core.requestYield();
     });
     const bytes = new Uint8Array([
-        0xd9, 0xe8,                         // fld1
-        0xb8, 41, 0, 0, 0,                  // mov eax, 41
-        0xef,                               // out dx, eax
-        0x03, 0x05, 0, 0x10, 0x03, 0,       // add eax, [data]
-        0xdb, 0x1d, 4, 0x10, 0x03, 0,       // fistp dword ptr [data + 4]
-        0xef,                               // out dx, eax
+        0xdf, 0x2d, 8, 0x10, 0x03, 0,
+        0x0f, 0x31,
+        0xba, 0x34, 0x12, 0, 0,
+        0xb8, 41, 0, 0, 0,
+        0xef,
+        0x03, 0x05, 0, 0x10, 0x03, 0,
+        0xdf, 0x3d, 16, 0x10, 0x03, 0,
+        0xef,
     ]);
+    const resumeAt = pc + 19;
+    const exact = 9_007_199_254_740_993n;
+    const view = new DataView(core.mem8.buffer);
+    view.setBigInt64(data + 8, exact, true);
     core.mem8.set(bytes, pc);
     core.mem32s[data >>> 2] = marker;
     core.instruction_pointer[0] = pc;
@@ -166,29 +174,37 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
     core.reg32[4] = stack;
     core.main_loop();
     expect(received).toEqual([41]);
-    expect(core.instruction_pointer[0]).toBe(pc + 8);
-    expect(core.fpu_get_sti_f64(0)).toBe(1);
+    expect(core.instruction_pointer[0]).toBe(resumeAt);
+    expect(core.fpu_get_sti_f64(0)).toBe(Number(exact));
+    const fpu = fpuSnapshot({ cpu: core })!;
+    fpuRestore({ cpu: core }, createDefaultFpuSnapshot());
+    expect(core.exactX87Integers[64]).toBe(0);
+    fpuRestore({ cpu: core }, fpu);
+    expect(core.exactX87Integers[64]).not.toBe(0);
     const retiredAtCapture = core.instruction_counter[0];
 
     const target = {
         guestMemory: () => core.mem8,
-        compatibilityKey: () => ({ buildSha: "test", contentHash: "test", configHash: "test", bootLayout: "test", participants: {} }),
+        compatibilityKey: () => ({ buildSha: "test", contentHash: "test", configHash: "test", bootLayout: "test", participants: registry.schemas() }),
         overlayState: () => "",
         gameId: () => "wwt-test",
         touchedModules: () => [],
     };
     const captured = await captureSession(target, new Set(), undefined, registry);
-    const checked = checkSavestate(target, captured.bytes);
+    const otherBuild = { ...target, compatibilityKey: () => ({ ...target.compatibilityKey(), buildSha: "other" }) };
+    const checked = checkSavestate(otherBuild, captured.bytes, registry);
+    const tsc = core.saveRegisters(null).tsc;
+    expect(tsc[0] || tsc[1]).not.toBe(0);
     expect(checked.ok).toBe(true);
     const store = new MemoryChunkStore();
     await writeRamChunks(captured.pending, store);
 
-    core.mem8.set([0x83, 0xc0, 3, 0x90, 0x90, 0x90], pc + 8);
+    core.mem8.set([0x83, 0xc0, 3, 0x90, 0x90, 0x90], resumeAt);
     core.mem32s[data >>> 2] = 5;
     core.wm.exports.jit_dirty_cache(pc, pc + bytes.length);
     core.main_loop();
     expect(received).toEqual([41, 44]);
-    expect(core.mem32s[(data + 4) >>> 2]).toBe(1);
+    expect(view.getBigInt64(data + 16, true)).toBe(exact);
     expect(core.fpu_stack_empty[0]).toBe(0xff);
     const compiledBeforeRestore = core.getTranslationStats().compiled;
     const incompatible = { ...checked.state, sections: new Map(checked.state.sections) };
@@ -198,14 +214,29 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
     expect(core.instruction_pointer[0]).toBe(pc + bytes.length);
     await restoreSession(target, checked.state, store, registry);
     expect(core.mem32s[data >>> 2]).toBe(marker);
-    expect(core.mem32s[(data + 4) >>> 2]).toBe(0);
+    expect(view.getBigInt64(data + 16, true)).toBe(0n);
+    expect(core.saveRegisters(null).tsc).toEqual(tsc);
     expect(core.instruction_counter[0]).toBe(retiredAtCapture);
-    expect(core.instruction_pointer[0]).toBe(pc + 8);
-    expect(core.fpu_get_sti_f64(0)).toBe(1);
+    expect(core.instruction_pointer[0]).toBe(resumeAt);
+    expect(core.fpu_get_sti_f64(0)).toBe(Number(exact));
     core.main_loop();
     expect(received).toEqual([41, 44, 41 + marker]);
-    expect(core.mem32s[(data + 4) >>> 2]).toBe(1);
+    expect(view.getBigInt64(data + 16, true)).toBe(exact);
     expect(core.getTranslationStats().compiled).toBeGreaterThan(compiledBeforeRestore);
+
+    const legacy = { ...checked.state, sections: new Map(checked.state.sections) };
+    const legacyRegs = new Uint8Array(4096);
+    legacyRegs.set((checked.state.sections.get("cpu") as { registers: Uint8Array }).registers);
+    legacy.sections.set("cpu", { format: "wwt-i386-1", memorySize: ramSize, registers: legacyRegs });
+    legacy.header = { ...legacy.header, key: { ...legacy.header.key,
+        participants: { cpu: { version: 2, schemaHash: schemaHash({ logical: ["format", "memorySize", "registers"] }) } } } };
+    const migrated = checkSavestate(target, encodeSavestate(legacy), registry);
+    expect(migrated.ok).toBe(true);
+    await restoreSession(target, migrated.state, store, registry);
+    expect(core.saveRegisters(null).tsc).toEqual(new Uint32Array(2));
+    expect(core.exactX87Integers[64]).toBe(0);
+    legacy.header.key.participants.cpu = { version: 1, schemaHash: "v86" };
+    expect(checkSavestate(target, encodeSavestate(legacy), registry).ok).toBe(false);
 
     const emptyChunk = 0x70000;
     core.mem8[emptyChunk] = 1;
@@ -301,7 +332,12 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
             core.reset();
             core.mem8.set(file.subarray(0x200), entry);
             core.registerCodeRange(entry, base + 0x3000, !fast);
-            await core.registerPeImage("demo.exe", base, 0x3000, file);
+            if (run === 1) core.deferStartupPeAot();
+            await core.registerPeImage("demo.exe", base, 0x3000, file, training && run === 2);
+            if (run === 1) {
+                expect(host.lookup(entry)).toBe(0);
+                await core.finishStartupPeAot(true);
+            }
             expect(host.lookup(entry) > 0).toBe((fast && !off) || (training && run > 0));
             expect(host.lookup(dynamicEntry) > 0).toBe(training && run > (fast ? 1 : 0));
             core.instruction_pointer[0] = dynamicEntry;

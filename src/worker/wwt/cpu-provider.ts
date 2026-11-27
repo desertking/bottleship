@@ -69,7 +69,7 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void): Promise<void>;
+        onStatus?: (status: PeAotStatus) => void, cacheOnly?: boolean): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

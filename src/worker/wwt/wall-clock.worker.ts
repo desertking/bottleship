@@ -14,16 +14,16 @@ function update(): void {
     Atomics.store(cell, 0, Math.min(0xffffffff, Math.max(0, performance.now() - origin)));
 }
 
-self.onmessage = ({ data }: MessageEvent<ClockControl | "resume" | "pause" | "reset">) => {
-    if (typeof data !== "string") {
+self.onmessage = ({ data }: MessageEvent<ClockControl | "resume" | "pause" | { resetAt: number }>) => {
+    if (typeof data !== "string" && "buffer" in data) {
         cell = new Uint32Array(data.buffer, data.address, 1);
         origin = performance.now();
         update();
         self.postMessage("ready");
         return;
     }
-    if (data === "reset") {
-        origin = performance.now();
+    if (typeof data !== "string") {
+        origin = performance.now() - data.resetAt;
         update();
         self.postMessage("ready");
     } else if (data === "resume") {

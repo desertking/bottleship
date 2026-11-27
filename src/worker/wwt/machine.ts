@@ -439,7 +439,7 @@ export class BottleShipMachine implements WwtMachine {
 
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void): Promise<void> {
+        onStatus?: (status: PeAotStatus) => void, cacheOnly = false): Promise<void> {
         const guestMmio = this.guestMmio;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
@@ -465,7 +465,11 @@ export class BottleShipMachine implements WwtMachine {
             return writePeAot(file, modeKey, bytes, seeds);
         };
         const background = !!this.wallClock && typeof Worker !== "undefined";
-        const plan = portableModule ? "use" : planPeAot(cached?.seeds ?? null, profile, background);
+        if (cacheOnly && !cached) {
+            notePeAotLookup(null);
+            return;
+        }
+        const plan = cacheOnly || portableModule ? "use" : planPeAot(cached?.seeds ?? null, profile, background);
         notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
         let bytes: Uint8Array<ArrayBuffer>;
         if (plan !== "rebuild") {
