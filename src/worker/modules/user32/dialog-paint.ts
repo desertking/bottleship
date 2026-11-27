@@ -10,7 +10,7 @@ import { WindowInfo, windows, isEffectivelyVisible, getAbsoluteWindowPosition, g
 import { paintChildControls, repaintChildControls, restoreClientUnderStampedControls } from './controls';
 import { registerOwnedPopupRestamper } from './paint-hooks';
 import { registerFullDialogRepainter, registerOverlayRepairRepainter } from './control-interaction';
-import { getWindowVisualBounds, eraseDialogOverlay, repairOverlayWindowsOverlappingRect } from './dialog-overlay';
+import { getWindowVisualBounds, eraseDialogOverlay, isGameContentOnScreen, isScreenOwnerWindow, repairOverlayWindowsOverlappingRect } from './dialog-overlay';
 import { invalidateWindow, hasPendingUpdate, type ClientRect } from './paint-region';
 import type { GDIContext } from '../gdi32/context';
 import { paintTraceEnabled, logPaintRequest, logOverlayMutation, logChromeStamp } from './paint-trace';
@@ -547,6 +547,7 @@ export function repaintDialogOverlayIfVisible(dialogHwnd: number): void {
 
 /** After overlay pixels were cleared (dialog close/move), repaint any exposed dialog. */
 function repaintOverlayWindowAfterErase(dialogHwnd: number): void {
+    if (isScreenOwnerWindow(dialogHwnd) && isGameContentOnScreen()) return;
     repaintDialogOverlayIfVisible(dialogHwnd);
 }
 

@@ -1,5 +1,6 @@
-import {expect, test} from 'bun:test';
+import {expect, spyOn, test} from 'bun:test';
 import {completeDefaultDialogPaint, repaintDialogOverlayIfVisible} from '../../src/worker/modules/user32/dialog-paint';
+import {eraseDialogOverlay} from '../../src/worker/modules/user32/dialog-overlay';
 import {armPaintTrace, clearPaintTrace, readPaintTrace} from '../../src/worker/modules/user32/paint-trace';
 import {clearWindowUpdate, hasPendingUpdate, validateWindow} from '../../src/worker/modules/user32/paint-region';
 import {windows, type WindowInfo} from '../../src/worker/modules/user32/shared-state';
@@ -7,6 +8,8 @@ import {System} from '../../src/worker/core/system';
 
 import {createWindowExports} from '../../src/worker/modules/user32/window';
 import type {X86Context} from '../../src/worker/core/thunking/thunk-dispatcher';
+import {DirectDrawSurfaceObject} from '../../src/worker/modules/ddraw/com-objects';
+import {DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN} from '../../src/worker/modules/ddraw/constants';
 test('default dialog paint only falls back while an update region remains pending', async () => {
     const validated = 0x17340;
     const waiting = 0x17341;
@@ -97,5 +100,44 @@ test('a DirectDraw dialog that validated its paint keeps ownership on the next u
         windows.delete(dialog);
         clearWindowUpdate(dialog);
         System.getInstance().windowManager.clearPaintMessage(dialog);
+    }
+});
+
+test('erasing a dialog reveals the presented DirectDraw owner without stamping its client onto the overlay', () => {
+    const owner = 0x17346;
+    const dialog = 0x17347;
+    windows.set(owner, {
+        handle: owner, wndProc: 0, visible: true,
+        x: 0, y: 0, width: 800, height: 600, style: 0, children: [dialog],
+    } as WindowInfo);
+    windows.set(dialog, {
+        handle: dialog, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
+        x: 140, y: 180, width: 200, height: 150, style: 0x40000000, parent: owner, children: [],
+    } as WindowInfo);
+    const surface: DirectDrawSurfaceObject = Object.create(DirectDrawSurfaceObject.prototype);
+    let presented = true;
+    let repaints = 0;
+    const context = {
+        cooperative: {hwnd: owner, flags: DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN},
+        surfaces: {primary: 0x100000},
+        resourceProvider: {getComObjectByAddress: () => surface},
+        presenter: {hasPresentedFrame: () => presented},
+    };
+    const system = spyOn(System, 'getInstance').mockReturnValue({
+        process: {getModule: () => ({context})},
+        windowManager: {getZOrderWindow: () => undefined},
+        services: {render: {getActive: () => null}},
+        gdiContext: {clearOverlayRect: () => {}, createOverlayDC: () => { repaints++; return 0; }},
+    } as never);
+    try {
+        eraseDialogOverlay(dialog);
+        expect(repaints).toBe(0);
+        presented = false;
+        eraseDialogOverlay(dialog);
+        expect(repaints).toBe(1);
+    } finally {
+        system.mockRestore();
+        windows.delete(dialog);
+        windows.delete(owner);
     }
 });
