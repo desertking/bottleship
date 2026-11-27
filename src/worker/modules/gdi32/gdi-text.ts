@@ -173,12 +173,15 @@ export function getGlyphOutline(
     hdc: number,
     char: string,
     uFormat: number,
+    scale = 1,
 ): GlyphOutlineResult | null {
     const baseFormat = uFormat & GGO_MODE_MASK;
     if (!SUPPORTED_GGO_FORMATS.has(baseFormat)) return null;
 
-    const fontSize = gdi.hdcStates.get(hdc)?.fontSize ?? 16;
-    const fontString = gdi.getMeasureContext(hdc)?.font || '16px sans-serif';
+    const state = gdi.hdcStates.get(hdc);
+    const logicalFont = state?.font ?? (gdi.getMeasureContext(hdc)?.font || '16px sans-serif');
+    const fontSize = Math.max(1, Math.round((state?.fontSize ?? 16) * scale));
+    const fontString = scale === 1 ? logicalFont : logicalFont.replace(/\d+(?:\.\d+)?px/, `${fontSize}px`);
 
     const pad = 2;
     const measureScratch = ensureGlyphScratch(Math.ceil(fontSize * 2) + pad * 2, Math.ceil(fontSize * 2) + pad * 2);

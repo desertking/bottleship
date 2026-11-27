@@ -25,6 +25,8 @@ function freshScenario() {
         alpha: [] as number[][],
         throwOnGetImageData: false,
         getImageDataCalls: 0,
+        measuredFont: '',
+        rasterizedFont: '',
     };
 }
 let scenario = freshScenario();
@@ -36,6 +38,7 @@ class FakeContext {
     textBaseline: CanvasTextBaseline = "alphabetic";
     textAlign: CanvasTextAlign = "left";
     measureText(_text: string) {
+        scenario.measuredFont = this.font;
         return {
             width: scenario.width,
             actualBoundingBoxLeft: scenario.abLeft,
@@ -45,7 +48,7 @@ class FakeContext {
         } as TextMetrics;
     }
     clearRect() {}
-    fillText() {}
+    fillText() { scenario.rasterizedFont = this.font; }
     getImageData(_x: number, _y: number, w: number, h: number) {
         scenario.getImageDataCalls++;
         if (scenario.throwOnGetImageData) throw new Error("readback failed");
@@ -351,6 +354,29 @@ test("GetGlyphOutlineA rasterizes the index returned by GetCharacterPlacementA",
     } finally {
         config.ansiCodePage = savedCodePage;
         Mem.bind(() => new Uint8Array(0));
+        restore();
+    }
+});
+
+test("GetGlyphOutlineA measures and rasterizes the selected font in device units", () => {
+    const restore = installFakeOffscreenCanvas();
+    const { mem, gdi, exports } = setupThunks();
+    const hdc = gdi.createCompatibleDC(0);
+    try {
+        const state = gdi.hdcStates.get(hdc)!;
+        state.font = '700 2400px "Test Font"';
+        state.fontSize = 2400;
+        scenario = { ...freshScenario(), width: 4, abRight: 2, abAscent: 1, alpha: [[255, 0]] };
+
+        expect(exports.SetMapMode!({}, mem, [hdc, 8])).toBe(1);
+        expect(exports.SetWindowExtEx!({}, mem, [hdc, 80000, 60000, 0])).toBe(1);
+        expect(exports.SetViewportExtEx!({}, mem, [hdc, 800, 600, 0])).toBe(1);
+        expect(exports.GetGlyphOutlineA!({}, mem, [hdc, 0x41, GGO_BITMAP | GGO_GLYPH_INDEX, 0x100, 4, 0x200, 0])).toBe(4);
+        expect(scenario.measuredFont).toBe('700 24px "Test Font"');
+        expect(scenario.rasterizedFont).toBe(scenario.measuredFont);
+        expect(mem.slice(0x200, 0x204)).toEqual(Uint8Array.of(0x80, 0, 0, 0));
+    } finally {
+        gdi.deleteDC(hdc);
         restore();
     }
 });

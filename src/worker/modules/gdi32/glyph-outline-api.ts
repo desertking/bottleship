@@ -5,6 +5,7 @@ import { decodeAnsiCharCode } from './font-charset';
 import { MemoryGuard } from '../../core/memory/mem-guard';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Logger, LogCategory } from '../../core/logger';
+import { dcFontScale } from './painting-dc-state';
 
 
 export function registerGlyphOutlineExports(exports: Record<string, ThunkImplementation>): void {
@@ -72,7 +73,7 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
             ? String.fromCharCode(uChar & 0xFFFF)
             : decodeAnsiChar(uChar, EmulatorConfig.getInstance().ansiCodePage);
 
-        const result = gdi.getGlyphOutline(hdc, char, rasterFormat);
+        const result = gdi.getGlyphOutline(hdc, char, rasterFormat, dcFontScale(hdc));
         Logger.verbose(LogCategory.GDI32, `GetGlyphOutline${isWide ? 'W' : 'A'}(hdc=0x${hdc.toString(16)}, char='${char}', uFormat=${uFormat})`);
         if (!result) return GDI_ERROR; // unsupported format or rasterization failure
 
