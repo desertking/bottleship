@@ -383,7 +383,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
                 }
             }
             return stageStartImage({
-              fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
+                fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
                 store: await gameStore(game),
                 gameDir: dir,
                 verifySlot: (bytes) => {

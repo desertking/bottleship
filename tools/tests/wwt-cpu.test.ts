@@ -332,7 +332,12 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
             core.reset();
             core.mem8.set(file.subarray(0x200), entry);
             core.registerCodeRange(entry, base + 0x3000, !fast);
-            await core.registerPeImage("demo.exe", base, 0x3000, file);
+            if (run === 1) core.deferStartupPeAot();
+            await core.registerPeImage("demo.exe", base, 0x3000, file, training && run === 2);
+            if (run === 1) {
+                expect(host.lookup(entry)).toBe(0);
+                await core.finishStartupPeAot(true);
+            }
             expect(host.lookup(entry) > 0).toBe((fast && !off) || (training && run > 0));
             expect(host.lookup(dynamicEntry) > 0).toBe(training && run > (fast ? 1 : 0));
             core.instruction_pointer[0] = dynamicEntry;

@@ -274,6 +274,7 @@ export class WwtCpu {
     }
 
     private peAotGeneration = 0;
+    private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array }>;
     private wallDeadline = 0;
     private timerSliceMs = 0;
     private readCodePermission?: (address: number) => boolean;
@@ -528,7 +529,22 @@ export class WwtCpu {
         this.codeWriteOverrides.clear();
     }
 
+    deferStartupPeAot(): void {
+        this.deferredPeImages = [];
+    }
+
+    async finishStartupPeAot(useBootImages: boolean): Promise<void> {
+        const images = this.deferredPeImages;
+        this.deferredPeImages = undefined;
+        if (!useBootImages || !images) return;
+        for (const { name, base, size, file } of images) await this.registerPeImage(name, base, size, file);
+    }
+
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array, cacheOnly = false): Promise<void> {
+        if (this.deferredPeImages) {
+            this.deferredPeImages.push({ name, base, size, file });
+            return;
+        }
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
