@@ -4545,8 +4545,18 @@ export class D3D9Device {
         if (!gpu || !queue || this.textures.isCubeMap(index)) return false;
         const width = this.textures.getWidth(index);
         const height = this.textures.getHeight(index);
+        const format = this.textures.getFormat(index);
+        if (isD3DFloatFormat(format)) {
+            const policy = resolveD3D9FloatRenderTargetPolicy(format);
+            if (!policy.supported || policy.gpuFormat !== gpu.format) return false;
+            const packed = makeD3D9FloatUpload(data, width, height, this.textures.getPitch(index), policy.bytesPerTexel);
+            if (!packed) return false;
+            queue.writeTexture({ texture: gpu }, packed.data as Uint8Array<ArrayBuffer>,
+                { bytesPerRow: packed.bytesPerRow, rowsPerImage: height }, { width, height, depthOrArrayLayers: 1 });
+            return true;
+        }
         const rgba = new Uint8Array(width * height * 4);
-        decodeD3DTextureToRgba8(data, 0, width, height, this.textures.getFormat(index), { pitch: this.textures.getPitch(index), out: rgba });
+        decodeD3DTextureToRgba8(data, 0, width, height, format, { pitch: this.textures.getPitch(index), out: rgba });
         if (gpu.format.startsWith("bgra")) {
             for (let i = 0; i < rgba.length; i += 4) {
                 const r = rgba[i]!;
@@ -5200,7 +5210,9 @@ export class D3D9Device {
         const dstIs565 = dstFormat === 23;
         const dstIs1555 = dstFormat === 24 || dstFormat === 25;
         const dstIs4444 = dstFormat === 26 || dstFormat === 30;
-        if (!dstIs32 && !dstIs565 && !dstIs1555 && !dstIs4444) {
+        const float = isD3DFloatFormat(dstFormat) ? resolveD3D9FloatTexturePolicy(dstFormat) : null;
+        if (float ? !float.supported || float.gpuFormat !== gpuTex.format
+            : isD3DFloatFormat(this.textures.getFormat(srcIdx)) || !(dstIs32 || dstIs565 || dstIs1555 || dstIs4444)) {
             Logger.warn(LogCategory.D3D9,
                 `texture readback: no conversion for D3D format ${dstFormat} — refusing rather ` +
                 `than leaving the guest to read pixels nobody wrote`);
@@ -5214,7 +5226,8 @@ export class D3D9Device {
         // (no-op when the recorder is empty).
         this.submitFrame(false);
 
-        const padded = Math.ceil(width * 4 / 256) * 256;
+        const rowBytes = width * (float?.bytesPerTexel ?? 4);
+        const padded = Math.ceil(rowBytes / 256) * 256;
         const readback = device.createBuffer({
             size: padded * height,
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
@@ -5238,7 +5251,12 @@ export class D3D9Device {
             const dstData = this.textures.getData(dstIdx);
             if (!dstData) return false;
             const dstPitch = this.textures.getPitch(dstIdx);
-            if (dstIs32) {
+            if (float) {
+                for (let y = 0; y < height; y++) {
+                    const srcRow = y * padded;
+                    dstData.set(mapped.subarray(srcRow, srcRow + rowBytes), y * dstPitch);
+                }
+            } else if (dstIs32) {
                 // D3D 32-bit [A|X]RGB is B,G,R,A little-endian.
                 for (let y = 0; y < height; y++) {
                     const srcRow = y * padded;

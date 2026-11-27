@@ -2,6 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { devices, resetD3D9SharedState } from "../../../src/worker/modules/d3d9/shared-state";
 import { resetSwapChainRegistry } from "../../../src/worker/modules/d3d9/swapchain";
 import { CaptureRefusal } from "../../../src/worker/savestate/object-codecs";
+import { getD3D9FloatCapabilityContract, setD3D9FloatCapabilityContract } from "../../../src/worker/backends/webgpu/shared/float-format-policy";
+import { D3DFMT_R32F } from "../../../src/worker/backends/webgpu/shared/texture-formats";
 import { runRigsSplit, FakeGpu, bytes, capture, freshWorker, makeRig, restoreInto, snapshotRam, type FakeTexture, type Rig } from "./d3d9-savestate-rig";
 import { buildScene, ok, type Scene } from "./d3d9-savestate-scene";
 
@@ -67,6 +69,34 @@ export function defineD3D9PixelSuite(split = false): void {
             const seeded = priv(priv(devices.get(r.devicePtr)).backendExecutor).offscreenTexture as FakeTexture;
             expect(seeded).not.toBe(target);
             expect(seeded.data).toEqual(before);
+        });
+
+        test.skipIf(split)("restores an R32F render target with its native pixel bytes", async () => {
+            const { r } = await sceneRig();
+            const original = getD3D9FloatCapabilityContract();
+            const supported = (format: number) => format === D3DFMT_R32F;
+            setD3D9FloatCapabilityContract({
+                supportsTexture: supported, supportsUpload: supported, supportsSampling: supported,
+                supportsReadback: supported, supportsRenderTarget: supported, supportsRenderTargetBlending: () => false,
+            });
+            try {
+                expect(await r.call("IDirect3DDevice9_CreateTexture", r.devicePtr, 3, 2, 1, 1, D3DFMT_R32F, 0, 0x300, 0)).toBe(0);
+                const ptr = r.u32(0x300);
+                const before = new Uint8Array(new Float32Array([-2.5, 0.125, 31, -0, NaN, 4096]).buffer);
+                const target = () => {
+                    const store = priv(r.device).textures;
+                    return store.getGpuTexture(store.getIndex(ptr)) as FakeTexture;
+                };
+                expect(target().format).toBe("r32float");
+                target().data.set(before);
+                const first = await capture(r);
+                freshWorker(r, snapshotRam(r));
+                await restoreInto(r, first.saved, first.graph);
+                expect(target().format).toBe("r32float");
+                expect(target().data).toEqual(before);
+            } finally {
+                setD3D9FloatCapabilityContract(original);
+            }
         });
 
         test("a texture that is not a render target is carried as bytes, not read back", async () => {
