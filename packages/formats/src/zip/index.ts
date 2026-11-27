@@ -394,7 +394,7 @@ export class ZipArchive {
 
     private async loadAudioIndex(): Promise<void> {
         const entry = this.entries.get(WGB_AUDIO_INDEX_ENTRY);
-        if (!entry || entry.isDirectory || entry.compression !== 0) return;
+        if (!entry || entry.isDirectory || entry.compression !== 0 || entry.compressedSize !== entry.uncompressedSize) return;
         let rows: AudioIndexRow[];
         try {
             rows = decodeAudioIndex(await this.readEntryRange(entry, 0, entry.uncompressedSize));
@@ -686,14 +686,12 @@ export class ZipArchive {
         const plan = planAudio(map, entry.uncompressedSize, offset, length);
         if (!plan) return new Uint8Array();
         const dataStart = await this.getEntryDataStart(entry);
-        let dec = this.audioDecoderFor(entry);
-        if (!dec) {
-            const headLen = audioHeadBytes(map);
-            const head = await this.source.readRange(dataStart, dataStart + headLen, this.blockHint(entry, dataStart, dataStart, sequential));
-            if (head.byteLength < headLen) throw new Error(`short read in ${entry.name}: ${head.byteLength} of ${headLen} header bytes`);
-            dec = this.openAudioDecoder(entry, head);
-        }
-        const span = this.missingAudioSpan(map, dataStart, plan);
+        const headLen = audioHeadBytes(map);
+        const head = this.audioDecoderFor(entry)?.head ??
+            await this.source.readRange(dataStart, dataStart + headLen, this.blockHint(entry, dataStart, dataStart, sequential));
+        if (head.byteLength < headLen) throw new Error(`short read in ${entry.name}: ${head.byteLength} of ${headLen} header bytes`);
+        const cached = new Map<number, Uint8Array>();
+        const span = this.missingAudioSpan(map, dataStart, plan, cached);
         let bytes: Uint8Array | null = null;
         if (span) {
             bytes = await this.source.readRange(span.start, span.end, this.blockHint(entry, dataStart, span.start, sequential));
@@ -701,7 +699,8 @@ export class ZipArchive {
                 throw new Error(`short read in ${entry.name}: ${bytes.byteLength} of ${span.end - span.start} encoded bytes`);
             }
         }
-        return this.assembleAudio(dec, dataStart, plan, span, bytes);
+        const dec = this.audioDecoderFor(entry) ?? this.openAudioDecoder(entry, head);
+        return this.assembleAudio(dec, dataStart, plan, span, bytes, cached);
     }
 
     private readAudioRangeSync(entry: ZipEntry, offset: number, length: number, sequential: boolean): Uint8Array | null {
@@ -718,13 +717,14 @@ export class ZipArchive {
             if (!head || head.byteLength < headLen) return null;
             dec = this.openAudioDecoder(entry, head);
         }
-        const span = this.missingAudioSpan(map, dataStart, plan);
+        const cached = new Map<number, Uint8Array>();
+        const span = this.missingAudioSpan(map, dataStart, plan, cached);
         let bytes: Uint8Array | null = null;
         if (span) {
             bytes = this.source.readRangeSync(span.start, span.end, this.blockHint(entry, dataStart, span.start, sequential));
             if (!bytes || bytes.byteLength < span.end - span.start) return null;
         }
-        return this.assembleAudio(dec, dataStart, plan, span, bytes);
+        return this.assembleAudio(dec, dataStart, plan, span, bytes, cached);
     }
 
     private audioDecoderFor(entry: ZipEntry): AudioMemberDecoder | undefined {
@@ -749,19 +749,29 @@ export class ZipArchive {
 
     private static readonly MAX_AUDIO_DECODERS = 4;
 
-    private missingAudioSpan(map: ZipAudioMap, dataStart: number, plan: AudioPlan): { start: number; end: number; first: number; last: number } | null {
+    private missingAudioSpan(
+        map: ZipAudioMap, dataStart: number, plan: AudioPlan, cached: Map<number, Uint8Array>,
+    ): { start: number; end: number } | null {
         if (plan.first < 0) return null;
-        let lo = plan.first;
-        while (lo <= plan.last && this.blockCache.has(dataStart + map.chunkStart[lo])) lo++;
-        if (lo > plan.last) return null;
-        let hi = plan.last;
-        while (hi > lo && this.blockCache.has(dataStart + map.chunkStart[hi])) hi--;
-        return { start: dataStart + map.chunkStart[lo], end: dataStart + map.chunkEnd[hi], first: lo, last: hi };
+        let first = -1;
+        let last = -1;
+        for (let c = plan.first; c <= plan.last; c++) {
+            const key = dataStart + map.chunkStart[c];
+            const pcm = this.blockCache.get(key);
+            if (pcm) {
+                cached.set(key, pcm);
+            } else {
+                if (first === -1) first = c;
+                last = c;
+            }
+        }
+        if (first === -1) return null;
+        return { start: dataStart + map.chunkStart[first], end: dataStart + map.chunkEnd[last] };
     }
 
     private assembleAudio(
         dec: AudioMemberDecoder, dataStart: number, plan: AudioPlan,
-        span: { start: number; first: number; last: number } | null, bytes: Uint8Array | null,
+        span: { start: number } | null, bytes: Uint8Array | null, cached: Map<number, Uint8Array>,
     ): Uint8Array {
         const map = dec.map;
         const out = new Uint8Array(plan.to - plan.from);
@@ -775,12 +785,12 @@ export class ZipArchive {
         const ba = map.channels * (map.bitsPerSample >> 3);
         for (let c = plan.first; c <= plan.last; c++) {
             const key = dataStart + map.chunkStart[c];
-            let pcm = this.blockCache.get(key);
+            let pcm = this.blockCache.get(key) ?? cached.get(key);
             if (pcm) {
                 this.blockCache.delete(key);
-                this.blockCache.set(key, pcm);
+                this.cacheBlock(key, pcm);
             } else {
-                if (!span || !bytes || c < span.first || c > span.last) throw new Error(`audio chunk ${c} not fetched`);
+                if (!span || !bytes) throw new Error(`audio chunk ${c} not fetched`);
                 const rel = key - span.start;
                 pcm = dec.decodeChunk(c, bytes.subarray(rel, rel + map.chunkEnd[c] - map.chunkStart[c]));
                 this.cacheBlock(key, pcm);

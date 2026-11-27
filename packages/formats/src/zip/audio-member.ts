@@ -8,7 +8,6 @@ export interface AudioPlan {
     pcmEnd: number;
     first: number;
     last: number;
-    needsHead: boolean;
 }
 
 export function planAudio(map: ZipAudioMap, size: number, offset: number, length: number): AudioPlan | null {
@@ -24,7 +23,7 @@ export function planAudio(map: ZipAudioMap, size: number, offset: number, length
         first = audioChunkAt(map, Math.floor((Math.max(from, pcmStart) - pcmStart) / ba));
         last = audioChunkAt(map, Math.floor((Math.min(to, pcmEnd) - 1 - pcmStart) / ba));
     }
-    return { from, to, pcmStart, pcmEnd, first, last, needsHead: from < pcmStart || to > pcmEnd };
+    return { from, to, pcmStart, pcmEnd, first, last };
 }
 
 export class AudioMemberDecoder {
@@ -37,9 +36,9 @@ export class AudioMemberDecoder {
         const comment = head.subarray(p, p += map.commentLen);
         const setup = head.subarray(p, p + map.setupLen);
         this.decoder = new VorbisPacketDecoder(id, comment, setup);
-        if (this.decoder.channels !== map.channels) {
+        if (this.decoder.channels !== map.channels || this.decoder.sampleRate !== map.sampleRate) {
             this.decoder.close();
-            throw new Error(`audio member: stream has ${this.decoder.channels} channels, index says ${map.channels}`);
+            throw new Error("audio member: Vorbis stream and index disagree on the audio format");
         }
     }
 
@@ -55,7 +54,10 @@ export class AudioMemberDecoder {
         const map = this.map;
         const rawFrames = map.rawStart[c + 1] - map.rawStart[c];
         const ch = map.channels;
-        const pcm = new Int16Array(rawFrames * ch + 8192 * ch);
+        if (rawFrames > Math.floor(bytes.length / 3) * 4096) {
+            throw new Error(`audio chunk ${c}: frame count exceeds the packet capacity`);
+        }
+        const pcm = new Int16Array(rawFrames * ch);
         const dec = this.decoder;
         dec.reset();
         let p = 0, frames = 0, packets = 0;
@@ -63,7 +65,7 @@ export class AudioMemberDecoder {
             if (p + 2 > bytes.length) throw new Error(`audio chunk ${c}: truncated packet length`);
             const len = bytes[p] | (bytes[p + 1] << 8);
             p += 2;
-            if (p + len > bytes.length) throw new Error(`audio chunk ${c}: truncated packet`);
+            if (len === 0 || p + len > bytes.length) throw new Error(`audio chunk ${c}: truncated packet`);
             const got = dec.decodeInto(bytes.subarray(p, p + len), pcm, frames);
             if (packets === 0 && got !== 0) throw new Error(`audio chunk ${c}: preroll packet produced ${got} frames`);
             frames += got;

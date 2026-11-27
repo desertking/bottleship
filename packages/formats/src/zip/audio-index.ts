@@ -167,7 +167,7 @@ export function validAudioRow(r: AudioIndexRow): boolean {
     if (r.rawStart[0] !== 0 || r.rawStart[n] - r.lead < r.totalFrames) return false;
     for (let c = 0; c < n; c++) {
         if (r.chunkEnd[c] <= r.chunkStart[c] || r.rawStart[c + 1] < r.rawStart[c]) return false;
-        if (c > 0 && (r.chunkStart[c] <= r.chunkStart[c - 1] || r.chunkStart[c] >= r.chunkEnd[c - 1])) return false;
+        if (c > 0 && (r.chunkStart[c] <= r.chunkStart[c - 1] || r.chunkStart[c] >= r.chunkEnd[c - 1] || r.chunkEnd[c] <= r.chunkEnd[c - 1])) return false;
     }
     return true;
 }

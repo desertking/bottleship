@@ -44,6 +44,8 @@ function runtime(): { ex: VorbisExports; packet: number; out: number } {
 
 export const VORBIS_MAX_PACKET_BYTES = MAX_PACKET_BYTES;
 
+const decoderHandles = new FinalizationRegistry<number>(handle => runtime().ex.wv_close(handle));
+
 export class VorbisPacketDecoder {
     readonly channels: number;
     readonly sampleRate: number;
@@ -70,6 +72,7 @@ export class VorbisPacketDecoder {
             this.close();
             throw new Error(`vorbis decoder: ${this.channels} channels not supported`);
         }
+        decoderHandles.register(this, this.handle, this);
     }
 
     reset(): void {
@@ -107,6 +110,7 @@ export class VorbisPacketDecoder {
 
     close(): void {
         if (!this.handle) return;
+        decoderHandles.unregister(this);
         runtime().ex.wv_close(this.handle);
         this.handle = 0;
     }
