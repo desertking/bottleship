@@ -32,6 +32,7 @@ export class PeAotCompileTimeoutError extends Error {
 export interface PeAotCompileJob {
     result: Promise<Uint8Array<ArrayBuffer>>;
     timedOut: Promise<PeAotCompileTimeoutError>;
+    cancel(reason: Error): void;
 }
 
 export function startAbi11PeCompile(request: PeAotCompileRequest,
@@ -41,7 +42,9 @@ export function startAbi11PeCompile(request: PeAotCompileRequest,
     const timedOut = new Promise<PeAotCompileTimeoutError>(resolve => {
         timer = setTimeout(() => resolve(new PeAotCompileTimeoutError(budgetMs)), budgetMs);
     });
+    let cancel!: (reason: Error) => void;
     const result = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
+        cancel = reject;
         worker.onmessage = (event: MessageEvent<PeAotCompileMessage>) => {
             const message = event.data;
             switch (message.type) {
@@ -56,7 +59,7 @@ export function startAbi11PeCompile(request: PeAotCompileRequest,
     });
     const finish = () => { clearTimeout(timer); worker.terminate(); };
     result.then(finish, finish);
-    return { result, timedOut };
+    return { result, timedOut, cancel };
 }
 
 export async function compileAbi11Pe(request: PeAotCompileRequest,
@@ -65,7 +68,8 @@ export async function compileAbi11Pe(request: PeAotCompileRequest,
     const job = startAbi11PeCompile(request, onProgress, budgetMs);
     const first = await Promise.race([job.result, job.timedOut]);
     if (first instanceof PeAotCompileTimeoutError) {
-        job.result.then(wasm => onLateResult?.(wasm), () => undefined);
+        if (onLateResult) job.result.then(onLateResult, () => undefined);
+        else job.cancel(first);
         throw first;
     }
     return first;

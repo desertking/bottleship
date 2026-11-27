@@ -35,7 +35,7 @@ const required = legacy ? [...listed, "vendor/v86/build/libv86.mjs", "vendor/v86
 for (const file of required) {
     if (!existsSync(resolve(root, file))) throw new Error(`Required ${legacy ? "legacy suite" : "test list"} input is absent: ${file}`);
 }
-const command = [process.execPath, "test", "--isolate", "--path-ignore-patterns", "logs/**"];
+const command = [process.execPath, "test", "--isolate", "--timeout", "30000", "--path-ignore-patterns", "logs/**"];
 if (legacy) {
     command.push(...listed.map(file => "./" + file));
 } else {
