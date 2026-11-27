@@ -1,3 +1,4 @@
+import { runResumeHooks } from "../../src/worker/savestate/resume-hooks";
 import { describe, expect, test } from "bun:test";
 import { DSound, type DSoundState } from "../../src/worker/modules/dsound/dsound";
 import { ParticipantRegistry, savestateParticipants } from "../../src/worker/savestate/participant";
@@ -177,6 +178,7 @@ test("an active wrapped lock survives a session save and load, then commits both
     globalThis.postMessage = (msg) => posted.push(msg);
     try {
         await restoreSession(destination.target, check.state, chunks, destination.participants);
+        runResumeHooks();
         const sab = posted.find(m => m.type === "audio_register")!.payload.sab;
         expect(getCtrl(sab, CTRL_PLAY_CURSOR)).toBe(SIZE + 8192);
         expect(getCtrl(sab, CTRL_RESERVED)).toBe(1);
@@ -277,6 +279,7 @@ test("loads a v3 section with no open locks and requires the exact legacy schema
     };
     try {
         await restoreSession(destination.target, check.state, chunks, destination.participants);
+        runResumeHooks();
         expect(verified).toBe(true);
         expect(ring).toEqual(original.pcm);
         expect(restored.ds.captureSavestate()).toEqual(original.ds.captureSavestate());

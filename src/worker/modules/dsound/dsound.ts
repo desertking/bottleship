@@ -9,6 +9,7 @@ import { System } from "../../core/system";
 import { allocateComObject, freeComObject } from "../../core/com/com-memory";
 import { TimerKind } from "../../core/scheduler/types";
 import { setTimerHandler } from "../../core/scheduler/timer-wheel";
+import { onRestoredResume } from "../../savestate/resume-hooks";
 import { TimeService } from "../../runtime/time";
 import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
@@ -2964,18 +2965,24 @@ export class DSound implements IModule {
                     buffer.sab = sab;
                     if (b.has3D) this.flushBuffer3dToSab(buffer);
                     if (b.isPlaying) {
-                        buffer.isPlaying = true;
-                        buffer.playAnchorVirtualMs = TimeService.getInstance().nowMs();
-                        buffer.playAnchorByte = b.currentPosition;
+                        const playing = buffer;
+                        playing.isPlaying = true;
+                        playing.playAnchorByte = b.currentPosition;
                         setCtrl(sab, CTRL_STOP_REQUESTED, 0);
                         setCtrl(sab, CTRL_PLAY_CURSOR, o.lockedRing?.playCursor ?? b.currentPosition);
                         setCtrl(sab, CTRL_LOOP_MODE, b.isLooping ? -1 : 1);
                         setCtrl(sab, CTRL_VOLUME, b.volumeDb);
                         setCtrl(sab, CTRL_PAN, b.pan);
-                        setCtrl(sab, CTRL_DATA_LENGTH, b.isLooping ? this.ringSize(buffer) : b.bytes);
-                        setCtrl(sab, CTRL_STATE, STATE_PLAYING);
+                        setCtrl(sab, CTRL_DATA_LENGTH, b.isLooping ? this.ringSize(playing) : b.bytes);
                         if (o.lockedRing) setCtrl(sab, CTRL_RESERVED, 1);
-                        this.syncFrontierHold(buffer);
+                        this.syncFrontierHold(playing);
+                        const restart = (): void => {
+                            if (!playing.isPlaying || playing.sab !== sab) return;
+                            playing.playAnchorVirtualMs = TimeService.getInstance().nowMs();
+                            setCtrl(sab, CTRL_STATE, STATE_PLAYING);
+                        };
+                        if ((globalThis as { __savestateClockAtResume?: boolean }).__savestateClockAtResume === false) restart();
+                        else onRestoredResume(restart);
                     }
                     self.postMessage({ type: "audio_register", payload: { id: buffer.id, sab } });
                     buffer.registered = true;

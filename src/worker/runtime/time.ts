@@ -18,6 +18,7 @@ export class TimeService {
     private virtualTimeActive = false;
     private virtualTimeMs = 0;
     private wallOffsetMs = 0;
+    private restoredNowMs: number | null = null;
     // Calendar time is the guest clock plus a fixed epoch offset, taken from the host
     // calendar on first use. Windows derives GetSystemTime* and GetTickCount from the same
     // interrupt time, so their deltas agree; a guest that cross-checks them (timer
@@ -172,6 +173,7 @@ export class TimeService {
         this.manualUnixMs = 0;
         this.lastReturnedMs = 0;
         this.wallOffsetMs = 0;
+        this.restoredNowMs = null;
         this.unixEpochOffsetMs = null;
         if (this.virtualTimeActive) {
             this.virtualTimeMs = this.wallMs();
@@ -217,6 +219,7 @@ export class TimeService {
     }
 
     nowMs(): number {
+        this.restoredNowMs = null;
         let currentMs: number;
         if (this.mode === "manual") {
             currentMs = this.manualNowMs;
@@ -293,10 +296,20 @@ export class TimeService {
     }
 
     restoreClock(saved: ClockState): void {
+        this.restoredNowMs = saved.nowMs;
         this.wallOffsetMs = saved.nowMs - performance.now();
         this.lastReturnedMs = saved.nowMs;
         this.unixEpochOffsetMs = null;
         if (this.virtualTimeActive) this.virtualTimeMs = saved.nowMs;
+    }
+
+    resumeRestoredClock(): boolean {
+        const saved = this.restoredNowMs;
+        if (saved === null) return false;
+        this.wallOffsetMs = saved - performance.now();
+        this.lastReturnedMs = saved;
+        if (this.virtualTimeActive) this.virtualTimeMs = saved;
+        return true;
     }
 
     /**

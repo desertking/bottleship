@@ -189,6 +189,7 @@ import { aotPageSeed } from "./core/cpu/aot-page-seed";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
+import { runResumeHooks } from "./savestate/resume-hooks";
 import { resolveMessageBox } from "./runtime/dialog-bridge";
 import { Logger, LogLevel, LogCategory } from "./core/logger";
 import { createTickYield } from "./core/host-task";
@@ -2426,6 +2427,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       } finally {
         await startupWwt?.finishStartupPeAot(!restored && loadFailed === null);
         if (loadFailed === null) {
+          if (!(aotState.ready && "loaded" in aotState.ready && aotState.ready.loaded > 0)) resumeRestoredServices();
           resumeEmulator();
           if (startupWwt) framePacer.start();
         }
@@ -2452,6 +2454,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       } catch (e) {
         Logger.warn(LogCategory.SYSTEM, `[AOT] boot replay failed: ${e}`);
       } finally {
+        resumeRestoredServices();
         resumeEmulator();
       }
     }
@@ -3794,6 +3797,12 @@ function pauseEmulator(): void {
     void stop.then(() => { if (pendingStop === stop) pendingStop = null; });
   }
 }
+function resumeRestoredServices(): void {
+  const time = TimeService.getInstance();
+  if ((globalThis as { __savestateClockAtResume?: boolean }).__savestateClockAtResume !== false) time.resumeRestoredClock();
+  runResumeHooks();
+}
+
 function resumeEmulator(): void {
   if (childStartupGate && !childStartupGate.canRun) return;
   const system = System.getInstance();

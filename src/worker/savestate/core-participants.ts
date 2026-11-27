@@ -172,6 +172,11 @@ const schema = (v: unknown) => v as SaveValue;
 
 export function registerCoreParticipants(): void {
     for (const [module, reason] of Object.entries(STATELESS_MODULES)) savestateParticipants.stateless(module, reason);
+    savestateParticipants.add({
+        id: 'mscoree', version: 1, order: 75, covers: ['mscoree'], schema: null,
+        capture: () => null,
+        restore: () => {},
+    });
     registerKernelRecordCodecs();
     registerKernel32Participant();
     registerUser32Participants();

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DSound } from "../../src/worker/modules/dsound/dsound";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { runResumeHooks } from "../../src/worker/savestate/resume-hooks";
 import { createSinkBuffer, soundReference } from "../../src/worker/modules/dmusic-sink";
 
 // Need for Speed: Underground restarts its sound system on every mode change (boot ->
@@ -201,7 +202,10 @@ describe("DirectSound buffers die with the device object that created them", () 
         t.pump(race.mix, 600, 12000);
         const state = t.ds.captureSavestate();
         expect(state.objects.find(o => o.ptr === race.mix)!.device).toBe(race.device);
+        runResumeHooks();
         t.ds.restoreSavestate(structuredClone(state));
+        expect(t.render(100)).toBe(0);
+        expect(runResumeHooks()).toBe(1);
         expect(t.render(100)).toBeGreaterThan(0.3);
         expect(t.call("IDirectSound8_Release", race.device)).toBe(0);
         expect(t.render(200)).toBe(0);

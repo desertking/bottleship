@@ -10,6 +10,7 @@ import {
 } from "../../src/worker/modules/dinput/dinput";
 import { BaseComObject } from "../../src/worker/core/com/base-com-object";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
+import { runResumeHooks } from "../../src/worker/savestate/resume-hooks";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
 
 const bytes = (v: unknown) => {
@@ -296,9 +297,12 @@ describe("dsound", () => {
             expect(buf.buffer!.currentPosition).toBe(24);
             const fresh = dsound();
             (fresh.objects as Map<number, unknown>).clear();
+            runResumeHooks();
             fresh.restoreSavestate(structuredClone(saved));
             const restored = ((fresh.objects as Map<number, { buffer: Record<string, unknown> }>).get(0x5100)!).buffer;
             expect(restored.isPlaying).toBe(true);
+            expect(getCtrl(restored.sab as SharedArrayBuffer, CTRL_STATE)).not.toBe(STATE_PLAYING);
+            expect(runResumeHooks()).toBe(1);
             expect(getCtrl(restored.sab as SharedArrayBuffer, CTRL_STATE)).toBe(STATE_PLAYING);
             expect(getCtrl(restored.sab as SharedArrayBuffer, CTRL_PLAY_CURSOR)).toBe(24);
         });

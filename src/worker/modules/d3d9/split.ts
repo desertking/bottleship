@@ -99,6 +99,9 @@ const RECORDED = [
     "setVertexShaderConstantBFromArray", "setVertexShaderConstantF", "setVertexShaderConstantFFromArray",
     "setVertexShaderConstantI", "setVertexShaderConstantIFromArray", "setViewport", "setViewportValues",
     "restoreViewportSnapshot",
+    "createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
+    "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
+    "restoreTransform", "restoreDeviceWindow", "restoreRecordingEntries", "restoreShaderBooleanMasks",
     "stretchRect", "unlockCubeFace", "unlockIndexBuffer", "unlockTexture",
     "unlockVertexBuffer",
 ] as const;
@@ -116,11 +119,13 @@ const DELEGATED = [
 ] as const;
 
 /** Calls after which the twin must be current (the front's answer or the screen needs it). */
+// @transient(constant table, identical in every session)
 const FENCES = new Set<string>(["present", "presentEx"]);
 
 /** GPU readbacks: the front asks the twin for the result right after (adoptTwinReadback), so the
  *  call must reach it now — but only when it started one (a Promise): LockRect asks
  *  textureReadbackForLock of every texture and gets null for all but render targets. */
+// @transient(constant table, identical in every session)
 const READBACK_FENCES = new Set<string>([
     "readTextureIntoGuestTexture", "readBackbufferIntoGuestTexture", "textureReadbackForLock", "stretchRect",
 ]);
@@ -209,6 +214,7 @@ function lastViewBytes(args: Args): number {
     return ArrayBuffer.isView(last) ? last.byteLength : 0;
 }
 
+// @transient(split only; capture refuses a split device)
 const blockPointers = new WeakMap<object, number>();
 function blockByPointer(name: string, data: unknown): [string, Args] | null {
     const sbPtr = typeof data === "object" && data !== null ? blockPointers.get(data) : undefined;
@@ -216,6 +222,7 @@ function blockByPointer(name: string, data: unknown): [string, Args] | null {
 }
 
 /** Recorded calls the twin cannot perform yet: counted and named instead of desynchronizing. */
+// @transient(constant table, identical in every session)
 const UNSUPPORTED = new Set<string>();
 
 interface SplitRecordStats {
@@ -541,6 +548,7 @@ interface RecordSite {
     recId: number;
 }
 
+// @transient(split only; capture refuses a split device)
 let stream: SplitStream | null = null;
 
 /** Split a device the modules just created: an in-process twin, or (remote) the render worker's. */
