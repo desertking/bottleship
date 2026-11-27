@@ -6,6 +6,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { System } from '../../core/system';
+import { stateKeys } from '../../savestate/participant';
 import { encodeAnsi } from '../codepage-utils';
 import { WindowInfo, registerControlStatePurger } from './shared-state';
 import { SB_WIDTH } from './scrollbar-paint';
@@ -209,7 +210,18 @@ export interface ListViewState {
     textBkColor: number;
 }
 
-// @refuse(list view controls are not part of a v1 savestate)
+export const LIST_VIEW_SCHEMA = {
+    state: stateKeys<ListViewState>({
+        items: true, columns: true, himlNormal: true, himlSmall: true, himlState: true,
+        exStyle: true, selectionMark: true, focusedItem: true, hotItem: true, topIndex: true,
+        scrollX: true, bkColor: true, textColor: true, textBkColor: true,
+    }),
+    item: stateKeys<ListViewItem>({ text: true, state: true, iImage: true, lParam: true, iIndent: true, subItems: true }),
+    subItem: stateKeys<ListViewSubItem>({ text: true, iImage: true }),
+    column: stateKeys<ListViewColumn>({ fmt: true, cx: true, text: true, iSubItem: true, iImage: true, iOrder: true }),
+};
+
+// @participant(user32)
 const listViewStates = new Map<number, ListViewState>();
 
 // @transient(wiring done once per worker)
@@ -1360,6 +1372,12 @@ export {
     LVIR_BOUNDS,
 };
 
-export function listViewControlCount(): number {
-    return listViewStates.size;
+export function captureListViewControls(): Array<[number, ListViewState]> {
+    return structuredClone([...listViewStates]);
+}
+
+export function restoreListViewControls(saved: Array<[number, ListViewState]>): void {
+    listViewStates.clear();
+    if (saved.length > 0) ensurePurger();
+    for (const [hwnd, state] of structuredClone(saved)) listViewStates.set(hwnd, state);
 }

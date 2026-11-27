@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
+import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
 import { newCaptureRun } from "../../src/worker/savestate/session";
@@ -17,7 +17,7 @@ import { activeDialogs } from "../../src/worker/modules/user32/modal-dialog-stat
 import { createMessageExports } from "../../src/worker/modules/user32/message";
 import { createInputExports } from "../../src/worker/modules/user32/input";
 import { createSystemExports } from "../../src/worker/modules/user32/system";
-import { getOrCreateListViewState, resetListViewStatesForTests } from "../../src/worker/modules/user32/list-view-control";
+import { getListViewState, getOrCreateListViewState, resetListViewStatesForTests } from "../../src/worker/modules/user32/list-view-control";
 import { getOrCreateTabState, resetTabStatesForTests } from "../../src/worker/modules/user32/tab-control";
 import { resetRichEditStatesForTests, setRichEditContent } from "../../src/worker/modules/user32/rich-edit-control";
 import { resetEditStatesForTests, setEditControlText } from "../../src/worker/modules/user32/edit-control";
@@ -189,7 +189,6 @@ describe("user32 module state", () => {
         const control = windowInfo(0x20060, { isSystemControl: true });
         windows.set(control.handle, control);
         const cases: Array<[string, () => void, string]> = [
-            ['list view', () => getOrCreateListViewState(control.handle), 'list view controls'],
             ['tab', () => getOrCreateTabState(control.handle), 'tab controls'],
             ['rich edit', () => setRichEditContent(control, 'x', []), 'rich edit controls'],
         ];
@@ -201,6 +200,39 @@ describe("user32 module state", () => {
             resetListViewStatesForTests();
             expect(() => captureUser32State()).not.toThrow();
         }
+    });
+
+    test("restores a list view with columns, selection and image list handles", () => {
+        resetUser32Stores();
+        const control = windowInfo(0x20062, { isSystemControl: true, systemControlClass: 'SysListView32' });
+        windows.set(control.handle, control);
+        const state = getOrCreateListViewState(control.handle);
+        state.columns.push({ fmt: 0, cx: 100, text: 'Resolution', iSubItem: 0, iImage: -1, iOrder: 0 });
+        state.items.push({
+            text: '640 × 480', state: 3, iImage: 0, lParam: 11, iIndent: 1, subItems: [{ text: '60 Hz', iImage: 1 }],
+        });
+        state.selectionMark = 0;
+        state.focusedItem = 0;
+        state.himlSmall = 19;
+        state.scrollX = 6;
+        const saved = captureUser32State();
+        const expected = structuredClone(state);
+        state.items[0].subItems[0].text = 'changed';
+        const encoded = encodeValue(saved as unknown as SaveValue);
+        purgeControlState(control.handle);
+        expect(getListViewState(control.handle)).toBeUndefined();
+        restoreUser32State(decodeValue(encoded) as unknown as typeof saved);
+        expect(getListViewState(control.handle)).toEqual(expected);
+        purgeControlState(control.handle);
+        expect(getListViewState(control.handle)).toBeUndefined();
+
+        registerUser32Participants();
+        const { listViewControls, ...legacy } = saved;
+        expect(listViewControls).toHaveLength(1);
+        expect(savestateParticipants.canMigrate('user32', 3, 4, '27613b887125a206')).toBe(true);
+        expect(savestateParticipants.migrate('user32', 3, legacy as unknown as SaveValue)).toEqual({
+            ...legacy, listViewControls: [],
+        });
     });
 
     test("an edit control no longer refuses: its state is part of the user32 capture and comes back through it", () => {
