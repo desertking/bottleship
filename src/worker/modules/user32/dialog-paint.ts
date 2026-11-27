@@ -65,7 +65,7 @@ function collectOwnedPopupsAbove(hwnd: number): number[] {
  */
 /** Runtime: after guest actually painted the client, ask it to repaint that client. */
 function shouldUseGuestDialogPaint(win: WindowInfo): boolean {
-    return !!win.guestCustomPaint;
+    return !!(win.guestCustomPaint || win.guestValidatedPaint);
 }
 
 /** User dlgProc — stored in win.wndProc (NOT the guest-owned DWLP extra-byte area). */

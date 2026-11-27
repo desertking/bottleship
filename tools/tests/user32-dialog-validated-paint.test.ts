@@ -88,10 +88,12 @@ test('a DirectDraw dialog that validated its paint keeps ownership on the next u
         repaintDialogOverlayIfVisible(dialog);
         expect(api.ValidateRect!(ctx, memory, [dialog, 0])).toBe(1);
         expect(hasPendingUpdate(dialog)).toBe(false);
+        clearPaintTrace();
         repaintDialogOverlayIfVisible(dialog);
         expect(hasPendingUpdate(dialog)).toBe(true);
         await Bun.sleep(320);
         const rows = readPaintTrace().entries;
+        expect(rows.some(row => row.detail === 'posted')).toBe(true);
         expect(rows.some(row => row.detail.includes('guest-validated-paint'))).toBe(true);
         expect(rows.some(row => row.detail.includes('fired: no paint cycle'))).toBe(false);
     } finally {
@@ -139,5 +141,28 @@ test('erasing a dialog reveals the presented DirectDraw owner without stamping i
         system.mockRestore();
         windows.delete(dialog);
         windows.delete(owner);
+    }
+});
+
+test('a validated DirectDraw dialog keeps using its guest procedure after a completed paint cycle', () => {
+    const dialog = 0x17348;
+    windows.set(dialog, {
+        handle: dialog, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
+        x: 0, y: 0, width: 100, height: 100, style: 0, children: [],
+        overlayOnFlipScreen: true, guestValidatedPaint: true, paintCycleRan: true,
+    } as WindowInfo);
+    clearPaintTrace();
+    armPaintTrace(true, [dialog]);
+    try {
+        repaintDialogOverlayIfVisible(dialog);
+        expect(hasPendingUpdate(dialog)).toBe(true);
+        expect(readPaintTrace().entries.some(row => row.detail === 'posted')).toBe(true);
+        expect(readPaintTrace().entries.some(row => row.detail.startsWith('paintDialogToOverlay'))).toBe(false);
+    } finally {
+        armPaintTrace(false);
+        clearPaintTrace();
+        windows.delete(dialog);
+        clearWindowUpdate(dialog);
+        System.getInstance().windowManager.clearPaintMessage(dialog);
     }
 });
