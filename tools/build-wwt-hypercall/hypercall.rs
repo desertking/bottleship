@@ -724,6 +724,15 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         17 => float_to_integer(guest),
         40 => absolute_double(guest),
+        46 | 47 => {
+            let address = guest.arg(0)?;
+            if address == 0 {
+                return Some(0);
+            }
+            let width = if id == 46 { 1 } else { 2 };
+            let unit = guest.unit(address, width)?;
+            Some(if unit == 0 { address } else { address + width })
+        }
         51 | 58 => {
             let start = guest.arg(0)?;
             if start == 0 {
@@ -911,7 +920,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=86 | 128..=132) as u32
+    matches!(id, 1 | 3..=17 | 40 | 46 | 47 | 51..=68 | 70..=86 | 128..=132) as u32
 }
 
 #[no_mangle]

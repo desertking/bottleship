@@ -135,6 +135,37 @@ test("guarded memory reads decline on a non-present guest page", () => {
     expect(cpu.reg32[0]).toBe(1);
 });
 
+test("CharNext advances one ANSI byte or UTF-16 code unit on readable guest memory", () => {
+    const start = 0x20fff;
+    bytes.set([0xe9, 0x01, 0, 0], start);
+    for (const [handler, input, output] of [
+        [46, start, start + 1],
+        [46, start + 2, start + 2],
+        [47, start, start + 2],
+        [47, start + 2, start + 2],
+        [46, 0, 0],
+        [47, 0, 0],
+    ]) {
+        bind(12, handler, [input]);
+        expect(portable.dispatchInteger(12)).toBe(true);
+        expect(cpu.reg32[0]).toBe(output);
+    }
+
+    cpu.cr[0] = 0x80010000;
+    cpu.cr[3] = 0x30000;
+    set32(0x30000, 0x31007);
+    set32(0x31000 + (stack >>> 12) * 4, stack | 7);
+    set32(0x31000 + (start >>> 12) * 4, (start & ~0xfff) | 7);
+
+    bind(12, 46, [start]);
+    expect(portable.dispatchInteger(12)).toBe(true);
+    expect(cpu.reg32[0]).toBe(start + 1);
+
+    bind(12, 47, [start]);
+    expect(portable.dispatchInteger(12)).toBe(false);
+    expect(cpu.reg32[0]).toBe(12);
+});
+
 test("portable _ftol pops x87 and returns the full integer", () => {
     bytes[cpuStateBase + 816] = 0xfe;
     view.setFloat64(cpuStateBase + 1152, 0x1_00000005 + 0.75, true);

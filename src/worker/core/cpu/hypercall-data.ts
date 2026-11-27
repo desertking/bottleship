@@ -130,7 +130,6 @@ const HANDLER_CDECL_FMOD = 42;
 const HANDLER_CDECL_POW = 43;
 const HANDLER_CDECL_CEIL = 44;
 const HANDLER_CDECL_FLOOR = 45;
-// user32 CharNextA/CharNextW: bound only when the engine reports get_char_next_abi() == 1.
 const HANDLER_CHAR_NEXT_A = 46;
 const HANDLER_CHAR_NEXT_W = 47;
 const CHAR_NEXT_HANDLERS = new Set([HANDLER_CHAR_NEXT_A, HANDLER_CHAR_NEXT_W]);
@@ -1212,7 +1211,7 @@ export class HypercallDataManager {
         // dispatch answers with an untouched EAX rather than declining. Registering only
         // when the engine reports the ABI keeps such a build on its JS fallbacks.
         if (!this.backendSupportsHandler && BULK_MEMORY_HANDLERS.has(handlerId) && this.bulkMemoryAbi() !== BULK_MEMORY_ABI) return;
-        if (CHAR_NEXT_HANDLERS.has(handlerId) && this.charNextAbi() !== 1) return;
+        if (!this.backendSupportsHandler && CHAR_NEXT_HANDLERS.has(handlerId) && this.charNextAbi() !== 1) return;
 
         this.refreshViews();
         if (!this.view) return;
