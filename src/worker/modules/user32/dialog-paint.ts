@@ -149,6 +149,11 @@ const DEFAULT_CHROME_DEADLINE_MS = 250;
 // @refuse(a dialog is waiting for its first paint)
 const chromeDeadlines = new Map<number, ReturnType<typeof setTimeout>>();
 
+function hasOnlySubclassedDialogControls(win: WindowInfo): boolean {
+    const controls = win.children.map(hwnd => windows.get(hwnd)).filter(child => child?.visible && child.isSystemControl);
+    return controls.length > 0 && controls.every(child => child?.wndProcSubclassed);
+}
+
 function stampDefaultChromeIfPaintNeverCame(hwnd: number): void {
     chromeDeadlines.delete(hwnd);
     const win = windows.get(hwnd);
@@ -162,6 +167,7 @@ function stampDefaultChromeIfPaintNeverCame(hwnd: number): void {
         : win.paintCycleRan ? 'paint-cycle-ran'
         : win.guestValidatedPaint ? 'guest-validated-paint'
         : !hasPendingUpdate(hwnd) ? 'update-region-validated'
+        : win.overlayOnFlipScreen && hasOnlySubclassedDialogControls(win) ? 'subclassed-dialog-controls'
         : null;
     if (paintTraceEnabled) {
         logOverlayMutation('defaultChromeDeadline', hwnd,

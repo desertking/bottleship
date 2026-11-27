@@ -16,13 +16,23 @@ test('default dialog paint only falls back while an update region remains pendin
     const validated = 0x17340;
     const waiting = 0x17341;
     const synchronous = 0x17342;
-    const handles = [validated, waiting, synchronous];
+    const subclassed = 0x1734a;
+    const ownerDraw = 0x1734b;
+    const handles = [validated, waiting, synchronous, subclassed];
     for (const handle of handles) {
         windows.set(handle, {
             handle, wndProc: 0x450000, nativeClassName: '#32770', visible: true,
             x: 0, y: 0, width: 100, height: 100, style: 0, children: [],
         } as WindowInfo);
     }
+    const customDialog = windows.get(subclassed)!;
+    customDialog.overlayOnFlipScreen = true;
+    customDialog.children.push(ownerDraw);
+    windows.set(ownerDraw, {
+        handle: ownerDraw, parent: subclassed, visible: true, wndProc: 0x450010,
+        x: 0, y: 0, width: 100, height: 60, style: 0x50000151, children: [],
+        isSystemControl: true, systemControlClass: 'ListBox', wndProcSubclassed: true,
+    } as WindowInfo);
     clearPaintTrace();
     armPaintTrace(true, handles);
     try {
@@ -34,10 +44,13 @@ test('default dialog paint only falls back while an update region remains pendin
         const rows = readPaintTrace().entries;
         expect(rows.find(row => row.hwnd === validated && row.detail.includes('update-region-validated'))).toBeDefined();
         expect(rows.find(row => row.hwnd === waiting && row.detail.includes('fired: no paint cycle'))).toBeDefined();
+        expect(rows.some(row => row.hwnd === subclassed && row.detail.includes('fired: no paint cycle'))).toBe(false);
+        expect(hasPendingUpdate(subclassed)).toBe(true);
         expect(rows.some(row => row.hwnd === synchronous && row.detail.includes('default paint:'))).toBe(false);
     } finally {
         armPaintTrace(false);
         clearPaintTrace();
+        windows.delete(ownerDraw);
         for (const handle of handles) {
             windows.delete(handle);
             clearWindowUpdate(handle);
