@@ -46,12 +46,8 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
             ?? getCodePageDecoder(codePage).decode(new Uint8Array([uChar & 0xFF]));
     }
 
-    // GetGlyphOutlineA/W(hdc, uChar, uFormat, lpgm, cbBuffer, lpvBuffer, lpmat2). uChar is a
-    // raw character code (A: one ANSI byte or packed DBCS pair decoded via the guest's code
-    // page, W: a UTF-16 code unit) — GGO_GLYPH_INDEX (uChar as a real font glyph ID) and any
-    // non-identity lpmat2 (rotation/shear/scale) are rejected rather than silently answered
-    // wrong, since this emulator has no glyph-index table and applies no transform to the
-    // rasterized bitmap.
+    const GGO_GLYPH_INDEX = 0x80;
+
     const outline = (isWide: boolean): ThunkImplementation => (ctx, mem, args) => {
         const hdc = args[0]!;
         const uChar = args[1]! >>> 0;
@@ -62,18 +58,20 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
         const lpmat2 = args[6]!;
         const GDI_ERROR = 0xFFFFFFFF;
 
-        const rasterFormat = uFormat & ~0x100; // GGO_UNHINTED is advisory for the host rasterizer.
+        const indexed = (uFormat & GGO_GLYPH_INDEX) !== 0;
+        const gdi = System.getInstance().gdiContext;
+        if (indexed && (isWide || uChar > 0xFFFF || !gdi.hdcStates.has(hdc))) return GDI_ERROR;
+        const rasterFormat = uFormat & ~(GGO_GLYPH_INDEX | 0x100);
         if ((rasterFormat & ~0x0f) !== 0) return GDI_ERROR;
         if (lpmat2) {
             if (!isValidAddress(mem, lpmat2, 16, 'r')) return GDI_ERROR;
             if (!isIdentityMat2(mem, lpmat2)) return GDI_ERROR;
         }
 
-        const char = isWide
+        const char = isWide || indexed
             ? String.fromCharCode(uChar & 0xFFFF)
             : decodeAnsiChar(uChar, EmulatorConfig.getInstance().ansiCodePage);
 
-        const gdi = System.getInstance().gdiContext;
         const result = gdi.getGlyphOutline(hdc, char, rasterFormat);
         Logger.verbose(LogCategory.GDI32, `GetGlyphOutline${isWide ? 'W' : 'A'}(hdc=0x${hdc.toString(16)}, char='${char}', uFormat=${uFormat})`);
         if (!result) return GDI_ERROR; // unsupported format or rasterization failure
