@@ -1965,9 +1965,13 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
     // closed and re-rooted so game B never sees game A's files (#5 isolation). Registry persistence
     // (below) keys by this same gameId.
+    const deployment = await loadDeploymentConfig();
+    const gameBase = gameBaseUrl();
+    const warmUrl = payload.wwtWarm ?? (deployment.wwtWarm && gameBase
+      ? new URL(deployment.wwtWarm, gameBase).href : undefined);
     const active = system.process?.v86;
     const warm = active instanceof WwtEmulator
-      ? active.cpu.prepareWarmPackage(payload.wwtWarm, (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording)
+      ? active.cpu.prepareWarmPackage(warmUrl, (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording)
       : undefined;
     const gameId = resolveGameId(bundle.manifest);
     Logger.log(LogCategory.SYSTEM, `WGB: gameId="${gameId}" container="${gameIdToContainerDir(gameId)}"`);
@@ -2191,7 +2195,6 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       Logger.log(LogCategory.SYSTEM, `Restored persisted registry for game "${gameId}"`);
     }
 
-    const deployment = await loadDeploymentConfig();
     for (const [name, value] of deploymentWorkerFlags(deployment)) {
       if ((globalThis as Record<string, unknown>)[name] !== undefined) continue;
       (globalThis as Record<string, unknown>)[name] = value;

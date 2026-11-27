@@ -31,6 +31,18 @@ export function registerSavestateCommands(svc: HarnessService): void {
         return { manifest: out.manifest, slot: toBase64(out.slot) };
     });
     svc.register("savestateChunk", async (args) => toBase64(await readSavestateChunk(String(args[0] ?? ""))));
+    svc.register("startImagePack", async (args) => {
+        const hashes = args[0];
+        if (!Array.isArray(hashes) || hashes.length > 512) throw new Error("Invalid start image pack");
+        const chunks = await Promise.all(hashes.map(hash => readSavestateChunk(String(hash))));
+        const bytes = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+        let offset = 0;
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset);
+            offset += chunk.length;
+        }
+        return bytes;
+    });
     svc.register("startImageFiles", () => startImageFileList());
     svc.register("startImageFile", async (args) => toBase64(await readStartImageFile(String(args[0] ?? ""))));
 }

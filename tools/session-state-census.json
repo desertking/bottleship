@@ -1360,5 +1360,9 @@
   ],
   "src/worker/worker-handlers/audio-bridge.ts": [
     "hostAudioStats"
+  ],
+  "src/worker/wwt/warm-package.ts": [
+    "decoder",
+    "encoder"
   ]
 }

@@ -20,6 +20,7 @@ export interface StartImageManifest {
     overlay: string;
     slotHash: string;
     slotBytes: number;
+    slotByHash?: true;
     chunks: Array<[hash: string, bytes: number]>;
     createdAt: number;
     files?: StartImageFile[];
@@ -98,7 +99,8 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     }
     const existing = await io.store.read(START_IMAGE_SLOT);
     const local = existing && (await sha256Hex(existing)) === m.slotHash ? existing : null;
-    const slot = local ?? await io.fetchBytes(`${key}.bss`, Math.min(MAX_FILE_BYTES, m.slotBytes));
+    const slotFile = m.slotByHash === true ? `${m.slotHash}.bss` : `${key}.bss`;
+    const slot = local ?? await io.fetchBytes(slotFile, Math.min(MAX_FILE_BYTES, m.slotBytes));
     if (!slot || (!local && (await sha256Hex(slot)) !== m.slotHash)) throw new Error('start image state is missing or does not match its manifest');
     io.verifySlot?.(slot);
     const needed = slotChunks(slot);
