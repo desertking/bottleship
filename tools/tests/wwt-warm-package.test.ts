@@ -16,6 +16,63 @@ function frame(header: object, module: Uint8Array<ArrayBuffer>): Uint8Array<Arra
     return bytes;
 }
 
+test("a 2 GiB warm package prepares demand modules before the rest of the stream arrives", async () => {
+    const maxPackage = 2 * 1024 * 1024 * 1024;
+    const compiler = "a".repeat(64);
+    const address = 0x20000;
+    const code = Uint8Array.of(0xc3);
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const record = frame({
+        kind: "demand", address, length: code.length, flags: 0, opt: 0,
+        code: await sha256Hex(code), knownHash: await sha256Hex(new Uint8Array()),
+        sha256: await sha256Hex(wasm),
+    }, wasm);
+    const manifest = {
+        version: 1, compiler,
+        pe: { [compiler]: { size: 1, sha256: compiler, seeds: [address] } },
+        demand: { size: maxPackage - 1, sha256: compiler },
+    };
+    const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const originalFetch = globalThis.fetch;
+    let demandRequests = 0;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    globalThis.fetch = (async (input: URL) => {
+        if (input.pathname.endsWith("/index.json")) return Response.json(manifest);
+        demandRequests++;
+        return new Response(new ReadableStream({
+            start(controller) {
+                stream = controller;
+                controller.enqueue(record.subarray(0, 3));
+                controller.enqueue(record.subarray(3));
+            },
+        }));
+    }) as typeof fetch;
+    const server = new WwtWarmPackage("/game/wwt", compiler);
+    try {
+        await server.ready;
+        for (let i = 0; i < 100 && server.stats.demandPrepared === 0; i++) await Bun.sleep(5);
+        expect(server.lookupDemand(address, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.stats.demandBytes).toBe(wasm.length);
+
+        manifest.demand.size++;
+        const oversized = new WwtWarmPackage("/game/wwt", compiler);
+        try {
+            await oversized.ready;
+            expect(oversized.stats.errors).toBe(1);
+            expect(demandRequests).toBe(1);
+        } finally {
+            oversized.close();
+        }
+    } finally {
+        stream?.close();
+        server.close();
+        globalThis.fetch = originalFetch;
+        if (location) Object.defineProperty(globalThis, "location", location);
+        else Reflect.deleteProperty(globalThis, "location");
+    }
+});
+
 test("a first launch reuses exact server Wasm and falls back after a guest code edit", async () => {
     const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
     const compiler = await WwtCompiler.fromBytes(bytes, true);

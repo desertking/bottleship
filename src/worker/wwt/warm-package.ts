@@ -5,11 +5,11 @@ import { PE_PROFILE_MAX_ENTRIES } from "./pe-profile";
 import type { PeAotCacheEntry } from "./pe-aot-cache";
 
 const HASH = /^[a-f0-9]{64}$/;
-const MAX_PACKAGE = 512 * 1024 * 1024;
+const MAX_PACKAGE = 2 * 1024 * 1024 * 1024;
 const MAX_MODULE = 128 * 1024 * 1024;
 const MAX_HEADER = 256 * 1024;
 const MAX_MANIFEST = 4 * 1024 * 1024;
-const MAX_RECORDS = 65536;
+const MAX_RECORDS = 262144;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
