@@ -99,6 +99,7 @@ export class AddressSpace {
     private regions: RegionEntry[] = [];
     private nextRegionId = 1;
     private mem8: Uint8Array | null = null;
+    onAccessChange: ((base: number, size: number) => void) | null = null;
     private layoutBucketMap: Map<RegionKind, RegionEntry> = new Map();
 
     constructor(private readonly memoryGetter: () => Uint8Array) {
@@ -211,6 +212,7 @@ export class AddressSpace {
         for (const region of removed) {
             this.noteRegionRemoved(region);
             setWriteMapBase(region.base, region.size, false);
+            this.onAccessChange?.(region.base, region.size);
         }
         return true;
     }
@@ -301,6 +303,7 @@ export class AddressSpace {
         // Membership and lengths changed together; rebuild lazily on the next query.
         this.invalidateRegionIndex();
         setWriteMapBase(base, size, isWriteMapFastRegion(first.kind, perms));
+        this.onAccessChange?.(base, size);
         return true;
     }
 

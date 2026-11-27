@@ -1473,7 +1473,6 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     ptm.initialize(mem8.length, win9x);
     system.process!.pageTableManager = ptm;
     system.process!.addressSpace.onAccessChange = (base, size) => {
-      system.scheduler.forgetPriorityMirrorsOverlapping(base, size);
       if (system.process?.v86 instanceof WwtEmulator) system.process.v86.cpu.updateCodePermissions(base, size);
     };
 
