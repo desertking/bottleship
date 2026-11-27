@@ -16,7 +16,7 @@ import {
 import { d3d8SceneState } from './device-lifecycle';
 import { d3d8OpenBitmapLocks } from './resources';
 
-export const D3D8_DEVICE_FIELDS = {
+const deviceSchemaFields = {
     suppressGdiOverlay: 'host', deviceIsWindowed: 'save', presentWindow: 'save', renderStates: 'save', textureStates: 'save',
     transforms: 'save', mvpDirty: 'derive', cachedMVP: 'derive', viewport: 'save', fvf: 'save', activeVertexShaderHandle: 'save',
     warnedShaderFallbacks: 'transient', streamSources: 'save', indexIB: 'save', baseVertexIndex: 'save', texturePalettes: 'save',
@@ -32,6 +32,15 @@ export const D3D8_DEVICE_FIELDS = {
     stateBlockRecorder: 'transient', stateBlocks: 'save', nextStateBlockToken: 'save', drawDiagCount: 'transient',
     drawDiagFrame: 'transient', drawDiagMaxPerFrame: 'transient', presentComposite: 'derive', presentPlan: 'transient',
     presentCompositeDst: 'transient', renderer: 'host',
+} as const satisfies Record<string, FieldPolicy>;
+
+export const D3D8_DEVICE_FIELDS = {
+    ...deviceSchemaFields,
+    declScratchIndexKey: 'derive',
+    declScratchVertexCount: 'derive',
+    declScratchVertexKey: 'derive',
+    directDeclLayouts: 'derive',
+    directFvfLayouts: 'derive',
 } as const satisfies Record<string, FieldPolicy>;
 
 interface SavedSurfaceInfo { ptr: number; texturePtr: number; level: number; surface: number; d3dFormat: number; role?: string; pool?: number }
@@ -57,7 +66,7 @@ export interface D3D8State {
 }
 
 export const D3D8_SCHEMA = {
-    device: D3D8_DEVICE_FIELDS,
+    device: deviceSchemaFields,
     state: ['comRefCounts', 'deviceBackBufferSurfaces', 'deviceBoundDepthStencil', 'deviceClipStatus', 'deviceCreationParams',
         'deviceRenderTargetOverride', 'deviceWindowed', 'devices', 'droppedGpuContents', 'implicitDepthStencils', 'resourceToDevice', 'sceneOpen',
         'surfaceInfo', 'surfaces', 'textureD3DFormat', 'textureLevelSurfaces', 'textureMeta'],
