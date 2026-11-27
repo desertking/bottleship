@@ -84,8 +84,11 @@ test('direct structured storage writes, commits, and reopens a Win32 compound sa
         system.fileSystem = await fromDisk();
         writeWide(0x90100, 'STATE');
         const reopened = new StructuredStorage(process, alloc);
-        expect(await reopened.open(mem, [0x90000, 0, 0x10, 0, 0, 0x90200], false)).toBe(0);
+        expect(await reopened.open(mem, [0x90000, 0, 0x20, 0, 0, 0x90200], false)).toBe(0);
         const reloadedRoot = view.getUint32(0x90200, true);
+        expect(await reopened.open(mem, [0x90000, 0, 0x20, 0, 0, 0x90220], false)).toBe(0);
+        const secondReader = view.getUint32(0x90220, true);
+        expect(await reopened.open(mem, [0x90000, 0, 0x12, 0, 0, 0x90224], false)).toBe(0x80030020);
         expect(call('ole32-istorage', 'OpenStream', reloadedRoot, 0x90100, 0, 0x10, 0, 0x90204)).toBe(0);
         const reloadedStream = view.getUint32(0x90204, true);
         expect(call('ole32-istream', 'Read', reloadedStream, 0x90300, 8, 0x90208)).toBe(1);
@@ -93,6 +96,11 @@ test('direct structured storage writes, commits, and reopens a Win32 compound sa
         expect([...mem.slice(0x90300, 0x90306)]).toEqual([3, 7, 11, 0, 0, 3]);
         await call('ole32-istream', 'Release', reloadedStream);
         await call('ole32-istorage', 'Release', reloadedRoot);
+        expect(await reopened.open(mem, [0x90000, 0, 0x10, 0, 0, 0x90224], false)).toBe(0x80030020);
+        await call('ole32-istorage', 'Release', secondReader);
+        expect(await reopened.open(mem, [0x90000, 0, 0x12, 0, 0, 0x90224], false)).toBe(0);
+        await call('ole32-istorage', 'Release', view.getUint32(0x90224, true));
+        expect(reopened.hasOpenObjects).toBe(false);
     } finally {
         system.fileSystem = previous;
     }

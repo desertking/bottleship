@@ -29,6 +29,7 @@ const STG_E_REVERTED = 0x80030102;
 
 const STGM_CREATE = 0x1000;
 const STGM_SHARE_EXCLUSIVE = 0x10;
+const STGM_SHARE_DENY_WRITE = 0x20;
 const CREATE_NEW = 1;
 const CREATE_ALWAYS = 2;
 const OPEN_EXISTING = 3;
@@ -106,7 +107,7 @@ function exclusiveMode(mode: number, create: boolean): boolean {
 export class StructuredStorage {
     private readonly storage = new Map<number, StorageHandle>();
     private readonly streams = new Map<number, StreamHandle>();
-    private readonly openPaths = new Set<string>();
+    private readonly openPaths = new Map<string, { sharedRead: boolean; count: number }>();
     private readonly storageVtable: number;
     private readonly streamVtable: number;
 
@@ -181,15 +182,18 @@ export class StructuredStorage {
         if (!valid(mem, out, 4, 'rw')) return E_POINTER;
         Mem.writeUint32(out, 0);
         if (!pathPtr || (create ? arg2 : arg1 || arg3 || arg4)) return STG_E_INVALIDPARAMETER;
-        if (!exclusiveMode(mode, create)) return STG_E_INVALIDFLAG;
+        const sharedRead = !create && mode === STGM_SHARE_DENY_WRITE;
+        if (!sharedRead && !exclusiveMode(mode, create)) return STG_E_INVALIDFLAG;
         const path = readWide(mem, pathPtr, 32768);
         if (!path) return STG_E_INVALIDNAME;
         if (!this.storageVtable || !this.streamVtable) return E_OUTOFMEMORY;
         const vfs = System.getInstance().fileSystem;
         const full = vfs.resolvePath(path);
         const key = full.toLowerCase();
-        if (this.openPaths.has(key)) return STG_E_SHAREVIOLATION;
-        this.openPaths.add(key);
+        const lock = this.openPaths.get(key);
+        if (lock && (!sharedRead || !lock.sharedRead)) return STG_E_SHAREVIOLATION;
+        if (lock) lock.count++;
+        else this.openPaths.set(key, {sharedRead, count: 1});
         let status = STG_E_ACCESSDENIED;
         let address = 0;
         try {
@@ -225,8 +229,13 @@ export class StructuredStorage {
         } catch {
             return status;
         } finally {
-            if (!address) this.openPaths.delete(key);
+            if (!address) this.releasePath(key);
         }
+    }
+
+    private releasePath(key: string): void {
+        const lock = this.openPaths.get(key);
+        if (lock && --lock.count === 0) this.openPaths.delete(key);
     }
 
     private async writeDocument(doc: DocumentData, handle?: VfsFileHandle): Promise<number> {
@@ -260,7 +269,7 @@ export class StructuredStorage {
         try {
             await this.commitDocument(doc);
         } finally {
-            this.openPaths.delete(doc.key);
+            this.releasePath(doc.key);
         }
         return 0;
     }
