@@ -2537,6 +2537,8 @@ export class Scheduler {
         // Unregister from wait engine if waiting
         if (thread.state === ThreadState.WAITING) {
             this.waitEngine.unregisterWait(thread);
+        } else {
+            this.relayCriticalSectionWake(thread);
         }
 
         const safeExitCode = exitCode >>> 0;
@@ -3316,15 +3318,15 @@ export class Scheduler {
         lpCriticalSection: number,
         returnAddr: number, postReturnEsp: number,
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number }
-    ): boolean {
+    ): void {
         const thread = this.getCurrentThread();
-        if (!thread) return false;
+        if (!thread) return;
         if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
 
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
                 `enterCriticalSectionWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
-            return false; // Caller (EnterCriticalSection) treats false as "use spin loop"
+            return;
         }
         const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
         this.blockOnCriticalSection(thread, lpCriticalSection, context);
@@ -3332,14 +3334,11 @@ export class Scheduler {
         if (!this.hasOtherRunnableThreads(thread.id)) {
             // No runnable peers (CS owner is sleeping) — yield to browser so
             // the sleep timer can fire, wake the owner, and release the CS.
-            // Return false so EnterCriticalSection redirects EIP to spin loop
-            // instead of resuming guest code while this thread is WAITING.
             this.requestYieldToHost(this.computeYieldMs(50), "enterCS");
-            return false;
+            return;
         }
 
         this.requestSwitch();
-        return true;
     }
 
     waitOnAddress(cpu: V86Cpu, address: number): boolean {
@@ -3484,6 +3483,15 @@ export class Scheduler {
         }
         this.registerCsLockSemaphore(address, lockSem);
         this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSem], false, null, false, address, context);
+    }
+
+    private relayCriticalSectionWake(thread: Thread): void {
+        const wait = thread.waitInfo;
+        if (wait?.reason !== WaitReason.CRITICAL_SECTION) return;
+        if (Mem.readUint32((wait.csAddress + 12) >>> 0) !== 0) return;
+
+        const lockSem = wait.handles[0];
+        if (lockSem && this.hasWaitersForHandle(lockSem)) this.setEvent(lockSem);
     }
 
     sleepConditionVariableCsWithContext(
@@ -3816,8 +3824,8 @@ export class Scheduler {
 
         if (thread.state === ThreadState.READY || thread.state === ThreadState.RUNNING) {
             this.setThreadState(thread, ThreadState.SUSPENDED);
-            const idx = this.runQueue.indexOf(thread.id);
-            if (idx >= 0) this.runQueue.splice(idx, 1);
+            this.removeFromRunQueue(thread.id);
+            this.relayCriticalSectionWake(thread);
             // Suspending YOURSELF yields the CPU at that instruction — NT parks the thread on
             // its suspend semaphore inside the call and never returns until someone resumes it.
             // Marking the state without asking for a switch leaves the thread running to the

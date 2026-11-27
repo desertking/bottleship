@@ -314,6 +314,34 @@ test("a critical-section release wakes the waiter and the running owner can reen
     });
 });
 
+for (const stop of ["suspend", "terminate"] as const) {
+    test(`the next critical-section waiter wakes when a ready waiter is stopped by ${stop}`, async () => {
+        await withScheduler(true, ({ scheduler, sync, threads, current, boundary, call, owner }) => {
+            call(sync, "EnterCriticalSection", [LOCK]);
+            for (const id of [2, 3]) {
+                switchTo(id, scheduler, current, boundary);
+                expect(stuckWait(call(sync, "EnterCriticalSection", [LOCK]))).toBe(true);
+                boundary();
+                expect(threads[id - 1].state).toBe(ThreadState.WAITING);
+            }
+            switchTo(MAIN, scheduler, current, boundary);
+            call(sync, "LeaveCriticalSection", [LOCK]);
+            expect(threads[1].state).toBe(ThreadState.READY);
+            expect(threads[2].state).toBe(ThreadState.WAITING);
+
+            if (stop === "suspend") {
+                expect(scheduler.suspendThread(threads[1].handle)).toBe(0);
+            } else {
+                expect(scheduler.terminateThreadByHandle(threads[1].handle, 0)).toBe(true);
+            }
+            expect(threads[2].state).toBe(ThreadState.READY);
+            expect(owner()).toBe(0);
+            switchTo(3, scheduler, current, boundary);
+            expect(owner()).toBe(3);
+        });
+    });
+}
+
 test("a repeated short sleeper is passed over once while an elevated-priority sleeper keeps its turn", async () => {
     for (const priority of [0, 1]) {
         await withScheduler(true, ({ scheduler, threads, current, boundary, call }) => {
