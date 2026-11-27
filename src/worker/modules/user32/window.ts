@@ -3025,7 +3025,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         if (!hWnd) return 0;
         const rect = lpRect ? readClientRectFromMem(mem, lpRect) : null;
         const win = windows.get(hWnd);
-        if (!lpRect && win?.overlayOnFlipScreen && win.wndProc && isDialogLikeWindow(win) && hasPendingUpdate(hWnd)) {
+        if (!lpRect && win?.wndProc && hasPendingUpdate(hWnd)
+            && ((win.overlayOnFlipScreen && isDialogLikeWindow(win)) || (win.isSystemControl && win.wndProcSubclassed))) {
             win.guestValidatedPaint = true;
         }
         validateWindow(hWnd, rect);

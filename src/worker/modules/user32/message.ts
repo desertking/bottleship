@@ -143,16 +143,18 @@ export function invokeGuestWndProcSync(
 
 const DISPATCH_RESUME = 'user32.DispatchMessage';
 
+function finishSubclassedControlPaint(hwnd: number, mem: Uint8Array | undefined): void {
+    const control = windows.get(hwnd);
+    if (!control || control.guestValidatedPaint || !hasPendingUpdate(hwnd)) return;
+    clearWindowUpdate(hwnd);
+    if (mem) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
+}
+
 registerCallbackResume(DISPATCH_RESUME, (data) => {
     const message = Number(data.message) >>> 0, hwnd = Number(data.hwnd) >>> 0, subclassedPaint = data.subclassedPaint === true;
     return (wndRet: number): number | null => {
         if (message === 0x0082) finalizeWindowDestroy(hwnd);
-        if (subclassedPaint && hasPendingUpdate(hwnd)) {
-            const control = windows.get(hwnd);
-            clearWindowUpdate(hwnd);
-            const mem = System.getInstance().process?.getCurrentMemory();
-            if (control && mem) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
-        }
+        if (subclassedPaint) finishSubclassedControlPaint(hwnd, System.getInstance().process?.getCurrentMemory());
         return wndRet >>> 0;
     };
 });
@@ -1716,11 +1718,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         // Finalize a deferred-destroy window only after its wndProc has
                         // processed WM_NCDESTROY (MFC OnNcDestroy → detach).
                         if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
-                        if (subclassedPaint && hasPendingUpdate(hwnd)) {
-                            const control = windows.get(hwnd);
-                            clearWindowUpdate(hwnd);
-                            if (control) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
-                        }
+                        if (subclassedPaint) finishSubclassedControlPaint(hwnd, mem);
                         // RIM_INPUTSINK has no application DefWindowProc obligation.
                         // Keep the packet alive throughout the suspended guest proc.
                         rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
