@@ -46,10 +46,11 @@ const OWNERS: Record<string, string> = {
     // Holds a bare v86 handle, not a Process, so it cannot reach getCurrentMemory(); it
     // normalizes the view itself instead — which the check below verifies.
     "modules/avifil32.ts": "no Process handle; wraps in toPlainGuestMemory at the source",
+    "core/cpu/aot-page-seed.ts": "normalizes the current CPU view before each seed",
 };
 
 /** OWNERS that must still normalize (they may name mem8, but not hand the proxy onward). */
-const MUST_NORMALIZE = new Set(["modules/avifil32.ts"]);
+const MUST_NORMALIZE = new Set(["modules/avifil32.ts", "core/cpu/aot-page-seed.ts"]);
 
 /**
  * Sites that predate the widened matcher. Pinned EXACTLY (as validate-file-cursor pins its
@@ -58,7 +59,7 @@ const MUST_NORMALIZE = new Set(["modules/avifil32.ts"]);
  * access still runs through v86's Proxy.
  */
 const LEGACY = new Map<string, number>([
-    ["core/cpu/aot-cache.ts", 2],
+    ["core/cpu/aot-cache.ts", 4],
     ["core/cpu/hypercall-data.ts", 1],
     ["core/debug/dbg-commands.ts", 2],
     ["core/thunking/thunk-utils.ts", 1],

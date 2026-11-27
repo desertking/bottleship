@@ -1352,6 +1352,9 @@
   "src/worker/runtime/windowing/message-queue.ts": [
     "coalesceMouseMoveEnabled"
   ],
+  "src/worker/savestate/container.ts": [
+    "migrationCheck"
+  ],
   "src/worker/tools/api-coverage.ts": [
     "FORCE_STUB_DLLS"
   ],

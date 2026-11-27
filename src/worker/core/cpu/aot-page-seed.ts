@@ -1,3 +1,4 @@
+import { toPlainGuestMemory } from "../memory/guest-memory";
 import type { LoadedPEModule } from "../module-registry";
 import { sha256HexSync } from "../../savestate/sha256";
 import { AOT_HINT_MAX_BYTES, AOT_HINT_PAGE_SIZE, readAotPageHints, type AotPageHint, type AotPageHints } from "./aot-hint-format";
@@ -182,7 +183,7 @@ class AotPageSeed {
         const stats = this.stats = emptyStats();
         stats.total = hints.pages.length;
         stats.pending = hints.pages.length;
-        if (!cpu?.mem8 || !hasSeedBridge(engine)) {
+        if (!toPlainGuestMemory(cpu?.mem8) || !hasSeedBridge(engine)) {
             stats.discarded = stats.total;
             stats.pending = 0;
             return;
@@ -239,7 +240,7 @@ class AotPageSeed {
                             break;
                         }
                     }
-                    const result = resolveAndSeed(hint, cpu.mem8, engine, hint.kind === "pe"
+                    const result = resolveAndSeed(hint, toPlainGuestMemory(cpu.mem8), engine, hint.kind === "pe"
                         ? (modules ??= process.moduleRegistry?.getAllModules() ?? []) : [], limit);
                     if (result === 2) {
                         const count = Math.min(hint.entries.length, MAX_SEED_ENTRIES, limit?.maxEntries ?? MAX_SEED_ENTRIES);

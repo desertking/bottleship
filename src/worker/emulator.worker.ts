@@ -2600,8 +2600,6 @@ const requestSelfReExec = (commandLine: string, imagePath?: string, imagePatches
   return true;
 };
 
-let earlyDeploymentFlags: Promise<void> | null = null;
-
 async function applyEarlyDeploymentFlags(): Promise<void> {
   const early = await peekDeploymentConfig();
   Logger.log(LogCategory.SYSTEM, `Deployment config before module init: ${early ? "found" : "not available (game base " + String(gameBaseUrl()) + ")"}`);
@@ -2668,7 +2666,7 @@ const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
   return v86;
 };
 
-const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) => {
+const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, earlyDeploymentFlags?: Promise<void>) => {
   cpuBackendLocked = true;
   // Install the shared port registry before any guest can bind, including offline boots.
   getProcessNetworkNamespace();
@@ -4115,8 +4113,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
         requestAnimationFrame(drawPlaceholder);
       }
 
-      earlyDeploymentFlags = applyEarlyDeploymentFlags().catch(() => undefined);
-      void initEmulator(canvas);
+      void initEmulator(canvas, undefined, applyEarlyDeploymentFlags().catch(() => undefined));
     }
   }
 
