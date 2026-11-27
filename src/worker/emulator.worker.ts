@@ -5,7 +5,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { checkStartImageAfterLoad, currentBootIdentity, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BootLayout, type BundleEntryKey } from "./savestate/host";
+import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerCoreParticipants } from "./savestate/core-participants";
@@ -3473,7 +3473,16 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         const v2Timer = setInterval(() => {
           v2Tries++;
           if (v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
-          if (!v2SynthReady()) { prepareV2Synth(); return; }
+          let staged = false;
+          let loaded = false;
+          try {
+            staged = startImageStatus()?.kind === "staged";
+            loaded = lastLoad() !== null;
+          } catch {
+            staged = false;
+            loaded = false;
+          }
+          if (!v2SynthReady(staged, loaded)) { prepareV2Synth(); return; }
           if (libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
         }, 2000);
       }

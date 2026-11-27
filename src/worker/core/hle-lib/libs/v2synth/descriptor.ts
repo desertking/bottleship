@@ -4,7 +4,6 @@ import { System } from '../../../system';
 import { getFpuControlWord, setFpuControlWord } from '../../../fpu-helper';
 import type { HookedFunctionMatch, LibDescriptor, ResolverModuleView } from '../../types';
 import { libHleManager } from '../../lib-hle-manager';
-import { lastLoad, startImageStatus } from '../../../../savestate/host';
 import { loadV2Accel, resetV2Accel, setRonanHost, v2AccelFor, v2AccelReady, v2AccelState, v2Counters } from './kernel';
 
 const FN_INIT = 'synthInit';
@@ -76,20 +75,11 @@ export function prepareV2Synth(): void {
 
 let loadSettledAt = 0;
 
-export function v2SynthReady(): boolean {
+export function v2SynthReady(staged: boolean, loaded: boolean): boolean {
     if (!flagOn() || !v2AccelReady(cpuMemory())) return false;
-    let staged = false;
-    let loaded: ReturnType<typeof lastLoad> = null;
-    try {
-        staged = startImageStatus()?.kind === 'staged';
-        loaded = lastLoad();
-    } catch {
-        staged = false;
-        loaded = null;
-    }
     if (staged && !loaded) { loadSettledAt = 0; return false; }
     if (loaded && loadSettledAt === 0) { loadSettledAt = performance.now(); return false; }
-    return loaded === null || performance.now() - loadSettledAt > 8000;
+    return !loaded || performance.now() - loadSettledAt > 8000;
 }
 
 const rel32Target = (at: number): number | null => {
