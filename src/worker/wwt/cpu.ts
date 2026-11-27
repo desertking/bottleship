@@ -499,7 +499,7 @@ export class WwtCpu {
         const clock = this.machine.wallClock;
         if (clock) {
             clock.setRunning(true);
-            const duration = this.timerSliceMs > 0 ? Math.min(this.timerSliceMs, WWT_WALL_QUANTUM_MS) : WWT_WALL_QUANTUM_MS;
+            const duration = this.timerSliceMs > 0 ? Math.min(this.timerSliceMs, SLICE_MS) : SLICE_MS;
             const deadline = clock.arm(duration);
             if (deadline === undefined) return 1;
             this.wallDeadline = deadline;
