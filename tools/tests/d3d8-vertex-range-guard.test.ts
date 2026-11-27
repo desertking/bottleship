@@ -152,7 +152,10 @@ describe("D3D8 UP geometry uploads", () => {
         };
         renderer.flush({
             activeRenderTarget: { width: 8, height: 8, gpuTextureView: {} },
-            renderer: { createDepthStencilForProgrammable: () => ({}) },
+            renderer: {
+                createDepthStencilForProgrammable: () => ({}),
+                getDepthFormat: () => "depth24plus-stencil8",
+            },
             getMVP: () => null,
         } as unknown as D3D8DeviceAdapter);
         expect(destroyed).toEqual([first.buffer, third.buffer, index.buffer]);
