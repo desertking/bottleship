@@ -1098,15 +1098,17 @@ export class DSound implements IModule {
         this.exports["idirectsoundnotify_setnotificationpositions"] = (ctx, mem, args) => {
             const buffer = this.getBuffer(args[0]);
             if (!buffer) return DSERR_INVALIDPARAM;
+            if (buffer.isPlaying) return DSERR_INVALIDCALL;
             const count = args[1] >>> 0;
             const posPtr = args[2] >>> 0;
-            if (!posPtr && count > 0) return DSERR_INVALIDPARAM;
+            if (count > 0 && (!posPtr || count > Math.floor((mem.byteLength - posPtr) / 8))) return E_INVALIDARG;
 
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             const notifications: Array<{ offset: number; eventHandle: number }> = [];
             for (let i = 0; i < count; i++) {
                 const offset = view.getUint32(posPtr + i * 8, true);
                 const handle = view.getUint32(posPtr + i * 8 + 4, true);
+                if (offset !== DSBPN_OFFSETSTOP && offset >= buffer.bytes) return E_INVALIDARG;
                 notifications.push({ offset, eventHandle: handle });
             }
             buffer.notifications = notifications;
@@ -2156,7 +2158,10 @@ export class DSound implements IModule {
             const isLooping = (flags & DSBPLAY_LOOPING) !== 0;
 
             const wasStopped = !buffer.isPlaying;
-            if (wasStopped) this.resyncRing(buffer);
+            if (wasStopped) {
+                this.resyncRing(buffer);
+                buffer.lastNotifyCursor = undefined;
+            }
             buffer.isPlaying = true;
             buffer.isLooping = isLooping;
             // A starting source premixes from MIXER_MINPREMIX like any remix does; a Play on
@@ -2180,10 +2185,8 @@ export class DSound implements IModule {
                 // CTRL_STOP_REQUESTED=1 after we already wrote STATE_PLAYING, force-stop
                 // the buffer, and leave it silenced forever.
                 setCtrl(buffer.sab, CTRL_STOP_REQUESTED, 0);
-                // Reset position on replay from stopped state (matches guest SetCurrentPosition(0)).
                 if (wasStopped) {
-                    buffer.currentPosition = 0;
-                    setCtrl(buffer.sab, CTRL_PLAY_CURSOR, 0);
+                    setCtrl(buffer.sab, CTRL_PLAY_CURSOR, buffer.currentPosition);
                     setCtrl(buffer.sab, CTRL_RESERVED, 1);
                 }
                 // A restarted buffer's cursor is a new stream, not the continuation of the one
@@ -2204,10 +2207,6 @@ export class DSound implements IModule {
                 setCtrl(buffer.sab, CTRL_STATE, STATE_PLAYING);
                 this.syncFrontierHold(buffer);
             }
-            // Reset lastNotifyCursor for notification tracking
-            if (buffer.notifications) {
-                buffer.lastNotifyCursor = undefined;
-            }
             return DS_OK;
         };
 
@@ -2215,8 +2214,7 @@ export class DSound implements IModule {
             this.dbgAudioCalls.stop++;
             const buffer = this.getBuffer(args[0]);
             if (!buffer) return DSERR_INVALIDPARAM;
-            buffer.isPlaying = false;
-            buffer.isLooping = false;
+            if (!buffer.isPlaying) return DS_OK;
             this.recordLife("stop", buffer.id, undefined, `bytes=${buffer.bytes}`);
 
             if (buffer.sab) {
@@ -2224,9 +2222,10 @@ export class DSound implements IModule {
                 // §B#5: snapshot the deterministic cursor when that mode is active.
                 buffer.currentPosition = (this.isDeterministicAudio()
                     ? this.deterministicPlayCursor(buffer)
-                    : getCtrl(buffer.sab, CTRL_PLAY_CURSOR)) % buffer.bytes;
+                    : getCtrl(buffer.sab, CTRL_PLAY_CURSOR)) % Math.max(1, buffer.bytes);
                 setCtrl(buffer.sab, CTRL_STOP_REQUESTED, 1);
             }
+            this.finishPlayback(buffer, System.getInstance().scheduler);
             return DS_OK;
         };
 
@@ -2281,19 +2280,13 @@ export class DSound implements IModule {
             const buffer = this.getBuffer(args[0]);
             const statusPtr = args[1];
             if (statusPtr) {
-                // Sync playing state with worklet
-                if (buffer && buffer.isPlaying && buffer.sab) {
-                    const sabState = getCtrl(buffer.sab, CTRL_STATE);
-                    if (sabState === STATE_STOPPED) {
-                        buffer.isPlaying = false;
-                        buffer.isLooping = false;
-                    }
-                }
                 let status = 0;
                 if (buffer) {
                     if (buffer.bufferLost) status |= DSBSTATUS_BUFFERLOST;
-                    if (buffer.isPlaying) status |= DSBSTATUS_PLAYING;
-                    if (buffer.isLooping) status |= DSBSTATUS_LOOPING;
+                    if (buffer.isPlaying && (!buffer.sab || getCtrl(buffer.sab, CTRL_STATE) !== STATE_STOPPED)) {
+                        status |= DSBSTATUS_PLAYING;
+                        if (buffer.isLooping) status |= DSBSTATUS_LOOPING;
+                    }
                     if ((buffer.flags & DSBCAPS_LOCDEFER) && !(buffer.flags & DSBCAPS_LOCHARDWARE)) {
                         status |= DSBSTATUS_LOCSOFTWARE;
                     }
@@ -2337,17 +2330,13 @@ export class DSound implements IModule {
                         const statusPtr = view.getUint32(esp + 8, true);
                         this.dbgAudioCalls.getStatus++;
                         if (statusPtr) {
-                            if (buffer && buffer.isPlaying && buffer.sab) {
-                                if (getCtrl(buffer.sab, CTRL_STATE) === STATE_STOPPED) {
-                                    buffer.isPlaying = false;
-                                    buffer.isLooping = false;
-                                }
-                            }
                             let status = 0;
                             if (buffer) {
                                 if (buffer.bufferLost) status |= DSBSTATUS_BUFFERLOST;
-                                if (buffer.isPlaying) status |= DSBSTATUS_PLAYING;
-                                if (buffer.isLooping) status |= DSBSTATUS_LOOPING;
+                                if (buffer.isPlaying && (!buffer.sab || getCtrl(buffer.sab, CTRL_STATE) !== STATE_STOPPED)) {
+                                    status |= DSBSTATUS_PLAYING;
+                                    if (buffer.isLooping) status |= DSBSTATUS_LOOPING;
+                                }
                                 if ((buffer.flags & DSBCAPS_LOCDEFER) && !(buffer.flags & DSBCAPS_LOCHARDWARE)) {
                                     status |= DSBSTATUS_LOCSOFTWARE;
                                 }
@@ -2782,6 +2771,16 @@ export class DSound implements IModule {
         this.notifyTimerId = null;
     }
 
+    private finishPlayback(buffer: SoundBuffer, scheduler: System["scheduler"] | undefined): void {
+        buffer.isPlaying = false;
+        buffer.isLooping = false;
+        buffer.lastNotifyCursor = undefined;
+        if (!scheduler || !buffer.notifications) return;
+        for (const notification of buffer.notifications) {
+            if (notification.offset === DSBPN_OFFSETSTOP) scheduler.setEvent(notification.eventHandle);
+        }
+    }
+
     private checkNotifications(): void {
         const system = System.getInstance();
         if (!system.process || system.isExiting) return;
@@ -2791,25 +2790,19 @@ export class DSound implements IModule {
         for (const obj of this.objects.values()) {
             if (obj.type !== "IDirectSoundBuffer8" || !obj.buffer) continue;
             const buffer = obj.buffer;
-            // Laps the worklet vacates must be refreshed even if the app stops asking.
-            if (buffer.isPlaying && buffer.sab) this.trailRing(buffer);
-            if (!buffer.notifications || buffer.notifications.length === 0) continue;
-            if (!buffer.sab || buffer.bytes <= 0) continue;
-
+            if (!buffer.isPlaying || !buffer.sab || buffer.bytes <= 0) continue;
             const sabState = getCtrl(buffer.sab, CTRL_STATE);
+            if (sabState === STATE_STOPPED) {
+                buffer.currentPosition = getCtrl(buffer.sab, CTRL_PLAY_CURSOR) % buffer.bytes;
+                this.finishPlayback(buffer, scheduler);
+                continue;
+            }
+            // Laps the worklet vacates must be refreshed even if the app stops asking.
+            this.trailRing(buffer);
+            if (!buffer.notifications || buffer.notifications.length === 0) continue;
+
             const currentCursor = ((getCtrl(buffer.sab, CTRL_PLAY_CURSOR) % this.ringSize(buffer))
                 + this.hostLatencyBytes(buffer)) % buffer.bytes;
-
-            // Check OFFSETSTOP: worklet transitioned to stopped
-            if (sabState === STATE_STOPPED && buffer.isPlaying) {
-                buffer.isPlaying = false;
-                buffer.isLooping = false;
-                for (const notif of buffer.notifications) {
-                    if (notif.offset === DSBPN_OFFSETSTOP) {
-                        scheduler.setEvent(notif.eventHandle);
-                    }
-                }
-            }
 
             // Check position-based notifications (only while playing)
             if (sabState === STATE_PLAYING && buffer.lastNotifyCursor !== undefined) {
@@ -3462,13 +3455,6 @@ export class DSound implements IModule {
         return cursor;
     }
 
-    private dsoundStoppedWriteCursor(buffer: SoundBuffer, playCursor: number): number {
-        const blockAlign = Math.max(1, buffer.format.blockAlign);
-        const marginFrames = Math.max(128, Math.ceil(buffer.format.sampleRate * 0.015));
-        const marginBytes = Math.min(marginFrames * blockAlign, Math.floor(buffer.bytes / 2));
-        return (playCursor + buffer.bytes - marginBytes) % buffer.bytes;
-    }
-
     /**
      * Deterministic-audio diagnostic toggle (§B#5). When on, the DSound play cursor is derived
      * from instruction-anchored VIRTUAL time instead of the AudioContext-driven SAB cursor.
@@ -3516,7 +3502,7 @@ export class DSound implements IModule {
         if (!buffer.sab || buffer.bytes <= 0) return { playCursor: 0, writeCursor: 0 };
         if (!buffer.isPlaying || buffer.stepLastCursor === undefined) {
             const playCursor = (buffer.currentPosition ?? 0) % buffer.bytes;
-            return { playCursor, writeCursor: this.dsoundStoppedWriteCursor(buffer, playCursor) };
+            return { playCursor, writeCursor: playCursor };
         }
         const blockAlign = Math.max(1, buffer.format.blockAlign);
         let playCursor = Math.floor(buffer.stepLastCursor) % buffer.bytes;
@@ -3604,15 +3590,15 @@ export class DSound implements IModule {
         buffer.smoothRawCursor = undefined;
         buffer.stepLastCursor = undefined;
         const playCursor = (buffer.currentPosition ?? 0) % buffer.bytes;
-        return { playCursor, writeCursor: this.dsoundStoppedWriteCursor(buffer, playCursor) };
+        return { playCursor, writeCursor: playCursor };
     }
 
-    private destroySoundBuffer(buffer: SoundBuffer): void {
+    private destroySoundBuffer(buffer: SoundBuffer, signalStop = true): void {
         this.recordLife("destroy", buffer.id, undefined, `wasPlaying=${buffer.isPlaying} bytes=${buffer.bytes}`);
-        // A destroyed buffer is not playing: drop the state before the ring goes away so
-        // nothing (notification pump, debug snapshot) can read it back as live.
-        buffer.isPlaying = false;
-        buffer.isLooping = false;
+        const scheduler = signalStop && buffer.isPlaying && buffer.notifications?.length
+            ? System.getInstance().scheduler : undefined;
+        this.finishPlayback(buffer, scheduler);
+        buffer.notifications = undefined;
         if (buffer.registered) {
             self.postMessage({ type: "audio_unregister", payload: { id: buffer.id } });
             buffer.registered = false;
@@ -3934,7 +3920,7 @@ export class DSound implements IModule {
         for (const [ptr, obj] of this.objects) {
             if (obj.buffer && !destroyedBuffers.has(obj.buffer)) {
                 destroyedBuffers.add(obj.buffer);
-                this.destroySoundBuffer(obj.buffer);
+                this.destroySoundBuffer(obj.buffer, false);
             }
             if (obj.capture?.ptr) {
                 this.process.memory.free(obj.capture.ptr);
