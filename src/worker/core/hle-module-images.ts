@@ -24,6 +24,7 @@ import { buildHleModuleImage, hleModuleImageSize, type HleImageExport } from "./
 import { writeGuestCode } from "./memory/guest-code";
 import { Mem } from "./memory/mem-accessor";
 import { calculateStackCleanup } from "../api/types";
+import type { Process } from "./process";
 
 /** name -> slot, for every module that has one this process. Rebuilt on reset. */
 let slotByName = new Map<string, number>();
@@ -253,6 +254,22 @@ export function hleImageRedirectTarget(address: number): number | undefined {
 
 export function hleImageOrdinalExports(dllName: string): Map<number, number> {
     return ordinalsByName.get(canonicalHleModuleName(dllName)) ?? new Map();
+}
+
+export function restoreHleImageExportIndexes(process: Pick<Process, "getCurrentMemory" | "loader" | "thunkGenerator">): void {
+    const mem = process.getCurrentMemory();
+    redirectByAddress.clear();
+    for (const { name, base, size } of materializedHleModules()) {
+        const { exports, ordinals } = process.loader.parseExportTable(mem.subarray(base, base + size), base);
+        const originalSpelling = new Map([...hleImageExports(name).keys()].map(label => [label.toLowerCase(), label]));
+        exportsByName.set(name, new Map([...exports].map(([label, address]) => [originalSpelling.get(label) ?? label, address])));
+        exportsByLowerName.set(name, exports);
+        ordinalsByName.set(name, ordinals);
+        for (const address of ordinals.values()) {
+            const target = process.thunkGenerator.getStubByAddress(address)?.redirectedTo;
+            if (target !== undefined) redirectByAddress.set(address, target);
+        }
+    }
 }
 
 /** Every module that got an image this process, in slot order. */

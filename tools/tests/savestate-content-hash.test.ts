@@ -7,7 +7,7 @@ import { compressWgb, type CompressOptions } from "../wgb-compress";
 import { noteBootIdentity, type BundleEntryKey } from "../../src/worker/savestate/host";
 
 const hash = async (entries: BundleEntryKey[], manifest: unknown = { gameId: "app:test" }) =>
-    (await noteBootIdentity({ gameId: "app:test", manifest, entries, config: {}, layout: {} })).contentHash;
+    (await noteBootIdentity({ gameId: "app:test", manifest, entries, config: {}, layout: { thunks: [], modules: [] } })).contentHash;
 
 const ENTRIES: BundleEntryKey[] = [
     { name: "rom/game.exe", size: 4096, crc32: 0x11223344 },

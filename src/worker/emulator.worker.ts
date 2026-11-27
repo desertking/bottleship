@@ -4,7 +4,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { checkStartImageAfterLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BundleEntryKey } from "./savestate/host";
+import { checkStartImageAfterLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BootLayout, type BundleEntryKey } from "./savestate/host";
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerCoreParticipants } from "./savestate/core-participants";
@@ -2388,7 +2388,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       try {
         registerCoreParticipants();
         savestateStep = "layout";
-        const layout = {
+        const layout: BootLayout = {
           thunks: system.process?.thunkGenerator.getAllStubs().map((st: { functionId: number; dllName: string; functionName: string }) => [st.functionId, `${st.dllName}:${st.functionName}`]) ?? [],
           modules: [...(system.process?.modules.keys() ?? [])],
         };

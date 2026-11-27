@@ -1,6 +1,6 @@
 import { System } from '../core/system';
 import { dispatchFrameSavestates } from '../core/thunking/callback-resume';
-import { loadedHleModules } from '../core/hle-module-images';
+import { loadedHleModules, restoreHleImageExportIndexes } from '../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { TimeService, type ClockState } from '../runtime/time';
 import type { AddressSpace, RegionEntry } from '../core/memory/address-space';
@@ -20,6 +20,7 @@ import { CPU_FIELDS, captureCpu, restoreCpu, type V86Cpu } from './participants/
 import { MODULE_IMAGES_SCHEMA, moduleImagesHooks } from './participants/module-images';
 import { CaptureRefusal, objectCodecs } from './object-codecs';
 import { registerKernel32Participant } from '../modules/kernel32/savestate';
+import { clearGetProcAddressCache } from '../modules/kernel32/module/module';
 import { captureFileMappings, restoreFileMappings, type FileMappingState } from '../modules/kernel32/file-io';
 import { registerUser32Participants } from '../modules/user32/savestate';
 import { registerGdi32Participants } from '../modules/gdi32/savestate';
@@ -220,7 +221,12 @@ export function registerCoreParticipants(): void {
     savestateParticipants.add({
         id: 'thunk-generator', version: 1, order: 5, schema: schema(SCHEMAS.thunkGenerator),
         capture: () => save(process().thunkGenerator.captureState()),
-        restore: (s) => process().thunkGenerator.restoreState(as<ThunkGeneratorState>(s)),
+        restore: (s) => {
+            const p = process();
+            if (!p.dispatcher.restoreThunkLayout(as<ThunkGeneratorState>(s))) return;
+            restoreHleImageExportIndexes(p);
+            clearGetProcAddressCache();
+        },
     });
     const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader }));
     savestateParticipants.add({

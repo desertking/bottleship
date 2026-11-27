@@ -64,6 +64,11 @@ let cacheOwnerProcess: any = null;
 // @transient(identity of the owning process object)
 let cacheOwnerResetGeneration = -1;
 
+export function clearGetProcAddressCache(): void {
+    getProcAddressCache.clear();
+    getProcAddressPointerCache.clear();
+}
+
 function ensureProcessLocalCaches(): void {
     const currentProcess = System.getInstance().process;
     // These caches store thunk-stub addresses. A new Process object is an obvious
@@ -77,8 +82,7 @@ function ensureProcessLocalCaches(): void {
     cacheOwnerResetGeneration = gen;
     loadLibraryHandleCache.clear();
     handleToPathCache.clear();
-    getProcAddressCache.clear();
-    getProcAddressPointerCache.clear();
+    clearGetProcAddressCache();
     loggedUnknownModuleHandles.clear();
     getProcAddressRegistry.clear();
     moduleHandleMissRegistry.clear();

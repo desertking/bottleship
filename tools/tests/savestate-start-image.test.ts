@@ -2,8 +2,12 @@ import { describe, expect, it } from 'bun:test';
 import { MemoryChunkStore, sha256Hex } from '../../src/worker/savestate/chunk-store';
 import { MemoryDir, SlotStore } from '../../src/worker/savestate/slots';
 import { encodeSavestate, type CompatibilityKey } from '../../src/worker/savestate/container';
+import { checkSavestate, type SavestateTarget } from '../../src/worker/savestate/session';
+import { noteBootIdentity } from '../../src/worker/savestate/host';
+import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
+import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import {
-    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, stageStartImage, startImageKey, type StartImageIo,
+    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, stageStartImage, stageStartImageCandidates, startImageKey, startImageKeys, type StartImageIo,
 } from '../../src/worker/savestate/start-image';
 
 const KEY: CompatibilityKey = { buildSha: 'b', contentHash: 'c', configHash: 'f', bootLayout: 'l', participants: { cpu: { version: 1, schemaHash: 'x' } } };
@@ -105,12 +109,73 @@ describe('binding policy', () => {
         expect(incompatibilities(KEY, { ...now, participants: { cpu: { version: 2, schemaHash: 'x' } } }, 'schema')).toEqual(['participant cpu is v2, snapshot has v1']);
         expect(incompatibilities(KEY, { ...now, contentHash: 'z' }, 'schema')).toEqual(['contentHash differs']);
     });
-    it('the start image key does not change with the build under schema binding', async () => {
+    it('the start image key is stable across builds, participant versions and thunk numbering under schema binding', async () => {
         expect(await startImageKey(KEY, 'schema')).toBe(await startImageKey(now, 'schema'));
         expect(await startImageKey(KEY, 'build')).not.toBe(await startImageKey(now, 'build'));
         const wwt: CompatibilityKey = { ...KEY, cpuBackend: 'wwt-i386' };
         expect(await startImageKey(wwt, 'schema')).not.toBe(await startImageKey(KEY, 'schema'));
-        expect(await startImageKey(wwt, 'schema')).toBe(await startImageKey({ ...wwt, buildSha: 'other' }, 'schema'));
+        expect(await startImageKey(wwt, 'schema')).toBe(await startImageKey({ ...now, cpuBackend: 'wwt-i386', bootLayout: 'other' }, 'schema'));
+        expect(await startImageKey(wwt, 'schema')).not.toBe(await startImageKey({ ...wwt, configHash: 'other' }, 'schema'));
+    });
+
+    it('finds an unchanged legacy image after the wide file-mapping export shifts thunk IDs', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['kernel32', 'kernelbase', 'gdi32'];
+        const previous = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'kernel32:OpenFileMappingA'], [11, 'kernel32:MapViewOfFile'], [12, 'kernelbase:MapViewOfFile'], [13, 'gdi32:GetDeviceCaps'],
+        ], modules } });
+        const actual = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'kernel32:OpenFileMappingA'], [11, 'kernel32:OpenFileMappingW'], [12, 'kernel32:MapViewOfFile'],
+            [13, 'kernelbase:OpenFileMappingW'], [14, 'kernelbase:MapViewOfFile'], [15, 'gdi32:GetDeviceCaps'],
+        ], modules } });
+        const oldKey: CompatibilityKey = { ...KEY, ...previous, cpuBackend: 'wwt-i386' };
+        const current: CompatibilityKey = { ...oldKey, ...actual, buildSha: 'new' };
+        const [, oldManifestKey] = await startImageKeys(oldKey, []);
+        if (!oldManifestKey) throw new Error('legacy manifest key missing');
+        expect(actual.legacyLayouts).toEqual([previous.bootLayout]);
+        const [canonical, currentManifestKey, fallback] = await startImageKeys(current, actual.legacyLayouts);
+        expect(fallback).toBe(oldManifestKey);
+        const src = await source();
+        await src.store.save(START_IMAGE_SLOT, encodeSavestate({
+            header: { key: oldKey, gameId: 'g', overlay: 'ov', createdAt: 1, ram: { chunkSize: 65536, length: 65536, chunks: [] } },
+            sections: new Map(),
+        }), 0);
+        const out = await exportStartImage(src.store, START_IMAGE_SLOT, oldManifestKey, 'g', 'ov', 2);
+        const v = await visitor(new Map([
+            [`${oldManifestKey}.json`, new TextEncoder().encode(JSON.stringify(out.manifest))], [`${oldManifestKey}.bss`, out.slot],
+        ]));
+        const target: SavestateTarget = {
+            compatibilityKey: () => current, acceptsBootLayout: layout => actual.legacyLayouts.includes(layout),
+            guestMemory: () => new Uint8Array(65536), gameId: () => 'g', overlayState: () => 'ov', touchedModules: () => [],
+        };
+        v.io.verifySlot = bytes => { expect(checkSavestate(target, bytes).reasons).toEqual([]); };
+        const keys = await startImageKeys(current, actual.legacyLayouts);
+        expect(await stageStartImageCandidates(v.io, keys, 'ov')).toMatchObject({ kind: 'staged', key: oldManifestKey });
+        expect(v.fetched).toEqual([`${canonical}.json`, `${currentManifestKey}.json`, `${oldManifestKey}.json`, `${oldManifestKey}.bss`]);
+        expect(v.pending).toEqual([START_IMAGE_SLOT]);
+        expect(checkSavestate({ ...target, acceptsBootLayout: () => false }, out.slot).reasons).toEqual(['bootLayout differs']);
+        const incompatible = { ...current, participants: { cpu: { version: 1, schemaHash: 'other' } } };
+        expect(checkSavestate({ ...target, compatibilityKey: () => incompatible }, out.slot).reasons)
+            .toEqual(['participant cpu has a different schema']);
+    });
+
+    it('binds restored thunk IDs to their named handlers after an export shifts them', () => {
+        const a = { name: 'OpenFileMappingA', argCount: 3 };
+        const w = { name: 'OpenFileMappingW', argCount: 3 };
+        const map = { name: 'MapViewOfFile', argCount: 5 };
+        const old = new ThunkGenerator();
+        old.generateStubDll('kernel32', [a, map]);
+        const current = new ThunkGenerator();
+        current.generateStubDll('kernel32', [a, w, map]);
+        const dispatcher = new ThunkDispatcher({ add_listener() {} }, current);
+        dispatcher.register('kernel32', w.name, () => 123);
+        dispatcher.register('kernel32', map.name, () => 456);
+        dispatcher.restoreThunkLayout(old.captureState());
+        dispatcher.applyPendingRegistrations();
+        expect(dispatcher.getBindingCensus().bindings).toEqual([
+            { dll: 'kernel32', stub: a.name, bound: null },
+            { dll: 'kernel32', stub: map.name, bound: 'kernel32:MapViewOfFile' },
+        ]);
     });
 });
 

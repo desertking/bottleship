@@ -14,7 +14,7 @@ import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
 import { gameBaseUrl } from '../../deployment-config';
-import { exportStartImage, markStartImageFailed, stageStartImage, startImageKey, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
+import { exportStartImage, markStartImageFailed, stageStartImageCandidates, startImageKey, startImageKeys, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
 
 declare const __BUILD_SHA__: string;
 
@@ -23,6 +23,7 @@ export interface BootIdentity {
     contentHash: string;
     configHash: string;
     bootLayout: string;
+    legacyLayouts: string[];
 }
 
 /** @transient(identity of the current boot, recomputed at every entry point) */
@@ -42,6 +43,7 @@ const safeJson = (v: unknown): string => {
 };
 
 export interface BundleEntryKey { name: string; size: number; crc32?: number }
+export interface BootLayout { thunks: readonly (readonly [number, string])[]; modules: readonly string[] }
 
 const HOST_ONLY_CONFIG = ['quality', 'qualityUserPref', 'network'];
 
@@ -63,15 +65,27 @@ function withoutBlockIndex(manifest: unknown): unknown {
 }
 
 export async function noteBootIdentity(input: {
-    gameId: string; manifest: unknown; entries: BundleEntryKey[]; config: Record<string, unknown>; layout: unknown;
+    gameId: string; manifest: unknown; entries: BundleEntryKey[]; config: Record<string, unknown>; layout: BootLayout;
 }): Promise<BootIdentity> {
     const entries = input.entries.filter(e => !isPackingOnlyEntry(e.name)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map(e => [e.name, e.size, e.crc32 ?? null]);
+    const layout = input.layout;
+    const thunks: Array<[number, string]> = [];
+    let added = 0;
+    for (const [id, name] of layout.thunks) {
+        const qualified = name.toLowerCase();
+        if (qualified === 'kernel32:openfilemappingw' || qualified === 'kernelbase:openfilemappingw') {
+            added++;
+        } else {
+            thunks.push([id - added, name]);
+        }
+    }
     boot = {
         gameId: input.gameId,
         contentHash: await sha256Hex(text(safeJson([withoutBlockIndex(input.manifest), entries]))),
         configHash: await sha256Hex(text(safeJson(guestConfig(input.config)))),
-        bootLayout: await sha256Hex(text(safeJson(input.layout))),
+        bootLayout: await sha256Hex(text(safeJson(layout))),
+        legacyLayouts: added > 0 ? [await sha256Hex(text(safeJson({ thunks, modules: layout.modules })))] : [],
     };
     return boot;
 }
@@ -105,6 +119,7 @@ function target(overlay: string): SavestateTarget {
             participants: savestateParticipants.schemas(),
         }),
         overlayState: () => overlay,
+        acceptsBootLayout: (layout) => identity.legacyLayouts.includes(layout),
         gameId: () => identity.gameId,
         touchedModules: () => coverageModules(),
     };
@@ -352,7 +367,9 @@ function startImageFileUrl(gameId: string, file: string): string | null {
 async function fetchStartImageFile(gameId: string, file: string, limit: number): Promise<Uint8Array | null> {
     const url = startImageFileUrl(gameId, file);
     if (!url) return null;
-    const r = await fetch(url, { cache: 'no-cache', signal: AbortSignal.timeout(60_000) });
+    const requestUrl = new URL(url);
+    if (file.endsWith('.json')) requestUrl.searchParams.set('fresh', String(Date.now()));
+    const r = await fetch(requestUrl, { cache: 'no-cache', redirect: 'manual', signal: AbortSignal.timeout(60_000) });
     if (r.status === 404) return null;
     if (!r.ok || r.redirected || /text\/html/i.test(r.headers.get('content-type') ?? '')) {
         await r.body?.cancel().catch(() => undefined);
@@ -370,7 +387,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
     const game = gameDir();
     const overlay = await overlayDigest();
     const bootTarget = target(overlay);
-    const key = await startImageKey(bootTarget.compatibilityKey());
+    const keys = await startImageKeys(bootTarget.compatibilityKey(), identity.legacyLayouts);
     try {
         startImageOutcome = await withGameLock(game, async () => {
             const dir = await opfsStorage.gameDir(game);
@@ -382,7 +399,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
                     return { kind: 'skipped', reason: 'a saved game was requested' };
                 }
             }
-            return stageStartImage({
+            return stageStartImageCandidates({
                 fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
                 store: await gameStore(game),
                 gameDir: dir,
@@ -396,14 +413,14 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
                 overlayFits,
                 importFiles: importOverlayFiles,
                 progress: (done, total) => postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`),
-            }, key, overlay);
+            }, keys, overlay);
         });
         if (startImageOutcome.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
     } catch (e) {
         startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
     }
-    if (startImageOutcome.kind === 'staged') stagedStartImage = key;
-    Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key}: ${JSON.stringify(startImageOutcome)}`);
+    if (startImageOutcome.kind === 'staged') stagedStartImage = startImageOutcome.key;
+    Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${keys.join(', ')}: ${JSON.stringify(startImageOutcome)}`);
     return startImageOutcome;
 }
 

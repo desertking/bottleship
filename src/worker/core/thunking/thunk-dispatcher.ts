@@ -1848,6 +1848,35 @@ export class ThunkDispatcher {
         return { wbufTail: this.wbufTail, asyncEpoch: this.asyncEpoch, uef: this.unhandledExceptionFilterAddr, callbacks: this.callbackManager.captureState() };
     }
 
+    restoreThunkLayout(state: Parameters<ThunkGenerator['restoreState']>[0]): boolean {
+        const old = this.thunkGenerator.getAllStubs();
+        const moved = old.some((stub, i) => {
+            const saved = state.stubs[i];
+            return saved?.functionId !== stub.functionId || saved.address !== stub.address ||
+                saved.dllName !== stub.dllName || saved.functionName !== stub.functionName;
+        });
+        if (!moved) {
+            this.thunkGenerator.restoreState(state);
+            return false;
+        }
+        const windowProcedures = old.filter(stub => this.wndProcThunkFlags[stub.functionId]);
+        for (const { functionId, dllName, functionName } of old) {
+            const impl = this.dispatchTable[functionId];
+            if (!impl) continue;
+            const key = `${dllName}:${functionName}`.toLowerCase();
+            if (!this.pendingRegistrations.has(key)) this.pendingRegistrations.set(key, { impl, dllName, functionName });
+        }
+        this.clearThunkBindings();
+        this.trivialFastPathTable.fill(0);
+        this.wndProcThunkFlags.fill(0);
+        this.stackCleanupTable.fill(-1);
+        this.thunkGenerator.restoreState(state);
+        for (const { dllName, functionName } of windowProcedures) {
+            for (const stub of this.findStubsByName(dllName, functionName)) this.markWndProcStub(stub.address);
+        }
+        return true;
+    }
+
     restoreState(state: { wbufTail: number; asyncEpoch: number; uef: number; callbacks: ReturnType<CallbackManager['captureState']> }): void {
         this.applyPendingRegistrations();
         this.wbufTail = state.wbufTail;
@@ -9448,27 +9477,12 @@ export class ThunkDispatcher {
         this.slowPathHitCounts.clear();
     }
 
-    reset(): void {
-        this.asyncEpoch++;
-        // The pending registrations below intentionally survive reset and will publish the
-        // regenerated stub addresses. First remove descriptors for the old thunk arena.
+    private clearThunkBindings(): void {
         this.clearWbufDynarecIntrinsicRegistry();
-        this.isWaitingForEipDump = false;
-        this.activeAsyncThunks.clear();
-        this.pendingAsyncRestores.length = 0;
-        this.pendingRegistrations.clear();
         this.noteRegistrationChanged();
         this.implLookupMissGen.fill(0);
         this.defWndProcCache.fill(0);
         this.unimplementedLogCount.fill(0);
-        // NOTE: pendingFastPathRegistrations and pendingWriteBufRegistrations are
-        // intentionally NOT cleared on reset. Both are populated once from
-        // module.initialize() (which runs exactly once at worker boot) and must survive
-        // Process.reset() so applyPendingRegistrations() can re-bind them against the
-        // new stub IDs after thunkGenerator.reset() regenerates stubs on PE reload.
-        //
-        // Without this, fast-paths / WBUF trampolines registered at boot are lost the
-        // first time the user loads a game — slow-path hits soar for D3D state setters.
         this.dispatchTable.fill(null);
         this.fastPathTable.fill(null);
         this.pollFastPathTable.fill(PollKind.None);
@@ -9495,6 +9509,15 @@ export class ThunkDispatcher {
         this.argCountsTable.fill(-1);
         this.unimplementedReturnCache.clear();
         this.namesTable.fill(null);
+    }
+
+    reset(): void {
+        this.asyncEpoch++;
+        this.isWaitingForEipDump = false;
+        this.activeAsyncThunks.clear();
+        this.pendingAsyncRestores.length = 0;
+        this.pendingRegistrations.clear();
+        this.clearThunkBindings();
         if (this._callbackManager) this._callbackManager.reset();
         this.winApiRing.reset();
         this.profilerSampleCounter = 0;

@@ -54,11 +54,30 @@ const enc = (s: string) => new TextEncoder().encode(s);
 const dec = (b: Uint8Array) => new TextDecoder().decode(b);
 
 export async function startImageKey(key: CompatibilityKey, policy: BindingPolicy = bindingPolicy()): Promise<string> {
+    if (policy === 'schema') return hashImageKey(['schema-v2', key.contentHash, key.configHash, key.cpuBackend ?? 'v86']);
     const participants = Object.keys(key.participants).sort().map(id => [id, key.participants[id]!.version, key.participants[id]!.schemaHash]);
-    const canonical = policy === 'schema'
-        ? JSON.stringify(['schema', key.contentHash, key.configHash, key.bootLayout, ...(key.cpuBackend ? [key.cpuBackend] : [])])
-        : JSON.stringify([key.buildSha, key.contentHash, key.configHash, key.bootLayout, participants]);
-    return (await sha256Hex(enc(canonical))).slice(0, 16);
+    return hashImageKey([key.buildSha, key.contentHash, key.configHash, key.bootLayout, participants]);
+}
+
+async function hashImageKey(fields: unknown[]): Promise<string> {
+    return (await sha256Hex(enc(JSON.stringify(fields)))).slice(0, 16);
+}
+
+export async function startImageKeys(key: CompatibilityKey, legacyLayouts: readonly string[], policy: BindingPolicy = bindingPolicy()): Promise<string[]> {
+    const primary = await startImageKey(key, policy);
+    if (policy === 'build') return [primary];
+    const legacy = await Promise.all([key.bootLayout, ...legacyLayouts].map(layout =>
+        hashImageKey(['schema', key.contentHash, key.configHash, layout, ...(key.cpuBackend ? [key.cpuBackend] : [])])));
+    return [...new Set([primary, ...legacy])];
+}
+
+export async function stageStartImageCandidates(io: StartImageIo, keys: readonly string[], overlay: string): Promise<StartImageOutcome> {
+    let outcome: StartImageOutcome = { kind: 'none', reason: 'no start image for this boot' };
+    for (const key of keys) {
+        outcome = await stageStartImage(io, key, overlay);
+        if (outcome.kind !== 'none' || outcome.reason !== 'no start image for this boot') break;
+    }
+    return outcome;
 }
 
 export function slotChunks(bytes: Uint8Array): string[] {

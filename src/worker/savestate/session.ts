@@ -14,6 +14,7 @@ const OBJECTS = '$objects';
 export interface SavestateTarget {
     guestMemory(): Uint8Array;
     compatibilityKey(): CompatibilityKey;
+    acceptsBootLayout?(layout: string): boolean;
     overlayState(): string;
     gameId(): string;
     touchedModules(): Iterable<string>;
@@ -120,7 +121,11 @@ export interface LoadCheck { ok: boolean; reasons: string[]; overlayChanged: boo
 
 export function checkSavestate(target: SavestateTarget, bytes: Uint8Array, participants: ParticipantRegistry = savestateParticipants): LoadCheck {
     const state = decodeSavestate(bytes);
-    const reasons = incompatibilities(state.header.key, target.compatibilityKey(), bindingPolicy(), (id, from, to, hash) => participants.canMigrate(id, from, to, hash));
+    const policy = bindingPolicy();
+    const current = target.compatibilityKey();
+    const saved = state.header.key;
+    const bootLayout = policy === 'schema' && target.acceptsBootLayout?.(saved.bootLayout) ? saved.bootLayout : current.bootLayout;
+    const reasons = incompatibilities(saved, { ...current, bootLayout }, policy, (id, from, to, hash) => participants.canMigrate(id, from, to, hash));
     if (state.header.gameId !== target.gameId()) reasons.unshift(`snapshot is for ${state.header.gameId}`);
     return { ok: reasons.length === 0, reasons, overlayChanged: state.header.overlay !== target.overlayState(), state };
 }

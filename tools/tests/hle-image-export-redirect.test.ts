@@ -11,14 +11,16 @@
 import { beforeAll, afterAll, beforeEach, describe, expect, test } from "bun:test";
 import {
     materializeHleModuleImages, redirectHleImageExport, hleImageRedirectTarget, hleImageBase,
-    resetHleModuleImages,
+    hleImageOrdinalExports, resetHleModuleImages, restoreHleImageExportIndexes,
 } from "../../src/worker/core/hle-module-images";
+import { buildHleModuleImage } from "../../src/worker/core/hle-module-image";
+import { PELoader } from "../../src/worker/core/pe-loader";
 import { hleExportBindingAddress, resolveHleExportAddress } from "../../src/worker/core/thunking/export-resolver";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager";
 import { resetGuestCodeInvalidationState } from "../../src/worker/core/memory/guest-code";
-import { MEM_HLE_IMAGE_BASE, MEM_HLE_IMAGE_SIZE } from "../../src/worker/core/cpu/emulator-config";
+import { HLE_IMAGE_SLOT_SIZE, MEM_HLE_IMAGE_BASE, MEM_HLE_IMAGE_SIZE } from "../../src/worker/core/cpu/emulator-config";
 import { APIRegistry } from "../../src/worker/core/api-registry";
 import { kernel32Module } from "../../src/worker/api/kernel32.api";
 
@@ -75,6 +77,20 @@ beforeEach(() => {
 });
 
 describe("in-image export redirect", () => {
+    test("restores named and ordinal export indexes from the saved image bytes", () => {
+        const base = hleImageBase("kernel32")!;
+        const oldImage = buildHleModuleImage("kernel32", base, HLE_IMAGE_SLOT_SIZE, [
+            { name: "MapViewOfFile", code: new Uint8Array(16), ordinal: 7 },
+        ]);
+        mem.set(oldImage.bytes, base);
+        const getCurrentMemory = () => mem;
+        const loader = new PELoader(getCurrentMemory, gen, APIRegistry.getInstance());
+        restoreHleImageExportIndexes({ getCurrentMemory, loader, thunkGenerator: gen });
+        expect(hleExportBindingAddress(gen, "kernel32", "MapViewOfFile")).toBe(oldImage.exportAddresses.get("MapViewOfFile"));
+        expect(hleImageOrdinalExports("kernel32").get(7)).toBe(oldImage.ordinalAddresses.get(7));
+        expect(hleExportBindingAddress(gen, "kernel32", "OpenFileMappingW")).toBeUndefined();
+    });
+
     test("the export keeps ONE address, inside its image, and its body jumps to the inline stub", () => {
         const before = hleExportBindingAddress(gen, "kernel32", "HeapAlloc");
         expect(before).toBeDefined();
