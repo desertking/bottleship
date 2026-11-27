@@ -61,7 +61,7 @@ import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
 const ERROR_CANNOT_FIND_WND_CLASS = 1407;
 import { noteDialogOverlayCandidate, eraseDialogOverlay, isWindowFullyCoveredByHigherTopLevel, isOverlayForm } from './dialog-overlay';
-import { eraseControlOverlayRect, eraseHiddenWindowPixels, recordGuestDialogPaintValidation, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
+import { eraseControlOverlayRect, eraseHiddenWindowPixels, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
 import {
     resetControlInteractionState,
     handleSystemControlClassMouse,
@@ -3025,7 +3025,9 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         if (!hWnd) return 0;
         const rect = lpRect ? readClientRectFromMem(mem, lpRect) : null;
         const win = windows.get(hWnd);
-        if (!lpRect && win && isDialogLikeWindow(win) && hasPendingUpdate(hWnd)) recordGuestDialogPaintValidation(win);
+        if (!lpRect && win?.overlayOnFlipScreen && win.wndProc && isDialogLikeWindow(win) && hasPendingUpdate(hWnd)) {
+            win.guestValidatedPaint = true;
+        }
         validateWindow(hWnd, rect);
         retractPaintIfValidated(hWnd);
         return 1; // TRUE
