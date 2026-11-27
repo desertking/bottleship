@@ -220,7 +220,7 @@ async function runPendingLoadLocked(input: PendingLoadInput): Promise<PendingLoa
     const state = await store.read(name);
     if (!state) throw new Error(`savestate: slot ${name} is empty`);
     const t0 = performance.now();
-    const check = checkSavestate(input.target, state);
+    const check = checkSavestate(input.target, state, input.participants);
     if (!check.ok) throw new Error(`savestate ${name} does not fit this boot: ${check.reasons.join('; ')}`);
     if (check.overlayChanged) Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${name}: the game's files changed since it was taken`);
     await restoreSession(input.target, check.state, store.chunkStore, input.participants);

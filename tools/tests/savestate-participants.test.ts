@@ -372,7 +372,7 @@ describe("schema pin and mutation", () => {
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 3, schemaHash: "faa3a264620f20d2" },
             "opengl32": { version: 4, schemaHash: "ca0bccc7148e42a1" },
-            "dsound": { version: 3, schemaHash: "d59d33450645191b" },
+            "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
             "winmm": { version: 7, schemaHash: "eda6898cf0df14ee" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },

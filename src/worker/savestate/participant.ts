@@ -29,13 +29,18 @@ export interface RestoreContext {
 
 export type FieldPolicy = 'save' | 'derive' | 'host' | 'transient';
 
+interface ParticipantMigration {
+    readonly schemaHash: string;
+    migrate(state: SaveValue): SaveValue;
+}
+
 export interface Participant {
     readonly id: ParticipantId;
     readonly version: number;
     readonly order?: number;
     readonly covers?: readonly string[];
     readonly schema?: SaveValue;
-    readonly migrations?: Readonly<Record<number, (state: SaveValue) => SaveValue>>;
+    readonly migrations?: Readonly<Record<number, ParticipantMigration | ((state: SaveValue) => SaveValue)>>;
     prepare?(): Promise<void>;
     verify?(state: SaveValue, blob: (hash: string) => Uint8Array): void | Promise<void>;
     capture(ctx: CaptureContext): SaveValue;
@@ -110,9 +115,11 @@ export class ParticipantRegistry {
         };
     }
 
-    canMigrate(id: string, from: number, to: number): boolean {
+    canMigrate(id: string, from: number, to: number, savedHash?: string): boolean {
         const p = this.list.find(x => x.id === id);
         if (!p || p.version !== to || from >= to) return false;
+        const first = p.migrations?.[from];
+        if (savedHash !== undefined && first && typeof first !== "function" && first.schemaHash !== savedHash) return false;
         for (let v = from; v < to; v++) if (!p.migrations?.[v]) return false;
         return true;
     }
@@ -124,7 +131,7 @@ export class ParticipantRegistry {
         for (let v = from; v < p.version; v++) {
             const step = p.migrations?.[v];
             if (!step) throw new Error(`savestate: participant ${id} has no migration from v${v}`);
-            out = step(out);
+            out = typeof step === "function" ? step(out) : step.migrate(out);
         }
         return out;
     }
@@ -157,4 +164,4 @@ export class ParticipantRegistry {
 
 /** @transient(behaviour, not data: owners add their participant when they are created) */
 export const savestateParticipants = new ParticipantRegistry();
-setMigrationCheck((name, from, to) => savestateParticipants.canMigrate(name, from, to));
+setMigrationCheck((name, from, to, hash) => savestateParticipants.canMigrate(name, from, to, hash));

@@ -118,9 +118,9 @@ export async function captureSession(
 
 export interface LoadCheck { ok: boolean; reasons: string[]; overlayChanged: boolean; state: Savestate }
 
-export function checkSavestate(target: SavestateTarget, bytes: Uint8Array): LoadCheck {
+export function checkSavestate(target: SavestateTarget, bytes: Uint8Array, participants: ParticipantRegistry = savestateParticipants): LoadCheck {
     const state = decodeSavestate(bytes);
-    const reasons = incompatibilities(state.header.key, target.compatibilityKey());
+    const reasons = incompatibilities(state.header.key, target.compatibilityKey(), bindingPolicy(), (id, from, to, hash) => participants.canMigrate(id, from, to, hash));
     if (state.header.gameId !== target.gameId()) reasons.unshift(`snapshot is for ${state.header.gameId}`);
     return { ok: reasons.length === 0, reasons, overlayChanged: state.header.overlay !== target.overlayState(), state };
 }

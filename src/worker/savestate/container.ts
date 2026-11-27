@@ -160,7 +160,7 @@ export function bindingPolicy(): BindingPolicy {
     return g.__savestateBuildBinding === true || g.__savestateSchemaBinding === false ? 'build' : 'schema';
 }
 
-export type MigrationCheck = (name: string, from: number, to: number) => boolean;
+export type MigrationCheck = (name: string, from: number, to: number, savedHash: string) => boolean;
 
 let migrationCheck: MigrationCheck = () => false;
 
@@ -180,7 +180,7 @@ export function incompatibilities(
         const now = Object.prototype.hasOwnProperty.call(current.participants, name) ? current.participants[name] : undefined;
         if (now === undefined) out.push(`participant ${name} is unknown to this build`);
         else if (now.version !== then.version) {
-            if (!(policy === 'schema' && then.version < now.version && canMigrate(name, then.version, now.version))) {
+            if (!(policy === 'schema' && then.version < now.version && canMigrate(name, then.version, now.version, then.schemaHash))) {
                 out.push(`participant ${name} is v${now.version}, snapshot has v${then.version}`);
             }
         }
