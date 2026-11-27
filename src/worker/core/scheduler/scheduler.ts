@@ -77,7 +77,7 @@ import {
     detectDeadlock as detectDeadlockDiag,
     buildYieldReport,
 } from './scheduler-diagnostics';
-import { PF_HALT_TARGET } from '../bootloader';
+import { isPageFaultHandlerEip, PF_HALT_TARGET } from '../bootloader';
 import { grantSrwOnWake, ensureSrwWaitEvent } from '../../modules/kernel32/srw-lock';
 import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../modules/winmm';
 
@@ -1194,6 +1194,7 @@ export class Scheduler {
         if (kind === ThunkBoundaryKind.SPIN_LOOP) return;
 
         if (this.handleUnhandledFaultHalt(cpu, "onThunkBoundary")) return;
+        if (isPageFaultHandlerEip(readEip(cpu))) return;
 
         // 1. Process pending async restores (highest priority — unblocks spin-loop threads)
         if (this.onPollAsyncRestores?.(cpu, "onThunkBoundary")) return;
@@ -1280,6 +1281,7 @@ export class Scheduler {
         this.sampleDebugWordWatch(cpu);
 
         if (this.handleUnhandledFaultHalt(cpu, "preemptAtTickBoundary")) return;
+        if (isPageFaultHandlerEip(readEip(cpu))) return;
 
         // Lazy one-shot: arm the wasm park-exit (see set_park_eip in v86 hypercall.rs).
         // Done here, not in initialize(): wasm exports are not reliably wired that early,
@@ -1515,6 +1517,7 @@ export class Scheduler {
      */
     onTickHook(cpu: V86Cpu): void {
         if (this.handleUnhandledFaultHalt(cpu, "onTickHook")) return;
+        if (isPageFaultHandlerEip(readEip(cpu))) return;
 
         // Process pending async restores (highest priority)
         if (this.onPollAsyncRestores?.(cpu, "onTickHook")) return;
@@ -1553,7 +1556,8 @@ export class Scheduler {
      *  heap-exec), false for the spin-loop/thunk region — exactly the dormant-vs-working distinction. */
     hasRunningThread(eip: number): boolean {
         const c = this.getCurrentThread();
-        return c !== null && c.state === ThreadState.RUNNING && isValidGuestEip(eip >>> 0);
+        return c !== null && c.state === ThreadState.RUNNING &&
+            (isValidGuestEip(eip >>> 0) || isPageFaultHandlerEip(eip >>> 0));
     }
 
     /** Returns true if eip is valid guest code OR inside the spin loop region. */
