@@ -550,15 +550,16 @@ describe("winmm participant with MIDI output", () => {
         }
     });
 
-    test("version 8 with a pinned schema and migrations from versions 6 and 7", () => {
+    test("version 9 with a pinned schema and migrations from versions 6 through 8", () => {
         const w = new WinMM();
         const off = w.registerSavestate();
         try {
-            expect(savestateParticipants.all().find(x => x.id === "winmm")!.version).toBe(8);
-            expect(savestateParticipants.canMigrate("winmm", 6, 8)).toBe(true);
-            expect(savestateParticipants.canMigrate("winmm", 7, 8, "eda6898cf0df14ee")).toBe(true);
-            expect(savestateParticipants.migrate("winmm", 6, { timers: [] } as never)).toEqual({ timers: [], mci: null } as never);
-            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("44f0b7c342c756dd");
+            expect(savestateParticipants.all().find(x => x.id === "winmm")!.version).toBe(9);
+            expect(savestateParticipants.canMigrate("winmm", 6, 9)).toBe(true);
+            expect(savestateParticipants.canMigrate("winmm", 7, 9, "eda6898cf0df14ee")).toBe(true);
+            expect(savestateParticipants.migrate("winmm", 6, { timers: [] } as never)).toEqual({ timers: [], mci: null, mmio: [] } as never);
+            expect(savestateParticipants.canMigrate("winmm", 8, 9, "44f0b7c342c756dd")).toBe(true);
+            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("71c3b014c7120592");
         } finally {
             off();
         }
