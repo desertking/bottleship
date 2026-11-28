@@ -34,6 +34,9 @@ const DIRECTORY = BASE + 0x3000;
 const PAGE_TABLE = BASE + 0x4000;
 const DATA_FRAME = BASE + 0x5000;
 const PATTERN = 0x12345678;
+const FS_PATTERN = 0x55667788;
+const GDT = BASE + 0x400;
+const GDTR = GDT + 32;
 const RELEASE = RESULT + 16;
 const EXIT_PORT = 0x1234;
 const START_PORT = 0xe0;
@@ -46,6 +49,20 @@ function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer
     header.forEach((value, i) => data.setUint32(i * 4, value, true));
     const physicalResult = paged && aliasDataPage ? DATA_FRAME : RESULT;
     data.setFloat64(physicalResult + 24 - BASE, 1.25, true);
+    const descriptor = (entry: number, base: number, access: number) => {
+        const offset = GDT - BASE + entry * 8;
+        data.setUint16(offset, 0xffff, true);
+        data.setUint16(offset + 2, base & 0xffff, true);
+        data.setUint8(offset + 4, base >>> 16 & 0xff);
+        data.setUint8(offset + 5, access);
+        data.setUint8(offset + 6, 0xcf); // 32-bit, 4 KiB granularity, 4 GiB limit
+        data.setUint8(offset + 7, base >>> 24);
+    };
+    descriptor(1, 0, 0x9a);
+    descriptor(2, 0, 0x92);
+    descriptor(3, RESULT, 0x92);
+    data.setUint16(GDTR - BASE, 31, true);
+    data.setUint32(GDTR - BASE + 2, GDT, true);
     if (paged) {
         data.setUint32(DIRECTORY - BASE, PAGE_TABLE | 3, true);
         for (let i = 0; i < 1024; i++) {
@@ -56,6 +73,8 @@ function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer
     const emit = (...code: number[]) => { bytes.set(code, cursor); cursor += code.length; };
     const imm = (value: number) => { data.setUint32(cursor, value, true); cursor += 4; };
     emit(0xfa, 0xbc); imm(STACK);                         // cli; mov esp, STACK
+    emit(0x0f, 0x01, 0x15); imm(GDTR);                    // lgdt [gdtr]
+    emit(0x66, 0xb8, 0x18, 0x00, 0x8e, 0xe0);             // mov ax, 0x18; mov fs, ax
     emit(0x0f, 0x20, 0xe0, 0x0d); imm(0x200);             // mov eax, cr4; or eax, OSFXSR
     emit(0x0f, 0x22, 0xe0);                               // mov cr4, eax
     if (paged) {
@@ -69,6 +88,7 @@ function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer
     emit(0xe6, START_PORT);                              // out START_PORT, al
     emit(0x83, 0x3d); imm(RELEASE); emit(0, 0x74, 0xf7);  // wait for the target compiler
     emit(0xc7, 0x05); imm(RESULT); imm(41);                // mov dword [result], 41
+    emit(0x64, 0xc7, 0x05); imm(64); imm(FS_PATTERN);      // mov dword fs:[64], PATTERN
     emit(0xbb); imm(PATTERN);                             // mov ebx, PATTERN
     emit(0x66, 0x0f, 0x6e, 0xc3);                         // movd xmm0, ebx
     emit(0xdb, 0xe3, 0xdd, 0x05); imm(RESULT + 24);        // fninit; fld qword [result+24]
@@ -78,6 +98,8 @@ function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer
     emit(0x83, 0x15); imm(RESULT); emit(0x00);             // adc dword [result], 0
     emit(0x66, 0x0f, 0x7e, 0x05); imm(RESULT + 4);         // movd [result+4], xmm0
     emit(0xdd, 0x1d); imm(RESULT + 8);                    // fstp qword [result+8]
+    emit(0x64, 0xa1); imm(64);                           // mov eax, fs:[64]
+    emit(0xa3); imm(RESULT + 20);                         // mov [result+20], eax
     emit(0xba); imm(EXIT_PORT);
     emit(0xa1); imm(RESULT);                              // mov eax, [result]
     emit(0xef, 0xf4);                                    // out dx, eax; hlt
@@ -178,12 +200,13 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
             cpu.main_loop();
             if (port === undefined) await new Promise<void>(resolve => setTimeout(resolve, 0));
         }
-        const result = new DataView(cpu.mem8.buffer, cpu.mem8.byteOffset + physicalResult, 16);
+        const result = new DataView(cpu.mem8.buffer, cpu.mem8.byteOffset + physicalResult, 24);
         return {
             relaxed, ramBytes: cpu.mem8.length, firstAt, parkedAt, readyAt, v86WhilePreparing, v86CompiledAtStart, handoffMs,
             finishedAt: performance.now() - started, warm, flags, retired, fpuTag, before,
             port, integer: result.getUint32(0, true),
-            xmm: result.getUint32(4, true), x87: result.getFloat64(8, true), compiled: cpu.getTranslationStats().compiled,
+            xmm: result.getUint32(4, true), x87: result.getFloat64(8, true), fs: result.getUint32(20, true),
+            compiled: cpu.getTranslationStats().compiled,
         };
     } finally {
         globals.__jitCompileStats = previousStats;

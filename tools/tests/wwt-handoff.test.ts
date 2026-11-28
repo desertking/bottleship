@@ -10,6 +10,7 @@ const lib = fileURLToPath(new URL("../../vendor/v86/build/libv86.mjs", import.me
 const v86Wasm = fileURLToPath(new URL("../../vendor/v86/build/v86.wasm", import.meta.url));
 const ramSize = 16 << 20;
 const wasm = (file: string) => Bun.file(new URL(`../../public/${file}.wasm`, import.meta.url)).arrayBuffer();
+const liveRegisters = { xmm: 0x12345678, x87: 1.25, fs: 0x55667788 };
 
 async function prepareWwt(code: HandoffProbeCode, paged = false) {
     const [compiler, hypercall, d3d9Arena] = await Promise.all([
@@ -45,10 +46,10 @@ test("unpaged v86 guest resumes in ABI-11 WWT with live RAM, flags, x87 and XMM"
         expect(result.v86WhilePreparing).toBeGreaterThan(0);
         expect(result.compiled).toBe(0);
         expect(result.fpuTag).toBe(relaxed ? 0x7ffe : 0x3fff);
-        expect(result).toMatchObject({ warm: true, before: 41, port: 42, integer: 42, xmm: 0x12345678, x87: 1.25 });
+        expect(result).toMatchObject({ warm: true, before: 41, port: 42, integer: 42, ...liveRegisters });
     }
     const changed = await runHandoffProbe(makeV86, prepareWwt, true, { changeCode: true });
-    expect(changed).toMatchObject({ warm: false, before: 41, port: 43, integer: 43, xmm: 0x12345678, x87: 1.25 });
+    expect(changed).toMatchObject({ warm: false, before: 41, port: 43, integer: 43, ...liveRegisters });
     expect(changed.compiled).toBeGreaterThan(0);
 }, 30_000);
 
@@ -57,7 +58,7 @@ test("protected WWT resumes an identity-paged guest and rejects aliased pages", 
     const paged = { paged: true };
     const prepareProtected = (code: HandoffProbeCode) => prepareWwt(code, true);
     const result = await runHandoffProbe(makeV86, prepareProtected, true, paged);
-    expect(result).toMatchObject({ warm: true, compiled: 0, before: 41, port: 42, integer: 42, xmm: 0x12345678, x87: 1.25 });
+    expect(result).toMatchObject({ warm: true, compiled: 0, before: 41, port: 42, integer: 42, ...liveRegisters });
     await expect(runHandoffProbe(makeV86, prepareWwt, true, paged)).rejects.toThrow("paging requires the protected provider");
     await expect(runHandoffProbe(makeV86, prepareProtected, true, { ...paged, aliasDataPage: true })).rejects.toThrow("identity page map");
 }, 30_000);
