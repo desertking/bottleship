@@ -6,6 +6,7 @@ const FLAG_PAGE_LOCAL_PE = 1 << 7;
 const FLAG_INLINE_PAGE_WALK = 1 << 8;
 const FLAG_LINKED_PE = 1 << 9;
 const FLAG_SMC_DEOPT = 1 << 10;
+const FLAG_GUEST_OFFSET = 1 << 13;
 const FLAG_MEM_TRAPS = 1 << 4;
 const FLAG_STRICT_X87 = 1 << 11;
 
@@ -69,6 +70,7 @@ interface TranslatorExports {
     wwt_x87_eval?(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): bigint;
     wwt_x87_result?(): number;
     wwt_abi(): number;
+    wwt_guest_offset_version?(): number;
     wwt_pe_aot_policy_version?(): number;
     wwt_translate_pe: TranslatePe;
     wwt_translate_pe_with_progress?: TranslatePe;
@@ -85,6 +87,10 @@ export class WwtCompiler {
     readonly cacheId: string;
     private wasm: TranslatorExports;
     private x87Functions?: WebAssembly.Table;
+
+    get supportsGuestOffset(): boolean {
+        return this.abi.version === 12 && this.wasm.wwt_guest_offset_version?.() === 1;
+    }
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
         private readonly inlinePageWalk: boolean, readonly sourceDigest: string, readonly relaxedX87: boolean,
@@ -158,7 +164,11 @@ export class WwtCompiler {
         return this.take(this.wasm.wwt_kernel());
     }
 
-    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1): Uint8Array<ArrayBuffer> {
+    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
+        guestMmio = false, optLevel = 1, relocatedRam = false): Uint8Array<ArrayBuffer> {
+        if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
+            throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
+        }
         const ex = this.wasm;
         const code = ex.wwt_alloc(memory.length);
         const count = known.length + 1;
@@ -168,7 +178,7 @@ export class WwtCompiler {
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio);
+            const flags = this.flags(guestLimit, guestMmio) | (relocatedRam ? FLAG_GUEST_OFFSET : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);

@@ -39,7 +39,7 @@ async function makeProbeV86() {
 test("unpaged v86 guest resumes in ABI-11 WWT with live RAM, flags, x87 and XMM", async () => {
     const makeV86 = await makeProbeV86();
     for (const relaxed of [false, true]) {
-        const result = await runHandoffProbe(makeV86, prepareWwt, relaxed);
+        const result = await runHandoffProbe(makeV86, code => prepareWwt(code), relaxed);
         expect(result.flags & 0x41).toBe(0x41);
         expect(result.retired).toBeGreaterThan(400_000);
         expect(result.v86CompiledAtStart).toBeGreaterThan(0);
@@ -48,7 +48,7 @@ test("unpaged v86 guest resumes in ABI-11 WWT with live RAM, flags, x87 and XMM"
         expect(result.fpuTag).toBe(relaxed ? 0x7ffe : 0x3fff);
         expect(result).toMatchObject({ warm: true, before: 41, port: 42, integer: 42, ...liveRegisters });
     }
-    const changed = await runHandoffProbe(makeV86, prepareWwt, true, { changeCode: true });
+    const changed = await runHandoffProbe(makeV86, code => prepareWwt(code), true, { changeCode: true });
     expect(changed).toMatchObject({ warm: false, before: 41, port: 43, integer: 43, ...liveRegisters });
     expect(changed.compiled).toBeGreaterThan(0);
 }, 30_000);
@@ -59,6 +59,6 @@ test("protected WWT resumes an identity-paged guest and rejects aliased pages", 
     const prepareProtected = (code: HandoffProbeCode) => prepareWwt(code, true);
     const result = await runHandoffProbe(makeV86, prepareProtected, true, paged);
     expect(result).toMatchObject({ warm: true, compiled: 0, before: 41, port: 42, integer: 42, ...liveRegisters });
-    await expect(runHandoffProbe(makeV86, prepareWwt, true, paged)).rejects.toThrow("paging requires the protected provider");
+    await expect(runHandoffProbe(makeV86, code => prepareWwt(code), true, paged)).rejects.toThrow("paging requires the protected provider");
     await expect(runHandoffProbe(makeV86, prepareProtected, true, { ...paged, aliasDataPage: true })).rejects.toThrow("identity page map");
 }, 30_000);

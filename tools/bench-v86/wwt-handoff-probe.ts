@@ -111,8 +111,8 @@ export interface HandoffProbeCode {
     bytes: Uint8Array<ArrayBuffer>;
 }
 
-export function compileHandoffProbe(compiler: WwtCompiler, ramSize: number, code: HandoffProbeCode) {
-    return WebAssembly.compile(compiler.translate(code.bytes, code.address, [], ramSize, false, 0));
+export function compileHandoffProbe(compiler: WwtCompiler, ramSize: number, code: HandoffProbeCode, relocatedRam = false) {
+    return WebAssembly.compile(compiler.translate(code.bytes, code.address, [], ramSize, false, 0, relocatedRam));
 }
 
 export interface PreparedHandoffProbe {
@@ -122,7 +122,7 @@ export interface PreparedHandoffProbe {
 }
 
 export async function runHandoffProbe(makeV86: () => ProbeV86,
-    prepareWwt: (code: HandoffProbeCode) => Promise<PreparedHandoffProbe>, relaxed: boolean,
+    prepareWwt: (code: HandoffProbeCode, source: V86HandoffSource) => Promise<PreparedHandoffProbe>, relaxed: boolean,
     { changeCode = false, paged = false, aliasDataPage = false } = {}) {
     const { image, resume, end, physicalResult } = makeImage(paged, aliasDataPage);
     const code = { address: resume, bytes: new Uint8Array(image.slice(resume - BASE, end - BASE)) };
@@ -149,7 +149,7 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
             firstAt = performance.now() - started;
             v86CompiledAtStart = jitStats.count;
             const retiredAtStart = source.instruction_counter[0];
-            preparing = Promise.resolve().then(() => prepareWwt(code))
+            preparing = Promise.resolve().then(() => prepareWwt(code, source))
                 .catch((error: unknown) => ({ error }))
                 .then(result => {
                     readyAt = performance.now() - started;

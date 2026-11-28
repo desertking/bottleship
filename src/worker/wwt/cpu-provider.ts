@@ -32,6 +32,7 @@ export interface WwtModule {
 export interface WwtMachine {
     abi: WwtAbi;
     memory: WebAssembly.Memory;
+    guestOffset?: number;
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
     readonly translationStats?: Readonly<{ compiled: number; compilerMs: number; installMs: number; wasmBytes: number }>;

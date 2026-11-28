@@ -9,6 +9,8 @@ import { trapAddress, WwtTrapMap } from "./traps";
 
 const PAGE = 4096;
 const PAGE_COUNT = 1 << 20;
+const WASM_PAGE = 65536;
+const NATIVE_RESERVE = 256 << 20;
 const MAX_INSTRUCTION_BYTES = 15;
 const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
@@ -59,6 +61,7 @@ function x87Math(op: number, a: number, b: number): number {
 export class BottleShipMachine implements WwtMachine {
     readonly abi;
     readonly memory: WebAssembly.Memory;
+    readonly guestOffset: number;
     readonly table = new WebAssembly.Table({initial: 2, element: "anyfunc"});
     readonly stopAddress;
     readonly yieldAddress;
@@ -82,6 +85,9 @@ export class BottleShipMachine implements WwtMachine {
     private readonly lookupL1;
     private readonly bytes;
     private readonly words;
+    private readonly guestBytes: Uint8Array;
+    private readonly guestWords: Uint32Array;
+    private readonly nativeEnd: number;
     private readonly allocatedL2 = new Map<number, number>();
     private readonly jumpAliases = new Map<number, number>();
     private aliasDepth = 0;
@@ -93,6 +99,7 @@ export class BottleShipMachine implements WwtMachine {
     private warmRecorder?: WwtWarmRecorder;
 
     async prepareWarmPackage(url?: string, recording?: unknown): Promise<void> {
+        if (this.guestOffset && (url || recording)) throw new Error("Relocated RAM cannot use existing WWT warm packages");
         this.warmPackage?.close();
         this.warmRecorder?.close();
         this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId) : undefined;
@@ -119,22 +126,39 @@ export class BottleShipMachine implements WwtMachine {
     onMiss = (cpu: number, address: number): number => this.translateAt(cpu, address >>> 0);
 
     constructor(private readonly compiler: WwtCompiler, readonly guestLimit: number,
-        private readonly regionWindow = TRANSLATION_WINDOW, private readonly regionOpt = 1) {
+        private readonly regionWindow = TRANSLATION_WINDOW, private readonly regionOpt = 1,
+        sharedRam?: { memory: WebAssembly.Memory; offset: number }) {
         if (![PAGE, TRANSLATION_WINDOW, 0x10000, 0x40000].includes(regionWindow) || (regionOpt !== 0 && regionOpt !== 1)) {
             throw new RangeError("Unsupported WWT demand-translation policy");
         }
         this.abi = compiler.abi;
         this.stopAddress = this.abi.stop_address;
         this.yieldAddress = this.abi.yield_address;
-        this.lookupL1 = guestLimit + this.abi.native_layout.LOOKUP_L1;
-        this.zeroL2 = guestLimit + this.abi.native_layout.ZERO_L2;
-        this.storeMap = guestLimit + this.abi.native_layout.STORE_MAP;
-        const pages = Math.ceil((guestLimit + (256 << 20)) / 65536);
-        this.memory = new WebAssembly.Memory({initial: pages, maximum: pages, shared: true});
+        this.guestOffset = sharedRam?.offset ?? 0;
+        let nativeBase = guestLimit;
+        if (sharedRam) {
+            this.memory = sharedRam.memory;
+            nativeBase = this.memory.buffer.byteLength;
+            if (!compiler.supportsGuestOffset || compiler.flatRam || !(this.memory.buffer instanceof SharedArrayBuffer) ||
+                !Number.isSafeInteger(this.guestOffset) || this.guestOffset <= 0 || this.guestOffset % PAGE !== 0 ||
+                this.guestOffset + guestLimit > nativeBase) {
+                throw new Error("Incompatible shared WWT guest memory layout");
+            }
+            this.memory.grow(NATIVE_RESERVE / WASM_PAGE);
+        } else {
+            const pages = Math.ceil((guestLimit + NATIVE_RESERVE) / WASM_PAGE);
+            this.memory = new WebAssembly.Memory({initial: pages, maximum: pages, shared: true});
+        }
+        this.nativeEnd = this.memory.buffer.byteLength;
+        this.lookupL1 = nativeBase + this.abi.native_layout.LOOKUP_L1;
+        this.zeroL2 = nativeBase + this.abi.native_layout.ZERO_L2;
+        this.storeMap = nativeBase + this.abi.native_layout.STORE_MAP;
         const x87Status = this.abi.cpu.FPU_EXT_RESULT;
         if (x87Status !== undefined) this.x87 = compiler.createX87Import(this.memory, x87Status);
         this.bytes = new Uint8Array(this.memory.buffer);
         this.words = new Uint32Array(this.memory.buffer);
+        this.guestBytes = new Uint8Array(this.memory.buffer, this.guestOffset, guestLimit);
+        this.guestWords = new Uint32Array(this.memory.buffer, this.guestOffset, guestLimit / 4);
         this.cursor = this.storeMap + PAGE_COUNT;
         this.tickAddr = this.nativeAlloc(4);
         if (this.abi.version === 11) {
@@ -156,7 +180,8 @@ export class BottleShipMachine implements WwtMachine {
         this.table.set(1, kernel.exports.resume as WasmFn);
         this.kernelRun = kernel.exports.run as WasmFn;
         const helper = this.guestLimit - 0x20000;
-        this.loadModuleSync(this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit), "flags");
+        this.loadModuleSync(this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit,
+            false, 1, this.guestOffset !== 0), "flags");
         const helperPage = helper >>> 12;
         if (this.abi.fault.SMC_CHECK !== undefined) {
             this.invalidateTranslationPages(helperPage, helperPage + 1);
@@ -171,7 +196,7 @@ export class BottleShipMachine implements WwtMachine {
 
     nativeAlloc(size: number, alignment = 8): number {
         const start = Math.ceil(this.cursor / alignment) * alignment;
-        if (start + size > this.bytes.length) throw new RangeError("WWT native memory exhausted");
+        if (start + size > this.nativeEnd) throw new RangeError("WWT native memory exhausted");
         this.cursor = start + size;
         return start;
     }
@@ -369,6 +394,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     enableMmio(): boolean {
+        if (this.guestOffset) throw new Error("Relocated RAM has no external MMIO support");
         if (this.wallClock) throw new Error("This device needs MMIO. Select protected WWT mode.");
         if (this.guestMmio) return false;
         this.guestMmio = true;
@@ -408,7 +434,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private isParkInstruction(address: number): boolean {
-        return this.bytes[address] === 0xeb && this.bytes[address + 1] === 0xfe;
+        return this.guestBytes[address] === 0xeb && this.guestBytes[address + 1] === 0xfe;
     }
 
     private wrapParkEntry(address: number, slot: number): void {
@@ -500,7 +526,7 @@ export class BottleShipMachine implements WwtMachine {
         const words = ZERO_RUN >>> 2;
         let run = 0;
         for (let word = (address + 3) >>> 2, last = end >>> 2; word < last; word++) {
-            if (this.words[word] !== 0) {
+            if (this.guestWords[word] !== 0) {
                 run = 0;
             } else if (++run === words) {
                 return Math.min(end, Math.max((word + 1 - words) << 2, address + MAX_INSTRUCTION_BYTES));
@@ -540,7 +566,7 @@ export class BottleShipMachine implements WwtMachine {
         let compiled: WebAssembly.Module;
         let built: number;
         for (;;) {
-            const code = this.bytes.subarray(address, end);
+            const code = this.guestBytes.subarray(address, end);
             const cached = this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt);
             if (cached) {
                 try {
@@ -554,7 +580,8 @@ export class BottleShipMachine implements WwtMachine {
                 }
             }
             try {
-                wasm = this.compiler.translate(code, address, known, this.guestLimit, this.guestMmio, this.regionOpt);
+                wasm = this.compiler.translate(code, address, known, this.guestLimit, this.guestMmio, this.regionOpt,
+                    this.guestOffset !== 0);
                 built = performance.now();
                 compiled = new WebAssembly.Module(wasm);
             } catch (error) {
@@ -594,7 +621,7 @@ export class BottleShipMachine implements WwtMachine {
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, cacheOnly = false): Promise<void> {
         const guestMmio = this.guestMmio;
-        if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
+        if (this.guestOffset || (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage)))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
             return;
         }
@@ -694,6 +721,10 @@ export class BottleShipMachine implements WwtMachine {
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number): WwtModule & { entries: number } {
+        if (this.guestOffset && !WebAssembly.Module.imports(module).some(entry =>
+            entry.module === "env" && entry.name === "guest_offset" && entry.kind === "global")) {
+            throw new Error(`WWT module ${name} does not support relocated guest RAM`);
+        }
         const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
         if (!section) throw new Error(`Missing i386 function map in ${name}`);
         const map = new Uint32Array(section);
@@ -747,6 +778,7 @@ export class BottleShipMachine implements WwtMachine {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
             guest_limit: this.guestLimit - this.abi.null_limit - 16,
+            guest_offset: this.guestOffset,
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,

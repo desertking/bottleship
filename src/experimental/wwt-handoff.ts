@@ -30,8 +30,8 @@ function isIdentityPageMap(ram: Uint8Array, directory: number): boolean {
 
 /**
  * Move a flat 32-bit guest between stopped engines. The caller owns the
- * execution boundary, device state and clock policy. This experiment uses a
- * fresh WWT CPU and copies RAM once, including pages the v86 JIT wrote directly.
+ * execution boundary, device state and clock policy. Shared guest RAM stays
+ * in place. The isolated CPU probe also supports copying between two memories.
  */
 export function handoffV86ToWwt(source: V86HandoffSource, target: WwtCpu): void {
     const from = cpuViews(source);
@@ -50,6 +50,10 @@ export function handoffV86ToWwt(source: V86HandoffSource, target: WwtCpu): void 
     }
     const ram = toPlainGuestMemory(source.mem8);
     if (ram.length !== target.mem8.length) throw new Error("CPU handoff RAM sizes differ");
+    const sharedRam = source.wasm_memory === target.wasm_memory;
+    if (sharedRam && ram.byteOffset !== target.mem8.byteOffset) {
+        throw new Error("CPU handoff shared RAM offsets differ");
+    }
     if (paging && !isIdentityPageMap(ram, (from.cr[3] & -4096) >>> 0)) {
         throw new Error("WWT handoff requires an identity page map");
     }
@@ -95,7 +99,7 @@ export function handoffV86ToWwt(source: V86HandoffSource, target: WwtCpu): void 
     }
     source.store_current_tsc();
     state.tsc.set(source.current_tsc);
-    target.mem8.set(ram);
+    if (!sharedRam) target.mem8.set(ram);
     target.restoreRegisters(state);
     const pc = to.instructionPointer[0] >>> 0;
     if (target.translate_address_system_read(pc) !== pc) {

@@ -43,6 +43,7 @@ export async function installWwtHypercall(
     cpuStateBase: number,
     assets?: { hypercall: BufferSource; d3d9Arena: BufferSource },
 ): Promise<WwtHypercall> {
+    if (machine.guestOffset) throw new Error("Native WWT hypercalls require zero-based guest RAM");
     const [bytes, arenaBytes] = await Promise.all([
         assets?.hypercall ?? loadWasmAsset("wwt-hypercall.wasm"),
         assets?.d3d9Arena ?? loadWasmAsset("wwt-d3d9-arena.wasm"),

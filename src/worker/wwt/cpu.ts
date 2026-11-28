@@ -158,6 +158,7 @@ export class WwtCpu {
 
     is_jumping = false;
     private readonly data: DataView;
+    private readonly guestData: DataView;
     private readonly words: Int32Array;
     private readonly bytes: Uint8Array;
     private readonly cycleBudget: Uint32Array;
@@ -200,9 +201,11 @@ export class WwtCpu {
         this.bytes = new Uint8Array(buffer);
         this.words = new Int32Array(buffer);
         this.data = new DataView(buffer);
-        this.mem8 = new Uint8Array(buffer, 0, memorySize);
-        this.mem16 = new Uint16Array(buffer, 0, memorySize >>> 1);
-        this.mem32s = new Int32Array(buffer, 0, memorySize >>> 2);
+        const guestOffset = machine.guestOffset ?? 0;
+        this.mem8 = new Uint8Array(buffer, guestOffset, memorySize);
+        this.mem16 = new Uint16Array(buffer, guestOffset, memorySize >>> 1);
+        this.mem32s = new Int32Array(buffer, guestOffset, memorySize >>> 2);
+        this.guestData = guestOffset ? new DataView(buffer, guestOffset, memorySize) : this.data;
         this.pageLimit = memorySize / PAGE;
         const views = cpuViewsForBuffer(buffer, cpuStateBase);
         this.reg32 = views.reg32;
@@ -391,7 +394,7 @@ export class WwtCpu {
         this.idtr_size[0] = 2047;
         this.sreg.set([0x10, 0x08, 0x10, 0x10, 0x18, 0x10]);
         for (let segment = 0; segment < 6; segment++) {
-            updateSegment(this, this.data, segment, this.sreg[segment]);
+            updateSegment(this, this.guestData, segment, this.sreg[segment]);
         }
         this.cr[0] = 0x23; // PE, MP and NE; no x87 emulation.
         this.protected_mode[0] = 1;
@@ -491,11 +494,11 @@ export class WwtCpu {
         if (directory === 0) return undefined;
         const pdeAt = directory + (address >>> 22) * 4;
         if (pdeAt + 4 > this.mem8.length) return undefined;
-        const pde = this.data.getUint32(pdeAt, true);
+        const pde = this.guestData.getUint32(pdeAt, true);
         if ((pde & 0x81) !== 1 || (write && !(pde & 2))) return undefined;
         const pteAt = ((pde & -PAGE) >>> 0) + ((address >>> 12) & 1023) * 4;
         if (pteAt + 4 > this.mem8.length) return undefined;
-        const pte = this.data.getUint32(pteAt, true);
+        const pte = this.guestData.getUint32(pteAt, true);
         if ((pte & 1) === 0 || (write && !(pte & 2))) return undefined;
         const physical = ((pte & -PAGE) | (address & (PAGE - 1))) >>> 0;
         return physical < this.mem8.length || external ? physical : undefined;
@@ -957,7 +960,7 @@ export class WwtCpu {
 
         const id = this.reg32[0];
         const esp = this.reg32[4] >>> 0;
-        const returnAddress = esp + 4 <= this.mem8.length ? this.data.getUint32(esp, true) : 0;
+        const returnAddress = esp + 4 <= this.mem8.length ? this.guestData.getUint32(esp, true) : 0;
         const portIo = (code === F.PRIVILEGED_INSTRUCTION || code === F.ILLEGAL_INSTRUCTION)
             && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false, this.allowOpenBus);
         if (portIo) {
@@ -970,14 +973,14 @@ export class WwtCpu {
             this.recentPorts[index + 5] = this.reg32[4];
         }
         const privileged = ((code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
-            && emulateProtectedInstruction(this, this.data, eip))
+            && emulateProtectedInstruction(this, this.guestData, eip))
             || ((code === F.GENERAL_PROTECTION || code === F.UNSUPPORTED || code === F.ILLEGAL_INSTRUCTION)
-                && emulateDescriptorInstruction(this, this.data, eip));
+                && emulateDescriptorInstruction(this, this.guestData, eip));
         if (!portIo && !privileged) {
             if (code === F.UNSUPPORTED) this.logUntranslatable(eip);
             if (this.faultCount++ < 8) this.logGuestFault(code, eip, info);
             const present = (this.cr[0] & 0x80000000) !== 0 && this.translateAddress(info, false, true) !== undefined;
-            if (!deliverProtectedFault(this, this.data, F, code, eip, info, present)) return undefined;
+            if (!deliverProtectedFault(this, this.guestData, F, code, eip, info, present)) return undefined;
         } else if (privileged) {
             this.retireEmulatedInstruction(cpu);
         }
