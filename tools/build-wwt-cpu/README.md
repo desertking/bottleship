@@ -19,7 +19,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `eebafa8b3ef06b75a73fdc3d0feb63a50dd938c257ab927c2459f4795e8ddf5e`.
+The shipped fast compiler SHA-256 is `93e5b8ded8b2888404f69599c588271908e888c41cc73e7320f5b9c1b7e340d8`.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 

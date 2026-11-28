@@ -11,6 +11,7 @@ const operations = {
     add: [0xde, 0xc1],
     sub: [0xde, 0xe9],
     mul: [0xde, 0xc9],
+    addMem32: [0xd8, 0x40, 32],
     mulMem32: [0xd8, 0x48, 32],
     mulMem64: [0xdc, 0x48, 16],
     div: [0xde, 0xf9],
@@ -49,7 +50,7 @@ async function makeMachine(file: string) {
             ...(op === "mulMem32" ? [0xd9, 0x40, 36] : [0xdd, 0x40, 8]), // fld first operand
             ...(binary ? [0xdd, 0x40, 16] : []), // fld qword [eax+16]
             ...bytes,
-            ...(["add", "sub", "mul", "mulMem32", "mulMem64", "div", "divSticky", "sqrt", "sqrtSticky"].includes(op) ? [0xdb, 0x3a] : []), // fstp tbyte [edx]
+            ...(["add", "sub", "mul", "addMem32", "mulMem32", "mulMem64", "div", "divSticky", "sqrt", "sqrtSticky"].includes(op) ? [0xdb, 0x3a] : []), // fstp tbyte [edx]
             ...(op === "compareFlags" ? [0x9c, 0x8f, 0x42, 12] : []), // pushfd; pop [edx+12]
             0xdd, 0x7a, 16, // fnstsw [edx+16]
             0xc3,
@@ -94,7 +95,7 @@ test("inline x87 matches the extended path in results, flags and stack position"
         [1 + 2 ** -24, 2 ** -54], [1 + 3 * 2 ** -24, -(2 ** -54)],
     ];
     try {
-        for (const cw of [0x007f, 0x027f, 0x037f, 0x067f, 0x0a7f, 0x0e7f]) {
+        for (const cw of [0x007f, 0x017f, 0x027f, 0x037f, 0x067f, 0x077f, 0x0a7f, 0x0e7f]) {
             for (const [first, second] of values) {
                 for (const op of Object.keys(operations) as Operation[]) {
                     expect(fast.run(op, cw, first, second), `${op}, ${cw.toString(16)}, ${first}, ${second}`)
@@ -109,11 +110,16 @@ test("inline x87 matches the extended path in results, flags and stack position"
         const evalX87 = functions.get(0);
         functions.set(0, null);
         try {
-            for (const op of ["add", "sub", "mul", "mulMem32", "mulMem64", "compare", "compareFlags", "storeFloat", "storeDouble", "storeInt"] as const) {
+            for (const op of ["add", "sub", "mul", "addMem32", "mulMem32", "mulMem64", "compare", "compareFlags", "storeFloat", "storeDouble", "storeInt"] as const) {
                 for (const cw of [0x007f, 0x027f]) {
                     expect(fast.run(op, cw, 1.25, 2.5)).toBe(exact.run(op, cw, 1.25, 2.5));
                 }
             }
+            for (const op of ["add", "sub", "mul", "addMem32", "mulMem32", "mulMem64"] as const) {
+                expect(fast.run(op, 0x037f, 1.25, 2.5)).toBe(exact.run(op, 0x037f, 1.25, 2.5));
+            }
+            // An inexact PC=64 sum must reach the extended evaluator.
+            expect(() => fast.run("add", 0x037f, 1, 2 ** -55)).toThrow(WebAssembly.RuntimeError);
             for (const op of ["add", "sub", "mul"] as const) {
                 expect(fast.run(op, 0x007f, 1.01, 1.02)).toBe(exact.run(op, 0x007f, 1.01, 1.02));
             }

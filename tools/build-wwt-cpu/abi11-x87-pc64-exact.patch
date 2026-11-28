@@ -1,0 +1,88 @@
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -174,7 +174,8 @@
+         if matches!(kind, 0..=3 | 7..=10) {
+             self.get(cw);
+             let (mask, value) = match kind {
+-                0..=3 | 10 => (0xd3f, 0x3f), // 24 or 53 bits, nearest, masked exceptions
++                0..=2 => (0xc3f, 0x3f), // check precision in x87_arithmetic
++                3 | 10 => (0xd3f, 0x3f), // 24 or 53 bits, nearest, masked exceptions
+                 _ => (0xc3f, 0x3f), // stores ignore precision control
+             };
+             self.x87_emit([
+@@ -243,9 +244,14 @@
+         self.get(cw);
+         self.x87_emit([W::I32Const(0x200), W::I32And, W::If(BlockType::Empty)]);
+         if kind <= 2 && !exact_product {
+-            self.x87_double_inexact(kind, args, s);
++            self.x87_double_inexact(kind, args, s, true);
+         }
+         self.emit(W::Else);
++        if kind <= 2 {
++            // The reserved precision encoding still uses the extended helper.
++            self.get(cw);
++            self.x87_emit([W::I32Const(0x100), W::I32And, W::BrIf(1)]);
++        }
+         if !exact_product {
+             self.x87_check_single_midpoint(kind, s);
+         }
+@@ -309,14 +315,23 @@
+         ]);
+     }
+ 
+-    fn x87_double_inexact(&mut self, kind: u32, args: &[V], s: Locals) {
++    fn x87_double_inexact(&mut self, kind: u32, args: &[V], s: Locals, check_extended: bool) {
++        // PC=24 and PC=53 can skip the exactness check when PE is already
++        // set. PC=64 needs an exact binary64 result even with sticky PE.
+         self.get(args[6]);
+-        self.x87_emit([
+-            W::I32Const(32),
+-            W::I32And,
+-            W::I32Eqz,
+-            W::If(BlockType::Empty),
+-        ]);
++        self.x87_emit([W::I32Const(32), W::I32And, W::I32Eqz]);
++        if check_extended {
++            self.get(args[1]);
++            self.x87_emit([
++                W::I32Const(8),
++                W::I32ShrU,
++                W::I32Const(1),
++                W::I32And,
++                W::LocalTee(s.exponent),
++                W::I32Or,
++            ]);
++        }
++        self.emit(W::If(BlockType::Empty));
+         if kind == 2 {
+             // The exact product has its least set bit at the sum of the two
+             // operands' least set bit positions. Compare it to the result ULP.
+@@ -347,7 +362,17 @@
+             self.x87_sum_error(kind, s);
+             self.x87_emit([W::F64Const(0.0.into()), W::F64Ne]);
+         }
+-        self.x87_emit([W::LocalSet(s.inexact), W::End]);
++        if check_extended {
++            self.x87_emit([
++                W::LocalTee(s.inexact),
++                W::LocalGet(s.exponent),
++                W::I32And,
++                W::BrIf(2),
++            ]);
++        } else {
++            self.emit(W::LocalSet(s.inexact));
++        }
++        self.emit(W::End);
+     }
+ 
+     /// Exact error of the nearest binary64 sum (FastTwoSum).
+@@ -463,7 +488,7 @@
+                 // The intermediate can hide an inexact result even when its
+                 // rounded value already fits in binary32.
+                 self.x87_emit([W::LocalGet(s.inexact), W::I32Eqz, W::If(BlockType::Empty)]);
+-                self.x87_double_inexact(kind, args, s);
++                self.x87_double_inexact(kind, args, s, false);
+                 self.emit(W::End);
+             }
+         }
