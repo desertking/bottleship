@@ -14,7 +14,7 @@ import {
 } from '../../src/worker/backends/webgpu/shared/present-geometry';
 import { publishPresentedClient } from '../../src/worker/runtime/windowing/fullscreen-window';
 import { writePlacedQuad } from '../../src/worker/backends/webgpu/postfx/post-fx-chain';
-import { publishCreateDeviceHostView } from '../../src/worker/modules/d3d8/device-lifecycle';
+import { publishCreateDeviceHostView, readD3D8ResetParams } from '../../src/worker/modules/d3d8/device-lifecycle';
 import { createDeviceExports } from '../../src/worker/modules/d3d8/device';
 import { devices } from '../../src/worker/modules/d3d8/shared-state';
 import { D3D9Device } from '../../src/worker/backends/webgpu/d3d9/d3d9-device';
@@ -186,7 +186,7 @@ test('D3D9 Present places a windowed frame at its device window; a fullscreen fr
 test('a windowed D3D8 Reset publishes no view; a fullscreen one sets the mode', () => {
     const adapter = Object.create(D3D8DeviceAdapter.prototype) as object;
     const stubs: Record<string, unknown> = {
-        applyPresentMultiSampleType: () => true, setPresentationInterval: () => {}, flushProgrammablePending: () => {},
+        applyPresentMultiSampleType: () => true, setPresentationInterval: () => {}, submitProgrammablePending: () => {},
         dropPresentComposite: () => {}, clearTextureBindings: () => {}, initDefaultStates: () => {}, transforms: new Map(),
     };
     for (const [k, value] of Object.entries(stubs)) {
@@ -197,10 +197,10 @@ test('a windowed D3D8 Reset publishes no view; a fullscreen one sets the mode', 
     view.setUint32(16, 640, true);
     view.setUint32(20, 480, true);
     view.setUint32(16 + 28, 1, true);
-    expect((adapter as D3D8DeviceAdapter).reset(16, mem)).toBe(0);
+    expect((adapter as D3D8DeviceAdapter).reset(readD3D8ResetParams(mem, 16))).toBe(0);
     expect(published).toEqual([]);
     view.setUint32(16 + 28, 0, true);
-    expect((adapter as D3D8DeviceAdapter).reset(16, mem)).toBe(0);
+    expect((adapter as D3D8DeviceAdapter).reset(readD3D8ResetParams(mem, 16))).toBe(0);
     expect(published).toEqual([{ x: 0, y: 0, width: 640, height: 480 }]);
 });
 
