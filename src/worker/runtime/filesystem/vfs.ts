@@ -1359,9 +1359,9 @@ export class VirtualFileSystem {
         await this.overlay.flushFile(path, requireDurable);
     }
 
-    async flushAll(): Promise<void> {
+    async flushAll(requireDurable = false): Promise<void> {
         if (!this.overlay) return;
-        await this.overlay.flushAll();
+        await this.overlay.flushAll(requireDurable);
     }
 
     async deleteFile(path: string): Promise<boolean> {
@@ -2652,7 +2652,7 @@ class OpfsOverlay {
      * Persist the shadow set to the container sidecar (sibling of overlay/, so it is never
      * visible to the guest through C:\). Prunes tombstones whose overlay file is gone.
      */
-    private async saveShadowIndex(): Promise<void> {
+    private async saveShadowIndex(requireDurable: boolean): Promise<void> {
         if (!this.container || !this.shadowDirty) return;
         try {
             for (const k of Array.from(this.shadowed)) {
@@ -2666,6 +2666,7 @@ class OpfsOverlay {
             this.shadowDirty = false;
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `OPFS: saveShadowIndex failed: ${e}`);
+            if (requireDurable) throw e;
         }
     }
 
@@ -3567,26 +3568,26 @@ class OpfsOverlay {
      * late in a session were lost on relaunch and the guest had to re-create them on
      * the next run (the "create -> not found -> crash, relaunch, repeat" symptom).
      */
-    async flushAll(): Promise<void> {
+    async flushAll(requireDurable = false): Promise<void> {
         // Settle in-flight CloseHandle commits FIRST: flushFile holds a sync access
         // handle, and OPFS refuses a WritableFileStream on a file one is open on — so
         // draining first makes the drain fail on exactly the files a commit just touched.
-        await this.settlePendingFlushes();
-        await this.drainWriters();
+        await this.settlePendingFlushes(requireDurable);
+        await this.drainWriters(requireDurable);
         // ...and again for anything the drain kicked off.
-        await this.settlePendingFlushes();
+        await this.settlePendingFlushes(requireDurable);
         // Persist CoW tombstones so a relaunch re-opens the truncated state, not stale ROM.
-        await this.saveShadowIndex();
+        await this.saveShadowIndex(requireDurable);
     }
 
-    private async settlePendingFlushes(): Promise<void> {
+    private async settlePendingFlushes(requireDurable: boolean): Promise<void> {
         for (const p of Array.from(this.pendingFlushes.values())) {
-            try { await p; } catch { /* commit error already logged in flushFile */ }
+            try { await p; } catch (e) { if (requireDurable) throw e; }
         }
     }
 
     /** Flush each cached writer's buffer and CLOSE it so its bytes commit to OPFS. */
-    private async drainWriters(): Promise<void> {
+    private async drainWriters(requireDurable: boolean): Promise<void> {
         if (this.writerCleanupTimer !== null) {
             clearTimeout(this.writerCleanupTimer);
             this.writerCleanupTimer = null;
@@ -3594,11 +3595,12 @@ class OpfsOverlay {
         const entries = Array.from(this.writerCache.entries());
         for (const [key, entry] of entries) {
             try {
-                if (this.writerCache.get(key) === entry) await this.flushFile(entry.path);
+                if (this.writerCache.get(key) === entry) await this.flushFile(entry.path, requireDurable);
             } catch (e) {
                 // Loud: the teardown barrier failing means the guest's last writes to
                 // this file did not reach OPFS (see flushWriteBuffer's fallback).
                 Logger.error(LogCategory.SYSTEM, `OPFS: drainWriters FAILED for "${key}" — writes may be lost: ${e}`);
+                if (requireDurable) throw e;
             }
         }
     }

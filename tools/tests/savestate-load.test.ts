@@ -205,6 +205,7 @@ describe("halt", () => {
             resume: () => { calls.push("resume"); paused = false; },
             isRunning: () => false,
             flushWriteBuffer: () => calls.push("flush"),
+            flushOverlay: async () => { calls.push("overlay"); },
             readiness: () => ready,
             sleep: async () => undefined,
             ...over,
@@ -230,6 +231,34 @@ describe("halt", () => {
         const h = io({ readiness: () => busy });
         await expect(haltAtSafePoint(h)).rejects.toBeInstanceOf(CaptureRefusal);
         expect(h.calls.filter(c => c === "pause").length).toBe(HALT_ATTEMPTS);
+    });
+
+    test("commits the overlay while paused and rechecks readiness before capturing", async () => {
+        const overlayBusy: Readiness = {
+            ready: false, blockers: [{ kind: "overlay-flush", detail: "open writer" }], restartableParks: 0,
+        };
+        let durable = false;
+        const h = io({
+            readiness: () => durable ? ready : overlayBusy,
+            flushOverlay: async () => {
+                expect(h.isPaused()).toBe(true);
+                durable = true;
+            },
+        });
+        const safe = await haltAtSafePoint(h);
+        safe.stillReady();
+        expect(h.calls).toEqual(["pause", "flush"]);
+        safe.release();
+        expect(h.calls).toEqual(["pause", "flush", "resume"]);
+    });
+
+    test("releases a running session when the overlay commit fails", async () => {
+        const h = io({
+            readiness: () => ({ ready: false, blockers: [{ kind: "overlay-flush", detail: "write" }], restartableParks: 0 }),
+            flushOverlay: async () => { throw new Error("storage unavailable"); },
+        });
+        await expect(haltAtSafePoint(h)).rejects.toThrow("storage unavailable");
+        expect(h.calls).toEqual(["pause", "flush", "resume"]);
     });
 });
 

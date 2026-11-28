@@ -330,7 +330,6 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
         const store = await gameStore(game);
         await sweepChunks(store.chunkStore);
         const known = new Set(await store.chunkStore.list());
-        const t = target(await overlayDigest());
         const t0 = performance.now();
         const safe = await halt();
         const haltedAt = performance.now();
@@ -342,6 +341,7 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
         };
         let result;
         try {
+            const t = target(await overlayDigest());
             result = await captureSession(t, known, () => safe.stillReady(), undefined, resume);
         } finally {
             resume();
