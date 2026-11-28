@@ -297,14 +297,30 @@ describe("kernel32 refusals", () => {
         resetVistaRuntimeState();
     });
 
-    test("an open toolhelp snapshot makes the capture refuse", () => {
+    test("an open toolhelp snapshot resumes enumeration at its saved cursor", () => {
         resetProcessApiState();
-        const handle = processExports.CreateToolhelp32Snapshot!({} as never, new Uint8Array(0x1000), [2, 0]);
+        const resources = System.getInstance().resourceProvider;
+        const ctx = {} as never;
+        const mem = new Uint8Array(0x1000);
+        const handle = processExports.CreateToolhelp32Snapshot!(ctx, mem, [2, 0]) as number;
         expect(handle).toBeGreaterThan(0);
         expect(handle).not.toBe(0xffffffff);
-        expect(() => captureKernel32State()).toThrow("toolhelp snapshots");
-        resetProcessApiState();
-        expect(() => captureKernel32State()).not.toThrow();
+        let restoredHandle = 0;
+        try {
+            expect(processExports.Process32First!(ctx, mem, [handle, 0x100])).toEqual({ value: 1, stackCleanup: 8 });
+            const first = mem.slice(0x100, 0x100 + 296);
+            expect(() => captureKernel32State()).not.toThrow();
+            const graph = newObjectGraph();
+            const id = graph.ref(resources.getKernelObject(handle), 'toolhelp snapshot');
+            const restored = restoreObjectGraph(graph.objects).object(id);
+            restoredHandle = resources.registerKernelObject(restored);
+            expect(processExports.Process32Next!(ctx, mem, [restoredHandle, 0x100])).toEqual({ value: 0, stackCleanup: 8 });
+            expect(processExports.Process32First!(ctx, mem, [restoredHandle, 0x100])).toEqual({ value: 1, stackCleanup: 8 });
+            expect(mem.slice(0x100, 0x100 + 296)).toEqual(first);
+        } finally {
+            resources.unregisterKernelObject(handle);
+            if (restoredHandle) resources.unregisterKernelObject(restoredHandle);
+        }
     });
 });
 
