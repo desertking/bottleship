@@ -11,7 +11,7 @@ const methods = new Set([
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory',
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
-    'resolveRomMediaPath',
+    'resolveRomMediaPath', 'listOverlayEntries', 'describeOverlay', 'rehydrateSavestateHandle',
 ]);
 const pathMethods = new Set([
     'open', 'openSync', 'flushFile', 'truncateAt', 'fileExists', 'hasRomFile',
@@ -20,7 +20,7 @@ const pathMethods = new Set([
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
-const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'truncateAt']);
+const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'truncateAt', 'describeOverlay']);
 
 type RemoteHandle = VfsFileHandle & { childHandle: number };
 type Request = { method: string; args: unknown[] };
@@ -212,6 +212,16 @@ export function createChildVfsServer(vfs: VirtualFileSystem, buffer: SharedArray
     /** One request's answer. No await before the write unless an open has to go async. */
     const serve = async (method: string, args: unknown[]): Promise<unknown> => {
         if (!methods.has(method)) throw new Error(`Unsupported child VFS operation: ${method}`);
+        if (method === 'describeOverlay' && deferred.size) {
+            throw new Error('Child VFS: a file truncation is pending');
+        }
+        if (method === 'rehydrateSavestateHandle') {
+            const saved = args[0] as VfsFileHandle;
+            const handle = await vfs.open(saved.path, saved.access, 3);
+            if (!handle || handle.source !== saved.source) throw new Error(`Child VFS: cannot restore file ${saved.path}`);
+            vfs.setPosition(handle, saved.position, FILE_BEGIN);
+            return pack(handle);
+        }
         let settled = settleDeferred(method, args);
         if (settled instanceof Promise) settled = await settled;
         if (settled !== NOT_ANSWERED) return settled;
@@ -378,6 +388,11 @@ export function createChildVfsClient(
             return bytes.length;
         },
         // Promise-returning methods retain their contract even though the transport is blocking.
+        rehydrateSavestateHandle: (saved: VfsFileHandle) => {
+            const handle = call('rehydrateSavestateHandle', [saved]) as RemoteHandle;
+            handle.sequentialFlag = saved.sequentialFlag;
+            return handle;
+        },
         flushAll: async () => { call('flushAll', []); },
         flushFile: async (path: string) => { call('flushFile', [path]); },
         ensureOverlayIndex: async () => {},

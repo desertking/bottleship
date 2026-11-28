@@ -368,6 +368,8 @@ export class VirtualFileSystem {
         return this.overlay ? this.overlay.listEntries() : { entries: [], shadowed: [] };
     }
 
+    rehydrateSavestateHandle(saved: VfsFileHandle): VfsFileHandle { return saved; }
+
     async describeOverlay(): Promise<string[]> {
         return this.overlay ? this.overlay.describeEntries() : [];
     }

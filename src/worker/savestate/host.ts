@@ -24,6 +24,7 @@ export interface BootIdentity {
     configHash: string;
     bootLayout: string;
     legacyLayouts: string[];
+    child?: true;
 }
 
 /** @transient(identity of the current boot, recomputed at every entry point) */
@@ -66,6 +67,7 @@ function withoutBlockIndex(manifest: unknown): unknown {
 
 export async function noteBootIdentity(input: {
     gameId: string; manifest: unknown; entries: BundleEntryKey[]; config: Record<string, unknown>; layout: BootLayout;
+    child?: true;
 }): Promise<BootIdentity> {
     const entries = input.entries.filter(e => !isPackingOnlyEntry(e.name)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map(e => [e.name, e.size, e.crc32 ?? null]);
@@ -92,9 +94,12 @@ export async function noteBootIdentity(input: {
         configHash: await sha256Hex(text(safeJson(guestConfig(input.config)))),
         bootLayout: await sha256Hex(text(safeJson(layout))),
         legacyLayouts,
+        ...(input.child && { child: true }),
     };
     return boot;
 }
+
+export function currentBootIdentity(): BootIdentity | null { return boot; }
 
 export { savestatesEnabled };
 
@@ -159,7 +164,9 @@ function checkSlotName(slot: string): string {
 }
 
 function gameDir(): string {
-    return gameIdToContainerDir(requireBoot().gameId);
+    const identity = requireBoot();
+    const game = gameIdToContainerDir(identity.gameId);
+    return identity.child ? `${game}-child-${identity.contentHash.slice(0, 24)}` : game;
 }
 
 export interface SavestateStorage {
