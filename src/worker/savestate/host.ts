@@ -70,22 +70,28 @@ export async function noteBootIdentity(input: {
     const entries = input.entries.filter(e => !isPackingOnlyEntry(e.name)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map(e => [e.name, e.size, e.crc32 ?? null]);
     const layout = input.layout;
-    const thunks: Array<[number, string]> = [];
-    let added = 0;
-    for (const [id, name] of layout.thunks) {
-        const qualified = name.toLowerCase();
-        if (qualified === 'kernel32:openfilemappingw' || qualified === 'kernelbase:openfilemappingw') {
-            added++;
-        } else {
-            thunks.push([id - added, name]);
+    const legacyLayouts: string[] = [];
+    let thunks = layout.thunks;
+    for (const exports of [
+        ['netapi32:netstatisticsget'],
+        ['kernel32:openfilemappingw', 'kernelbase:openfilemappingw'],
+    ]) {
+        const prior: Array<[number, string]> = [];
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            if (exports.includes(name.toLowerCase())) removed++;
+            else prior.push([id - removed, name]);
         }
+        if (removed === 0) continue;
+        thunks = prior;
+        legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules: layout.modules }))));
     }
     boot = {
         gameId: input.gameId,
         contentHash: await sha256Hex(text(safeJson([withoutBlockIndex(input.manifest), entries]))),
         configHash: await sha256Hex(text(safeJson(guestConfig(input.config)))),
         bootLayout: await sha256Hex(text(safeJson(layout))),
-        legacyLayouts: added > 0 ? [await sha256Hex(text(safeJson({ thunks, modules: layout.modules })))] : [],
+        legacyLayouts,
     };
     return boot;
 }
