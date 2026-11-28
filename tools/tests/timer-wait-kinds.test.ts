@@ -86,6 +86,21 @@ describe("timer wheel entries are kinds plus data", () => {
         expect(seen).toEqual([[0x77, 9, id]]);
     });
 
+    test("Miles periodic deadlines retain their phase across late polls and savestates", () => {
+        const wheel = new TimerWheel();
+        wheel.bind(TimerKind.MSS_TIMER, () => {});
+        wheel.add(14, true, TimerKind.MSS_TIMER, 1, 0);
+        expect(wheel.poll(23)).toBe(1);
+        expect(wheel.nextFireIn(23)).toBe(5);
+
+        const restored = new TimerWheel();
+        restored.bind(TimerKind.MSS_TIMER, () => {});
+        restored.restoreState(wheel.captureState());
+        expect(restored.poll(28)).toBe(1);
+        expect(restored.poll(100)).toBe(1);
+        expect(restored.nextFireIn(100)).toBe(12);
+    });
+
     test("a second, different handler for a kind is refused; replace and clear are explicit", () => {
         const kind = TimerKind.THREADPOOL_WAIT;
         const saved = getTimerHandler(kind);

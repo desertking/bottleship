@@ -1396,10 +1396,13 @@ export class Scheduler {
      * polled at a boundary, so without this a thread running pure guest code holds every
      * Sleep(1) for a whole slice even after the app asked for timeBeginPeriod(1). At the NT
      * default (15.6ms) the result always exceeds the normal slice and changes nothing.
+     * The WWT wall-clock budget can use the wheel's deadline directly. It limits
+     * time until polling, while the wheel still controls when callbacks are due.
      */
-    timerSliceBudgetMs(): number {
+    timerSliceBudgetMs(roundToGuestResolution = true): number {
         const d = this.timerWheel.nextFireIn(this.timeService.nowMs());
         if (!Number.isFinite(d)) return 0;
+        if (!roundToGuestResolution) return Math.max(1, d);
         const res = this.timeService.timerResolutionMs;
         return Math.max(res, Math.ceil(d / res) * res);
     }
