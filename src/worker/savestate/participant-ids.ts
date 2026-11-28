@@ -42,6 +42,7 @@ export const PARTICIPANT_IDS = [
     'winsock',
     'msacm32',
     'dbghelp',
+    'imagehlp',
     'd3d8',
     'dispatcher',
     'callback-frames',
