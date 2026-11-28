@@ -75,6 +75,9 @@ export async function noteBootIdentity(input: {
     const legacyLayouts: string[] = [];
     let thunks = layout.thunks;
     for (const exports of [
+        ['kernel32:addvectoredexceptionhandler', 'kernel32:removevectoredexceptionhandler',
+            'kernelbase:addvectoredexceptionhandler', 'kernelbase:removevectoredexceptionhandler',
+            'ntdll:rtladdvectoredexceptionhandler', 'ntdll:rtlremovevectoredexceptionhandler'],
         ['netapi32:netstatisticsget'],
         ['kernel32:openfilemappingw', 'kernelbase:openfilemappingw'],
     ]) {

@@ -118,9 +118,9 @@ describe('binding policy', () => {
         expect(await startImageKey(wwt, 'schema')).not.toBe(await startImageKey({ ...wwt, configHash: 'other' }, 'schema'));
     });
 
-    it('finds unchanged legacy images after the statistics and wide file-mapping exports shift thunk IDs', async () => {
+    it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
-        const modules = ['kernel32', 'kernelbase', 'netapi32', 'gdi32'];
+        const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];
         const original = await noteBootIdentity({ ...input, layout: { thunks: [
             [10, 'kernel32:OpenFileMappingA'], [11, 'kernel32:MapViewOfFile'], [12, 'kernelbase:MapViewOfFile'],
             [13, 'netapi32:NetApiBufferFree'], [14, 'gdi32:GetDeviceCaps'],
@@ -130,19 +130,28 @@ describe('binding policy', () => {
             [13, 'kernelbase:OpenFileMappingW'], [14, 'kernelbase:MapViewOfFile'],
             [15, 'netapi32:NetApiBufferFree'], [16, 'gdi32:GetDeviceCaps'],
         ], modules } });
-        const actual = await noteBootIdentity({ ...input, layout: { thunks: [
+        const withStatistics = await noteBootIdentity({ ...input, layout: { thunks: [
             [10, 'kernel32:OpenFileMappingA'], [11, 'kernel32:OpenFileMappingW'], [12, 'kernel32:MapViewOfFile'],
             [13, 'kernelbase:OpenFileMappingW'], [14, 'kernelbase:MapViewOfFile'],
             [15, 'netapi32:NetApiBufferFree'], [16, 'netapi32:NetStatisticsGet'], [17, 'gdi32:GetDeviceCaps'],
+        ], modules } });
+        const actual = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'kernel32:AddVectoredExceptionHandler'], [11, 'kernel32:RemoveVectoredExceptionHandler'],
+            [12, 'kernel32:OpenFileMappingA'], [13, 'kernel32:OpenFileMappingW'], [14, 'kernel32:MapViewOfFile'],
+            [15, 'kernelbase:OpenFileMappingW'], [16, 'kernelbase:MapViewOfFile'],
+            [17, 'ntdll:RtlAddVectoredExceptionHandler'], [18, 'ntdll:RtlRemoveVectoredExceptionHandler'],
+            [19, 'netapi32:NetApiBufferFree'], [20, 'netapi32:NetStatisticsGet'], [21, 'gdi32:GetDeviceCaps'],
         ], modules } });
         const oldKey: CompatibilityKey = { ...KEY, ...original, cpuBackend: 'wwt-i386' };
         const current: CompatibilityKey = { ...oldKey, ...actual, buildSha: 'new' };
         const [, oldManifestKey] = await startImageKeys(oldKey, []);
         const [, mappingManifestKey] = await startImageKeys({ ...oldKey, ...withMapping }, []);
+        const [, statisticsManifestKey] = await startImageKeys({ ...oldKey, ...withStatistics }, []);
         if (!oldManifestKey || !mappingManifestKey) throw new Error('legacy manifest key missing');
         expect(withMapping.legacyLayouts).toEqual([original.bootLayout]);
-        expect(actual.legacyLayouts).toEqual([withMapping.bootLayout, original.bootLayout]);
-        const [canonical, currentManifestKey, mappingFallback, fallback] = await startImageKeys(current, actual.legacyLayouts);
+        expect(actual.legacyLayouts).toEqual([withStatistics.bootLayout, withMapping.bootLayout, original.bootLayout]);
+        const [canonical, currentManifestKey, statisticsFallback, mappingFallback, fallback] = await startImageKeys(current, actual.legacyLayouts);
+        expect(statisticsFallback).toBe(statisticsManifestKey);
         expect(mappingFallback).toBe(mappingManifestKey);
         expect(fallback).toBe(oldManifestKey);
         const src = await source();
@@ -161,7 +170,7 @@ describe('binding policy', () => {
         v.io.verifySlot = bytes => { expect(checkSavestate(target, bytes).reasons).toEqual([]); };
         const keys = await startImageKeys(current, actual.legacyLayouts);
         expect(await stageStartImageCandidates(v.io, keys, 'ov')).toMatchObject({ kind: 'staged', key: oldManifestKey });
-        expect(v.fetched).toEqual([`${canonical}.json`, `${currentManifestKey}.json`, `${mappingManifestKey}.json`, `${oldManifestKey}.json`, `${oldManifestKey}.bss`]);
+        expect(v.fetched).toEqual([`${canonical}.json`, `${currentManifestKey}.json`, `${statisticsManifestKey}.json`, `${mappingManifestKey}.json`, `${oldManifestKey}.json`, `${oldManifestKey}.bss`]);
         expect(v.pending).toEqual([START_IMAGE_SLOT]);
         expect(checkSavestate({ ...target, acceptsBootLayout: () => false }, out.slot).reasons).toEqual(['bootLayout differs']);
         const incompatible = { ...current, participants: { cpu: { version: 1, schemaHash: 'other' } } };
