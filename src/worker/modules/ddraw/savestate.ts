@@ -9,7 +9,7 @@ import { isDDrawExclusiveFullscreen } from './gdi-visibility';
 import { surfaceAt } from './helpers';
 import { DDSCAPS_3DDEVICE } from './constants';
 import {
-    BITMAP_TEXTURE_FIELDS, Direct3DViewport3Object, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
+    BITMAP_TEXTURE_FIELDS, Direct3DTexture2Object, Direct3DViewport3Object, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
     gpuHoldsLatest, isRenderSurface, type DirectDrawSurfaceState, type SavedSurfaceObject,
 } from './com-objects';
 import { recountLostSurfaces } from '../../core/gpu/gpu-device-loss-contract';
@@ -17,7 +17,7 @@ import {
     DirectDrawClipperObject, DirectDrawObject, DirectDrawPaletteObject, type SavedClipper, type SavedPalette,
 } from './com-objects-ddraw';
 import { captureTearOffs, restoreTearOffs } from './com-tearoff';
-import type { ComBaseState } from '../../core/com/base-com-object';
+import { BaseComObject, type ComBaseState } from '../../core/com/base-com-object';
 
 export interface DDrawState {
     display: DDrawContext['display'];
@@ -147,6 +147,13 @@ function refusing<T>(run: () => T): T {
 }
 
 export function registerDDrawCodecs(): void {
+    objectCodecs.add<Direct3DTexture2Object>({
+        tag: 'ddraw-texture2',
+        matches: (o): o is Direct3DTexture2Object => o instanceof Direct3DTexture2Object,
+        capture: (o) => ({ base: BaseComObject.captureComBase(o), surfaceHandle: o.getSurfaceHandle() }),
+        restore: (s: { base: ComBaseState; surfaceHandle: number }) =>
+            BaseComObject.restoreComBase(() => new Direct3DTexture2Object(0, s.surfaceHandle), s.base),
+    });
     objectCodecs.add<Direct3DViewport3Object>({
         tag: 'ddraw-viewport3',
         matches: (o): o is Direct3DViewport3Object => o instanceof Direct3DViewport3Object,

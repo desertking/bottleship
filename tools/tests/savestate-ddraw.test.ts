@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import {
-    BITMAP_TEXTURE_FIELDS, Direct3DViewport3Object, DirectDrawSurfaceObject, RENDER_SURFACE_FIELDS, SURFACE_FIELDS, awaitsTextureAfterRestore,
+    BITMAP_TEXTURE_FIELDS, Direct3DTexture2Object, Direct3DViewport3Object, DirectDrawSurfaceObject, RENDER_SURFACE_FIELDS, SURFACE_FIELDS, awaitsTextureAfterRestore,
     captureSurfaceState, restoreSurfaceState, textureCreatedAfterRestore, type DirectDrawSurfaceState,
 } from "../../src/worker/modules/ddraw/com-objects";
 import { DirectDrawClipperObject, DirectDrawObject, DirectDrawPaletteObject } from "../../src/worker/modules/ddraw/com-objects-ddraw";
@@ -79,6 +79,18 @@ function graphRoundTrip<T>(obj: T): { first: string; again: string; restored: T;
 }
 
 const comBase = (o: BaseComObject) => BaseComObject.captureComBase(o);
+
+test("Texture2 restores the COM wrapper with its original surface handle", () => {
+    const texture = new Direct3DTexture2Object(0x2000, 0x4000);
+    try {
+        const { first, again, restored } = graphRoundTrip(texture);
+        expect(again).toBe(first);
+        expect(restored.getSurfaceHandle()).toBe(0x4000);
+        expect(comBase(restored)).toEqual(comBase(texture));
+    } finally {
+        SystemResourceProvider.getInstance().unregisterComObject(comBase(texture).handle);
+    }
+});
 
 test("Viewport3 restores COM identity, clipping and device state", () => {
     const viewport = new Direct3DViewport3Object(0x2000);
