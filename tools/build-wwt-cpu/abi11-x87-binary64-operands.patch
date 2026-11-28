@@ -1,0 +1,376 @@
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -135,6 +135,8 @@
+     fpu_top: Option<(BlockId, V, u32)>,
+     fpu_slots: [Option<V>; 8],
+     fpu_extended: [Option<fpu::Ext>; 8],
++    fpu_mirrors: [Option<V>; 8],
++    fpu_addresses: [Option<V>; 8],
+     fpu_tag: Option<(BlockId, V)>,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+@@ -262,6 +264,8 @@
+         fpu_top: None,
+         fpu_slots: [None; 8],
+         fpu_extended: [None; 8],
++        fpu_mirrors: [None; 8],
++        fpu_addresses: [None; 8],
+         fpu_tag: None,
+         unsupported: vec![],
+         extra_entries: vec![],
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -45,6 +45,8 @@
+ pub(super) struct Ext {
+     pub lo: V,
+     pub hi: V,
++    /// Exact binary64 origin available in this block.
++    pub binary64: Option<V>,
+ }
+ 
+ fn sti(r: Register) -> u32 {
+@@ -67,20 +69,29 @@
+     /// Address of physical register for st(i) (relative to the CPU struct
+     /// base; the load/store adds the FPU_ST offset).
+     pub(super) fn st_addr(&mut self, i: u32) -> V {
++        let slot = self.fpu_slot(i);
++        if let Some(addr) = self.fpu_addresses[slot] {
++            return addr;
++        }
+         let t = self.fpu_phys(i);
+         let off = self.bini(BinOp::I32Shl, t, 3);
+-        self.aop(BinOp::I32Add, CPU, off)
++        let addr = self.aop(BinOp::I32Add, CPU, off);
++        self.fpu_addresses[slot] = Some(addr);
++        addr
+     }
+ 
+     pub(super) fn st(&mut self, i: u32) -> V {
+-        let a = self.st_addr(i);
+-        self.emit(
+-            Ty::F64,
+-            Op::Load {
+-                addr: a,
+-                mem: Mem::native(8, cpu::FPU_ST),
+-            },
+-        )
++        let slot = self.fpu_slot(i);
++        if let Some(value) = self.fpu_mirrors[slot] {
++            return value;
++        }
++        let addr = self.st_addr(i);
++        let value = self.emit(Ty::F64, Op::Load {
++            addr,
++            mem: Mem::native(8, cpu::FPU_ST),
++        });
++        self.fpu_mirrors[slot] = Some(value);
++        value
+     }
+ 
+     pub(super) fn set_st(&mut self, i: u32, v: V) {
+@@ -97,6 +108,8 @@
+     }
+ 
+     fn set_st_mirror(&mut self, i: u32, v: V) {
++        let slot = self.fpu_slot(i);
++        self.fpu_mirrors[slot] = Some(v);
+         let a = self.st_addr(i);
+         self.effect(Op::Store {
+             addr: a,
+@@ -133,7 +146,7 @@
+     fn ext_from_f64(&mut self, v: V) -> Ext {
+         let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
+         let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
+-        Ext { lo, hi }
++        Ext { lo, hi, binary64: Some(v) }
+     }
+ 
+     pub(super) fn ext_st(&mut self, i: u32) -> Ext {
+@@ -162,17 +175,29 @@
+         let ext = Ext {
+             lo: self.emit(Ty::I64, Op::CallHelper(Helper::ExtLoOrF64, vec![tagged, lo, f])),
+             hi: self.emit(Ty::I32, Op::CallHelper(Helper::ExtHiOrF64, vec![tagged, hi, f])),
++            binary64: None,
+         };
+         self.fpu_extended[slot] = Some(ext);
+         ext
+     }
+ 
+     pub(super) fn set_ext(&mut self, i: u32, ext: Ext) {
+-        let f = self.emit(
+-            Ty::F64,
+-            Op::CallHelper(Helper::F80ToF64, vec![ext.lo, ext.hi]),
+-        );
+-        self.set_st_mirror(i, f);
++        let mirror = if let Some(value) = ext.binary64 {
++            // The extended round trip preserves all binary64 bits except
++            // that it quiets signaling NaNs in the architectural mirror.
++            let bits = self.un(UnOp::I64ReinterpretF64, value);
++            let exponent_and_fraction = self.c64(0x7fff_ffff_ffff_ffff);
++            let magnitude = self.bin(BinOp::I64And, bits, exponent_and_fraction);
++            let infinity = self.c64(0x7ff0_0000_0000_0000);
++            let nan = self.bin(BinOp::I64GtU, magnitude, infinity);
++            let quiet_bit = self.c64(0x0008_0000_0000_0000);
++            let quiet_bits = self.bin(BinOp::I64Or, bits, quiet_bit);
++            let mirror_bits = self.select(nan, quiet_bits, bits);
++            self.un(UnOp::F64ReinterpretI64, mirror_bits)
++        } else {
++            self.emit(Ty::F64, Op::CallHelper(Helper::F80ToF64, vec![ext.lo, ext.hi]))
++        };
++        self.set_st_mirror(i, mirror);
+         self.save_ext(i, ext);
+     }
+ 
+@@ -190,7 +215,7 @@
+                 );
+                 let addr = self.addr_add(addr, 8);
+                 let hi = self.load(addr, 2, sp);
+-                Some(Ext { lo, hi })
++                Some(Ext { lo, hi, binary64: None })
+             }
+             OpKind::Memory => {
+                 let f = self.fload_mem(i)?;
+@@ -203,12 +228,14 @@
+     fn ext_op(&mut self, op: X87, a: Ext, b: Ext, option: u32) -> Ext {
+         let opcode = op as u32 | option << 8;
+         let cw = self.copy(FPU_CW);
+-        let lo = self.emit(Ty::I64, Op::X87(opcode, vec![CPU, cw, a.lo, a.hi, b.lo, b.hi, FPU_SW]));
++        let args = vec![CPU, cw, a.lo, a.hi, b.lo, b.hi, FPU_SW];
++        let binary64 = [a.binary64, b.binary64];
++        let lo = self.emit(Ty::I64, Op::X87(opcode, args, binary64));
+         let result = self.load_native(Ty::I32, 4, cpu::FPU_EXT_RESULT);
+         let flags = self.bini(BinOp::I32ShrU, result, 16);
+         self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, flags));
+         let hi = self.bini(BinOp::I32And, result, 0xffff);
+-        Ext { lo, hi }
++        Ext { lo, hi, binary64: None }
+     }
+ 
+     fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool) -> V {
+@@ -255,6 +282,8 @@
+         self.fpu_top = Some((self.cur, base, 0));
+         self.fpu_slots = [None; 8];
+         self.fpu_extended = [None; 8];
++        self.fpu_mirrors = [None; 8];
++        self.fpu_addresses = [None; 8];
+         (base, 0)
+     }
+ 
+@@ -647,13 +676,8 @@
+                     Some(v) => v,
+                     None => bail!(),
+                 };
+-                let v = self.emit(
+-                    Ty::F64,
+-                    Op::CallHelper(Helper::F80ToF64, vec![ext.lo, ext.hi]),
+-                );
+                 self.fpush_top();
+-                self.set_st_mirror(0, v);
+-                self.save_ext(0, ext);
++                self.set_ext(0, ext);
+             }
+             M::Fild => {
+                 if i.memory_size() == MemorySize::Int64 {
+@@ -677,6 +701,7 @@
+                     let raw = Ext {
+                         lo: exact,
+                         hi: null,
++                        binary64: None,
+                     };
+                     let ext = self.ext_op(X87::FromInt, raw, raw, 0);
+                     self.save_ext(0, ext);
+@@ -837,8 +862,14 @@
+             M::Fchs | M::Fabs | M::Fsqrt | M::Frndint => {
+                 let mut ext = self.ext_st(0);
+                 match m {
+-                    M::Fchs => ext.hi = self.bini(BinOp::I32Xor, ext.hi, 0x8000),
+-                    M::Fabs => ext.hi = self.bini(BinOp::I32And, ext.hi, 0x7fff),
++                    M::Fchs => {
++                        ext.hi = self.bini(BinOp::I32Xor, ext.hi, 0x8000);
++                        ext.binary64 = ext.binary64.map(|v| self.un(UnOp::F64Neg, v));
++                    }
++                    M::Fabs => {
++                        ext.hi = self.bini(BinOp::I32And, ext.hi, 0x7fff);
++                        ext.binary64 = ext.binary64.map(|v| self.un(UnOp::F64Abs, v));
++                    }
+                     M::Fsqrt => ext = self.ext_op(X87::Sqrt, ext, ext, 0),
+                     _ => ext = self.ext_op(X87::Round, ext, ext, 0),
+                 }
+@@ -875,6 +906,7 @@
+                 let zero = Ext {
+                     lo: self.c64(0),
+                     hi: self.c32(0),
++                    binary64: None,
+                 };
+                 let bits = self.ext_compare(a, zero, false);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+@@ -914,7 +946,7 @@
+                 let b = self.ext_st(sti(i.op1_register()));
+                 let lo = self.select(c, b.lo, a.lo);
+                 let hi = self.select(c, b.hi, a.hi);
+-                self.set_ext(0, Ext { lo, hi });
++                self.set_ext(0, Ext { lo, hi, binary64: None });
+             }
+             M::Fxam => {
+                 let v = self.st(0);
+@@ -1126,7 +1158,7 @@
+             }
+             if i.mnemonic() == M::Fnsave {
+                 for r in 0..8u32 {
+-                    let Ext { lo, hi } = self.ext_st(r);
++                    let Ext { lo, hi, .. } = self.ext_st(r);
+                     let p = at(self, 28 + r * 10);
+                     let mm = self.mem(8, sp);
+                     self.effect(Op::Store {
+@@ -1172,7 +1204,7 @@
+                     let lo = self.emit(Ty::I64, Op::Load { addr: p, mem: mm });
+                     let p = at(self, 36 + r * 10);
+                     let hi = self.load(p, 2, sp);
+-                    self.set_ext(r, Ext { lo, hi });
++                    self.set_ext(r, Ext { lo, hi, binary64: None });
+                 }
+             }
+         }
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -1204,7 +1204,7 @@
+             let p = at(self, 28);
+             self.store(p, mask, 4, sp);
+             for r in 0..8u32 {
+-                let super::fpu::Ext { lo, hi } = self.ext_st(r);
++                let super::fpu::Ext { lo, hi, .. } = self.ext_st(r);
+                 let p = at(self, 32 + r * 16);
+                 let mem = self.mem(8, sp);
+                 self.effect(Op::Store {
+@@ -1246,7 +1246,7 @@
+                 let lo = self.emit(Ty::I64, Op::Load { addr: p, mem });
+                 let p = at(self, 40 + r * 16);
+                 let hi = self.load(p, 2, sp);
+-                self.set_ext(r, super::fpu::Ext { lo, hi });
++                self.set_ext(r, super::fpu::Ext { lo, hi, binary64: None });
+             }
+             for r in 0..nxmm {
+                 let p = at(self, 160 + r * 16);
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -772,7 +772,8 @@
+     /// Lowered away by the flag pass.
+     Eflags,
+     CallHelper(Helper, Vec<V>),
+-    X87(u32, Vec<V>),
++    /// Exact extended operands, optionally with their binary64 origins.
++    X87(u32, Vec<V>, [Option<V>; 2]),
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -811,7 +812,8 @@
+             } => vec![*addr, *expected, *new],
+             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
+             Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
+-            Op::CallHelper(_, args) | Op::X87(_, args) => args.clone(),
++            Op::CallHelper(_, args) => args.clone(),
++            Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().copied()).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+@@ -836,7 +838,8 @@
+             } => vec![addr, expected, new],
+             Op::MemCopy { dst, src, len } => vec![dst, src, len],
+             Op::MemFill { dst, val, len } => vec![dst, val, len],
+-            Op::CallHelper(_, args) | Op::X87(_, args) => args.iter_mut().collect(),
++            Op::CallHelper(_, args) => args.iter_mut().collect(),
++            Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten()).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+@@ -1341,7 +1344,7 @@
+             ),
+             Op::Cond(cc) => write!(f, "cond.{}", cc.name()),
+             Op::Eflags => write!(f, "eflags"),
+-            Op::X87(op, args) => write!(f, "x87 {op:#x} {args:?}"),
++            Op::X87(op, args, binary64) => write!(f, "x87 {op:#x} {args:?} {binary64:?}"),
+             Op::CallHelper(h, args) => {
+                 write!(f, "helper.{h:?}(")?;
+                 for (i, a) in args.iter().enumerate() {
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2655,7 +2655,7 @@
+                     self.check_code_write_range(*dst, *len);
+                 }
+             }
+-            Op::X87(op, args) => self.x87(*op, args),
++            Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
+             Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
+                 // `select` evaluates all operands. Keep binary64 conversion
+                 // in the fallback branch when the register already has F80 data.
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -22,7 +22,7 @@
+ }
+ 
+ impl FnGen<'_, '_> {
+-    pub(super) fn x87(&mut self, op: u32, args: &[V]) {
++    pub(super) fn x87(&mut self, op: u32, args: &[V], binary64: [Option<V>; 2]) {
+         if !self.mem64() && matches!(op & 255, 0..=3 | 5..=10) {
+             let s = match self.x87_locals {
+                 Some(s) => s,
+@@ -42,7 +42,7 @@
+             };
+             self.emit(W::Block(BlockType::Result(ValType::I64)));
+             self.emit(W::Block(BlockType::Empty));
+-            self.x87_fast(op, args, s);
++            self.x87_fast(op, args, binary64, s);
+             self.emit(W::Br(1));
+             self.emit(W::End);
+             self.x87_call(op, args);
+@@ -74,7 +74,28 @@
+ 
+     /// Accept canonical signed zero and exactly representable normal values.
+     /// Extended subnormals, unnormals, NaNs and infinities take the original path.
+-    fn x87_operand(&mut self, lo: V, hi: V, dst: u32) {
++    fn x87_operand(&mut self, lo: V, hi: V, binary64: Option<V>, dst: u32) {
++        if let Some(value) = binary64 {
++            // Keep the same domain as extended decoding: finite normal
++            // binary64 values or either signed zero.
++            self.get(value);
++            self.x87_emit([
++                W::LocalTee(dst),
++                W::F64Abs,
++                W::I64ReinterpretF64,
++                W::LocalTee(self.tmp_i64),
++                W::I64Const(1 << 52),
++                W::I64Sub,
++                W::I64Const(0x7fe0_0000_0000_0000),
++                W::I64LtU,
++                W::LocalGet(self.tmp_i64),
++                W::I64Eqz,
++                W::I32Or,
++                W::I32Eqz,
++                W::BrIf(0),
++            ]);
++            return;
++        }
+         self.x87_exp(hi);
+         self.x87_emit([
+             W::I32Const(BIAS64 + 1),
+@@ -126,7 +147,7 @@
+         ]);
+     }
+ 
+-    fn x87_fast(&mut self, op: u32, args: &[V], s: Locals) {
++    fn x87_fast(&mut self, op: u32, args: &[V], binary64: [Option<V>; 2], s: Locals) {
+         let [_, cw, a_lo, a_hi, b_lo, b_hi, sw] = *args else {
+             unreachable!("x87 operands");
+         };
+@@ -151,9 +172,9 @@
+                 W::BrIf(0),
+             ]);
+         }
+-        self.x87_operand(a_lo, a_hi, s.a);
++        self.x87_operand(a_lo, a_hi, binary64[0], s.a);
+         if matches!(kind, 0..=3 | 5 | 6) {
+-            self.x87_operand(b_lo, b_hi, s.b);
++            self.x87_operand(b_lo, b_hi, binary64[1], s.b);
+         }
+         match kind {
+             0..=3 | 10 => self.x87_arithmetic(kind, args, s),

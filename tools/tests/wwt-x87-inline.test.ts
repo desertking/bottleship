@@ -133,3 +133,54 @@ test("inline x87 matches the extended path in results, flags and stack position"
         exact.machine.dispose();
     }
 });
+
+test("FLD m32/m64 and FXCH preserve exact stack values and NaN mirrors", async () => {
+    const raw32 = [0, 0x80000000, 1, 0x00400000, 0x3f812345, 0xff800000, 0x7f801234];
+    const raw64 = [0n, 1n << 63n, 1n, 1n << 51n, 0x3ff123456789abcdn,
+        0xfff0000000000000n, 0x7ff0000000001234n, 0xffffffffffffffffn];
+
+    async function run(file: string) {
+        const { machine } = await makeMachine(file);
+        try {
+            const cpu = machine.newCpu();
+            const a = machine.abi.cpu;
+            const view = new DataView(machine.memory.buffer);
+            const mem = new Uint8Array(machine.memory.buffer);
+            const entry = code + 0x1000;
+            mem.set([
+                0xdb, 0xe3, // fninit
+                0xdd, 0x40, 8, // fld qword [eax+8]
+                0xd9, 0x40, 24, // fld dword [eax+24]
+                0xd9, 0xc9, // fxch st(1)
+                0xdb, 0x3a, // fstp tbyte [edx]
+                0xd9, 0xe0, // fchs
+                0xc3,
+            ], entry);
+            const result = [];
+            for (const wide of raw64) {
+                for (const narrow of raw32) {
+                    view.setUint32(cpu + a.GPR, input, true);
+                    view.setUint32(cpu + a.GPR + 8, output, true);
+                    view.setUint32(cpu + a.GPR + 16, stack, true);
+                    view.setUint32(cpu + a.PREEMPT_AT, 0x70000000, true);
+                    view.setUint32(stack, machine.stopAddress, true);
+                    view.setBigUint64(input + 8, wide, true);
+                    view.setUint32(input + 24, narrow, true);
+                    expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+                    const top = view.getUint32(cpu + a.FPU_TOP, true);
+                    expect(top).toBe(7);
+                    result.push({
+                        tbyte: Buffer.from(mem.slice(output, output + 10)).toString("hex"),
+                        mirrors: [6, 7].map(slot => view.getBigUint64(cpu + a.FPU_ST + slot * 8, true)),
+                        signExponent: view.getUint32(cpu + a.FPU_EXT_HI! + 4 * top, true),
+                        significand: view.getBigUint64(cpu + a.FPU_EXT_LO! + 8 * top, true),
+                    });
+                }
+            }
+            return result;
+        } finally {
+            machine.dispose();
+        }
+    }
+    expect(await run("wwt_abi11.wasm")).toEqual(await run("wwt_wasm.wasm"));
+});
