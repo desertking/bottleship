@@ -204,6 +204,10 @@ describe('start image game files', () => {
         v.io.importFiles = async (files) => { written.push(...files.map(f => [f.path, f.kind, f.bytes ? new TextDecoder().decode(f.bytes) : null])); };
         expect((await stageStartImage(v.io, key, 'anything')).kind).toBe('staged');
         expect(written).toEqual([['C:\\TEMP\\gm', 'dir', null], ['C:\\TEMP\\gm\\snd.wav', 'file', 'temp sound']]);
+        const firstImport = [...written];
+        written.length = 0;
+        expect(await stageStartImage(v.io, key, 'a fresh overlay')).toMatchObject({ kind: 'staged', downloaded: 0, reused: 3 });
+        expect(written).toEqual(firstImport);
         const own = await visitor(s);
         own.io.overlayFits = async () => 'C:\\save.dat is not in the start image';
         own.io.importFiles = async () => { throw new Error('must not write'); };

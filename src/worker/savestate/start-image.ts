@@ -97,6 +97,25 @@ function parseManifest(bytes: Uint8Array, key: string): StartImageManifest {
     return m;
 }
 
+async function importImageFiles(io: StartImageIo, entries?: StartImageFile[]): Promise<number> {
+    if (!entries?.length) return 0;
+    if (!io.importFiles) throw new Error('start image carries game files, but this boot cannot write them');
+    const files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }> = [];
+    let bytes = 0;
+    for (const file of entries) {
+        if (file.kind === 'dir') { files.push({ path: file.path, kind: 'dir' }); continue; }
+        if (!file.hash || !isChunkHash(file.hash)) throw new Error(`start image file ${file.path} has no content hash`);
+        const body = file.size === 0 ? new Uint8Array(0) : await io.fetchBytes(`files/${file.hash}`, Math.min(MAX_FILE_BYTES, file.size));
+        if (!body || body.length !== file.size || (await sha256Hex(body)) !== file.hash) {
+            throw new Error(`start image file ${file.path} is missing or does not match`);
+        }
+        files.push({ path: file.path, kind: 'file', bytes: body });
+        bytes += body.length;
+    }
+    await io.importFiles(files);
+    return bytes;
+}
+
 export async function stageStartImage(io: StartImageIo, key: string, overlay: string): Promise<StartImageOutcome> {
     const t0 = io.now();
     const failed = await io.gameDir.read(FAILED_MARK);
@@ -130,8 +149,9 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         const missing = [];
         for (const [hash] of m.chunks) if (!(await io.store.chunkStore.has(hash))) missing.push(hash);
         if (missing.length === 0) {
+            const bytes = m.overlay === overlay ? 0 : await importImageFiles(io, m.files);
             await io.writePending(START_IMAGE_SLOT);
-            return { kind: 'staged', key, downloaded: 0, reused: m.chunks.length, bytes: 0, ms: Math.round(io.now() - t0) };
+            return { kind: 'staged', key, downloaded: 0, reused: m.chunks.length, bytes, ms: Math.round(io.now() - t0) };
         }
     }
     let downloaded = 0, reused = 0, bytes = 0;
@@ -174,19 +194,7 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         bytes += file.length;
         advance(size);
     });
-    if (carriesFiles && m.files!.length > 0) {
-        if (!io.importFiles) throw new Error('start image carries game files, but this boot cannot write them');
-        const files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }> = [];
-        for (const f of m.files!) {
-            if (f.kind === 'dir') { files.push({ path: f.path, kind: 'dir' }); continue; }
-            if (!f.hash || !isChunkHash(f.hash)) throw new Error(`start image file ${f.path} has no content hash`);
-            const body = f.size === 0 ? new Uint8Array(0) : await io.fetchBytes(`files/${f.hash}`, Math.min(MAX_FILE_BYTES, f.size));
-            if (!body || body.length !== f.size || (await sha256Hex(body)) !== f.hash) throw new Error(`start image file ${f.path} is missing or does not match`);
-            files.push({ path: f.path, kind: 'file', bytes: body });
-            bytes += body.length;
-        }
-        await io.importFiles(files);
-    }
+    bytes += await importImageFiles(io, m.files);
     await io.store.save(START_IMAGE_SLOT, slot, m.chunks.reduce((n, [, s]) => n + s, 0));
     if (!local) bytes += slot.length;
     await io.writePending(START_IMAGE_SLOT);
