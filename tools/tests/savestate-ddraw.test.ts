@@ -9,7 +9,7 @@ import { DirectDrawClipperObject, DirectDrawObject, DirectDrawPaletteObject } fr
 import { captureTearOffs, restoreTearOffs } from "../../src/worker/modules/ddraw/com-tearoff";
 import {
     DDRAW_CONTEXT_FIELDS, DDRAW_SCHEMA, captureDDrawState, liveSurfaceStates, readBackGpuLatest, registerDDrawCodecs,
-    restoreDDrawState, type DDrawHost, type DDrawState,
+    restoreDDrawState, resumeRestoredDDrawPrimary, type DDrawHost, type DDrawState,
 } from "../../src/worker/modules/ddraw/savestate";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
 import { BaseComObject } from "../../src/worker/core/com/base-com-object";
@@ -305,6 +305,30 @@ describe("ddraw participant", () => {
             system.requestHostResize = original;
         }
         expect(calls).toEqual([[640, 480, { modeSet: true, bpp: 16, refreshRate: 60 }]]);
+    });
+
+    test("resume presents the restored single-buffered exclusive primary once it has pixels", () => {
+        const primary = renderSurface({ surfaceEverWritten: true });
+        const surface = Object.create(DirectDrawSurfaceObject.prototype) as DirectDrawSurfaceObject;
+        surface.getState = () => primary;
+        const presented: DirectDrawSurfaceState[] = [];
+        const { ctx } = host({
+            surfaces: { primary: 0x8000, backBuffer: 0 }, gdiSurfaceVisible: true,
+            resourceProvider: { getComObjectByAddress: () => surface } as never,
+            presenter: {
+                hasPresentedFrame: () => presented.length > 0,
+                present: async (state: DirectDrawSurfaceState) => { presented.push(state); },
+            } as never,
+            process: { getCurrentMemory: () => new Uint8Array(0) } as never,
+        });
+        resumeRestoredDDrawPrimary({ ...ctx, surfaces: { ...ctx.surfaces, backBuffer: 0x8100 } });
+        primary.surfaceEverWritten = false;
+        resumeRestoredDDrawPrimary(ctx);
+        expect(presented).toEqual([]);
+        primary.surfaceEverWritten = true;
+        resumeRestoredDDrawPrimary(ctx);
+        resumeRestoredDDrawPrimary(ctx);
+        expect(presented).toEqual([primary]);
     });
 
     test("restore recounts lost surfaces from the restored set", () => {

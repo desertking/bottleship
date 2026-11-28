@@ -1,11 +1,16 @@
 import { System } from '../../core/system';
+import { Logger, LogCategory } from '../../core/logger';
+import { onRestoredResume } from '../../savestate/resume-hooks';
 import { savestateParticipants, stateKeys, type FieldPolicy } from '../../savestate/participant';
 import { CaptureRefusal, objectCodecs } from '../../savestate/object-codecs';
 import type { SaveValue } from '../../savestate/value-codec';
 import type { DDrawContext } from './context';
+import { isDDrawExclusiveFullscreen } from './gdi-visibility';
+import { surfaceAt } from './helpers';
+import { DDSCAPS_3DDEVICE } from './constants';
 import {
     BITMAP_TEXTURE_FIELDS, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
-    gpuHoldsLatest, type DirectDrawSurfaceState, type SavedSurfaceObject,
+    gpuHoldsLatest, isRenderSurface, type DirectDrawSurfaceState, type SavedSurfaceObject,
 } from './com-objects';
 import { recountLostSurfaces } from '../../core/gpu/gpu-device-loss-contract';
 import {
@@ -173,12 +178,28 @@ export function registerDDrawCodecs(): void {
     });
 }
 
+export function resumeRestoredDDrawPrimary(c: DDrawContext): void {
+    if (!isDDrawExclusiveFullscreen(c) || !c.gdiSurfaceVisible || c.surfaces.backBuffer
+        || c.suppressPresent || c.presenter.hasPresentedFrame()) return;
+    const primary = surfaceAt(c.resourceProvider, c.surfaces.primary)?.getState();
+    if (!primary || !isRenderSurface(primary) || !primary.surfacePtr || primary.surfaceLost
+        || !primary.surfaceEverWritten || (primary.caps & DDSCAPS_3DDEVICE) !== 0) return;
+    void c.presenter.present(primary, c.process.getCurrentMemory()).catch((error: unknown) =>
+        Logger.warn(LogCategory.DDRAW, 'Present restored primary failed: ' + String(error)));
+}
+
 export function registerDDrawParticipant(host: DDrawHost): void {
     registerDDrawCodecs();
     savestateParticipants.add({
         id: 'ddraw', version: 3, order: 60, migrations: { 2: (v) => v }, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
         prepare: async () => { await readBackGpuLatest(host); },
         capture: () => refusing(() => captureDDrawState(host)) as unknown as SaveValue,
-        restore: (s) => restoreDDrawState(host, s as unknown as DDrawState),
+        restore: (s) => {
+            restoreDDrawState(host, s as unknown as DDrawState);
+            const c = host.context();
+            onRestoredResume(() => {
+                if (System.getInstance().ddrawContext === c) resumeRestoredDDrawPrimary(c);
+            });
+        },
     });
 }
