@@ -35,6 +35,22 @@ describe("winmm MCI savestate", () => {
         expect(() => mci([{ ...wave, mciWaitActive: true }]).captureState()).toThrow("try saving again");
     });
 
+    test("a stopped AVI device keeps its seek point, stream metadata and preloaded file", () => {
+        const video = {
+            ...wave, deviceType: 'avivideo', elementName: 'intro.avi',
+            videoEngineHandle: 0, videoFrameDurationMs: 40, videoFrameCount: 50, videoSeekFrame: 12,
+            videoFileBytes: Uint8Array.of(82, 73, 70, 70),
+        };
+        const state = mci([video]).captureState();
+        const fresh = mci([]);
+        fresh.restoreState(structuredClone(state));
+        expect(fresh.captureState()).toEqual(state);
+        expect(fresh.mciDevices.get(video.id)).toMatchObject({
+            videoFrameDurationMs: 40, videoFrameCount: 50, videoSeekFrame: 12,
+            videoFileBytes: video.videoFileBytes,
+        });
+    });
+
     test("a playing sequencer without a player is refused", () => {
         expect(() => mci([{ ...wave, deviceType: "sequencer", mode: "playing" }]).captureState()).toThrow("without a player");
     });

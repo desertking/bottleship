@@ -535,9 +535,10 @@ export interface PlaySoundState {
     pcm: Uint8Array;
 }
 
-type StoredWinMMState = Omit<WinMMState, 'waveOut' | 'playSound'> & {
+type StoredWinMMState = Omit<WinMMState, 'waveOut' | 'playSound' | 'mci'> & {
     waveOut: Array<Omit<WaveOutState, 'tail'> & { tail: string }>;
     playSound: (Omit<PlaySoundState, 'pcm'> & { pcm: string }) | null;
+    mci: MciState<string> | null;
 };
 
 export const WINMM_SCHEMA = {
@@ -549,6 +550,7 @@ export const WINMM_SCHEMA = {
         waveOut: true, playSound: true, queued: true, midiOut: true, mci: true,
     }),
     mci: stateKeys<MciState>({ nextDeviceId: true, aliases: true, devices: true }),
+    mciRow: stateKeys<MciState['devices'][number]>({ device: true, sequencer: true, videoFile: true }),
     mciDevice: [...MCI_SAVED_DEVICE_KEYS].sort(),
     mciSequencer: stateKeys<SavedSequencer>({ positionMs: true, playing: true, toMs: true, notifyHwnd: true }),
     joystick: stateKeys<JoystickState>({ thresholds: true, captures: true }),
@@ -560,7 +562,7 @@ export const WINMM_SCHEMA = {
     }),
     waveFormat: stateKeys<WaveFormat>({ channels: true, sampleRate: true, avgBytesPerSec: true, blockAlign: true, bitsPerSample: true }),
     queued: stateKeys<QueuedCallbackState>({ callback: true, timerId: true, dwUser: true, args: true, timer: true, expired: true }),
-    blobs: ['waveOut.tail', 'playSound.pcm'],
+    blobs: ['waveOut.tail', 'playSound.pcm', 'mci.devices.videoFile'],
     midiOut: MIDI_OUT_FIELDS,
     midiOutState: stateKeys<MidiOutState>({ nextHandle: true, handles: true, output: true }),
     midiHandle: MIDI_HANDLE_FIELDS,
@@ -1721,7 +1723,11 @@ export class WinMM implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'winmm', version: 7, order: 63, migrations: { 6: (v) => ({ ...(v as object), mci: null }) as SaveValue }, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            id: 'winmm', version: 8, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            migrations: {
+                6: (v) => ({ ...(v as object), mci: null }) as SaveValue,
+                7: { schemaHash: 'eda6898cf0df14ee', migrate: v => v },
+            },
             capture: (ctx) => {
                 let state: WinMMState;
                 try {
@@ -1733,6 +1739,11 @@ export class WinMM implements IModule {
                     ...state,
                     waveOut: state.waveOut.map(d => ({ ...d, tail: d.tail.length > 0 ? ctx.blob(d.tail) : '' })),
                     playSound: state.playSound && { ...state.playSound, pcm: ctx.blob(state.playSound.pcm) },
+                    mci: state.mci && {
+                        ...state.mci,
+                        devices: state.mci.devices.map(({ videoFile, ...row }) =>
+                            videoFile ? { ...row, videoFile: ctx.blob(videoFile.slice()) } : row),
+                    },
                 };
                 return stored as unknown as SaveValue;
             },
@@ -1742,6 +1753,11 @@ export class WinMM implements IModule {
                     ...stored,
                     waveOut: stored.waveOut.map(d => ({ ...d, tail: d.tail ? ctx.blob(d.tail) : EMPTY_BYTES })),
                     playSound: stored.playSound && { ...stored.playSound, pcm: ctx.blob(stored.playSound.pcm) },
+                    mci: stored.mci && {
+                        ...stored.mci,
+                        devices: stored.mci.devices.map(({ videoFile, ...row }) =>
+                            videoFile ? { ...row, videoFile: ctx.blob(videoFile) } : row),
+                    },
                 });
             },
         });

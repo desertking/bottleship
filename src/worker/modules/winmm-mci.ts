@@ -300,16 +300,17 @@ export interface WinmmMciHost {
 export const MCI_SAVED_DEVICE_KEYS = [
     'id', 'name', 'alias', 'mode', 'timeFormat', 'timeFormatId', 'elementName', 'deviceType',
     'hwndWindow', 'windowRect', 'notifyHwnd', 'breakKey', 'breakHwnd',
+    'videoFrameDurationMs', 'videoFrameCount', 'videoSeekFrame',
 ] as const;
 
 export type SavedMciDevice = Pick<MCIDevice, typeof MCI_SAVED_DEVICE_KEYS[number]>;
 
 export interface SavedSequencer { positionMs: number; playing: boolean; toMs: number; notifyHwnd: number }
 
-export interface MciState {
+export interface MciState<VideoFile = Uint8Array> {
     nextDeviceId: number;
     aliases: Array<[string, number]>;
-    devices: Array<{ device: SavedMciDevice; sequencer: SavedSequencer | null }>;
+    devices: Array<{ device: SavedMciDevice; sequencer: SavedSequencer | null; videoFile?: VideoFile }>;
 }
 
 interface SequencerState {
@@ -346,7 +347,8 @@ export class WinmmMci {
         const now = TimeService.getInstance().nowMs();
         const devices: MciState['devices'] = [];
         for (const device of this.mciDevices.values()) {
-            if (device.videoEngineHandle !== undefined || device.videoStartInFlight || device.videoFileBytes) {
+            if (device.videoEngineHandle || device.videoStartInFlight || device.videoFrameTimer !== undefined ||
+                (this.isMciVideoDevice(device) && device.mode !== 'stopped')) {
                 throw new Error(`winmm: MCI video device ${device.id} is open; video playback is not part of a savestate`);
             }
             if (device.cdPlayToken !== undefined) throw new Error(`winmm: MCI CD audio device ${device.id} is playing; CD playback is not part of a savestate`);
@@ -360,6 +362,7 @@ export class WinmmMci {
             devices.push({
                 device: saved as unknown as SavedMciDevice,
                 sequencer: seq ? { positionMs: seq.player.positionAt(now), playing: seq.player.playing, toMs: seq.player.endMs(), notifyHwnd: seq.notifyHwnd } : null,
+                ...(device.videoFileBytes && { videoFile: device.videoFileBytes }),
             });
             if (!seq && this.isMciSequencer(device) && device.mode === 'playing') {
                 throw new Error(`winmm: MCI sequencer ${device.id} is playing without a player`);
@@ -373,9 +376,10 @@ export class WinmmMci {
         this.nextMCIDeviceId = s.nextDeviceId;
         this.mciAliases = new Map(s.aliases);
         const now = TimeService.getInstance().nowMs();
-        for (const { device: saved, sequencer } of s.devices) {
+        for (const { device: saved, sequencer, videoFile } of s.devices) {
             const device = { ...saved, windowRect: saved.windowRect ? { ...saved.windowRect } : undefined } as MCIDevice;
             if (device.windowRect === undefined) delete device.windowRect;
+            if (videoFile) device.videoFileBytes = videoFile;
             this.mciDevices.set(device.id, device);
             if (!sequencer) continue;
             const err = this.openSequencer(device);
