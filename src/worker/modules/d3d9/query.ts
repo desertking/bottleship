@@ -258,6 +258,12 @@ function managerNeedsRebegin(manager: D3D9QueryManager | undefined, id: number):
     return typeof hook?.needsRebegin === 'function' && hook.needsRebegin(id);
 }
 
+function observedSubmissionSerial(query: QueryRecord): number {
+    return hasManagerSubmissionDomain(query.gpuManager)
+        ? query.gpuManager!.getSubmittedSerial()
+        : (deviceSubmissionSerial.get(query.devicePtr) ?? 0);
+}
+
 /**
  * A GPU occlusion result counts PHYSICAL samples; D3D9's is a count in the guest's own
  * pixels. Above internalScale Native those differ by scale² and nothing downstream can
@@ -378,10 +384,7 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
         ledger.pending++;
         return S_FALSE;
     }
-    const observedSerial = hasManagerSubmissionDomain(query.gpuManager)
-        ? query.gpuManager!.getSubmittedSerial()
-        : (deviceSubmissionSerial.get(query.devicePtr) ?? 0);
-    if (query.issueSerial > observedSerial) {
+    if (query.issueSerial > observedSubmissionSerial(query)) {
         // Same counter the thunk's S_FALSE uses: a fast path that skips the ledger makes
         // the poll census disagree with the work it stands for.
         ledger.pending++;
@@ -603,7 +606,12 @@ export function captureQueries(): SavedQuery[] {
     for (const [ptr, q] of [...queries].sort((a, b) => a[0] - b[0])) {
         const who = `d3d9: query 0x${ptr.toString(16)}`;
         if (q.begun) throw new CaptureRefusal(`${who} is between Begin and End`);
-        if (q.issued && q.awaitingResult) throw new CaptureRefusal(`${who} was issued and its result has not been read`);
+        if (q.issued && q.awaitingResult) {
+            const complete = readyOnShip(q.type) && (q.remote
+                ? remoteReadyOnShip(q)
+                : q.issueSerial <= observedSubmissionSerial(q));
+            if (!complete) throw new CaptureRefusal(`${who} (type ${q.type}) still has an unread result`);
+        }
         const measured = q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP;
         if (q.issued && (q.gpuMode || q.remote) && measured) throw new CaptureRefusal(`${who} holds a measured GPU result, which is not carried`);
         out.push({
@@ -890,10 +898,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 deviceSubmissionSerial.set(key, query.issueSerial);
             }
         }
-        const observedSerial = hasManagerSubmissionDomain(query.gpuManager)
-            ? query.gpuManager!.getSubmittedSerial()
-            : (deviceSubmissionSerial.get(query.devicePtr) ?? 0);
-        if (query.issueSerial > observedSerial) return S_FALSE;
+        if (query.issueSerial > observedSubmissionSerial(query)) return S_FALSE;
         if (query.gpuMode && query.gpuManager &&
             (query.type === D3DQUERYTYPE_OCCLUSION || query.type === D3DQUERYTYPE_TIMESTAMP)) {
             const gpu = query.gpuManager.poll(args[0] >>> 0);
