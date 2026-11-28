@@ -69,6 +69,7 @@ export class BottleShipMachine implements WwtMachine {
     readonly storeMap;
     readonly tickAddr;
     readonly wallClock?: WwtWallClock;
+    private readonly x87?: ReturnType<WwtCompiler["createX87Import"]>;
     refreshWallTimers?: () => void;
     canWriteCode?: (address: number) => boolean;
     private readonly traps?: WwtTrapMap;
@@ -128,6 +129,8 @@ export class BottleShipMachine implements WwtMachine {
         this.storeMap = guestLimit + this.abi.native_layout.STORE_MAP;
         const pages = Math.ceil((guestLimit + (256 << 20)) / 65536);
         this.memory = new WebAssembly.Memory({initial: pages, maximum: pages, shared: true});
+        const x87Status = this.abi.cpu.FPU_EXT_RESULT;
+        if (x87Status !== undefined) this.x87 = compiler.createX87Import(this.memory, x87Status);
         this.bytes = new Uint8Array(this.memory.buffer);
         this.words = new Uint32Array(this.memory.buffer);
         this.cursor = this.storeMap + PAGE_COUNT;
@@ -687,11 +690,7 @@ export class BottleShipMachine implements WwtMachine {
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
-            x87: (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => {
-                const [lo, status] = this.compiler.x87(op, cw, aLo, aHi, bLo, bHi);
-                this.words[(cpu + this.abi.cpu.FPU_EXT_RESULT!) >>> 2] = status;
-                return lo;
-            },
+            ...(this.x87 && { x87: this.x87 }),
             mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
         }});

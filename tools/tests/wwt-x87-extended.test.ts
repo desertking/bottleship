@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
-import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/translator";
 
 const pc = 0x20000;
 const input = 0x30000;
@@ -10,7 +10,8 @@ const stack = 0x54000;
 for (const file of ["wwt_abi11.wasm", "wwt_wasm.wasm"]) {
     test(`${file}: x87 applies live PC and RC, including across translated entries`, async () => {
         const bytes = await Bun.file(new URL(`../../public/wwt-provider/${file}`, import.meta.url)).arrayBuffer();
-        const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes), 4 << 20);
+        const compiler = await WwtCompiler.fromBytes(bytes);
+        const machine = new BottleShipMachine(compiler, 4 << 20);
         await machine.init();
         try {
             const cpu = machine.newCpu();
@@ -48,6 +49,17 @@ for (const file of ["wwt_abi11.wasm", "wwt_wasm.wasm"]) {
                 run(pc + 64, cw);
                 expect(view.getBigInt64(output, true)).toBe(integer);
             }
+
+            // A failed translation discards the compiler instance. Existing
+            // guest modules must use the new arithmetic exports without relinking.
+            const functions = Reflect.get(compiler, "x87Functions") as WebAssembly.Table;
+            const originalEval = functions.get(0);
+            expect(() => Reflect.get(compiler, "invokeTranslation").call(compiler, () => {
+                throw new RangeError("Maximum call stack size exceeded");
+            })).toThrow(WwtTranslationStackOverflow);
+            expect(functions.get(0)).not.toBe(originalEval);
+            run(pc + 64, 0x037f);
+            expect(view.getBigInt64(output, true)).toBe(1n);
         } finally {
             machine.dispose();
         }

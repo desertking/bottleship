@@ -8,6 +8,36 @@ const FLAG_LINKED_PE = 1 << 9;
 const FLAG_SMC_DEOPT = 1 << 10;
 const FLAG_MEM_TRAPS = 1 << 4;
 
+type X87Import = (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => bigint;
+
+let x87Bridge: WebAssembly.Module | undefined;
+function createX87Bridge(): WebAssembly.Module {
+    const i32 = 0x7f, i64 = 0x7e, fn = 0x60;
+    const operands = [i32, i32, i64, i32, i64, i32];
+    const name = (text: string) => [text.length, ...new TextEncoder().encode(text)];
+    const section = (id: number, bytes: number[]) => [id, bytes.length, ...bytes];
+    const body = [
+        1, 1, i64, // Local 7 holds the result significand.
+        0x20, 1, 0x20, 2, 0x20, 3, 0x20, 4, 0x20, 5, 0x20, 6,
+        0x41, 0, 0x11, 0, 0, 0x21, 7, // eval(op, cw, aLo, aHi, bLo, bHi)
+        0x20, 0, 0x23, 0, 0x6a, // CPU address + result status offset
+        0x41, 1, 0x11, 1, 0, 0x36, 2, 0, // Store result() in guest native memory.
+        0x20, 7, 0x0b,
+    ];
+    return new WebAssembly.Module(Uint8Array.of(
+        0, 97, 115, 109, 1, 0, 0, 0,
+        ...section(1, [3, fn, 6, ...operands, 1, i64, fn, 0, 1, i32, fn, 7, i32, ...operands, 1, i64]),
+        ...section(2, [3,
+            ...name("env"), ...name("memory"), 2, 3, 0, 0x80, 0x80, 4, // Shared memory, max 65536 pages.
+            ...name("env"), ...name("functions"), 1, 0x70, 1, 2, 2,
+            ...name("env"), ...name("statusOffset"), 3, i32, 0,
+        ]),
+        ...section(3, [1, 2]),
+        ...section(7, [1, ...name("run"), 0, 0]),
+        ...section(10, [1, body.length, ...body]),
+    ));
+}
+
 // @transient(browser WebAssembly trap stack capability, independent of the guest)
 let supportsTrapOffsets: boolean | undefined;
 function canMapWasmTrap(): boolean {
@@ -51,6 +81,7 @@ export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
     private wasm: TranslatorExports;
+    private x87Functions?: WebAssembly.Table;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
         private readonly inlinePageWalk: boolean, readonly cacheId: string, private readonly peProgress?: PeProgressSink) {
@@ -91,10 +122,25 @@ export class WwtCompiler {
             | (this.abi.fault.SMC_RESUME !== undefined ? FLAG_SMC_DEOPT : 0);
     }
 
-    x87(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): [bigint, number] {
-        const { wwt_x87_eval, wwt_x87_result } = this.wasm;
+    private bindX87Functions(exports: TranslatorExports, functions: WebAssembly.Table): void {
+        const { wwt_x87_eval, wwt_x87_result } = exports;
         if (!wwt_x87_eval || !wwt_x87_result) throw new Error("WWT compiler lacks extended x87 arithmetic");
-        return [wwt_x87_eval(op, cw, aLo, aHi, bLo, bHi), wwt_x87_result()];
+        functions.set(0, wwt_x87_eval);
+        functions.set(1, wwt_x87_result);
+    }
+
+    createX87Import(memory: WebAssembly.Memory, statusOffset: number): X87Import {
+        if (!this.x87Functions) {
+            const functions = new WebAssembly.Table({ element: "anyfunc", initial: 2, maximum: 2 });
+            this.bindX87Functions(this.wasm, functions);
+            this.x87Functions = functions;
+        }
+        // Direct calls stay in Wasm across both memories. After a compiler reset,
+        // existing translated modules use the new instance through the same table.
+        x87Bridge ??= createX87Bridge();
+        return new WebAssembly.Instance(x87Bridge, { env: {
+            memory, statusOffset, functions: this.x87Functions,
+        } }).exports.run as X87Import;
     }
 
     kernel(): Uint8Array<ArrayBuffer> {
@@ -153,7 +199,9 @@ export class WwtCompiler {
 
     private instantiate(): TranslatorExports {
         const imports = { bottleship: { pe_progress: this.peProgress ?? (() => {}) } };
-        return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
+        const exports = new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
+        if (this.x87Functions) this.bindX87Functions(exports, this.x87Functions);
+        return exports;
     }
 
     private invokeTranslation(translate: () => number): Uint8Array<ArrayBuffer> {
