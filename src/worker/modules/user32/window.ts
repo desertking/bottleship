@@ -21,6 +21,7 @@ import {
     hasPendingUpdate,
     getWindowUpdateBounds,
     getWindowUpdateQuads,
+    belongsToGuestDrawnDialog,
     consumeNeedsErase,
     clearWindowUpdate,
     removeWindowUpdate,
@@ -56,7 +57,7 @@ import {
     setScrollPos as setScrollBarPos,
 } from './scroll-state';
 import { isSentinelWndProc } from './dialog';
-import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
+import { applyDefaultSetText, finishSubclassedControlPaint, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
 const ERROR_CANNOT_FIND_WND_CLASS = 1407;
@@ -68,7 +69,7 @@ import {
     handleSystemControlKey,
     takePendingControlNotification,
 } from './control-interaction';
-import { ddrawOwnsScreen } from '../ddraw/gdi-visibility';
+import { ddrawOwnsScreen, isDDrawExclusiveFullscreen } from '../ddraw/gdi-visibility';
 import { paintTraceEnabled, logBeginEndPaint } from './paint-trace';
 import { repaintChildControls, applyComboBoxClosedHeight } from './controls';
 import { restampOwnedPopups } from './paint-hooks';
@@ -2191,18 +2192,42 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
 
         const win = windows.get(hWnd);
         if (win && !isEffectivelyVisible(win)) return 1;
+        const system = System.getInstance();
+        const ddraw = system.ddrawContext;
+        if (win && ddraw?.gdiSurfaceVisible && isDDrawExclusiveFullscreen(ddraw)
+            && belongsToGuestDrawnDialog(win, ddraw.cooperative.hwnd)) {
+            const paint = trySuspendForSyncWindowMessage(
+                ctx, hWnd, WM_PAINT, 0, 0, 'UpdateWindow', 4, () => {
+                    if (win.isSystemControl && win.wndProcSubclassed && !isOwnerDrawButton(win)) {
+                        finishSubclassedControlPaint(hWnd, mem);
+                    }
+                    retractPaintIfValidated(hWnd);
+                    return 1;
+                },
+            );
+            if (paint.suspended) {
+                return {
+                    value: 1,
+                    suspendedForCallback: true,
+                    callbackId: paint.callbackId,
+                    stackCleanup: 4,
+                    skipStackCheck: true,
+                    preserveCallbackReturnAddress: paint.reusedFrame,
+                };
+            }
+        }
         if (win && isDialogLikeWindow(win)) {
             repaintDialogOverlayIfVisible(hWnd);
             return 1;
         }
 
-        System.getInstance().windowManager.postMessage(hWnd, WM_PAINT, 0, 0);
+        system.windowManager.postMessage(hWnd, WM_PAINT, 0, 0);
         // Plain window hosting system controls: the guest may not paint at all —
         // recomposite the controls regardless.
         if (win && hasSystemControlChildren(win)) {
             repaintDialogAfterContentChange(hWnd);
         }
-        System.getInstance().scheduler.wakeMessageWaiters();
+        system.scheduler.wakeMessageWaiters();
         return 1; // TRUE
     };
 

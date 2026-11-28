@@ -19,7 +19,7 @@ import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
-import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
+import { applyDefaultSetText, finishSubclassedControlPaint, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import type { Message } from '../../runtime/windowing/message-queue';
 import { WM_DISPLAYCHANGE } from '../../runtime/windowing/window-manager';
 import { getDefDlgProcAddress, getDefWindowProcAddress } from './system-classes';
@@ -28,7 +28,7 @@ import { eraseControlOverlayRect, repaintDialogAfterContentChange } from './dial
 import { handleAnimateMessage } from './animate-control';
 import { handleMciWndMessage } from '../msvfw32-mciwnd';
 import { windows, buttonCheckStates, registerWindowTimerKiller, registerRemovedTimerHook, finalizeWindowDestroy, getAbsoluteWindowPosition, getWindowByHandle, isEffectivelyVisible } from './shared-state';
-import { clearWindowUpdate, hasPendingUpdate, validateWindow } from './paint-region';
+import { hasPendingUpdate, validateWindow } from './paint-region';
 import { translateKeyMessage } from './translate-message';
 import { repaintChildControls, isButtonSystemControl, hitTestSystemControlAtClient } from './controls';
 import { isOwnerDrawButton } from './owner-draw';
@@ -142,13 +142,6 @@ export function invokeGuestWndProcSync(
 }
 
 const DISPATCH_RESUME = 'user32.DispatchMessage';
-
-function finishSubclassedControlPaint(hwnd: number, mem: Uint8Array | undefined): void {
-    const control = windows.get(hwnd);
-    if (!control || control.guestValidatedPaint || !hasPendingUpdate(hwnd)) return;
-    clearWindowUpdate(hwnd);
-    if (mem) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
-}
 
 registerCallbackResume(DISPATCH_RESUME, (data) => {
     const message = Number(data.message) >>> 0, hwnd = Number(data.hwnd) >>> 0, subclassedPaint = data.subclassedPaint === true;
