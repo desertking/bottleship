@@ -10,6 +10,7 @@ const FLAG_MEM_TRAPS = 1 << 4;
 
 type X87Import = (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => bigint;
 
+// @transient(immutable Wasm adapter shared by compiler instances)
 let x87Bridge: WebAssembly.Module | undefined;
 function createX87Bridge(): WebAssembly.Module {
     const i32 = 0x7f, i64 = 0x7e, fn = 0x60;
