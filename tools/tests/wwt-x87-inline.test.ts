@@ -27,7 +27,9 @@ type Operation = keyof typeof operations;
 async function makeMachine(file: string) {
     const bytes = await Bun.file(new URL(`../../public/wwt-provider/${file}`, import.meta.url)).arrayBuffer();
     const compiler = await WwtCompiler.fromBytes(bytes);
-    const machine = new BottleShipMachine(compiler, 4 << 20);
+    const machine = compiler.abi.version === 11
+        ? new BottleShipMachine(compiler, 4 << 20, 0x40000, 0)
+        : new BottleShipMachine(compiler, 4 << 20);
     await machine.init();
     const cpu = machine.newCpu();
     const mem = new Uint8Array(machine.memory.buffer);
