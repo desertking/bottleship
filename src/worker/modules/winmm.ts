@@ -184,6 +184,11 @@ export class VfsMmioSource implements MmioByteSource {
         private readonly vfs: Pick<VirtualFileSystem, "setPosition" | "readSync"> = System.getInstance().fileSystem,
     ) {}
 
+    captureFile(): SavedMmioFile {
+        const { path, source, access } = this.handle;
+        return { path, source, access, size: this.size };
+    }
+
     read(offset: number, length: number): Uint8Array | null {
         const from = Math.max(0, Math.min(offset, this.size));
         const to = Math.min(this.size, from + Math.max(0, length));
@@ -391,6 +396,32 @@ interface MMIOHandle {
     unbuffered?: boolean;
 }
 
+type SavedMmioFile = Pick<VfsFileHandle, 'path' | 'source' | 'access'> & { size: number };
+
+const MMIO_HANDLE_FIELDS = {
+    filename: 'save', position: 'save', source: 'host', guestBuffer: 'save', guestBufferSize: 'save',
+    bufFileOffset: 'save', bufFilled: 'save', memoryBase: 'save', callerBuffer: 'save', unbuffered: 'save',
+} as const satisfies Record<keyof MMIOHandle, FieldPolicy>;
+
+type SavedMmioHandle = Omit<MMIOHandle, 'source'> & { file: SavedMmioFile | null };
+
+function captureMmio(handle: MMIOHandle): SavedMmioHandle {
+    if (handle.source instanceof VfsMmioSource) {
+        return { ...pickDefined(handle, MMIO_HANDLE_FIELDS), file: handle.source.captureFile() };
+    }
+    if (handle.source !== null || handle.memoryBase === undefined) throw new Error('winmm: MMIO handle has an unsupported source');
+    return { ...pickDefined(handle, MMIO_HANDLE_FIELDS), file: null };
+}
+
+function restoreMmio(saved: SavedMmioHandle): MMIOHandle {
+    const { file, ...state } = saved;
+    if (!file) return { ...state, source: null };
+    const { size, ...entry } = file;
+    const vfs = System.getInstance().fileSystem;
+    const handle = vfs.rehydrateSavestateHandle({ ...entry, kind: 'file', position: 0 });
+    return { ...state, source: new VfsMmioSource(handle, size, vfs) };
+}
+
 type TimerCallbackMode = "function" | "event_set" | "event_pulse";
 
 export interface WinMMTimer {
@@ -421,6 +452,7 @@ export interface WinMMState {
     periodRefCounts: Array<[number, number]>;
     nextWaveOutId: number;
     nextMMIOHandle: number;
+    mmio: Array<[number, SavedMmioHandle]>;
     nextPlaySoundId: number;
     timerThreadId: number;
     timerThreadHandle: number;
@@ -434,7 +466,7 @@ export interface WinMMState {
 }
 
 export const WINMM_FIELDS = {
-    name: 'transient', exports: 'host', timers: 'save', timersByWheel: 'derive', nextTimerId: 'save', mmioHandles: 'transient',
+    name: 'transient', exports: 'host', timers: 'save', timersByWheel: 'derive', nextTimerId: 'save', mmioHandles: 'save',
     dbgLastMmioInfo: 'transient', dbgMmioInfoCount: 'transient', nextMMIOHandle: 'save', mci: 'transient', midiOut: 'save', periodRefCounts: 'save',
     waveOutDevices: 'save', nextWaveOutId: 'save', playSoundId: 'save', nextPlaySoundId: 'save', playSoundSab: 'host',
     timerThreadId: 'save', timerThreadHandle: 'save', timerWakeEvent: 'save', pendingTimerCallbacks: 'save',
@@ -545,10 +577,12 @@ export const WINMM_SCHEMA = {
     module: WINMM_FIELDS,
     periodRow: ['periodMs', 'refCount'],
     state: stateKeys<WinMMState>({
-        timers: true, nextTimerId: true, periodRefCounts: true, nextWaveOutId: true, nextMMIOHandle: true,
+        timers: true, nextTimerId: true, periodRefCounts: true, nextWaveOutId: true, nextMMIOHandle: true, mmio: true,
         nextPlaySoundId: true, timerThreadId: true, timerThreadHandle: true, timerWakeEvent: true, joystick: true,
         waveOut: true, playSound: true, queued: true, midiOut: true, mci: true,
     }),
+    mmio: MMIO_HANDLE_FIELDS,
+    mmioFile: stateKeys<SavedMmioFile>({ path: true, source: true, access: true, size: true }),
     mci: stateKeys<MciState>({ nextDeviceId: true, aliases: true, devices: true }),
     mciRow: stateKeys<MciState['devices'][number]>({ device: true, sequencer: true, videoFile: true }),
     mciDevice: [...MCI_SAVED_DEVICE_KEYS].sort(),
@@ -610,7 +644,6 @@ export class WinMM implements IModule {
     private periodRefCounts: Map<number, number> = new Map();
 
     captureSavestate(): WinMMState {
-        if (this.mmioHandles.size > 0) throw new Error('winmm: open MMIO handles are not part of a v1 savestate');
         const queued = this.pendingTimerCallbacks.slice(this.pendingTimerHead);
         const inCallback = this.dispatchingPosted ? [...queued, this.dispatchingPosted] : queued;
         if (inCallback.some(cb => cb.midi === true)) {
@@ -631,6 +664,7 @@ export class WinMM implements IModule {
             periodRefCounts: [...this.periodRefCounts],
             nextWaveOutId: this.nextWaveOutId,
             nextMMIOHandle: this.nextMMIOHandle,
+            mmio: [...this.mmioHandles].map(([id, handle]) => [id, captureMmio(handle)]),
             nextPlaySoundId: this.nextPlaySoundId,
             timerThreadId: this.timerThreadId,
             timerThreadHandle: this.timerThreadHandle,
@@ -762,6 +796,7 @@ export class WinMM implements IModule {
         this.publishTimerResolution();
         this.nextWaveOutId = s.nextWaveOutId;
         this.nextMMIOHandle = s.nextMMIOHandle;
+        this.mmioHandles = new Map(s.mmio.map(([id, handle]) => [id, restoreMmio(handle)]));
         this.nextPlaySoundId = s.nextPlaySoundId;
         this.timerThreadId = s.timerThreadId;
         this.timerThreadHandle = s.timerThreadHandle;
@@ -1723,10 +1758,11 @@ export class WinMM implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'winmm', version: 8, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            id: 'winmm', version: 9, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
             migrations: {
                 6: (v) => ({ ...(v as object), mci: null }) as SaveValue,
                 7: { schemaHash: 'eda6898cf0df14ee', migrate: v => v },
+                8: { schemaHash: '44f0b7c342c756dd', migrate: v => ({ ...(v as object), mmio: [] }) },
             },
             capture: (ctx) => {
                 let state: WinMMState;

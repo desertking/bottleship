@@ -581,14 +581,14 @@ describe("winmm PlaySound savestate", () => {
 });
 
 describe("winmm participant", () => {
-    test("version 8 with a pinned schema, and a refusal reaches the caller as a CaptureRefusal", () => {
+    test("version 9 with a pinned schema, and a refusal reaches the caller as a CaptureRefusal", () => {
         const w = new WinMM() as Module;
         const before = savestateParticipants.all().find(x => x.id === "winmm");
         const off = w.registerSavestate();
         try {
             const p = savestateParticipants.all().find(x => x.id === "winmm")!;
-            expect(p.version).toBe(8);
-            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("44f0b7c342c756dd");
+            expect(p.version).toBe(9);
+            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("71c3b014c7120592");
             (w.mmioHandles as Map<number, unknown>).set(1, {});
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
-import { WinMM, WINMM_FIELDS, WINMM_TIMER_FIELDS, type WinMMState } from "../../src/worker/modules/winmm";
+import { WinMM, VfsMmioSource, WINMM_FIELDS, WINMM_TIMER_FIELDS, type WinMMState } from "../../src/worker/modules/winmm";
 import { resetWinmmJoystick } from "../../src/worker/modules/winmm-joystick";
 import { DSound, DSOUND_FIELDS, type DSoundState } from "../../src/worker/modules/dsound/dsound";
 import { CTRL_PLAY_CURSOR, CTRL_STATE, STATE_PLAYING, STATE_STOPPED, createAudioRingBuffer, getCtrl, setCtrl } from "../../src/audio/audio-ring-buffer";
@@ -62,13 +62,31 @@ describe("winmm", () => {
         }
     });
 
-    test("refuses open devices and queued callbacks", () => {
+    test("refuses unsupported MMIO sources and queued callbacks", () => {
         const w = winmm();
         (w.mmioHandles as Map<number, unknown>).set(1, {});
         expect(() => w.captureSavestate()).toThrow("MMIO");
         (w.mmioHandles as Map<number, unknown>).clear();
         (w.pendingTimerCallbacks as unknown[]).push({ callbackAddr: 1, timerId: 0, dwUser: 0, onReturn: () => undefined });
         expect(() => w.captureSavestate()).toThrow("winmm: a posted callback with a completion is queued or running; try saving again");
+    });
+
+    test("preserves open MMIO file handles and the guest I/O buffer state", () => {
+        const original = winmm();
+        const handles = original.mmioHandles as Map<number, unknown>;
+        handles.set(1, {
+            filename: "sound.wav", position: 30, guestBuffer: 0x8000, guestBufferSize: 8192,
+            bufFileOffset: 29, bufFilled: 100,
+            source: new VfsMmioSource({ kind: "file", path: "C:\\sound.wav", access: 0x80000000, source: "rom", position: 11 }, 240),
+        });
+        handles.set(2, {
+            filename: "", position: 20, guestBuffer: 0x10000, guestBufferSize: 99,
+            bufFileOffset: 0, bufFilled: 99, memoryBase: 0x10000, source: null,
+        });
+        const state = original.captureSavestate();
+        const restored = winmm();
+        restored.restoreSavestate(state);
+        expect(restored.captureSavestate().mmio).toEqual(state.mmio);
     });
 
     test("queued timer callbacks are saved in order: a live timer by its id, an expired one-shot with its record, and both are delivered after a restore", () => {
@@ -148,7 +166,7 @@ describe("winmm", () => {
             const joystick = winmm().captureSavestate().joystick;
             const values: Record<keyof WinMMState, unknown> = {
                 timers: [{ wTimerID: 8, wheelId: 91, isPeriodic: false, mode: 1, callbackOrEvent: 0x402000, dwUser: 2, delayMs: 33 }],
-                nextTimerId: 12, periodRefCounts: [[5, 3]], nextWaveOutId: 7, nextMMIOHandle: 0x99, nextPlaySoundId: 4,
+                nextTimerId: 12, periodRefCounts: [[5, 3]], nextWaveOutId: 7, nextMMIOHandle: 0x99, mmio: [], nextPlaySoundId: 4,
                 timerThreadId: 21, timerThreadHandle: 0x88, timerWakeEvent: 0x77,
                 joystick: { thresholds: joystick.thresholds.map((t, i) => t + i + 1), captures: joystick.captures.map((_, i) => i === 0 ? { hwnd: 0x20001, changedOnly: true, timerId: 4, x: 1, y: 2, z: 3, buttons: 5, primed: true } : null) },
                 waveOut: [{
@@ -186,7 +204,7 @@ describe("winmm", () => {
     });
 
     test("WinMMState keys", () => {
-        const keys: Array<keyof WinMMState> = ["timers", "nextTimerId", "periodRefCounts", "nextWaveOutId", "nextMMIOHandle", "nextPlaySoundId", "timerThreadId", "timerThreadHandle", "timerWakeEvent", "joystick", "waveOut", "playSound", "queued", "midiOut", "mci"];
+        const keys: Array<keyof WinMMState> = ["timers", "nextTimerId", "periodRefCounts", "nextWaveOutId", "nextMMIOHandle", "mmio", "nextPlaySoundId", "timerThreadId", "timerThreadHandle", "timerWakeEvent", "joystick", "waveOut", "playSound", "queued", "midiOut", "mci"];
         expect(Object.keys(winmm().captureSavestate()).sort()).toEqual([...keys].sort());
     });
 });

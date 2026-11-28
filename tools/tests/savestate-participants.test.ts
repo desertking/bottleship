@@ -402,7 +402,7 @@ describe("schema pin and mutation", () => {
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
-            "winmm": { version: 8, schemaHash: "44f0b7c342c756dd" },
+            "winmm": { version: 9, schemaHash: "71c3b014c7120592" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },
         });
     });
