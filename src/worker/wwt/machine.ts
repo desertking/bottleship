@@ -15,6 +15,8 @@ const TRANSLATION_WINDOW = 0x4000;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
+const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
+const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
 
 interface LinkedPeModule {
@@ -457,7 +459,12 @@ export class BottleShipMachine implements WwtMachine {
         }
         const codeEnd = this.codeEnd?.(address) ?? this.guestLimit;
         let end = Math.min(address + this.regionWindow, codeEnd, this.guestLimit);
-        if (codeEnd >= this.guestLimit) end = this.zeroRunEnd(address, end);
+        if (codeEnd >= this.guestLimit) {
+            // Runtime-generated code can share an allocation with writable data.
+            // Keep the speculative decode local, including a straddling instruction.
+            if (this.wallClock) end = Math.min(end, (address & -PAGE) + PAGE + MAX_INSTRUCTION_BYTES - 1);
+            end = this.zeroRunEnd(address, end);
+        }
         let known: number[] = [];
         for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
             const entries = this.entriesByPage.get(page);
@@ -469,6 +476,7 @@ export class BottleShipMachine implements WwtMachine {
         const flags = this.warmPackage || this.warmRecorder
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
         let wasm: Uint8Array<ArrayBuffer> | undefined;
+        let compiled: WebAssembly.Module;
         let built: number;
         for (;;) {
             const code = this.bytes.subarray(address, end);
@@ -486,18 +494,20 @@ export class BottleShipMachine implements WwtMachine {
             }
             try {
                 wasm = this.compiler.translate(code, address, known, this.guestLimit, this.guestMmio, this.regionOpt);
+                built = performance.now();
+                compiled = new WebAssembly.Module(wasm);
             } catch (error) {
-                if (!(error instanceof WwtTranslationStackOverflow)) throw error;
-                // Bound the compiler's recursive CFG walk. The shortest retry
-                // still has room to decode a complete x86 instruction.
+                if (!(error instanceof WwtTranslationStackOverflow) && !(error instanceof WebAssembly.CompileError)) throw error;
+                // Retry with less input if the CFG walk overflows or the browser
+                // rejects a large function body. Keep room for one instruction.
                 const shorterEnd = address + (end - address > PAGE ? PAGE : MAX_INSTRUCTION_BYTES);
                 if (shorterEnd >= end) throw error;
                 end = shorterEnd;
+                wasm = undefined;
                 known = known.filter(pc => pc < end);
                 continue;
             }
-            built = performance.now();
-            this.installCompiledModule(new WebAssembly.Module(wasm), address.toString(16), undefined, undefined, this.wallClock !== undefined);
+            this.installCompiledModule(compiled, address.toString(16), undefined, undefined, this.wallClock !== undefined, address);
             this.warmRecorder?.demand(address, code, known, flags, this.regionOpt, built - start, wasm);
             break;
         }
@@ -555,6 +565,12 @@ export class BottleShipMachine implements WwtMachine {
         notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
         if (background && plan !== "use" &&
             (recorder || typeof globalThis.navigator?.storage?.getDirectory === "function")) {
+            // Size the budget by executable bytes, since the packed PE can
+            // also contain a large volume of resources or read-only data.
+            const executableBytes = fullImage?.executableRanges?.reduce(
+                (bytes, range) => bytes + range.end - range.start, 0) ?? 0;
+            const budgetMs = executableBytes >= LARGE_PE_EXECUTABLE_BYTES
+                ? LARGE_PE_COMPILE_BUDGET_MS : BACKGROUND_PE_COMPILE_BUDGET_MS;
             this.peAotWrites = this.peAotWrites.then(async () => {
                 const wasm = await compileAbi11Pe({
                     module: this.compiler.module,
@@ -562,7 +578,7 @@ export class BottleShipMachine implements WwtMachine {
                     file,
                     profile,
                     guestLimit: this.guestLimit,
-                }, undefined, undefined, BACKGROUND_PE_COMPILE_BUDGET_MS);
+                }, undefined, undefined, budgetMs);
                 await save(wasm, profile);
             }).catch(error => {
                 console.warn(`[WWT AOT] ${name} (background): ${String(error)}`);
