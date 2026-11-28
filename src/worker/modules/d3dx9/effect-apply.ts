@@ -89,6 +89,7 @@ export interface EffectApplyDeps {
     publishObject(index: number): number;
 }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const shaderCaches = new WeakMap<EffectInstance, Map<number, ShaderBinding>>();
 
 /** Lights and material accumulate across a pass and are flushed once; see the file header. */
@@ -101,6 +102,7 @@ interface DeferredState {
     passAppliedAt: Map<EffectPass, number>;
 }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const deferredByInstance = new WeakMap<EffectInstance, DeferredState>();
 
 function deferredFor(inst: EffectInstance): DeferredState {
@@ -128,6 +130,7 @@ export function resetDeferredState(inst: EffectInstance): void {
     state.materialTouched = false;
 }
 
+/** @transient(diagnostics only) */
 let warnedOnce = new Set<string>();
 
 function warnOnce(key: string, message: string): void {
@@ -146,6 +149,7 @@ export function effectApplyWarnings(): string[] {
     return [...warnedOnce];
 }
 
+/** @transient(cache derived from the effect model) */
 const parametersByName = new WeakMap<EffectModel, Map<string, EffectParameter | null>>();
 const APPLY_ALL = -1;
 
@@ -192,12 +196,16 @@ function assignmentWrittenSince(inst: EffectInstance, a: EffectStateAssignment, 
 }
 
 /** An object parameter's "value" is the interface pointer the app set, not a number block. */
+/** @transient(synchronous scratch storage) */
 const pointerScratch = new Uint8Array(4);
 /** One evaluated expression's result, reused: it is consumed before the next assignment. */
+/** @transient(synchronous scratch storage) */
 const expressionResult = new Float32Array(4);
+/** @transient(synchronous scratch storage) */
 const expressionScratch = new Uint8Array(16);
 
 /** Parsed once per assignment — a preshader owns its register files, so it is not shareable. */
+/** @transient(cache derived from the effect model) */
 const preshaders = new WeakMap<EffectStateAssignment, Preshader | null>();
 
 function preshaderFor(a: EffectStateAssignment, bytes: Uint8Array): Preshader | null {
@@ -444,6 +452,7 @@ function shaderFor(
  * packed one to zero" (uploaded zero from a non-zero parameter) is the whole diagnosis —
  * the first is the app's own state, the second is our bug.
  */
+/** @transient(diagnostics only) */
 const zeroUploadCensus = new Map<string, { name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }>();
 
 export function effectZeroConstantCensus(): Array<{ name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }> {

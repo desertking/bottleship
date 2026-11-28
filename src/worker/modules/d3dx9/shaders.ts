@@ -27,7 +27,9 @@ const E_OUTOFMEMORY = 0x8007000e;
 /** vs_3_0's ceiling is 32768 instruction slots; anything past this is not a shader. */
 const MAX_SHADER_DWORDS = 1 << 17;
 
+/** @transient(diagnostics only) */
 let warnedColorCode = false;
+/** @transient(diagnostics only) */
 let warnedNoCtab = false;
 
 /**

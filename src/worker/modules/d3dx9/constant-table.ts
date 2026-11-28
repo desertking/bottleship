@@ -122,7 +122,9 @@ interface TableData {
     isPixelShader: boolean;
 }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const tables: Map<number, TableData> = new Map();
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 let tableVtable: VTableInfo | null = null;
 
 /**

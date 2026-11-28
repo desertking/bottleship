@@ -150,6 +150,7 @@ export interface Preshader {
     registers: Float64Array[];
 }
 
+/** @transient(diagnostics only) */
 let lastError: string | null = null;
 
 /** Why the last parse returned null or the last run returned false. */
@@ -764,7 +765,9 @@ function dot(args: Float64Array, n: number): number {
 }
 
 /** One scratch array for the whole module: execution must not allocate per instruction. */
+/** @transient(synchronous scratch storage) */
 const argScratch = new Float64Array(MAX_INPUTS);
+/** @transient(synchronous scratch storage) */
 const indexScratch = new Float32Array(1);
 
 /**

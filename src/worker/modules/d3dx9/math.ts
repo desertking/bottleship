@@ -35,8 +35,11 @@ function f32FromBits(bits: number): number {
     f32ScratchU32[0] = bits >>> 0;
     return f32ScratchF32[0]!;
 }
+/** @transient(synchronous scratch storage) */
 const f32ScratchBuffer = new ArrayBuffer(4);
+/** @transient(synchronous scratch storage) */
 const f32ScratchU32 = new Uint32Array(f32ScratchBuffer);
+/** @transient(synchronous scratch storage) */
 const f32ScratchF32 = new Float32Array(f32ScratchBuffer);
 
 function readVec3(addr: number): [number, number, number] | null {

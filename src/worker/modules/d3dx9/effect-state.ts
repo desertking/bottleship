@@ -164,8 +164,11 @@ export interface EffectWriteStamp {
     at: number;
 }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 let effectStampCounter = 0;
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const valueBlockStamps = new WeakMap<ArrayBufferLike, EffectWriteStamp>();
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const objectParamStamps = new WeakMap<EffectParameter, EffectWriteStamp>();
 
 export function nextEffectStamp(): number {
@@ -299,6 +302,7 @@ export function parseSkipConstantsList(text: string): ReadonlySet<string> | unde
     return names && names.length ? new Set(names) : undefined;
 }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const instances = new Map<number, EffectInstance>();
 
 export function registerEffectInstance(effectPtr: number, instance: EffectInstance): void {

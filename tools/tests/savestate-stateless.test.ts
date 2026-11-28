@@ -14,6 +14,7 @@ const MODULES: Record<string, () => Promise<object>> = {
     shcore: async () => new (await import("../../src/worker/modules/shcore")).Shcore(),
     msimg32: async () => new (await import("../../src/worker/modules/msimg32")).Msimg32(),
     wintrust: async () => new (await import("../../src/worker/modules/wintrust")).Wintrust(),
+    wininet: async () => new (await import("../../src/worker/modules/wininet")).Wininet(),
     crypt32: async () => new (await import("../../src/worker/modules/crypt32")).Crypt32(),
     winspool: async () => new (await import("../../src/worker/modules/winspool")).Winspool(),
     hid: async () => new (await import("../../src/worker/modules/hid")).Hid(),

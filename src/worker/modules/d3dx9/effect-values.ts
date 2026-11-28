@@ -42,9 +42,11 @@ function viewOf(param: EffectParameter): DataView | null {
  * uploaded thousands of times and written zero times is not the app's own state — it is a
  * set that landed somewhere else.
  */
+/** @transient(diagnostics only) */
 const paramWriteCensus = new Map<string, { writes: number; zeroWrites: number; sourceZero: number; lastZeroPtr: number; lastZeroCaller: number; lastPtr: number }>();
 /** The exact parameter OBJECTS the app has written, so "never set" can be told apart from
  *  "set, but on a different effect's copy of the same name". */
+/** @transient(diagnostics only) */
 const writtenParams = new WeakSet<EffectParameter>();
 
 export function effectParamWasWritten(param: EffectParameter): boolean {
@@ -63,8 +65,10 @@ export function resetEffectParamWriteCensus(): void {
 
 /** Guest address the value in flight was read from; the setter parks it here so a
  *  zero source can name the block it came from instead of only saying "zero". */
+/** @transient(diagnostics only) */
 let pendingSourcePtr = 0;
 
+/** @transient(diagnostics only) */
 let pendingSourceCaller = 0;
 
 export function noteSourcePointer(ptr: number, caller = 0): void {

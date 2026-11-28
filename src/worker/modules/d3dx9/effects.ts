@@ -89,6 +89,7 @@ import { applyPassStates, resetDeferredState, type EffectApplyDeps } from './eff
 const D3DERR_INVALIDCALL = 0x8876086c;
 
 /** Filled by createEffectExports; read by the harness `effectConstants` verb. */
+/** @transient(diagnostics only) */
 export let effectAnnotationReadCensus: () => Array<{ name: string; reads: number }> = () => [];
 /** No further technique — what d3dx returns once the walk runs out. */
 const E_FAIL = 0x80004005;
@@ -179,6 +180,7 @@ export const EFFECT_METHODS: ReadonlyArray<readonly [string, number]> = [
 ];
 
 /** Methods whose RETURN VALUE is a D3DXHANDLE, not an HRESULT — 0 there means "absent". */
+/** @transient(read-only lookup data) */
 const HANDLE_RETURNING = new Set([
     'GetParameter', 'GetParameterByName', 'GetParameterBySemantic', 'GetParameterElement',
     'GetTechnique', 'GetTechniqueByName', 'GetPass', 'GetPassByName',
@@ -223,8 +225,11 @@ const IID_IUNKNOWN = '00000000-0000-0000-c000-000000000046';
 /** ID3DXEffect derives from ID3DXBaseEffect, so a QI for the base must succeed too. */
 const IID_ID3DXBASEEFFECT = '017c18ac-103f-4417-8c51-6bf6ef1e56be';
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 let effectVtable: VTableInfo | null = null;
+/** @transient(diagnostics only) */
 let dumpSeq = 0;
+/** @transient(diagnostics only) */
 let warnedNoSaveState = false;
 
 function ensureEffectVtable(process: Process): number {
@@ -276,6 +281,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
     // title whose effect we failed to read behaves exactly as it did before.
 
     /** A guest-visible copy of a model string; D3DX hands out pointers the app keeps. */
+    /** @refuse(savestate capture refuses after D3DX object or shader API use) */
     const guestStrings = new Map<string, number>();
     const guestString = (text: string): number => {
         const cached = guestStrings.get(text);
@@ -324,6 +330,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
      * a pixel shader" or "unterminated bytecode" on a blob whose own header is perfectly
      * valid, and the pass silently binds shader 0.
      */
+    /** @refuse(savestate capture refuses after D3DX object or shader API use) */
     const shaderBytes = new WeakMap<EffectInstance, Map<number, number>>();
     const objectBytesPtr = (inst: EffectInstance, objectIndex: number): number => {
         if (objectIndex < 0) return 0;
@@ -596,6 +603,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
     // that binds it to a shader constant, so a setter that returns D3D_OK without storing
     // anything renders the whole effect from its compile-time defaults.
 
+    /** @transient(synchronous scratch storage) */
     const scratch = new DataView(new ArrayBuffer(8));
     /** A float argument arrives as its raw bits in a stdcall dword. */
     const asFloat = (bits: number): number => {
@@ -639,6 +647,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
      * refusal leaves the caller reading whatever its out-param already held. Cached per
      * annotation: these are read every frame.
      */
+    /** @transient(cache derived from the effect model) */
     const annotationViews = new WeakMap<EffectAnnotation, EffectParameter>();
     const annotationAsParameter = (inst: EffectInstance, annotation: EffectAnnotation): EffectParameter => {
         let view = annotationViews.get(annotation);
@@ -670,6 +679,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
      * and did we answer" is the difference between the engine classifying a parameter and
      * falling back to its authored default. Nothing else in a frame shows that decision.
      */
+    /** @transient(diagnostics only) */
     const annotationReads = new Map<string, number>();
     const noteAnnotationRead = (name: string): void => {
         if (annotationReads.size < 256 || annotationReads.has(name)) {
@@ -1362,6 +1372,7 @@ function registerSetterFastPaths(process: Process, exports: Record<string, Thunk
 }
 
 /** Distinct pSkipConstants lists already reported, so a per-effect list is not a firehose. */
+/** @transient(diagnostics only) */
 const loggedSkipLists = new Set<string>();
 
 export function resetEffectState(): void {

@@ -61,7 +61,9 @@ interface CompilerBinding {
 }
 
 const binding: CompilerBinding = { d3dCompile: 0, missing: false };
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const profileStrings = new Map<string, number>();
+/** @transient(diagnostics only) */
 let warnedLegacy = false;
 
 export function resetCompileShaderState(): void {

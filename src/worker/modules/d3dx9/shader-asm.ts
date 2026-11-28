@@ -149,7 +149,9 @@ function slotCost(opcode: Op, ctx: ShaderCtx): number {
 }
 
 /** Instructions that open a block; their bodies are indented two spaces further. */
+/** @transient(read-only lookup data) */
 const BLOCK_OPEN = new Set<number>([Op.IF, Op.IFC, Op.ELSE, Op.LOOP, Op.REP]);
+/** @transient(read-only lookup data) */
 const BLOCK_CLOSE = new Set<number>([Op.ELSE, Op.ENDIF, Op.ENDLOOP, Op.ENDREP]);
 
 /** texkill is the one tex* opcode the slot summary counts as arithmetic. */

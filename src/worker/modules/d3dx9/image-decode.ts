@@ -130,6 +130,7 @@ function ddsFourCCToD3DFormat(fourCC: number): number {
  * accepted when the shared format table knows it, so an unrecognised one stays a refusal
  * rather than becoming a wrong layout.
  */
+/** @transient(read-only lookup data) */
 const NUMERIC_FOURCC_FORMATS = new Set<number>([
     36,   // D3DFMT_A16B16G16R16
     110,  // D3DFMT_Q16W16V16U16

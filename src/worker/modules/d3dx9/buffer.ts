@@ -51,7 +51,9 @@ const bufferModuleDescriptor: ModuleDescriptor = {
 
 interface BufferData { dataPtr: number; size: number }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const buffers: Map<number, BufferData> = new Map();
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 let bufferVtable: VTableInfo | null = null;
 
 function ensureVtable(process: Process): number {

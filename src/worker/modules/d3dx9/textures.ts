@@ -157,6 +157,7 @@ async function createTextureFromDecoded(
 }
 
 /** One line per format we were asked for and did not create, however many textures use it. */
+/** @transient(diagnostics only) */
 const substitutedFormats = new Set<number>();
 
 /**
@@ -164,6 +165,7 @@ const substitutedFormats = new Set<number>();
  * container picks its loader, the format and dimensions are passed back into the create call —
  * so when a title takes an unexpected path, what we told it is the first thing to read.
  */
+/** @transient(diagnostics only) */
 let infoAnswersLogged = 0;
 
 function noteImageInfo(info: ImageDescription, source: string): void {

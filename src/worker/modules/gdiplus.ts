@@ -13,6 +13,8 @@ import { Marshaler } from "../core/memory/marshaler";
 import { System } from "../core/system";
 import { Logger, LogCategory } from "../core/logger";
 import { asBlobPart, asArrayBufferView } from "../../dom-buffer";
+import { CaptureRefusal } from "../savestate/object-codecs";
+import { savestateParticipants, savestatesEnabled } from "../savestate/participant";
 
 // GpStatus enum
 const Ok = 0;
@@ -171,7 +173,27 @@ export class GdiPlus implements IModule {
 
     private allocHandle(): number { return this.nextHandle++; }
 
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'gdiplus', version: 1, covers: ['gdiplus'], schema: ['nextHandle'],
+            capture: () => {
+                if (this.gpImages.size || this.gpGraphics.size) {
+                    throw new CaptureRefusal('gdiplus: live image or graphics handles');
+                }
+                return this.nextHandle;
+            },
+            restore: (saved) => {
+                if (typeof saved !== 'number' || !Number.isSafeInteger(saved) || saved < 0x70000) {
+                    throw new Error('gdiplus: invalid saved handle counter');
+                }
+                this.reset();
+                this.nextHandle = saved;
+            },
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
         const self = this;
 

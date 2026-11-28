@@ -21,10 +21,13 @@ import { createTextureRequirementExports } from './texture-requirements';
 import { resetEffectInstances } from './effect-state';
 import { resetEffectApplyWarnings, resetEffectZeroConstantCensus } from './effect-apply';
 import { resetEffectParamWriteCensus } from './effect-values';
+import { CaptureRefusal } from '../../savestate/object-codecs';
+import { savestateParticipants, savestatesEnabled } from '../../savestate/participant';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
 
+/** @transient(diagnostics only) */
 const warnedStubs = new Set<string>();
 
 function warnOnce(name: string, detail: string): void {
@@ -41,8 +44,22 @@ function invalidCall(name: string): number {
 export class D3dx9 implements IModule {
     name = 'd3dx9';
     exports: Record<string, ThunkImplementation> = {};
+    private objectApiUsed: string | null = null;
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'd3dx9', version: 1, covers: ['d3dx9'],
+            capture: () => {
+                if (this.objectApiUsed) throw new CaptureRefusal(`d3dx9: object state may be live after ${this.objectApiUsed}`);
+                return null;
+            },
+            restore: () => { this.objectApiUsed = null; },
+        });
+    }
 
     initialize(process: Process): void {
+        const saveEnabled = savestatesEnabled();
+        if (saveEnabled) this.registerSavestate();
         const debugMute = () => 0;
         this.exports['DebugSetMute'] = debugMute;
         this.exports['D3DXDebugMute'] = debugMute;
@@ -51,14 +68,25 @@ export class D3dx9 implements IModule {
         Object.assign(this.exports, createMathExports());
         Object.assign(this.exports, createSurfaceExports());
         Object.assign(this.exports, createTextureExports());
-        Object.assign(this.exports, createEffectExports(process));
-        Object.assign(this.exports, createBufferExports(process));
-        Object.assign(this.exports, createEffectPoolExports(process));
-        Object.assign(this.exports, createShaderExports(process));
-        Object.assign(this.exports, createCompileShaderExports(process));
-        Object.assign(this.exports, createConstantTableExports());
         Object.assign(this.exports, createTextureRequirementExports());
-        Object.assign(this.exports, createFontExports(process));
+
+        // D3DX texture and surface helpers use the resources saved by D3D9.
+        // The object and shader helpers can retain their own host-side state.
+        const objectExports = {
+            ...createEffectExports(process),
+            ...createBufferExports(process),
+            ...createEffectPoolExports(process),
+            ...createShaderExports(process),
+            ...createCompileShaderExports(process),
+            ...createConstantTableExports(),
+            ...createFontExports(process),
+        };
+        for (const [name, handler] of Object.entries(objectExports)) {
+            this.exports[name] = !saveEnabled ? handler : (...args) => {
+                this.objectApiUsed ??= name;
+                return handler(...args);
+            };
+        }
 
         this.exports['D3DXTessellateNPatches'] = () => D3DERR_INVALIDCALL;
         this.exports['D3DXSavePRTCompBufferToFileW'] = () => D3DERR_INVALIDCALL;
@@ -78,6 +106,7 @@ export class D3dx9 implements IModule {
     }
 
     reset(): void {
+        this.objectApiUsed = null;
         warnedStubs.clear();
         resetEffectState();
         resetD3DXBuffers();
