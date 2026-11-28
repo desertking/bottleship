@@ -52,8 +52,12 @@ interface V2Site {
     ronanSetSr: number;
 }
 
+// @transient(addresses resolved from the active image and cleared when the game switches)
 let site: V2Site | null = null;
-let seed = 0x2468ace1;
+
+// The guest seeds new oscillators from RDTSC. Keep the active seeds in guest
+// RAM and draw fresh entropy when the synthesizer initializes another voice.
+const noiseSeed = (): number => (Math.random() * 0x100000000) >>> 0;
 
 const flagOn = (): boolean => (globalThis as { __v2SynthHle?: boolean }).__v2SynthHle === true;
 
@@ -73,6 +77,7 @@ export function prepareV2Synth(): void {
     loadV2Accel(cpuMemory());
 }
 
+// @transient(wall-clock delay before scanning a restored image)
 let loadSettledAt = 0;
 
 export function v2SynthReady(staged: boolean, loaded: boolean): boolean {
@@ -200,8 +205,7 @@ export const v2SynthDescriptor: LibDescriptor = {
     handlers: {
         [FN_INIT]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.inits++;
-            seed = (seed * 1664525 + 1013904223) >>> 0;
-            api.v2_init(base, s.bss, s.dat, args[0] >>> 0, args[1] >>> 0, liveCwIs24(), seed);
+            api.v2_init(base, s.bss, s.dat, args[0] >>> 0, args[1] >>> 0, liveCwIs24(), noiseSeed());
         }),
         [FN_RENDER]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.renders++;
@@ -210,8 +214,7 @@ export const v2SynthDescriptor: LibDescriptor = {
         }),
         [FN_MIDI]: (_ctx, _memory, args) => withAccel((base, s, api) => {
             v2Counters.midi++;
-            seed = (seed * 1664525 + 1013904223) >>> 0;
-            if (api.v2_midi(base, s.bss, s.dat, args[0] >>> 0, seed) !== 0) {
+            if (api.v2_midi(base, s.bss, s.dat, args[0] >>> 0, noiseSeed()) !== 0) {
                 Logger.warn(LogCategory.SYSTEM, '[v2synth] MIDI stream did not advance (realtime message loop) — stopped');
             }
         }),
@@ -243,6 +246,7 @@ export const v2SynthDescriptor: LibDescriptor = {
     },
     onReset() {
         site = null;
+        loadSettledAt = 0;
         resetV2Accel();
     },
 };

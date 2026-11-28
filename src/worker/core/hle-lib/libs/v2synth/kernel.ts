@@ -1,4 +1,4 @@
-export const V2SYNTH_URL = import.meta.env?.BASE_URL ?? '/';
+const ASSET_BASE = import.meta.env?.BASE_URL ?? '/';
 
 export interface V2Exports {
     v2_init(base: number, bss: number, dat: number, patchmap: number, sr: number, pc: number, seed: number): void;
@@ -24,9 +24,13 @@ export interface V2Accel {
 
 export const v2Counters = { renders: 0, samples: 0, midi: 0, inits: 0, globals: 0, ronanCalls: 0, ronanFailures: 0, noAccel: 0, patchLost: 0, ms: 0 };
 
+// @transient(Wasm instance tied to the active process memory)
 let current: V2Accel | null = null;
+// @transient(in-flight Wasm loading keyed by the active process memory)
 let loading: WebAssembly.Memory | null = null;
+// @transient(asset loading diagnostic)
 let failure: string | null = null;
+// @transient(callback binding derived from addresses in the current image)
 let ronan: RonanHost | null = null;
 
 export function setRonanHost(host: RonanHost | null): void {
@@ -71,7 +75,7 @@ export function loadV2Accel(memory: WebAssembly.Memory | null | undefined, reque
     loading = memory;
     (async () => {
         const asset = memory.buffer instanceof SharedArrayBuffer ? 'v2synth-shared.wasm' : 'v2synth.wasm';
-        const response = await request(V2SYNTH_URL + asset);
+        const response = await request(ASSET_BASE + asset);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const accel = instantiateV2(await response.arrayBuffer(), memory);
         if (loading === memory) { current = accel; failure = null; }
