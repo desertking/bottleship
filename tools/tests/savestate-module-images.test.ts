@@ -1,3 +1,4 @@
+import { childLaunchValue, temporaryChildDirectory } from "../../src/worker/savestate/child-image-path";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { PELoader, type InlineStubState } from "../../src/worker/core/pe-loader";
 import { APIRegistry } from "../../src/worker/core/api-registry";
@@ -19,7 +20,7 @@ import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { RAM_CHUNK_SIZE, writeRamChunks } from "../../src/worker/savestate/ram";
 import { ParticipantRegistry, schemaHash } from "../../src/worker/savestate/participant";
 import { captureSession, newCaptureRun, restoreSession, RestoreFailed, type SavestateTarget } from "../../src/worker/savestate/session";
-import { restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
+import { newObjectGraph, restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { decodeSavestate } from "../../src/worker/savestate/container";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { sha256HexSync } from "../../src/worker/savestate/sha256";
@@ -695,4 +696,27 @@ describe("field policies", () => {
     test("the schema is pinned", () => {
         expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("1bddd228a57c6e8c");
     });
+});
+
+test("A freshly extracted child executable matches across temp directories", async () => {
+    const oldPath = "C:\\TEMP\\mrtE028.tmp\\stdrt.exe";
+    const newPath = "C:\\TEMP\\mrt.C993.tmp\\stdrt.exe";
+    const oldDir = temporaryChildDirectory(oldPath);
+    const newDir = temporaryChildDirectory(newPath);
+    expect(childLaunchValue(`"${oldPath}" -arg`, oldDir)).toBe(childLaunchValue(`"${newPath}" -arg`, newDir));
+    expect(childLaunchValue("C:\\TEMP\\mrtE028.tmp-archive", oldDir)).toBe("C:\\TEMP\\mrtE028.tmp-archive");
+    const host = await booted(FILES());
+    const exe: LoadedPEModule = {
+        ...host.registry.getByName("boot.dll")!,
+        name: "stdrt.exe", path: newPath, baseAddress: 0x400000, isExecutable: true,
+    };
+    host.registry.register(exe);
+    const graph = newObjectGraph();
+    const saved = captureModuleImages(host.registry, host.loader, graph);
+    saved.images.find(m => m.name === "stdrt.exe")!.path = oldPath;
+    const loadBlob = restoreObjectGraph([], graph.blobs).blob;
+    await expect(verifyModuleImages(saved, host.registry, host.loader, loadBlob)).rejects.toThrow("holds");
+    const verified = await verifyModuleImages(saved, host.registry, host.loader, loadBlob, newPath);
+    restoreModuleImages(saved, verified, host.registry, host.loader, newPath);
+    expect(host.registry.getByName("stdrt.exe")?.path).toBe(oldPath);
 });

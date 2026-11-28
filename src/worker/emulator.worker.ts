@@ -9,7 +9,8 @@ import { checkStartImageAfterLoad, currentBootIdentity, noteBootError, noteBootI
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerCoreParticipants } from "./savestate/core-participants";
-import { savestateParticipants } from "./savestate/participant";
+import { savestateParticipants, stateKeys } from "./savestate/participant";
+import { childLaunchValue, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
 import { sha256Hex } from "./savestate/chunk-store";
 import { Process } from "./core/process";
 import { System, type GuestImagePatch } from "./core/system";
@@ -1542,6 +1543,14 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   }
 };
 
+interface SavedChildInvocation {
+  cwd: string;
+  executable: string;
+  args: string;
+  commandLine: string | null;
+  environment: [string, string][];
+}
+
 async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const inherited = boot.savestate;
   const identity = boot.processIdentity;
@@ -1552,19 +1561,36 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const flags = globalThis as Record<string, unknown>;
   if (inherited.gameBase) flags.__bsGameBase = inherited.gameBase;
   try {
-    registerCoreParticipants();
+    registerCoreParticipants(boot.imagePath);
     savestateParticipants.add({
-      id: 'child-working-directory', version: 1, order: 59, schema: 'absolute-path',
-      capture: () => system.fileSystem.currentDir,
-      restore: value => { system.fileSystem.currentDir = value as string; },
+      id: 'child-working-directory', version: 2, order: 59,
+      schema: stateKeys<SavedChildInvocation>({ cwd: true, executable: true, args: true, commandLine: true, environment: true }),
+      capture: () => ({
+        cwd: system.fileSystem.currentDir, executable: system.executablePath,
+        args: system.executableArgs, commandLine: system.executableCommandLine,
+        environment: [...process.environment],
+      }),
+      restore: value => {
+        const state = value as unknown as SavedChildInvocation;
+        system.fileSystem.currentDir = state.cwd;
+        system.executablePath = state.executable;
+        system.executableArgs = state.args;
+        system.executableCommandLine = state.commandLine;
+        process.environment = new Map(state.environment);
+      },
     });
+    const temporaryDirectory = temporaryChildDirectory(boot.imagePath);
+    const invocation = (value: string | undefined) => value === undefined ? undefined : childLaunchValue(value, temporaryDirectory);
     await noteBootIdentity({
       gameId: inherited.gameId,
       child: true,
       manifest: {
         parentContent: inherited.contentHash, parentConfig: inherited.configHash,
-        imageHash: await sha256Hex(boot.bytes), imagePath: boot.imagePath, cwd: boot.currentDirectory,
-        commandLine: boot.commandLine, rawCommandLine: boot.rawCommandLine, environment: boot.environment,
+        imageHash: await sha256Hex(boot.bytes), imagePath: invocation(boot.imagePath),
+        temporaryRoot: temporaryDirectory ? temporaryChildRoot(temporaryDirectory) : undefined,
+        cwd: invocation(boot.currentDirectory), commandLine: invocation(boot.commandLine),
+        rawCommandLine: invocation(boot.rawCommandLine),
+        environment: boot.environment?.map(([key, value]) => [key, invocation(value)]),
         pid: identity.pid, parentPid: identity.parentPid, rootPid: identity.rootPid,
         startupInfo: boot.startupInfo, namedObjects: boot.namedObjects,
       },

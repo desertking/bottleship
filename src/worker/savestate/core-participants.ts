@@ -176,7 +176,7 @@ interface SavedResources extends ResourceProviderState {
 
 const schema = (v: unknown) => v as SaveValue;
 
-export function registerCoreParticipants(): void {
+export function registerCoreParticipants(childExecutable?: string): void {
     for (const [module, reason] of Object.entries(STATELESS_MODULES)) savestateParticipants.stateless(module, reason);
     savestateParticipants.add({
         id: 'mscoree', version: 1, order: 75, covers: ['mscoree'], schema: null,
@@ -228,7 +228,7 @@ export function registerCoreParticipants(): void {
             clearGetProcAddressCache();
         },
     });
-    const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader }));
+    const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader, childExecutable }));
     savestateParticipants.add({
         id: 'module-images', version: 2, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
         capture: (ctx) => refusing('module images', () => moduleImages.capture(ctx)),
