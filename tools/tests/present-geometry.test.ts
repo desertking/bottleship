@@ -157,6 +157,27 @@ describe("present geometry", () => {
             .toEqual({ left: 280, top: 210, width: 640, height: 480, right: 920, bottom: 690 });
     });
 
+    test("the pointer follows the contained bitmap in a fixed 4:3 canvas", () => {
+        const box: HostRect = { left: 20, top: 10, width: 916, height: 687, right: 936, bottom: 697 };
+        const view = { x: 4, y: 23, width: 632, height: 453 };
+        const content = contentRectFromPresentRect(box, null, 1435, 1029, true)!;
+        expect(content.width).toBeCloseTo(box.width, 6);
+        expect(content.width / content.height).toBeCloseTo(1435 / 1029, 6);
+        expect(content.top).toBeGreaterThan(box.top);
+        expect(clientToGuestPoint(content, content.left, content.top, view)).toEqual({ x: 4, y: 23 });
+        expect(clientToGuestPoint(content, content.right, content.bottom, view).x).toBeCloseTo(636, 6);
+        expect(clientToGuestPoint(content, content.right, content.bottom, view).y).toBeCloseTo(476, 6);
+    });
+
+    test("the worker's present rectangle is relative to the contained bitmap", () => {
+        const box: HostRect = { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+        const present = { x: 100, y: 40, w: 600, h: 320, outW: 800, outH: 400, srcW: 600, srcH: 320 };
+        expect(contentRectFromPresentRect(box, present, 800, 400, true))
+            .toEqual({ left: 100, top: 140, width: 600, height: 320, right: 700, bottom: 460 });
+        expect(contentRectFromPresentRect(box, present, 800, 400))
+            .toEqual({ left: 100, top: 60, width: 600, height: 480, right: 700, bottom: 540 });
+    });
+
     test("full-cover test tolerates the one pixel an aspect fit can lose", () => {
         expect(coversTarget({ x: 0, y: 0, w: 1200, h: 900 }, 1200, 900)).toBe(true);
         expect(coversTarget({ x: 0, y: 0, w: 1199, h: 900 }, 1200, 900)).toBe(true);

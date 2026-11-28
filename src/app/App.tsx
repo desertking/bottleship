@@ -966,11 +966,12 @@ export default function App() {
    * through this rather than assuming the buffer IS the guest screen.
    */
   const presentRectRef = useRef<PublishedPresentRect | null>(null);
+  const containCanvasBitmapRef = useRef(false);
   /** The canvas element's CSS rect narrowed to the presented picture — the worker's own
    *  inverse, measured against the backing size THIS side last asked for. */
   const toContentRect = useCallback((rect: HostRect | null): HostRect | null => (
     contentRectFromPresentRect(rect, presentRectRef.current,
-      resolutionRef.current.width, resolutionRef.current.height)
+      resolutionRef.current.width, resolutionRef.current.height, containCanvasBitmapRef.current)
   ), []);
 
   useEffect(() => {
@@ -1159,6 +1160,7 @@ export default function App() {
     // pan, fullscreen, the canvas ResizeObserver, and a guest resolution change.
     const measureRects = () => {
       canvasRectRef.current = canvas.getBoundingClientRect();
+      containCanvasBitmapRef.current = getComputedStyle(canvas).objectFit === "contain";
       contentRectRef.current = toContentRect(canvasRectRef.current);
       panelRectRef.current = panelRef.current?.getBoundingClientRect() ?? null;
     };

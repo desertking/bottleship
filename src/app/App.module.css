@@ -32,6 +32,7 @@
   max-height: 100%;
   width: auto;
   height: auto;
+  object-fit: contain;
   /* Flex items default to min-*: auto, which floors them at the canvas's intrinsic
      size — the height then clamps alone and the picture stretches. */
   min-width: 0;
@@ -110,6 +111,7 @@
 .app--fullscreen-aspect-lock .app__panel:-webkit-full-screen .app__canvas {
   width: min(100vw, calc(100dvh * (var(--fullscreen-aspect-w) / var(--fullscreen-aspect-h)))) !important;
   height: min(100dvh, calc(100vw * (var(--fullscreen-aspect-h) / var(--fullscreen-aspect-w)))) !important;
+  object-fit: fill;
   min-height: 0 !important;
   border-radius: 0;
 }
@@ -119,6 +121,7 @@
 .app--fullscreen-aspect-free .app__panel:-webkit-full-screen .app__canvas {
   width: 100vw !important;
   height: 100dvh !important;
+  object-fit: fill;
   min-height: 0 !important;
   border-radius: 0;
 }
