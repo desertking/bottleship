@@ -79,7 +79,7 @@ const D3DFMT_L8 = 50;
 const D3DFMT_A8L8 = 51;
 const D3DFMT_A4L4 = 52;
 const D3DFMT_Q16W16V16U16 = 110;
-const FOURCC_NULL = 0x4c4c554e; // 'NULL'
+export const FOURCC_NULL = 0x4c4c554e; // 'NULL'
 
 // FourCC values are not an open-ended format namespace. These are the only
 // legacy FourCCs with a decoder/storage path in this worker; rejecting the rest

@@ -23,7 +23,7 @@ import {
     type BlobSource, type Io, type SavedBuffer, type SavedDeviceState, type SavedTexture,
 } from "../../backends/webgpu/d3d9/d3d9-savestate";
 import { getD3DTextureLayout } from "../../backends/webgpu/shared/texture-formats";
-import { isDxDepthStencilFormat } from "../../backends/webgpu/shared/dx-format-support";
+import { FOURCC_NULL, isDxDepthStencilFormat } from "../../backends/webgpu/shared/dx-format-support";
 import { Logger, LogCategory } from "../../core/logger";
 import { d3dShaderTokenCount } from "../../backends/webgpu/d3d9/shader/bytecode-extent";
 import {
@@ -399,7 +399,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         const device = devices.get(devicePtr)!;
         const store = captureTexture(device, ptr, io);
         if (!store) throw new CaptureRefusal(`d3d9: texture ${name32(ptr)} has no device storage`);
-        if (store.renderTarget && !store.cube && !isReadableRenderTargetFormat(store.format)) {
+        if (store.renderTarget && !store.cube && store.format !== FOURCC_NULL && !isReadableRenderTargetFormat(store.format)) {
             throw new CaptureRefusal(`d3d9: render target texture ${name32(ptr)} has format ${store.format}, which has no readback conversion`);
         }
         if (store.renderTarget && store.cube) {

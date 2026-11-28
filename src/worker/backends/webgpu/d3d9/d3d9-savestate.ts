@@ -10,7 +10,7 @@ import { resolvePixelShaderComPtr, resolveVertexDeclComPtr, resolveVertexShaderC
 import { StreamBindingTable, MAX_VERTEX_STREAMS } from "../shared/vertex-streams";
 import { TexturePaletteStore } from "../shared/texture-palette-store";
 import { getD3DTextureLayout, isD3DFloatFormat } from "../shared/texture-formats";
-import { isDxDepthStencilFormat } from "../shared/dx-format-support";
+import { FOURCC_NULL, isDxDepthStencilFormat } from "../shared/dx-format-support";
 import { Logger, LogCategory } from "../../../core/logger";
 import { System } from "../../../core/system";
 
@@ -335,10 +335,12 @@ export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTe
     if (index === null) return null;
     const cube = store.isCubeMap(index);
     const renderTarget = store.isRenderTarget(index);
+    const format = store.getFormat(index);
+    const hasPixelData = !renderTarget || format !== FOURCC_NULL;
     const level0 = store.getData(index);
     const borrowed = (d.borrowedTextureMemory as Map<number, { ptr: number; bytes: number }> | undefined)?.get(ptr);
     let data: string | null = null;
-    if (level0 && level0.length > 0 && !borrowed && !isDxDepthStencilFormat(store.getFormat(index), 9)) {
+    if (hasPixelData && level0 && level0.length > 0 && !borrowed && !isDxDepthStencilFormat(format, 9)) {
         const serial = priv(store).dataSerials[index] as number;
         let copy = textureCopies.get(level0);
         if (!copy || copy.serial !== serial || copy.length !== level0.length) {
@@ -349,17 +351,19 @@ export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTe
     }
     const prefix = `${ptr}:`;
     const mips: Array<[number, string]> = [];
-    for (const [key, bytes] of d.mipLevelData as Map<string, Uint8Array>) {
-        if (key.startsWith(prefix)) mips.push([Number(key.slice(prefix.length)), io.blob(copyOfLevel(bytes))]);
-    }
     const faces: Array<[string, string]> = [];
-    for (const [key, bytes] of d.cubeFaceData as Map<string, Uint8Array>) {
-        if (key.startsWith(prefix)) faces.push([key.slice(prefix.length), io.blob(copyOfLevel(bytes))]);
+    if (hasPixelData) {
+        for (const [key, bytes] of d.mipLevelData as Map<string, Uint8Array>) {
+            if (key.startsWith(prefix)) mips.push([Number(key.slice(prefix.length)), io.blob(copyOfLevel(bytes))]);
+        }
+        for (const [key, bytes] of d.cubeFaceData as Map<string, Uint8Array>) {
+            if (key.startsWith(prefix)) faces.push([key.slice(prefix.length), io.blob(copyOfLevel(bytes))]);
+        }
     }
     return {
         guestPtr: store.getGuestPtr(index),
         width: store.getWidth(index), height: store.getHeight(index), levels: store.getLevels(index),
-        format: store.getFormat(index), pool: store.getPool(index), cube, renderTarget,
+        format, pool: store.getPool(index), cube, renderTarget,
         borrowedPtr: borrowed?.ptr ?? 0, borrowedBytes: borrowed?.bytes ?? 0,
         data, guestStale: store.guestCopyIsStale(index),
         mips: mips.sort((a, b) => a[0] - b[0]),
@@ -746,8 +750,10 @@ export async function readBackDevice(
             problems.push({ what, why: "a cube render target has six faces and no readback path" });
             continue;
         }
-        if (!isReadableRenderTargetFormat(store.getFormat(index))) {
-            problems.push({ what, why: `format ${store.getFormat(index)} has no readback conversion` });
+        const format = store.getFormat(index);
+        if (format === FOURCC_NULL) continue;
+        if (!isReadableRenderTargetFormat(format)) {
+            problems.push({ what, why: `format ${format} has no readback conversion` });
             continue;
         }
         try {

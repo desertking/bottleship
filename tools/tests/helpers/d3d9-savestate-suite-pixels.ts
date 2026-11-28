@@ -4,6 +4,7 @@ import { resetSwapChainRegistry } from "../../../src/worker/modules/d3d9/swapcha
 import { CaptureRefusal } from "../../../src/worker/savestate/object-codecs";
 import { getD3D9FloatCapabilityContract, setD3D9FloatCapabilityContract } from "../../../src/worker/backends/webgpu/shared/float-format-policy";
 import { D3DFMT_R32F } from "../../../src/worker/backends/webgpu/shared/texture-formats";
+import { FOURCC_NULL } from "../../../src/worker/backends/webgpu/shared/dx-format-support";
 import { runRigsSplit, FakeGpu, bytes, capture, freshWorker, makeRig, restoreInto, snapshotRam, type FakeTexture, type Rig } from "./d3d9-savestate-rig";
 import { buildScene, ok, type Scene } from "./d3d9-savestate-scene";
 
@@ -38,6 +39,23 @@ export function defineD3D9PixelSuite(split = false): void {
     };
 
     describe("pixel resources", () => {
+        test("restores a NULL render target and its binding without a pixel payload", async () => {
+            const { r } = await sceneRig();
+            await ok(r, "IDirect3DDevice9_CreateTexture", r.devicePtr, 8, 8, 1, 1, FOURCC_NULL, 0, 0x300, 0);
+            const texture = r.u32(0x300);
+            await ok(r, "IDirect3DTexture9_GetSurfaceLevel", texture, 0, 0x300);
+            const surface = r.u32(0x300);
+            await ok(r, "IDirect3DDevice9_SetRenderTarget", r.devicePtr, 1, surface);
+
+            const first = await capture(r);
+            const saved = (first.saved as any).textures.find((item: any) => item.ptr === texture);
+            expect(saved.store).toMatchObject({ width: 8, height: 8, format: FOURCC_NULL, renderTarget: true, data: null });
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, first.saved, first.graph);
+            await ok(r, "IDirect3DDevice9_GetRenderTarget", r.devicePtr, 1, 0x300);
+            expect(r.u32(0x300)).toBe(surface);
+        });
+
         test.skipIf(split)("a render target texture's pixels are read back, saved, and written into the new GPU image", async () => {
             const { r, scene } = await sceneRig();
             const before = rtTexture(r, scene).data.slice();
