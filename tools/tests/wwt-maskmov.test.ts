@@ -40,3 +40,30 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
         });
     }
 }
+
+test("fast MASKMOVDQU invalidates translated bytes written by selected lanes", async () => {
+    const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, true), 4 << 20);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const memory = new Uint8Array(machine.memory.buffer);
+        const words = new Uint32Array(machine.memory.buffer);
+        const A = machine.abi.cpu;
+        const immediate = pc + 5;
+        memory.set([0x66, 0x0f, 0xf7, 0xc1, 0xb8, 0x34, 0x12, 0, 0, 0xc3], pc);
+        memory[cpu + A.XMM] = 0x68;
+        memory[cpu + A.XMM + 16] = 0x80;
+        machine.canWriteCode = address => address === pc;
+        machine.codeEnd = () => pc + 10;
+        words[(cpu + A.PREEMPT_AT) >>> 2] = 0x70000000;
+        words[(cpu + A.GPR + 28) >>> 2] = immediate;
+        words[(cpu + A.GPR + 16) >>> 2] = stack;
+        words[stack >>> 2] = machine.stopAddress;
+
+        expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+        expect(words[(cpu + A.GPR) >>> 2]).toBe(0x1268);
+    } finally {
+        machine.dispose();
+    }
+});
