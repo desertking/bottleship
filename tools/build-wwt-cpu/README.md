@@ -34,6 +34,22 @@ bun run build
 
 `--offline` uses the Cargo cache. `--vendor DIRECTORY` accepts an existing cargo-vendor tree. Set `BS_WWT_PROVIDER_DIR` to package a protected compiler from a separate output directory. The production build takes ABI 11 from the pinned file in the repository. The editable Rust sources for the graphics and hypercall Wasm modules are in `tools/build-wwt-hypercall`.
 
+The staged CPU probe uses a separate protected provider with relocatable guest
+RAM and an experimental v86 binary that exports shared memory. Build the
+regular v86 JavaScript wrapper before running the probe.
+
+```sh
+out=$(mktemp -d)
+bash tools/bench-v86/build-shared-v86.sh "$out"
+python3 tools/build-wwt-cpu/build.py WebWindows-5c845c1b45659cfb5ed00a0da5d3870025c022f3.tar.gz "$out" --shared-handoff
+BS_SHARED_HANDOFF_ASSETS="$out" bun test tools/tests/wwt-handoff.test.ts
+```
+
+The probe keeps the guest's physical RAM at the v86 allocation offset. WWT
+reserves its lookup tables and CPU state beyond the existing v86 memory.
+The relocated provider supports protected demand translation for identity-mapped
+RAM. It requires separate integration for native hypercalls, MMIO and PE AOT.
+
 ## Translating a game ahead of execution
 
 Pass `?wwtAot=on` on the game URL to compile its linked PE32 images as they load. To select modules, use filenames separated by commas, for example `wwtAot=core.dll,engine.dll`. Compiled modules live in local OPFS. Their keys cover the actual relocated image, patched imports and native hooks, compiler binary, translation options and guest RAM configuration. Missing addresses use demand translation. The first run includes compilation and browser module installation. The next run reads the matching modules from disk.

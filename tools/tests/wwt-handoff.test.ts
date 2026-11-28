@@ -11,6 +11,7 @@ const v86Wasm = fileURLToPath(new URL("../../vendor/v86/build/v86.wasm", import.
 const ramSize = 16 << 20;
 const wasm = (file: string) => Bun.file(new URL(`../../public/${file}.wasm`, import.meta.url)).arrayBuffer();
 const liveRegisters = { xmm: 0x12345678, x87: 1.25, fs: 0x55667788 };
+const sharedAssets = process.env.BS_SHARED_HANDOFF_ASSETS;
 
 async function prepareWwt(code: HandoffProbeCode, paged = false) {
     const [compiler, hypercall, d3d9Arena] = await Promise.all([
@@ -31,9 +32,9 @@ async function prepareWwt(code: HandoffProbeCode, paged = false) {
     }
 }
 
-async function makeProbeV86() {
+async function makeProbeV86(wasmPath = v86Wasm) {
     const { V86 } = await import(lib);
-    return (): ProbeV86 => new V86({ autostart: false, memory_size: ramSize, wasm_path: v86Wasm });
+    return (): ProbeV86 => new V86({ autostart: false, memory_size: ramSize, wasm_path: wasmPath });
 }
 
 test("unpaged v86 guest resumes in ABI-11 WWT with live RAM, flags, x87 and XMM", async () => {
@@ -51,6 +52,37 @@ test("unpaged v86 guest resumes in ABI-11 WWT with live RAM, flags, x87 and XMM"
     const changed = await runHandoffProbe(makeV86, code => prepareWwt(code), true, { changeCode: true });
     expect(changed).toMatchObject({ warm: false, before: 41, port: 43, integer: 43, ...liveRegisters });
     expect(changed.compiled).toBeGreaterThan(0);
+}, 30_000);
+
+test.skipIf(!sharedAssets)("protected WWT continues in v86's shared RAM at a nonzero offset", async () => {
+    const makeV86 = await makeProbeV86(`${sharedAssets}/v86.wasm`);
+    const translator = await WwtCompiler.fromBytes(await Bun.file(`${sharedAssets}/wwt_wasm.wasm`).arrayBuffer());
+    for (const changeCode of [false, true]) {
+        const result = await runHandoffProbe(makeV86, async (code, source) => {
+            const machine = new BottleShipMachine(translator, ramSize, 0x1000, 0,
+                { memory: source.wasm_memory, offset: source.mem8.byteOffset });
+            try {
+                await machine.init();
+                const compiled = await compileHandoffProbe(translator, ramSize, code, true);
+                const cpu = new WwtCpu(machine, ramSize, {
+                    pageAddress: 0, d3d9ArenaExports: {}, supportsHandler: () => false,
+                    dispatch: () => false, dispatchInteger: () => null,
+                }, machine.nativeAlloc(4096, 4096));
+                return { machine, compiled, cpu };
+            } catch (error) {
+                machine.dispose();
+                throw error;
+            }
+        }, true, { paged: true, changeCode });
+        const expected = changeCode ? 43 : 42;
+        expect(result.v86CompiledAtStart).toBeGreaterThan(0);
+        expect(result.v86WhilePreparing).toBeGreaterThan(0);
+        expect(result).toMatchObject({
+            sharedRam: true, warm: !changeCode, before: 41, port: expected,
+            integer: expected, resultInV86Ram: expected, ...liveRegisters,
+        });
+        expect(result.compiled > 0).toBe(changeCode);
+    }
 }, 30_000);
 
 test("protected WWT resumes an identity-paged guest and rejects aliased pages", async () => {

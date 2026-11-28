@@ -205,6 +205,8 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
             relaxed, ramBytes: cpu.mem8.length, firstAt, parkedAt, readyAt, v86WhilePreparing, v86CompiledAtStart, handoffMs,
             finishedAt: performance.now() - started, warm, flags, retired, fpuTag, before,
             port, integer: result.getUint32(0, true),
+            sharedRam: cpu.wasm_memory === source.wasm_memory && cpu.mem8.byteOffset === sourceRam.byteOffset,
+            resultInV86Ram: new DataView(sourceRam.buffer, sourceRam.byteOffset + physicalResult, 4).getUint32(0, true),
             xmm: result.getUint32(4, true), x87: result.getFloat64(8, true), fs: result.getUint32(20, true),
             compiled: cpu.getTranslationStats().compiled,
         };
