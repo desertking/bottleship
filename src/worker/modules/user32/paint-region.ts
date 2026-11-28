@@ -3,7 +3,7 @@
  * Win32 uses complex regions; we track up to MAX_REGION_RECTS axis-aligned rects
  * and merge to a bounding box when the list grows too large.
  */
-import { windows, type WindowInfo } from './shared-state';
+import { isEffectivelyVisible, windows, type WindowInfo } from './shared-state';
 
 export interface ClientRect {
     left: number;
@@ -138,6 +138,20 @@ export function validateWindow(hwnd: number, lpRect: ClientRect | null): void {
 export function hasPendingUpdate(hwnd: number): boolean {
     const state = updates.get(hwnd);
     return !!state && state.rects.length > 0;
+}
+
+export function hasPendingDirectDrawDialogPaint(screenOwner: number): boolean {
+    for (const [hwnd, update] of updates) {
+        if (!update.rects.length) continue;
+        let win = windows.get(hwnd);
+        if (!win || !isEffectivelyVisible(win)) continue;
+        for (let depth = 0; win && depth < 32; depth++) {
+            if (win.handle === screenOwner) break;
+            if (win.overlayOnFlipScreen && win.guestValidatedPaint) return true;
+            win = win.parent ? windows.get(win.parent) : undefined;
+        }
+    }
+    return false;
 }
 
 export function getWindowUpdateBounds(hwnd: number): ClientRect | null {

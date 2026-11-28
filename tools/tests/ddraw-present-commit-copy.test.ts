@@ -7,7 +7,7 @@
  */
 
 import { nativeXrgbUploadStats } from "../../src/worker/modules/ddraw/gpu-texture-utils";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { DDrawPresenter, type PresentClock } from "../../src/worker/modules/ddraw/presenter";
@@ -17,6 +17,9 @@ import { DirectDrawSurfaceObject, type DirectDrawSurfaceState } from "../../src/
 import { DeferredUploadManager } from "../../src/worker/modules/ddraw/deferred-upload-manager";
 import { System } from "../../src/worker/core/system";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
+import { DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN } from "../../src/worker/modules/ddraw/constants";
+import { clearWindowUpdate, invalidateWindow } from "../../src/worker/modules/user32/paint-region";
+import { windows, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
 
 class ManualClock implements PresentClock {
     t = 0;
@@ -94,6 +97,84 @@ const commit = { throttle: true, commit: true };
 const flip = { throttle: true, frameAlreadyMarked: true, flip: true };
 
 beforeEach(() => { guest = new Uint8Array(0x10000); });
+
+describe("exclusive DirectDraw dialog paints", () => {
+    const owner = 0x3b000;
+    const dialog = owner + 1;
+    const control = owner + 2;
+    let system: ReturnType<typeof spyOn<typeof System, "getInstance">>;
+
+    beforeEach(() => {
+        windows.set(dialog, {
+            handle: dialog, parent: owner, visible: true, style: 0x40000000,
+            children: [control], width: 200, height: 100, overlayOnFlipScreen: true, guestValidatedPaint: true,
+        } as WindowInfo);
+        windows.set(owner, { handle: owner, visible: true, children: [dialog] } as WindowInfo);
+        windows.set(control, {
+            handle: control, parent: dialog, visible: true, style: 0x40000000,
+            children: [], width: 20, height: 20,
+        } as WindowInfo);
+        system = spyOn(System, "getInstance").mockReturnValue({
+            ddrawContext: {
+                cooperative: { hwnd: owner, flags: DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN },
+                surfaces: { backBuffer: 0 }, gdiSurfaceVisible: true,
+            },
+        } as never);
+    });
+
+    afterEach(() => {
+        system.mockRestore();
+        clearWindowUpdate(dialog);
+        clearWindowUpdate(control);
+        for (const hwnd of [owner, dialog, control]) windows.delete(hwnd);
+    });
+
+    test("presents the child paint with the dialog background that triggered it", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        const surface = primarySurface();
+        invalidateWindow(dialog, null, false);
+        fill(0x12);
+        void presenter.present(surface, guest, commit);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn).toHaveLength(0);
+
+        clearWindowUpdate(dialog);
+        invalidateWindow(control, null, false);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn).toHaveLength(0);
+
+        fill(0x34, 0, SIZE / 2);
+        void presenter.present(surface, guest, commit);
+        clearWindowUpdate(control);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn.map(frame => frame.shown)).toEqual([[...all(0x34, 0, SIZE / 2), ...all(0x12, SIZE / 2)]]);
+    });
+
+    test("bounds the wait for a visible child that leaves its update region pending", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        invalidateWindow(control, null, false);
+        void presenter.present(primarySurface(), guest, commit);
+        await clock.advance(150, REFRESH);
+        expect(drawn).toHaveLength(1);
+        expect(drawn[0]!.at).toBeGreaterThanOrEqual(100);
+    });
+
+    test("an explicit flip reaches the display while a dialog has pending paint", async () => {
+        const { presenter, drawn } = presenterWithDrawLog();
+        invalidateWindow(control, null, false);
+        await presenter.present(primarySurface(), guest, flip);
+        expect(drawn).toHaveLength(1);
+    });
+
+    test("an invalidated hidden child does not hold up the display", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        windows.get(control)!.visible = false;
+        invalidateWindow(control, null, false);
+        void presenter.present(primarySurface(), guest, commit);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn).toHaveLength(1);
+    });
+});
 
 describe("presenter: an implicit present draws the pixels of its commit point", () => {
     test("a write to half the front after the commit is not drawn at the refresh", async () => {

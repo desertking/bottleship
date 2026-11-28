@@ -28,6 +28,7 @@ import type { DDrawContext } from "./context";
 import { rectCoversSurface } from "./surface-helpers";
 import { isDDrawExclusiveFullscreen } from "./gdi-visibility";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
+import { hasPendingDirectDrawDialogPaint } from "../user32/paint-region";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../video/video-plane-policy";
 import { markGpuSyncedFromCpu, surfaceSyncManager } from "./surface-sync";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
@@ -37,6 +38,7 @@ import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
 import { beforeQueueWrite } from "../../backends/webgpu/shared/queue-write-guard";
 
 const LOCK_HOLD_MAX_MS = 50;
+const DIALOG_PAINT_HOLD_MAX_MS = 100;
 const REFRESH_BACKSTOP_MS = 50;
 
 /** Time and refresh source of the presenter; tests inject a manual one. */
@@ -376,9 +378,21 @@ export class DDrawPresenter implements RenderActive {
 
     private implicitReady(now: number): boolean {
         const locked = (this.pendingSurface as { activeLeaseId?: number } | null)?.activeLeaseId !== undefined;
-        if (!locked) { this.lockedSince = -1; return true; }
-        if (this.lockedSince < 0) this.lockedSince = this.latchedSince;
-        return now - this.lockedSince >= LOCK_HOLD_MAX_MS;
+        if (!locked) {
+            this.lockedSince = -1;
+        } else {
+            if (this.lockedSince < 0) this.lockedSince = this.latchedSince;
+            if (now - this.lockedSince < LOCK_HOLD_MAX_MS) return false;
+        }
+        return !this.holdForDialogPaint(now);
+    }
+
+    private holdForDialogPaint(now: number): boolean {
+        if (now - this.latchedSince >= DIALOG_PAINT_HOLD_MAX_MS) return false;
+        const ddraw = System.getInstance().ddrawContext;
+        return !!ddraw?.gdiSurfaceVisible && !ddraw.surfaces.backBuffer
+            && isDDrawExclusiveFullscreen(ddraw)
+            && hasPendingDirectDrawDialogPaint(ddraw.cooperative.hwnd);
     }
 
     private onRefresh(): void {
@@ -462,6 +476,7 @@ export class DDrawPresenter implements RenderActive {
                 } finally {
                     this.commitInFlight = null;
                 }
+                if (this.pendingIsImplicit() && this.holdForDialogPaint(this.presentClock.now())) break;
             }
         } finally {
             this.pumpRunning = false;
