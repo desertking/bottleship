@@ -21,6 +21,7 @@ const legacyOnly = [
     "tools/tests/scheduler-self-suspend-exec.test.ts",
     "tools/tests/stub-trampolines-exec.test.ts",
     "tools/tests/tls-set-value-hypercall.test.ts",
+    "tools/tests/wwt-handoff.test.ts",
 ];
 const mixed = [
     "tools/tests/dll-thread-notify.test.ts",

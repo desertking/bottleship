@@ -686,9 +686,10 @@ export class BottleShipMachine implements WwtMachine {
         onStatus?.({ phase: "ready", source });
     }
 
-    loadModuleSync(bytes: Uint8Array, name: string, canInstall?: (address: number) => boolean,
+    loadModuleSync(bytes: Uint8Array | WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds): WwtModule & { entries: number } {
-        return this.installCompiledModule(new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>), name, canInstall, fullImage);
+        const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>);
+        return this.installCompiledModule(module, name, canInstall, fullImage);
     }
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
