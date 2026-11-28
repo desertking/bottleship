@@ -1511,6 +1511,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     };
     await awaitSessionNetwork();
     if (childStartupGate && !childStartupGate.isPrepared) {
+      let attemptedChildRestore = false;
       childStartupGate.prepare(async preparation => {
         await awaitSessionNetwork();
         // Preserve the existing guest-image preparation in the CHILD address space.
@@ -1523,7 +1524,8 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
           }
           writeGuestCode(system.process!.getCurrentMemory(), bytes, address);
         }
-        if (childBoot?.savestate && !preparation?.imagePatches?.length) {
+        if (!attemptedChildRestore && childBoot?.savestate && !preparation?.imagePatches?.length) {
+          attemptedChildRestore = true;
           await restoreChildAtEntry(childBoot);
         }
       }, startLoadedImage);

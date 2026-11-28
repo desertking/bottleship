@@ -255,7 +255,11 @@ export function registerDDrawParticipant(host: DDrawHost): void {
     registerDDrawCodecs();
     savestateParticipants.add({
         id: 'ddraw', version: 4, order: 60, migrations: {
-            2: (v) => v, 3: (v) => ({ ...(v as object), textureHandles: [], matrices: [] }),
+            2: (v) => v,
+            3: {
+                schemaHash: 'faa3a264620f20d2',
+                migrate: (v) => ({ ...(v as object), textureHandles: [], matrices: [] }),
+            },
         }, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
         prepare: async () => { await readBackGpuLatest(host); },
         capture: () => refusing(() => captureDDrawState(host)) as unknown as SaveValue,
