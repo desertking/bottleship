@@ -7,11 +7,9 @@
  * `createImageData` accept only `ArrayBuffer`-backed views, explicitly
  * excluding `SharedArrayBuffer`.
  *
- * Our entire guest address space is SharedArrayBuffer-backed, so every view we
- * hand to a browser sink is now `Uint8Array<ArrayBufferLike>` and rejected at
- * the type level. At RUNTIME browsers accept SAB-backed views into all of these
- * sinks — the tightening is purely type-level. Copying SAB -> ArrayBuffer here
- * would defeat the zero-alloc hot paths, so we cast at the boundary instead.
+ * WWT guest memory can be SharedArrayBuffer-backed. Browser APIs that reject
+ * shared memory need an ordinary copy of the requested bytes. Other sinks
+ * have separate adapters for their runtime contracts.
  *
  * Keep these casts localized to the DOM boundary; do not widen them into
  * general `any` usage.
@@ -23,8 +21,8 @@ export function asBufferSource(v: ArrayBufferView): BufferSource {
   return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
 }
 
-export const asBlobPart = (v: ArrayBufferView): BlobPart =>
-  v as unknown as BlobPart;
+/** The Blob constructor requires an ArrayBuffer-backed view. */
+export const asBlobPart = (v: ArrayBufferView): BlobPart => asBufferSource(v);
 
 export const asWriteChunk = (v: ArrayBufferView): FileSystemWriteChunkType =>
   v as unknown as FileSystemWriteChunkType;
