@@ -1,10 +1,8 @@
-// Real MLang, vtable installer, COM allocation/guards, GUID reader and Mem accessor.
-// Only the guest execution service (thunk generator/dispatcher/allocator) is a fixture.
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
-import { coCreateMlang } from '../../src/worker/modules/ole32-mlang-font-link';
+import { coCreateMlang, liveMlangInstances } from '../../src/worker/modules/ole32-mlang-font-link';
 import { GDIContext } from '../../src/worker/modules/gdi32/context';
 import { addMemoryFontResource, removeMemoryFontResource, installedFontCoverage } from '../../src/worker/modules/gdi32/font-resource';
 import { checkComGuard, resetComMemory, snapshotComVtableOwners } from '../../src/worker/core/com/com-memory';
@@ -48,7 +46,7 @@ beforeEach(() => {
             const baseAddress=nextCode; nextCode+=methods.length*16;
             const stubCode=new Uint8Array(methods.length*16), exportTable=new Map<string,number>();
             methods.forEach((m,i)=>{
-                stubCode[i*16]=0xb8; // Valid vtable-installer prologue; never executed in this test.
+                stubCode[i*16]=0xb8;
                 exportTable.set(m.name.toLowerCase(),baseAddress+i*16); namesByStub.set(baseAddress+i*16,m.name);
             });
             return {baseAddress,stubCode,exportTable};
@@ -81,10 +79,9 @@ test('in-bounds but write-denied QI output fails without incrementing reference 
 test('same Process identity and changed resetGeneration reinstalls tables and drops old instances',()=>{
     expect(coCreateMlang(process,CLASS,MULTI,2048)).toBe(0); const stale=view().getUint32(2048,true);
     const oldTable=view().getUint32(stale,true);
-    process.resetGeneration++; resetComMemory(); // Guest epoch change; keep identity deliberately.
+    process.resetGeneration++; resetComMemory();
     expect(coCreateMlang(process,CLASS,MULTI,2052)).toBe(0); const fresh=view().getUint32(2052,true);
     expect(batches).toBe(4); expect(view().getUint32(fresh,true)).not.toBe(oldTable);
-    // Old table's stub name now dispatches through freshly registered handlers.
     expect(invoke(stale,1)).toBe(0x80004003); expect(invoke(fresh,1)).toBe(2);
     expect(invoke(fresh,2)).toBe(1); expect(invoke(fresh,2)).toBe(0);
 });
@@ -98,7 +95,7 @@ test('GetFontCodePages requires explicit valid HFONT, clears failure output and 
         handle=await addMemoryFontResource(bytes); expect(handle).not.toBe(0);
         const gdi=new GDIContext(); system.gdiContext=gdi;
         gdi.objects.set(10,{type:'FONT',handle:10,faceName:'Liberation Sans'} as never);
-        gdi.hdcStates.set(1,{hFont:10} as never); // Selected valid font must NOT mask NULL input.
+        gdi.hdcStates.set(1,{hFont:10} as never);
         expect(coCreateMlang(process,CLASS,LINK,2048)).toBe(0); link=view().getUint32(2048,true);
         expect(invoke(link,7,[1,10,2060])).toBe(0);
         const mask=installedFontCoverage('Liberation Sans')!.codePages;
@@ -115,4 +112,14 @@ test('GetFontCodePages requires explicit valid HFONT, clears failure output and 
         denyOut=false; if(link) invoke(link,2); if(handle) removeMemoryFontResource(handle);
         system.gdiContext=saved.gdi; globalThis.FontFace=saved.FontFace; globalThis.self=saved.self;
     }
+});
+test('a live MLang object is counted for the savestate refusal until its last release',()=>{
+    expect(liveMlangInstances(process)).toBe(0);
+    expect(coCreateMlang(process,CLASS,MULTI,2048)).toBe(0);
+    const primary=view().getUint32(2048,true);
+    expect(liveMlangInstances(process)).toBe(1);
+    expect(invoke(primary,0,[1024,2052])).toBe(0);
+    expect(liveMlangInstances(process)).toBe(1);
+    expect(invoke(primary,2)).toBe(1); expect(invoke(primary,2)).toBe(0);
+    expect(liveMlangInstances(process)).toBe(0);
 });

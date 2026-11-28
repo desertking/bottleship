@@ -1050,9 +1050,7 @@ const fileIoModule = (() => {
         const existing = namedFileMappings.get(name);
         if (existing) {
             if (mappingIsLive(existing.mapping)) {
-                const handle = resourceProvider.getKernelObject(existing.handle) === existing.mapping
-                    ? existing.handle
-                    : resourceProvider.registerKernelObject(existing.mapping);
+                const handle = resourceProvider.registerKernelObject(existing.mapping);
                 if (handle) existing.handle = handle;
                 scheduler.setLastError(handle ? ERROR_ALREADY_EXISTS : ERROR_NO_SYSTEM_RESOURCES);
                 return handle;

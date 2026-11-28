@@ -17,15 +17,19 @@ const E_POINTER = 0x80004003, E_NOINTERFACE = 0x80004002, E_FAIL = 0x80004005;
 const E_NOTIMPL = 0x80004001, E_INVALIDARG = 0x80070057;
 interface Instance { primary: number; link: number; refs: number; fonts: Set<number> }
 interface Runtime { generation: number; primaryVtable: number; linkVtable: number; instances: Map<number, Instance> }
-// @refuse(live MLang font-link objects hold guest vtables and mapped host fonts that a load does not rebuild)
+// @transient(a capture is refused while an MLang instance is live, see liveMlangInstances; a resetGeneration change discards the tables)
 const runtimes = new WeakMap<Process, Runtime>();
+
+export function liveMlangInstances(process: Process): number {
+    const r = runtimes.get(process);
+    if (!r || r.generation !== process.resetGeneration) return 0;
+    return new Set([...r.instances.values()].filter(object => object.refs > 0)).size;
+}
 const supports = (iid: string) => [UNKNOWN, MULTI, LINK, PAGES].includes(iid);
 
 function runtime(process: Process): Runtime | null {
     const cached = runtimes.get(process);
     if (cached?.generation === process.resetGeneration) return cached;
-    // reset() keeps the Process identity but replaces guest allocations and thunks.
-    // Discard stale addresses, never free them into the new guest allocation epoch.
     runtimes.delete(process);
     const r: Runtime = { generation: process.resetGeneration, primaryVtable: 0, linkVtable: 0, instances: new Map() };
     const valid = (mem: Uint8Array, p: number, size: number) => p > 0 && p + size <= mem.length;
@@ -78,7 +82,6 @@ function runtime(process: Process): Runtime | null {
                 return Mem.writeUint32(a[3], page) ? 0 : E_POINTER;
             }
             case 'GetFontCodePages': {
-                // Output is optional; a supplied output is cleared even on bad handles.
                 if (a[3] && (!valid(mem, a[3], 4) || !Mem.writeUint32(a[3], 0))) return E_POINTER;
                 const gdi = System.getInstance().gdiContext, dc = gdi.hdcStates.get(a[1]);
                 if (!dc || !a[2]) return E_FAIL;
@@ -88,20 +91,22 @@ function runtime(process: Process): Runtime | null {
                 return !a[3] || Mem.writeUint32(a[3], coverage.codePages) ? 0 : E_POINTER;
             }
             case 'MapFont': {
-                if (!valid(mem, a[4], 4)) return E_POINTER;
-                Mem.writeUint32(a[4], 0);
+                if (!valid(mem, a[4], 4) || !Mem.writeUint32(a[4], 0)) return E_POINTER;
                 const gdi = System.getInstance().gdiContext, source = gdi.objects.get(a[3]);
                 if (!gdi.hdcStates.has(a[1]) || source?.type !== 'FONT' || !source.faceName) return E_INVALIDARG;
                 const originalCoverage = installedFontCoverage(source.faceName);
                 const family = ((originalCoverage?.codePages ?? 0) & a[2]) ? source.faceName : installedFontForCodePages(a[2]);
                 if (!family) return E_FAIL;
-                // Independent GDI object: do not borrow/delete the caller's cached HFONT.
                 const handle = gdi.nextHgdiobj++;
                 const style = source.lfItalic ? 'italic' : 'normal', weight = (source.lfWeight ?? 400) >= 600 ? 'bold' : 'normal';
                 gdi.objects.set(handle, { ...source, handle, faceName: family,
                     data: `${style} ${weight} ${source.fontSize ?? 16}px ${JSON.stringify(family)}, sans-serif` });
+                if (!Mem.writeUint32(a[4], handle)) {
+                    gdi.deleteObject(handle);
+                    return E_POINTER;
+                }
                 object.fonts.add(handle);
-                return Mem.writeUint32(a[4], handle) ? 0 : E_POINTER;
+                return 0;
             }
             case 'ReleaseFont': return releaseMappedFont(object, a[1]) ? 0 : E_INVALIDARG;
             case 'ResetFontMapping': {
@@ -109,8 +114,6 @@ function runtime(process: Process): Runtime | null {
                 for (const font of [...object.fonts]) if (!releaseMappedFont(object, font)) ok = false;
                 return ok ? 0 : E_FAIL;
             }
-            // Unobserved conversion/enumeration methods keep their exact ABI and
-            // explicitly report unsupported work; there is no blanket-success stub.
             default: return E_NOTIMPL;
         }
     };
@@ -128,7 +131,6 @@ function runtime(process: Process): Runtime | null {
     runtimes.set(process, r); return r;
 }
 
-/** Called by OLE's generic HLE fallback; null means this is not our CLSID. */
 export function coCreateMlang(process: Process, clsid: string, iid: string, out: number): number | null {
     if (clsid !== CLASS) return null;
     const mem = process.getCurrentMemory();
@@ -136,7 +138,6 @@ export function coCreateMlang(process: Process, clsid: string, iid: string, out:
     Mem.writeUint32(out, 0);
     if (!supports(iid)) return E_NOINTERFACE;
     const r = runtime(process); if (!r) return E_FAIL;
-    // These are guest addresses, not retained guest-memory views.
     const primary: number = allocateComObject(process.memory, process.getCurrentMemory(), r.primaryVtable);
     const link: number = allocateComObject(process.memory, process.getCurrentMemory(), r.linkVtable);
     const object: Instance = { primary, link, refs: 1, fonts: new Set() };

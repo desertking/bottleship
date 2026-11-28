@@ -80,6 +80,8 @@ beforeEach(() => {
 
 afterEach(() => {
     const system = System.getInstance() as any;
+    clearWindowUpdate(CHECK);
+    clearWindowUpdate(DIALOG);
     Object.assign(system, saved);
     windows.clear();
     resetControlInteractionState();

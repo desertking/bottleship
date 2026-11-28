@@ -205,7 +205,13 @@ export const volumeLocksOpen = (): number => volumeLockFlags.size;
 export function registerVolumeTextureFinalizer(texturePtr: number, devicePtr: number, ownerDevice: D3D9Device): void {
     registerDeviceChildFinalizer(texturePtr, devicePtr, () => {
         baseTextureState.delete(texturePtr >>> 0);
+        // Reset/release drains finalizers before the volume registry is
+        // cleared.  Forget any lock promise at that boundary so a reused
+        // pointer cannot make a later UnlockBox publish with stale flags.
         clearVolumeLockFlags(texturePtr);
+        // The texture holds the one reference each cached level object was created
+        // with (AddRef/Release through a Volume9 land on the parent, so nothing else
+        // ever drops it). Releasing it here is what runs each child's finalizer.
         const children = volumeLevelObjects.get(texturePtr);
         if (children) {
             for (const child of Array.from(children.values())) {

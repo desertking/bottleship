@@ -706,6 +706,7 @@ export class D3D9Device {
     splitPresentGate: (() => Promise<void>) | null = null;
     /** A split front whose frames come from the render worker: the canvas edge arrives with them. */
     splitFramesRemote = false;
+    splitReadSavestateBackbuffer: (() => Promise<{ rgba: Uint8Array; width: number; height: number } | null>) | null = null;
     /** On a split front: the twin's level-0 shadow of a texture after its GPU readbacks settled,
      *  with the answer the twin's `method` gave (see adoptTwinReadback). */
     splitFetchTexture: ((texPtr: number, method: string) => Promise<{ data: Uint8Array | null; answer: unknown }>) | null = null;
@@ -9483,6 +9484,15 @@ export class D3D9Device {
     async capturePresentedLayer(): Promise<Blob | null> {
         this.submitFrame(false);
         return this.backendExecutor.captureFrame();
+    }
+
+    async readSavestateBackbuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
+        if (this.role === "front") {
+            if (!this.splitReadSavestateBackbuffer) throw new Error("the render twin is unavailable");
+            return this.splitReadSavestateBackbuffer();
+        }
+        if (this.hasPendingWork()) this.submitFrame(false);
+        return this.backendExecutor.readSavestateBackbuffer();
     }
 
     /** Raw RGBA8 readback for GetFrontBufferData when image codecs are unavailable. */

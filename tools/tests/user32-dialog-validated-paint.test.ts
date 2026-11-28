@@ -142,7 +142,7 @@ test('erasing a dialog reveals the presented DirectDraw owner without stamping i
     };
     const system = spyOn(System, 'getInstance').mockReturnValue({
         process: {getModule: () => ({context})},
-        windowManager: {getZOrderWindow: () => undefined},
+        windowManager: {getZOrder: () => [owner], getZOrderWindow: () => undefined},
         services: {render: {getActive: () => null}},
         gdiContext: {clearOverlayRect: () => {}, createOverlayDC: () => { repaints++; return 0; }},
     } as never);

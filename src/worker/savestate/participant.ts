@@ -155,6 +155,12 @@ export class ParticipantRegistry {
         return out;
     }
 
+    migrationFor(id: string, saved: ParticipantSchema): ParticipantMigration | undefined {
+        const p = this.list.find(p => p.id === id);
+        const migration = p && saved.version < p.version ? p.migrations?.[saved.version] : undefined;
+        return typeof migration === 'object' && migration.schemaHash === saved.schemaHash ? migration : undefined;
+    }
+
     schemas(): Record<string, ParticipantSchema> {
         const out: Record<string, ParticipantSchema> = {};
         for (const p of this.list) out[p.id] = { version: p.version, schemaHash: schemaHash(p.schema ?? null) };

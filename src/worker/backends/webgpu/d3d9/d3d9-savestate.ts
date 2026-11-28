@@ -18,7 +18,7 @@ export type D3D9FieldPolicy = FieldPolicy | "refuse";
 
 export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     isExtended: "save", role: "host", renderTwin: "host", splitFrontResult: "host", splitPresentGate: "host",
-    splitFramesRemote: "host", splitFetchTexture: "host", splitQueries: "host", splitLossSource: "host",
+    splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitQueries: "host", splitLossSource: "host",
     unregisterGpuObserver: "host", splitQueryHost: "host", suppressGdiOverlay: "derive",
     frameCount: "transient", lastOverlayClearFrame: "transient", prevPresentTime: "transient",
     megaBatchCensus: "transient", wbufRunAccepted: "transient", wbufRunTryMs: "transient",
@@ -763,13 +763,11 @@ export async function readBackDevice(
             problems.push({ what, why: e instanceof Error ? e.message : String(e) });
         }
     }
-    if (lost) return { problems, backbuffer: null };
     let backbuffer: { rgba: Uint8Array; width: number; height: number } | null = null;
     try {
-        backbuffer = front ? await device.readPresentedRgba() : await priv(d.backendExecutor).readPresentedRgba({ live: true });
+        backbuffer = await device.readSavestateBackbuffer();
     } catch (e) {
-        if (!front && d.backend.getDevice?.() == null) problems.push({ what: "the back buffer", why: "the GPU device is lost" });
-        else Logger.log(LogCategory.D3D9, `savestate: no back buffer image to carry (${e instanceof Error ? e.message : e})`);
+        problems.push({ what: "the back buffer", why: lost ? "the GPU device is lost" : e instanceof Error ? e.message : String(e) });
     }
     return { problems, backbuffer };
 }

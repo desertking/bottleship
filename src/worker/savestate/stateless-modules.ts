@@ -15,6 +15,7 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     winspool: 'OpenPrinter fails and the queries answer fixed values; no printer handle exists',
     hid: 'HidD queries answer fixed data; no device is opened',
     riched32: 'registers the RichEdit window classes at init into the user32 class table; rich edit windows are user32 system controls, CreateTextServices and DllGetClassObject fail',
+    mpr: 'WNet calls report unavailable network resources and keep no connections or handles',
     oledlg: 'OleUIAddVerbMenu answers without creating or keeping a menu',
     shell32: 'folder queries answer from the fixed folder layout, file operations act on the file system (disk), launches go through kernel32 child processes, drag-accept is a window style user32 saves, and tray icons are not kept',
     advapi32: 'registry key handles are saved by the resource table and the registry is disk; open service and crypto handles are refused by name',

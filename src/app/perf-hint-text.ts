@@ -1,7 +1,7 @@
 /** The worker's perf_hint payload (core/execution-health.ts PerfHintMessage), as the page keeps it. */
 export interface PerfHint {
-    jit: "on" | "off" | "notail" | "unknown";
-    reason: "default" | "query" | "ios-webkit-27" | "runtime";
+    jit: "on" | "off" | "notail" | "nochain" | "unknown";
+    reason: "default" | "query" | "ios-webkit-27" | "mobile" | "runtime";
     mips: number;
 }
 
@@ -22,6 +22,7 @@ const JIT_OFF_TEXT: Record<HintLang, { title: string; body: (mips: number, why: 
             runtime: "er während des Laufs abgeschaltet wurde (Debugger oder Entwicklereinstellung)",
             default: "die Browser-Richtlinie für dieses Gerät es verlangt",
             "ios-webkit-27": "die Browser-Richtlinie für dieses Gerät es verlangt",
+            mobile: "die Browser-Richtlinie für dieses Gerät es verlangt",
         },
     },
     en: {
@@ -32,6 +33,7 @@ const JIT_OFF_TEXT: Record<HintLang, { title: string; body: (mips: number, why: 
             runtime: "it was switched off while running (debugger or developer setting)",
             default: "of the browser policy for this device",
             "ios-webkit-27": "of the browser policy for this device",
+            mobile: "of the browser policy for this device",
         },
     },
     es: {
@@ -42,6 +44,7 @@ const JIT_OFF_TEXT: Record<HintLang, { title: string; body: (mips: number, why: 
             runtime: "se desactivó durante la ejecución (depurador o ajuste de desarrollador)",
             default: "lo exige la política del navegador para este dispositivo",
             "ios-webkit-27": "lo exige la política del navegador para este dispositivo",
+            mobile: "lo exige la política del navegador para este dispositivo",
         },
     },
 };

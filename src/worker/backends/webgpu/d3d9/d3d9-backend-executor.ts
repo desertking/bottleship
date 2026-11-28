@@ -4740,6 +4740,11 @@ export class D3D9BackendExecutor {
         return this.readbackResolveTexture;
     }
 
+    async readSavestateBackbuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
+        if (!this.offscreenTexture) return null;
+        return this.readPresentedRgba({ live: true });
+    }
+
     /**
      * Read the last completed presented image as tightly packed RGBA8 pixels, at the GUEST's
      * own backbuffer extent.

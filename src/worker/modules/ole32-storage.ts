@@ -1,7 +1,6 @@
 import {readCompoundStreams, writeCompoundStreams, compoundNameKey, isCompoundStreamName} from '@bottleship/formats/msi';
 import type {Process} from '../core/process';
 import {System} from '../core/system';
-import type {VfsFileHandle} from '../runtime/filesystem/vfs';
 import {allocateComObject, freeComObject} from '../core/com/com-memory';
 import {installComVtable} from '../core/com/install-com-vtable';
 import type {ThunkImplementation} from '../core/thunking/thunk-dispatcher';
@@ -30,8 +29,6 @@ const STG_E_REVERTED = 0x80030102;
 const STGM_CREATE = 0x1000;
 const STGM_SHARE_EXCLUSIVE = 0x10;
 const STGM_SHARE_DENY_WRITE = 0x20;
-const CREATE_NEW = 1;
-const CREATE_ALWAYS = 2;
 const OPEN_EXISTING = 3;
 const READ_WRITE = 0xc0000000;
 const MAX_STREAM_SIZE = 0x7fffffff;
@@ -204,9 +201,7 @@ export class StructuredStorage {
             if (create) {
                 const overwrite = (mode & STGM_CREATE) !== 0;
                 if (!overwrite && vfs.resolveStoredFile(full)) return STG_E_FILEALREADYEXISTS;
-                const created = await vfs.open(full, READ_WRITE, overwrite ? CREATE_ALWAYS : CREATE_NEW);
-                if (!created) return status;
-                status = await this.writeDocument(doc, created);
+                status = await this.writeDocument(doc, overwrite);
                 if (status !== S_OK) return status;
             } else {
                 const file = await vfs.open(full, mode & 3 ? READ_WRITE : 0x80000000, OPEN_EXISTING);
@@ -238,15 +233,14 @@ export class StructuredStorage {
         if (lock && --lock.count === 0) this.openPaths.delete(key);
     }
 
-    private async writeDocument(doc: DocumentData, handle?: VfsFileHandle): Promise<number> {
+    private async writeDocument(doc: DocumentData, overwrite = true): Promise<number> {
         const vfs = System.getInstance().fileSystem;
         try {
             const streams = new Map(Array.from(doc.streams.values(), item => [item.name, item.data.subarray(0, item.size)]));
             const bytes = writeCompoundStreams(streams);
-            const file = handle ?? await vfs.open(doc.path, READ_WRITE, CREATE_ALWAYS);
-            if (!file || await vfs.write(file, bytes) !== bytes.length) return STG_E_WRITEFAULT;
-            await vfs.flushFile(doc.path, true);
-            return S_OK;
+            if (await vfs.replaceFile(doc.path, bytes, overwrite)) return S_OK;
+            if (!overwrite && vfs.resolveStoredFile(doc.path)) return STG_E_FILEALREADYEXISTS;
+            return STG_E_ACCESSDENIED;
         } catch {
             return STG_E_WRITEFAULT;
         }

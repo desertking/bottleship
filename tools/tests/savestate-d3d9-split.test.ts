@@ -73,14 +73,16 @@ describe("a split device", () => {
         expect(now.data).toEqual(before);
     });
 
-    test("the back buffer is taken from the twin's presented image and seeded into the new twin's target", async () => {
+    test("the back buffer is taken from the twin's live image and seeded into the new twin's target", async () => {
         const { r } = await splitRig();
         const twin = priv(twinOf(r));
         twin.backendExecutor.ensureBackbufferTarget();
         const target = priv(twin.backendExecutor).offscreenTexture as FakeTexture;
         for (let i = 0; i < target.data.length; i += 4) target.data.set([i & 255, (i >> 2) & 255, 9, 255], i);
-        const shot = { rgba: new Uint8Array(target.data), width: target.width, height: target.height };
-        twin.readPresentedRgba = async () => shot;
+        const expected = target.data.slice();
+        twin.readPresentedRgba = async () => ({
+            rgba: new Uint8Array(expected.length), width: target.width, height: target.height,
+        });
         const front = devices.get(r.devicePtr)!;
         let frontSeeds = 0;
         priv(priv(front).backendExecutor).seedBackbuffer = () => { frontSeeds++; return true; };
@@ -92,10 +94,16 @@ describe("a split device", () => {
         d3d9SplitFlush();
         const seeded = priv(priv(twinOf(r)).backendExecutor).offscreenTexture as FakeTexture;
         expect(seeded).not.toBe(target);
-        const bgra = shot.rgba.slice();
-        for (let i = 0; i < bgra.length; i += 4) [bgra[i], bgra[i + 2]] = [shot.rgba[i + 2]!, shot.rgba[i]!];
-        expect(seeded.data).toEqual(bgra);
+        expect(seeded.data).toEqual(expected);
         expect(frontSeeds).toBe(0);
+    });
+
+    test("failure to read a live back buffer refuses capture", async () => {
+        const { r } = await splitRig();
+        const twin = priv(twinOf(r));
+        twin.backendExecutor.ensureBackbufferTarget();
+        twin.backendExecutor.readPresentedRgba = async () => { throw new Error("live read failed"); };
+        await expect(capture(r)).rejects.toThrow(/back buffer.*live read failed/);
     });
 
     test("a load whose call cannot be recorded for the twin fails by name instead of leaving the twin behind", async () => {

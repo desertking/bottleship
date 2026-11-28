@@ -570,16 +570,21 @@ function installQuery(
     }
     const stale = queries.get(queryPtr);
     if (stale) {
+        // The COM block was recycled under a still-live record: whatever that query
+        // measured can never be read, and the manager already refuses to reuse its slot.
         ledger.lostOnRecycle++;
         noteRetired(stale);
     }
     queries.set(queryPtr, record);
     ledger.created++;
+    // Static information queries (VCACHE, TIMESTAMPFREQ) fence nothing: answered here.
     if (remote && queryNeedsSubmission(type)) {
         record.remote = remote;
         remote.create(queryPtr, type);
     }
     registerDeviceChildFinalizer(queryPtr, pDevice, () => {
+        // A recycled COM pointer hands this finalizer the NEXT object's record; passing
+        // our own lets the manager's guard — and the identity check — keep to our generation.
         if (!record.remote && queries.get(queryPtr) === record) queryDeviceHooks(record.devicePtr)?.releaseQueryCommands?.(queryPtr);
         record.gpuManager?.release(queryPtr, record);
         if (queries.get(queryPtr) !== record) return;

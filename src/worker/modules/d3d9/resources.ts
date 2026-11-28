@@ -403,6 +403,10 @@ export function createGuestCubeTexture(
 
 const D3DTEXF_LINEAR = 2;
 
+/** State which belongs to IDirect3DBaseTexture9 rather than the GPU texture store.
+ * Keeping this beside the COM handlers makes SetLOD/GetLOD deterministic even when
+ * the backend has only a one-level native image (the D3D9 API still exposes the full
+ * declared mip chain). */
 // @participant(d3d9)
 const baseTextureState = new Map<number, { lod: number; autoGenFilterType: number }>();
 
@@ -423,6 +427,7 @@ export const ensureBaseTextureState = (ptr: number, levels: number, usage: numbe
         state = { lod: 0, autoGenFilterType: D3DTEXF_LINEAR };
         baseTextureState.set(key, state);
     }
+    // SetLOD is clamped to the last declared mip level by the native runtime.
     state.lod = Math.min(state.lod >>> 0, Math.max(0, (levels >>> 0) - 1));
     void usage;
     return state;
@@ -431,6 +436,9 @@ export const ensureBaseTextureState = (ptr: number, levels: number, usage: numbe
 
 export const registerBufferFinalizer = (ptr: number, devicePtr: number, kind: 'vertex' | 'index'): void => {
     registerDeviceChildFinalizer(ptr, devicePtr, () => {
+        // The REGISTRY drop is in a finally: a throw anywhere in the backend teardown used
+        // to strand the metadata, and a stranded DEFAULT-pool entry makes Reset refuse
+        // forever — which an app reads as a permanently lost device, not as a leak.
         defaultPoolBufferTally.entered++;
         const pool = (kind === 'vertex' ? vertexBufferMeta : indexBufferMeta).get(ptr)?.pool;
         try {
@@ -455,6 +463,9 @@ export const registerTextureFinalizer = (ptr: number, devicePtr: number): void =
     registerDeviceChildFinalizer(ptr, devicePtr, () => {
         clearResourceContract(ptr);
         baseTextureState.delete(ptr >>> 0);
+        // Reset/release drains child finalizers before the global resource
+        // registries are cleared.  Drop lock promises at the same boundary
+        // so a reused COM pointer cannot inherit an old UnlockRect state.
         clearActiveTextureLocks(ptr);
         const device = resourceToDevice.get(ptr);
         clearTextureSubresourceSurfaces(ptr);

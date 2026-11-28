@@ -157,13 +157,14 @@ export async function restoreSession(
     if (missingBlob.length > 0) throw new Error(`savestate: ${missingBlob.length} blob(s) are missing, e.g. ${missingBlob[0]}`);
     const blobs = await loadBlobs(list, store);
     const blob = restoreObjectGraph([], blobs).blob;
+    const sections = new Map(state.sections);
     for (const p of participants.all()) {
         const value = state.sections.get(p.id);
         const then = state.header.key.participants[p.id]?.version;
         if (value !== undefined) await p.verify?.(then !== undefined && then < p.version ? participants.migrate(p.id, then, value) : value, blob);
     }
     try {
-        await restoreWritten(target, state, store, participants, blobs);
+        await restoreWritten(target, { ...state, sections }, store, participants, blobs);
     } catch (e) {
         throw new RestoreFailed(e instanceof Error ? e.message : String(e));
     }

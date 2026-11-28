@@ -1,4 +1,3 @@
-// MLang's bit positions are FONTSIGNATURE.fsCsb[0], not codepage numbers.
 export const CODEPAGES = [
     [1252, 0, 'windows-1252'], [1250, 1, 'windows-1250'], [1251, 2, 'windows-1251'],
     [1253, 3, 'windows-1253'], [1254, 4, 'windows-1254'], [1255, 5, 'windows-1255'],
@@ -23,7 +22,6 @@ function repertoire(page, label) {
 }
 export function charCodePages(ch) {
     let mask = 0;
-    // ASCII is shared by all the explicitly supported Windows codepages.
     if (ch >= 0 && ch < 128) return CODEPAGES.reduce((n, [, bit]) => n | 2 ** bit, 0) >>> 0;
     for (const [page, bit, label] of CODEPAGES) if (repertoire(page, label).has(ch)) mask |= 2 ** bit;
     return mask >>> 0;

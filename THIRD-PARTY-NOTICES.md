@@ -92,7 +92,6 @@ build are in [tools/build-wwt-cpu](tools/build-wwt-cpu/README.md).
 |---|---|
 | `react`, `react-dom` | MIT |
 | `pako` | MIT AND Zlib |
-| `lucide-react` | ISC |
 | `@phosphor-icons/react` | MIT |
 | `socket.io-client` (with `engine.io-client`, `engine.io-parser`, `socket.io-parser`, `@socket.io/component-emitter`, `debug`, `ms`) | MIT |
 

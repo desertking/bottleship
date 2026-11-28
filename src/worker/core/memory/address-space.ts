@@ -99,8 +99,12 @@ export class AddressSpace {
     private regions: RegionEntry[] = [];
     private nextRegionId = 1;
     private mem8: Uint8Array | null = null;
-    onAccessChange: ((base: number, size: number) => void) | null = null;
     private layoutBucketMap: Map<RegionKind, RegionEntry> = new Map();
+
+    /** Called after protect(), releaseRegion() and decommit with the affected range. The
+     *  NtQueryInformationThread stub's writable-stack proof is dropped here (Scheduler). */
+    // @transient(wired by the worker for the live process; a restore keeps the same instance)
+    onAccessChange: ((base: number, size: number) => void) | null = null;
 
     constructor(private readonly memoryGetter: () => Uint8Array) {
         this.syncMemoryView();

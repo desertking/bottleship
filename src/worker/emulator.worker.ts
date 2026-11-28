@@ -215,7 +215,7 @@ import { frameProfiler } from "./core/frame-profiler";
 import { frameVarianceDiagnostics } from "./core/frame-variance-diagnostics";
 import { framePacer } from "./core/frame-pacer";
 import { EmulatorConfig } from "./core/emulator-config-manager";
-import { configureNetplay } from "./net/configure-netplay";
+import { configureNetplay, sendRoomComms } from "./net/configure-netplay";
 import { lanNetwork } from "./net/lan-network";
 import { networkConsent } from "./net/network-consent";
 import type { NetworkStatus } from "../network-config";
@@ -456,7 +456,7 @@ const applySessionNetwork = (value: unknown): void => {
     const config = EmulatorConfig.getInstance().setNetwork(value);
     networkConnecting = config !== null;
     postNetworkState({ state: config ? "connecting" : "offline" });
-    sessionNetworkReady = configureNetplay(config).then(() => {
+    sessionNetworkReady = configureNetplay(config, update => self.postMessage({ type: "room_comms_update", update })).then(() => {
       if (revision !== networkRevision) return;
       networkConnecting = false;
       postNetworkState({
@@ -1487,6 +1487,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     ptm.initialize(mem8.length, win9x);
     system.process!.pageTableManager = ptm;
     system.process!.addressSpace.onAccessChange = (base, size) => {
+        system.scheduler.forgetPriorityMirrorsOverlapping(base, size);
       if (system.process?.v86 instanceof WwtEmulator) system.process.v86.cpu.updateCodePermissions(base, size);
     };
 
@@ -4079,7 +4080,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     // Must arrive before load_bundle: the mode is applied when v86 initialises.
     if (isHostJitMode(message.mode)) hostJitMode = message.mode;
     const reason = message.reason as JitReason | undefined;
-    execHealth.setPolicy(hostJitMode, reason === "query" || reason === "ios-webkit-27" ? reason : "default");
+    execHealth.setPolicy(hostJitMode, reason === "query" || reason === "ios-webkit-27" || reason === "mobile" ? reason : "default");
     // JIT_DISABLED only stops compiling; a replayed AOT recording would still run modules.
     if (hostJitMode === "off") (globalThis as Record<string, unknown>).__aotNoAutoLoad = true;
     return;
@@ -4117,6 +4118,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       : null;
     Logger.log(LogCategory.SYSTEM,
       `[ReExec] boot from host: image "${pendingReExecImage ?? "(manifest)"}" args "${pendingReExecArgs ?? ""}"`);
+    return;
+  }
+
+  if (message?.type === "room_comms_send") {
+    if (!sendRoomComms(message.request)) self.postMessage({ type: "room_comms_update", update: { kind: "error", code: "busy" } });
     return;
   }
 

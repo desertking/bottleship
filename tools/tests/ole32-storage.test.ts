@@ -1,4 +1,4 @@
-import {afterAll, expect, test} from 'bun:test';
+import {afterAll, expect, spyOn, test} from 'bun:test';
 import {readCompoundStreams, writeCompoundStreams} from '@bottleship/formats/msi';
 import type {Process} from '../../src/worker/core/process';
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
@@ -7,7 +7,7 @@ import {ThunkGenerator} from '../../src/worker/core/thunking/thunk-generator';
 import type {ThunkImplementation, X86Context} from '../../src/worker/core/thunking/thunk-dispatcher';
 import {StructuredStorage} from '../../src/worker/modules/ole32-storage';
 import {VirtualFileSystem} from '../../src/worker/runtime/filesystem/vfs';
-import {installFakeOpfs} from './fixtures/fake-opfs';
+import {FakeFileHandle, findFakeByName, installFakeOpfs} from './fixtures/fake-opfs';
 import {preserveComVtableOwners, preserveMemBinding} from './helpers/scoped-process-state';
 
 preserveMemBinding();
@@ -28,7 +28,7 @@ test('compound files round-trip empty, mini FAT, FAT and extended DIFAT chains',
 });
 
 test('direct structured storage writes, commits, and reopens a Win32 compound save in fresh OPFS', async () => {
-    installFakeOpfs();
+    const opfs = installFakeOpfs();
     const system = System.getInstance();
     const previous = system.fileSystem;
     const mem = new Uint8Array(0x400000);
@@ -75,6 +75,30 @@ test('direct structured storage writes, commits, and reopens a Win32 compound sa
         expect(call('ole32-istream', 'Write', stream, 0x90300, 3, 0x90208)).toBe(0);
         expect(view.getUint32(0x90208, true)).toBe(3);
         expect(call('ole32-istream', 'Seek', stream, 5, 0, 0, 0)).toBe(0);
+        expect(call('ole32-istream', 'Write', stream, 0x90300, 1, 0)).toBe(0);
+        expect(await call('ole32-istorage', 'Commit', root, 0)).toBe(0);
+        const slot = findFakeByName(opfs, 'slot.sav')!;
+        const committed = slot.data.slice();
+        expect(call('ole32-istream', 'Seek', stream, 0, 0, 0, 0)).toBe(0);
+        mem.set([99], 0x90300);
+        expect(call('ole32-istream', 'Write', stream, 0x90300, 1, 0)).toBe(0);
+        const createWritable = FakeFileHandle.prototype.createWritable;
+        const failClose = spyOn(FakeFileHandle.prototype, 'createWritable').mockImplementation(async function (this: FakeFileHandle, options) {
+            const writable = await createWritable.call(this, options);
+            if (this.file === slot) writable.close = async () => { throw new Error('Injected OPFS commit failure'); };
+            return writable;
+        });
+        try {
+            expect(await call('ole32-istorage', 'Commit', root, 0)).toBe(0x8003001d);
+            const fresh = await fromDisk();
+            const file = await fresh.open('C:\\slot.sav', 0x80000000, 3);
+            expect(file).not.toBeNull();
+            expect(await fresh.read(file!, committed.length + 1)).toEqual(committed);
+        } finally {
+            failClose.mockRestore();
+        }
+        expect(call('ole32-istream', 'Seek', stream, 0, 0, 0, 0)).toBe(0);
+        mem.set([3], 0x90300);
         expect(call('ole32-istream', 'Write', stream, 0x90300, 1, 0)).toBe(0);
         expect(await call('ole32-istorage', 'Commit', root, 0)).toBe(0);
         await call('ole32-istream', 'Release', stream);

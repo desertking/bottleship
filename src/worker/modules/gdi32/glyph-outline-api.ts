@@ -1,7 +1,8 @@
 import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
-import { EmulatorConfig, getCodePageDecoder } from '../../core/emulator-config-manager';
+import { decodeAnsiString, EmulatorConfig, getCodePageDecoder, isSingleByteCodePage } from '../../core/emulator-config-manager';
 import { decodeAnsiCharCode } from './font-charset';
+import { Mem } from '../../core/memory/mem-accessor';
 import { MemoryGuard } from '../../core/memory/mem-guard';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Logger, LogCategory } from '../../core/logger';
@@ -90,6 +91,43 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
         MemoryGuard.writeBytes(mem, lpvBuffer, result.bitmap, `GetGlyphOutline${isWide ? 'W' : 'A'}`);
         return required;
     };
+    exports['GetCharacterPlacementA'] = (_ctx, mem, args) => {
+        const [hdc, str, count, , results] = args.map(n => n >>> 0);
+        const gdi = System.getInstance().gdiContext, state = gdi.hdcStates.get(hdc);
+        if (!state || (count && (!str || !isValidAddress(mem, str, count, 'r')))) return 0;
+        if (results && !isValidAddress(mem, results, 36, 'rw')) return 0;
+        const bytes = mem.slice(str, str + count);
+        const codePage = EmulatorConfig.getInstance().ansiCodePage;
+        const text = decodeAnsiString(bytes, 0, count, codePage);
+        const c = new OffscreenCanvas(1, 1).getContext('2d');
+        if (!c) return 0;
+        c.font = state.font;
+        const widths: number[] = [];
+        let prev = 0;
+        for (let i = 1; i <= text.length; i++) { const w = Math.round(c.measureText(text.slice(0, i)).width); widths.push(w - prev); prev = w; }
+        const m = c.measureText('Hg');
+        const height = Math.ceil((m.fontBoundingBoxAscent ?? 12) + (m.fontBoundingBoxDescent ?? 4));
+        if (results) {
+            const v = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            const n = Math.min(text.length, v.getUint32(results + 28, true));
+            const outStr = v.getUint32(results + 4, true), order = v.getUint32(results + 8, true), dx = v.getUint32(results + 12, true);
+            const caret = v.getUint32(results + 16, true), cls = v.getUint32(results + 20, true), glyphs = v.getUint32(results + 24, true);
+            if (n && outStr && !isSingleByteCodePage(codePage)) return 0;
+            let x = 0;
+            for (let i = 0; i < n; i++) {
+                if (outStr && !Mem.writeUint8(outStr + i, bytes[i])) return 0;
+                if (order && !Mem.writeUint32(order + i * 4, i)) return 0;
+                if (dx && !Mem.writeUint32(dx + i * 4, widths[i] | 0)) return 0;
+                if (caret && !Mem.writeUint32(caret + i * 4, x)) return 0;
+                if (cls && !Mem.writeUint8(cls + i, 0)) return 0;
+                if (glyphs && !Mem.writeUint16(glyphs + i * 2, text.charCodeAt(i))) return 0;
+                x += widths[i];
+            }
+            if (!Mem.writeUint32(results + 28, n) || !Mem.writeUint32(results + 32, n)) return 0;
+        }
+        return ((Math.min(height, 0xffff) << 16) | (Math.min(prev, 0xffff) & 0xffff)) >>> 0;
+    };
+
     exports['GetGlyphOutlineA'] = outline(false);
     exports['GetGlyphOutlineW'] = outline(true);
 

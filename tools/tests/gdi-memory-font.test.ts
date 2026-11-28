@@ -1,20 +1,21 @@
-// Real production imports. Browser FontFace/Canvas are the only mocked APIs.
-// Run from the repository after copying to tools/tests/gdi-memory-font.test.ts.
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
+import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
+import type { ThunkImplementation } from '../../src/worker/core/thunking/thunk-dispatcher';
+import { coCreateMlang } from '../../src/worker/modules/ole32-mlang-font-link';
 import { GDIContext } from '../../src/worker/modules/gdi32/context';
 import { createPaintingExports } from '../../src/worker/modules/gdi32/painting';
 import { installedFontCoverage, registeredFontFamilies, resetFontResources } from '../../src/worker/modules/gdi32/font-resource';
-import { parseSfntCoverage, writeGlyphSet, packGray8 } from '../../src/worker/modules/gdi32/sfnt-coverage.mjs';
+import { parseSfntCoverage } from '../../src/worker/modules/gdi32/sfnt-coverage.mjs';
 
 const font = new Uint8Array(readFileSync(new URL('../../public/fonts/LiberationSans-Regular.ttf', import.meta.url)));
 const coverage = parseSfntCoverage(font)!;
 const system = System.getInstance();
 const saved = { gdi: system.gdiContext, process: system.process, FontFace: globalThis.FontFace,
     self: globalThis.self, OffscreenCanvas: globalThis.OffscreenCanvas };
-const api = createPaintingExports(); // Exercises actual registration, not registerFontExtraExports alone.
+const api = createPaintingExports();
 let memory: Uint8Array;
 let gdi: GDIContext;
 let finishLoad: (() => void) | undefined;
@@ -71,7 +72,7 @@ async function install() {
     return handle as number;
 }
 
-test('painting export assembly registers the four memory-font APIs', () => {
+test('painting export assembly registers the four font APIs', () => {
     for (const name of ['AddFontMemResourceEx', 'RemoveFontMemResourceEx', 'GetTextFaceW', 'GetFontUnicodeRanges'])
         expect(typeof api[name]).toBe('function');
 });
@@ -112,7 +113,61 @@ test('real selected font coverage drives GLYPHSET query/fill and bounded failure
     expect(call('GetFontUnicodeRanges', [1, 0])).toBe(required);
     expect(call('GetFontUnicodeRanges', [1, 128])).toBe(required);
     expect(view().getUint32(136, true)).toBe(coverage.total);
-    const small = new DataView(new ArrayBuffer(20));
-    expect(writeGlyphSet(small, 4, coverage)).toBe(0); expect(small.getUint32(4)).toBe(0);
+    expect(call('GetFontUnicodeRanges', [1, memory.length - 4])).toBe(0);
 });
 
+test('font outputs validate the entire range they write', async () => {
+    await install();
+    memory.fill(0x7b, 128, 192);
+    Mem.bind(() => memory, (address, size, perms) =>
+        !perms.includes('w') || address + size <= 130 || address >= 192);
+
+    expect(call('GetTextFaceW', [1, 2, 128])).toBe(0);
+    expect(call('GetFontUnicodeRanges', [1, 128])).toBe(0);
+    expect(memory.slice(128, 192)).toEqual(new Uint8Array(64).fill(0x7b));
+    expect(call('GetTextFaceW', [1, 32, 96])).toBe(16);
+});
+
+test('MapFont allocates only for a writable output and rolls back failed publication', async () => {
+    await install();
+    const handlers: Record<string, ThunkImplementation> = {};
+    const generator = new ThunkGenerator();
+    generator.setBaseAddress(0x1000);
+    let next = 0x4000;
+    const alloc = (size: number) => { const address = next; next += size; return address; };
+    const process = {
+        resetGeneration: 0,
+        memory: {
+            alloc,
+            allocSystemBlock: alloc,
+            allocAt: () => undefined,
+        },
+        dispatcher: {
+            registerModule: (_module: string, exports: typeof handlers) => Object.assign(handlers, exports),
+            applyPendingRegistrations: () => undefined,
+        },
+        thunkGenerator: generator,
+        getCurrentMemory: () => memory,
+    };
+    expect(coCreateMlang(process as never, '275c23e2-3747-11d0-9fea-00aa003f8646',
+        '359f3441-bd4a-11d0-b188-00aa0038c969', 124)).toBe(0);
+    const instance = Mem.readUint32(124)!;
+    const mapFont = () => handlers.IMLangFontLink_MapFont(null as never, memory, [instance, 1, 1, 10, 128]);
+    const handles = [...gdi.objects.keys()];
+    const nextHandle = gdi.nextHgdiobj;
+    let permittedWrites = 0;
+    Mem.bind(() => memory, (address, _size, perms) =>
+        address !== 128 || !perms.includes('w') || permittedWrites-- > 0);
+    expect(mapFont()).toBe(0x80004003);
+    expect(gdi.nextHgdiobj).toBe(nextHandle);
+    expect([...gdi.objects.keys()]).toEqual(handles);
+
+    permittedWrites = 1;
+    expect(mapFont()).toBe(0x80004003);
+    expect([...gdi.objects.keys()]).toEqual(handles);
+    expect(Mem.readUint32(128)).toBe(0);
+
+    permittedWrites = 2;
+    expect(mapFont()).toBe(0);
+    expect(gdi.objects.has(Mem.readUint32(128)!)).toBe(true);
+});

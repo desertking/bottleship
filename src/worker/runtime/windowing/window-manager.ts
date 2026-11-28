@@ -2,7 +2,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { MessageQueue } from './message-queue';
-import type { Message, MessageQueueState } from './message-queue';
+import type { Message, MessageQueueState, QuitSource } from './message-queue';
 import { pickSaved, type FieldPolicy } from '../../savestate/participant';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 
@@ -734,7 +734,8 @@ export class WindowManager {
      */
     getKeyboardTargetWindow(): WindowObject | undefined {
         const form = this.overlayFormKeyResolver?.() ?? 0;
-        if (form && this.focusHwnd !== form && !this.isDescendantOf(this.focusHwnd, form)) {
+        const formActive = form !== 0 && (this.activeHwnd === form || this.isDescendantOf(this.activeHwnd, form));
+        if (formActive && this.focusHwnd !== form && !this.isDescendantOf(this.focusHwnd, form)) {
             const win = this.windows.get(form);
             if (win && win.visible) return win;
         }
@@ -993,6 +994,10 @@ export class WindowManager {
 
     setRawInputDiscardCallback(callback: (handle: number) => void): void {
         this.messageQueue.setRawInputDiscardCallback(callback);
+    }
+
+    setQuitSource(source: QuitSource | null): void {
+        this.messageQueue.setQuitSource(source);
     }
 
     setKeyStateCallback(callback: (packed: Uint8Array, threadId: number) => void): void {

@@ -58,6 +58,7 @@ export interface RemoteTwinScreen {
     repaintLastFrame(): void;
     getLastPresentDrawCount(): number | null;
     capturePresentedLayer(): Promise<Blob | null>;
+    readSavestateBackbuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null>;
     /** GetFrontBufferData: the presented image, read where it was rendered. */
     readPresentedRgba(): Promise<{ rgba: Uint8Array; width: number; height: number } | null>;
 }
@@ -295,6 +296,11 @@ class SplitStream {
             twin.role = "render";
             front.renderTwin = twin;
             this.replayer.twins.set(slot, twin);
+            front.splitReadSavestateBackbuffer = async () => {
+                this.flush();
+                await this.replayer.settled();
+                return twin.readSavestateBackbuffer();
+            };
             front.splitFetchTexture = async (texPtr, method) => {
                 this.flush();
                 await this.replayer.settled();
@@ -310,6 +316,10 @@ class SplitStream {
             f.getLastPresentDrawCount = () => screen.getLastPresentDrawCount();
             f.capturePresentedLayer = () => screen.capturePresentedLayer();
             f.readPresentedRgba = () => { this.flush(); return screen.readPresentedRgba(); };
+            front.splitReadSavestateBackbuffer = () => {
+                this.flush();
+                return screen.readSavestateBackbuffer();
+            };
             const remote = this.remote;
             const depth = splitPresentDepth();
             front.splitPresentGate = () => remote.waitForBacklog(depth);

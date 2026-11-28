@@ -104,6 +104,11 @@ const exclusiveMouseOwners = new Set<object>();
 let overlayFormLive = false;
 
 
+/**
+ * An app window shown over the game's surface (a modal message or form) is driven with
+ * the mouse on Windows, which draws its class cursor over it whatever the game set for
+ * its own window. While one is live the pointer is shown and no relative claim holds.
+ */
 export function setPointerOverlayFormLive(live: boolean): void {
     if (overlayFormLive === live) return;
     overlayFormLive = live;

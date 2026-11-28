@@ -11,7 +11,6 @@ export function registerFontExtraExports(exports: Record<string, ThunkImplementa
         if (!data || !size || reserved || !count || data + size > mem.length || count + 4 > mem.length) return 0;
         if (!Mem.writeUint32(count, 0)) return 0;
         const process = System.getInstance().process;
-        // Own the image synchronously. No guest view crosses the await/FontFace.load.
         const owned = new Uint8Array(size);
         owned.set(mem.subarray(data, data + size));
         return addMemoryFontResource(owned).then<number>((handle): number => {
@@ -24,16 +23,19 @@ export function registerFontExtraExports(exports: Record<string, ThunkImplementa
     exports['RemoveFontMemResourceEx'] = (_ctx, _mem, args) => removeMemoryFontResource(args[0]) ? 1 : 0;
 
     exports['GetTextFaceW'] = (_ctx, mem, args) => {
-        const [hdc, rawCount, out] = args, count = rawCount | 0;
+        const [hdc, rawCount, rawOut] = args, count = rawCount | 0, out = rawOut >>> 0;
         const gdi = System.getInstance().gdiContext;
         if (!gdi.hdcStates.has(hdc)) return 0;
         const name = gdi.getSelectedFontFace(hdc);
         if (!out) return name.length + 1;
-        if (count <= 0 || out + count * 2 > mem.length) return 0;
-        const n = Math.min(count - 1, name.length), v = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        for (let i = 0; i < n; i++) v.setUint16(out + i * 2, name.charCodeAt(i), true);
-        v.setUint16(out + n * 2, 0, true);
-        return n + 1; // GetTextFaceW includes the terminating NUL, unlike GetTextFaceA.
+        if (count <= 0) return 0;
+        const n = Math.min(count - 1, name.length);
+        const size = (n + 1) * 2;
+        if (out + size > mem.length) return 0;
+        const bytes = new Uint8Array(size);
+        const view = new DataView(bytes.buffer);
+        for (let i = 0; i < n; i++) view.setUint16(i * 2, name.charCodeAt(i), true);
+        return Mem.writeBytes(out, bytes) === bytes.length ? n + 1 : 0;
     };
 
     exports['GetFontUnicodeRanges'] = (_ctx, mem, args) => {

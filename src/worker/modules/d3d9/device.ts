@@ -396,15 +396,17 @@ export function ownSetterShadows(devicePtr: number): void {
         const disp = System.getInstance().process?.dispatcher as { setShadowOwner?: (p: number) => void } | undefined;
         disp?.setShadowOwner?.(devicePtr);
         sentinelSetterShadows();
-    } catch {}
+    } catch { /* non-fatal */ }
 }
 
 export function resetSetterShadows(): void {
-    try { sentinelSetterShadows(); } catch {}
+    try { sentinelSetterShadows(); } catch { /* non-fatal */ }
 }
 
 function sentinelSetterShadows(): void {
     const disp = System.getInstance().process?.dispatcher as { resetShadow?: (dll: string, fn: string) => void } | undefined;
+    // Base and IDirect3DDevice9Ex tables alike (the Ex ones exist once an Ex
+    // device was created; resetShadow is a no-op for a table that does not).
     for (const [fn, exFn] of Object.entries(D3D9EX_SHADOWED_SETTERS)) {
         disp?.resetShadow?.('d3d9', fn);
         disp?.resetShadow?.('d3d9', exFn);

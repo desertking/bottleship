@@ -105,6 +105,30 @@ test('restores a named pagefile section and both views after the last handle clo
     expect(call('OpenFileMappingA', 4, 0, name)).toBe(0);
 });
 
+test('restores independently closable handles from repeated CreateFileMapping calls', async () => {
+    const first = call('CreateFileMappingA', 0xffffffff, 0, 4, 0, 0x20000, name) as number;
+    const second = call('CreateFileMappingW', 0xffffffff, 0, 4, 0, 0x10000, name + 64) as number;
+    expect(system.scheduler.getLastError()).toBe(183);
+    expect(second).not.toBe(first);
+    expect(system.resourceProvider.getKernelObject(second)).toBe(system.resourceProvider.getKernelObject(first));
+
+    roundTrip();
+
+    expect(system.resourceProvider.getKernelObject(second)).toBe(system.resourceProvider.getKernelObject(first));
+    expect(call('CloseHandle', first)).toBe(1);
+    expect(system.resourceProvider.getKernelObject(first)).toBeNull();
+    expect(system.resourceProvider.getKernelObject(second)).toMatchObject({ name: 'section', size: 0x20000 });
+    const view = await call('MapViewOfFile', second, 4, 0, 0, 64) as number;
+    expect(view).toBeGreaterThan(0);
+    expect(call('CloseHandle', second)).toBe(1);
+    const reopened = call('OpenFileMappingA', 4, 0, name) as number;
+    expect(reopened).toBeGreaterThan(0);
+    expect(system.resourceProvider.getKernelObject(reopened)).toMatchObject({ name: 'section', size: 0x20000 });
+    expect(call('CloseHandle', reopened)).toBe(1);
+    expect(await call('UnmapViewOfFile', view)).toMatchObject({ value: 1 });
+    expect(call('OpenFileMappingA', 4, 0, name)).toBe(0);
+});
+
 function allocations(): number[] {
     return memory.captureState().allocs.map(([base]) => base);
 }

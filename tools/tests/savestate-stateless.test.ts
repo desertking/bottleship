@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { mprModule } from "../../src/worker/api/mpr.api";
 import { STATELESS_MODULES } from "../../src/worker/savestate/stateless-modules";
 import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
 import { newObjectGraph } from "../../src/worker/savestate/object-codecs";
