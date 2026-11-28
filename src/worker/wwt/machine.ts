@@ -160,7 +160,7 @@ export class BottleShipMachine implements WwtMachine {
         this.guestBytes = new Uint8Array(this.memory.buffer, this.guestOffset, guestLimit);
         this.guestWords = new Uint32Array(this.memory.buffer, this.guestOffset, guestLimit / 4);
         this.cursor = this.storeMap + PAGE_COUNT;
-        this.tickAddr = this.nativeAlloc(4);
+        this.tickAddr = this.nativeAlloc(this.guestOffset ? 8 : 4);
         if (this.abi.version === 11) {
             this.wallClock = new WwtWallClock(this.memory, this.tickAddr);
             if (compiler.memTraps) this.traps = new WwtTrapMap();

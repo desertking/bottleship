@@ -100,6 +100,8 @@ function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer
     emit(0xdd, 0x1d); imm(RESULT + 8);                    // fstp qword [result+8]
     emit(0x64, 0xa1); imm(64);                           // mov eax, fs:[64]
     emit(0xa3); imm(RESULT + 20);                         // mov [result+20], eax
+    emit(0x0f, 0x31, 0xa3); imm(RESULT + 80);            // rdtsc; mov [result+80], eax
+    emit(0x89, 0x15); imm(RESULT + 84);                   // mov [result+84], edx
     emit(0xba); imm(EXIT_PORT);
     emit(0xa1); imm(RESULT);                              // mov eax, [result]
     emit(0xef, 0xf4);                                    // out dx, eax; hlt
@@ -184,6 +186,7 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
         const { cpu, machine, compiled } = prepared;
         const handoffStarted = performance.now();
         handoffV86ToWwt(source, cpu);
+        const v86Tsc = source.current_tsc[1] * 2 ** 32 + source.current_tsc[0];
         // The fixture assigns this range to code. Verify the captured source
         // against the transferred RAM before publishing the compiled entries.
         const warm = code.bytes.every((byte, i) => cpu.mem8[resume + i] === byte);
@@ -200,13 +203,14 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
             cpu.main_loop();
             if (port === undefined) await new Promise<void>(resolve => setTimeout(resolve, 0));
         }
-        const result = new DataView(cpu.mem8.buffer, cpu.mem8.byteOffset + physicalResult, 24);
+        const result = new DataView(cpu.mem8.buffer, cpu.mem8.byteOffset + physicalResult, 88);
         return {
             relaxed, ramBytes: cpu.mem8.length, firstAt, parkedAt, readyAt, v86WhilePreparing, v86CompiledAtStart, handoffMs,
             finishedAt: performance.now() - started, warm, flags, retired, fpuTag, before,
             port, integer: result.getUint32(0, true),
             sharedRam: cpu.wasm_memory === source.wasm_memory && cpu.mem8.byteOffset === sourceRam.byteOffset,
             resultInV86Ram: new DataView(sourceRam.buffer, sourceRam.byteOffset + physicalResult, 4).getUint32(0, true),
+            v86Tsc, wwtTsc: Number(result.getBigUint64(80, true)),
             xmm: result.getUint32(4, true), x87: result.getFloat64(8, true), fs: result.getUint32(20, true),
             compiled: cpu.getTranslationStats().compiled,
         };

@@ -307,6 +307,7 @@ export class WwtCpu {
     onTimerDeadline?: () => number;
     private wallDeadline = 0;
     private timerSliceMs = 0;
+    private relocatedClock?: { baseMs: number; baseTsc: bigint };
     private readCodePermission?: (address: number) => boolean;
     private readonly codeWriteOverrides = new Map<number, boolean>();
 
@@ -372,6 +373,7 @@ export class WwtCpu {
         this.moduleRanges.length = 0;
         this.codeWriteOverrides.clear();
         this.timerSliceMs = 0;
+        this.relocatedClock = undefined;
         this.peImages.length = 0;
         this.untranslatable.clear();
         this.machine.wallClock?.reset();
@@ -459,6 +461,12 @@ export class WwtCpu {
             this.setCpuWord(this.cpu, SCRATCH, tsc[0]);
             this.setCpuWord(this.cpu, SCRATCH + 4, tsc[1]);
             this.machine.wallClock?.reset(Math.floor((tsc[1] * 2 ** 32 + tsc[0]) / 3_000_000));
+            if (this.machine.guestOffset) {
+                this.relocatedClock = {
+                    baseMs: TimeService.getInstance().nowMs(),
+                    baseTsc: (BigInt(tsc[1]) << 32n) | BigInt(tsc[0]),
+                };
+            }
         }
         this.yieldRequested = false;
     }
@@ -589,7 +597,18 @@ export class WwtCpu {
         this.running = true;
         try {
             // RDTSC uses the same virtual clock as QPC and GetTickCount.
-            if (!clock) this.words[this.machine.tickAddr >>> 2] = TimeService.getInstance().nowMs();
+            if (!clock) {
+                const now = TimeService.getInstance().nowMs();
+                if (this.relocatedClock) {
+                    const { baseMs, baseTsc } = this.relocatedClock;
+                    // The running guest has already calibrated against v86's 2^32 cycles/s.
+                    const elapsed = Math.max(0, now - baseMs);
+                    const tsc = baseTsc + BigInt(Math.floor(elapsed * (2 ** 32 / 1000)));
+                    this.data.setBigUint64(this.machine.tickAddr, tsc, true);
+                } else {
+                    this.words[this.machine.tickAddr >>> 2] = now;
+                }
+            }
             const A = this.machine.abi.cpu;
             if (clock) {
                 this.setCpuWord(this.cpu, A.PREEMPT_AT, this.wallDeadline);

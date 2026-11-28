@@ -47,8 +47,12 @@
          for name in globals {
              imp.import(
                  imports::MODULE,
-@@ -529,7 +541,7 @@
-             code.function(&gen_helper(h, eflags));
+@@ -526,10 +538,10 @@
+                 Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
+                 _ => eflags,
+             };
+-            code.function(&gen_helper(h, eflags));
++            code.function(&gen_helper(h, eflags, self.cfg.guest_offset));
          }
          if self.outlines_page_walk() {
 -            code.function(&page_walk::generate());
@@ -177,6 +181,43 @@
                  self.get(*val);
                  self.get_ma(*len);
                  self.emit(W::MemoryFill(0));
+@@ -3894,7 +3923,7 @@
+ }
+
+ /// `eflags`: the function index of the Eflags helper.
+-fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
++fn gen_helper(h: Helper, eflags: u32, relocated_ram: bool) -> wasm_encoder::Function {
+     let mut out: Vec<W<'static>> = vec![];
+     let mut locals: Vec<ValType> = vec![];
+     match h {
+@@ -4015,17 +4044,18 @@
+             // param: previous (i64); local 1: the clock's value.
+             locals.push(ValType::I64);
+             out.push(W::GlobalGet(G_TICK));
+-            out.push(W::I32Load(MemArg {
+-                offset: 0,
+-                align: 2,
+-                memory_index: 0,
+-            }));
+-            out.push(W::I64ExtendI32U);
+-            out.push(W::I64Const(3_000_000));
+-            out.push(W::I64Mul);
++            if relocated_ram {
++                // The host publishes TSC cycles at the calibrated v86 rate.
++                out.push(W::I64Load(memarg(0, 3)));
++            } else {
++                out.push(W::I32Load(memarg(0, 2)));
++                out.push(W::I64ExtendI32U);
++                out.push(W::I64Const(3_000_000));
++                out.push(W::I64Mul);
++            }
+             out.push(W::LocalSet(1));
+             out.push(W::LocalGet(0));
+-            out.push(W::I64Const(64));
++            out.push(W::I64Const(if relocated_ram { 1 } else { 64 }));
+             out.push(W::I64Add);
+             out.push(W::LocalTee(0));
+             out.push(W::LocalGet(1));
 --- a/crates/wwt/src/page_walk.rs
 +++ b/crates/wwt/src/page_walk.rs
 @@ -16,7 +16,7 @@
