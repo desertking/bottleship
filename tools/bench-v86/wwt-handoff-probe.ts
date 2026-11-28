@@ -30,24 +30,40 @@ const BASE = 0x100000;
 const ENTRY = BASE + 0x40;
 const RESULT = BASE + 0x1000;
 const STACK = BASE + 0x2000;
+const DIRECTORY = BASE + 0x3000;
+const PAGE_TABLE = BASE + 0x4000;
+const DATA_FRAME = BASE + 0x5000;
 const PATTERN = 0x12345678;
 const RELEASE = RESULT + 16;
 const EXIT_PORT = 0x1234;
 const START_PORT = 0xe0;
 
-function makeImage(): { image: ArrayBuffer; resume: number; end: number } {
-    const image = new ArrayBuffer(0x2000);
+function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer; resume: number; end: number; physicalResult: number } {
+    const image = new ArrayBuffer(paged ? 0x6000 : 0x2000);
     const data = new DataView(image);
     const bytes = new Uint8Array(image);
     const header = [0x1badb002, 0x10000, -0x1baeb002, BASE, BASE, BASE + image.byteLength, BASE + image.byteLength, ENTRY];
     header.forEach((value, i) => data.setUint32(i * 4, value, true));
-    data.setFloat64(RESULT + 24 - BASE, 1.25, true);
+    const physicalResult = paged && aliasDataPage ? DATA_FRAME : RESULT;
+    data.setFloat64(physicalResult + 24 - BASE, 1.25, true);
+    if (paged) {
+        data.setUint32(DIRECTORY - BASE, PAGE_TABLE | 3, true);
+        for (let i = 0; i < 1024; i++) {
+            data.setUint32(PAGE_TABLE - BASE + i * 4, (i * 4096 === RESULT ? physicalResult : i * 4096) | 3, true);
+        }
+    }
     let cursor = ENTRY - BASE;
     const emit = (...code: number[]) => { bytes.set(code, cursor); cursor += code.length; };
     const imm = (value: number) => { data.setUint32(cursor, value, true); cursor += 4; };
     emit(0xfa, 0xbc); imm(STACK);                         // cli; mov esp, STACK
     emit(0x0f, 0x20, 0xe0, 0x0d); imm(0x200);             // mov eax, cr4; or eax, OSFXSR
     emit(0x0f, 0x22, 0xe0);                               // mov cr4, eax
+    if (paged) {
+        emit(0xb8); imm(DIRECTORY);
+        emit(0x0f, 0x22, 0xd8);                           // mov cr3, eax
+        emit(0x0f, 0x20, 0xc0, 0x0d); imm(0x80010000);    // mov eax, cr0; or eax, PG|WP
+        emit(0x0f, 0x22, 0xc0);                           // mov cr0, eax
+    }
     emit(0xb9); imm(250_000);
     emit(0x49, 0x75, 0xfd);                               // dec ecx; jnz loop
     emit(0xe6, START_PORT);                              // out START_PORT, al
@@ -65,7 +81,7 @@ function makeImage(): { image: ArrayBuffer; resume: number; end: number } {
     emit(0xba); imm(EXIT_PORT);
     emit(0xa1); imm(RESULT);                              // mov eax, [result]
     emit(0xef, 0xf4);                                    // out dx, eax; hlt
-    return { image, resume, end: BASE + cursor };
+    return { image, resume, end: BASE + cursor, physicalResult };
 }
 
 export interface HandoffProbeCode {
@@ -84,8 +100,9 @@ export interface PreparedHandoffProbe {
 }
 
 export async function runHandoffProbe(makeV86: () => ProbeV86,
-    prepareWwt: (code: HandoffProbeCode) => Promise<PreparedHandoffProbe>, relaxed: boolean, changeCode = false) {
-    const { image, resume, end } = makeImage();
+    prepareWwt: (code: HandoffProbeCode) => Promise<PreparedHandoffProbe>, relaxed: boolean,
+    { changeCode = false, paged = false, aliasDataPage = false } = {}) {
+    const { image, resume, end, physicalResult } = makeImage(paged, aliasDataPage);
     const code = { address: resume, bytes: new Uint8Array(image.slice(resume - BASE, end - BASE)) };
     const started = performance.now();
     const globals = globalThis as { __jitCompileStats?: { count: number; bytes: number } };
@@ -115,7 +132,7 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
                 .then(result => {
                     readyAt = performance.now() - started;
                     v86WhilePreparing = (source.instruction_counter[0] - retiredAtStart) >>> 0;
-                    toPlainGuestMemory(source.mem8)[RELEASE] = 1;
+                    toPlainGuestMemory(source.mem8)[physicalResult + RELEASE - RESULT] = 1;
                     return result;
                 });
         });
@@ -126,21 +143,22 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
                 clearTimeout(timer);
                 void v86.stop().then(resolve, reject);
             };
-            void v86.run().catch(reject);
+            void v86.run().catch(error => { clearTimeout(timer); reject(error); });
         });
         const parkedAt = performance.now() - started;
         const resumedPc = source.instruction_pointer[0] >>> 0;
         if (resumedPc !== resume) throw new Error(`v86 parked at 0x${resumedPc.toString(16)}, expected 0x${resume.toString(16)}`);
+        const prepared = await preparing;
+        if (!prepared) throw new Error("v86 did not signal the first stage");
+        if ("error" in prepared) throw prepared.error;
         const sourceRam = toPlainGuestMemory(source.mem8);
+        const before = new DataView(sourceRam.buffer, sourceRam.byteOffset + physicalResult, 4).getUint32(0, true);
         const flags = source.get_eflags();
         const retired = source.instruction_counter[0];
         const fpuTag = new DataView(source.wasm_memory.buffer)
             .getUint16(FPU_ST_OFFSET + source.fpu_stack_ptr[0] * F80_SIZE + 8, true);
         // Change the ADC immediate after preparation to exercise the demand fallback.
         if (changeCode) sourceRam[resume + 6] = 1;
-        const prepared = await preparing;
-        if (!prepared) throw new Error("v86 did not signal the first stage");
-        if ("error" in prepared) throw prepared.error;
         const { cpu, machine, compiled } = prepared;
         const handoffStarted = performance.now();
         handoffV86ToWwt(source, cpu);
@@ -160,11 +178,10 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
             cpu.main_loop();
             if (port === undefined) await new Promise<void>(resolve => setTimeout(resolve, 0));
         }
-        const result = new DataView(cpu.mem8.buffer, cpu.mem8.byteOffset + RESULT, 16);
-        const before = new DataView(sourceRam.buffer, sourceRam.byteOffset + RESULT, 4);
+        const result = new DataView(cpu.mem8.buffer, cpu.mem8.byteOffset + physicalResult, 16);
         return {
             relaxed, ramBytes: cpu.mem8.length, firstAt, parkedAt, readyAt, v86WhilePreparing, v86CompiledAtStart, handoffMs,
-            finishedAt: performance.now() - started, warm, flags, retired, fpuTag, before: before.getUint32(0, true),
+            finishedAt: performance.now() - started, warm, flags, retired, fpuTag, before,
             port, integer: result.getUint32(0, true),
             xmm: result.getUint32(4, true), x87: result.getFloat64(8, true), compiled: cpu.getTranslationStats().compiled,
         };

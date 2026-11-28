@@ -11,23 +11,48 @@ export interface V86HandoffSource extends Pick<V86Cpu, "stack_size_32" | "in_hlt
     wm: { exports: { get_relaxed_fpu(): number } };
 }
 
+function isIdentityPageMap(ram: Uint8Array, directory: number): boolean {
+    const pageSize = 4096;
+    if (directory === 0 || directory + pageSize > ram.length) return false;
+    const words = new Uint32Array(ram.buffer, ram.byteOffset, ram.byteLength / 4);
+    for (let i = 0; i < 1024; i++) {
+        const pde = words[(directory >>> 2) + i];
+        if (!(pde & 1)) continue;
+        const table = (pde & -pageSize) >>> 0;
+        if ((pde & 0x80) || table + pageSize > ram.length) return false;
+        for (let j = 0; j < 1024; j++) {
+            const pte = words[(table >>> 2) + j];
+            if ((pte & 1) && ((pte & -pageSize) >>> 0) !== (i * 1024 + j) * pageSize) return false;
+        }
+    }
+    return true;
+}
+
 /**
- * Move an unpaged 32-bit guest between stopped engines. The caller owns the
+ * Move a flat 32-bit guest between stopped engines. The caller owns the
  * execution boundary, device state and clock policy. This experiment uses a
  * fresh WWT CPU and copies RAM once, including pages the v86 JIT wrote directly.
  */
 export function handoffV86ToWwt(source: V86HandoffSource, target: WwtCpu): void {
     const from = cpuViews(source);
     const flags = source.get_eflags();
+    const paging = (from.cr[0] & 0x80000000) !== 0;
     if (!from.protectedMode[0] || !from.is32[0] || !source.stack_size_32[0] ||
-        from.cpl[0] !== 0 || from.prefixes[0] !== 0 || (from.cr[0] & 0x80000000) ||
-        (flags & 0x20000) || source.in_hlt[0] ||
+        from.cpl[0] !== 0 || from.prefixes[0] !== 0 || (flags & 0x20100) || source.in_hlt[0] ||
         [0, 1, 2, 3].some(i => from.segmentOffsets[i] !== 0 || from.segmentLimits[i] !== 0xffffffff ||
             from.segmentIsNull[i])) {
-        throw new Error("WWT handoff requires a stopped, unpaged flat 32-bit guest");
+        throw new Error("WWT handoff requires a stopped, flat 32-bit guest");
+    }
+    // WWT's protected provider walks non-PAE 4 KiB pages and enforces write protection.
+    if (paging && (!target.supportsPagedExecution || (from.cr[0] & 0x10000) === 0 ||
+        (from.cr[4] & 0x30) !== 0)) {
+        throw new Error("WWT handoff paging requires the protected provider and 4 KiB non-PAE pages with CR0.WP");
     }
     const ram = toPlainGuestMemory(source.mem8);
     if (ram.length !== target.mem8.length) throw new Error("CPU handoff RAM sizes differ");
+    if (paging && !isIdentityPageMap(ram, (from.cr[3] & -4096) >>> 0)) {
+        throw new Error("WWT handoff requires an identity page map");
+    }
 
     const state = target.saveRegisters(null);
     const to = cpuViewsForBuffer(state.registers.buffer);
@@ -72,4 +97,8 @@ export function handoffV86ToWwt(source: V86HandoffSource, target: WwtCpu): void 
     state.tsc.set(source.current_tsc);
     target.mem8.set(ram);
     target.restoreRegisters(state);
+    const pc = to.instructionPointer[0] >>> 0;
+    if (target.translate_address_system_read(pc) !== pc) {
+        throw new Error("WWT handoff needs identity-mapped executable code");
+    }
 }

@@ -311,6 +311,10 @@ export class WwtCpu {
         return this.machine.wallClock ? WWT_WALL_QUANTUM_MS : undefined;
     }
 
+    get supportsPagedExecution(): boolean {
+        return this.machine.abi.cpu.PAGE_DIRECTORY !== undefined;
+    }
+
     setTimerSliceMs(ms: number): void { this.timerSliceMs = ms; }
 
     setClockRunning(running: boolean): void { this.machine.wallClock?.setRunning(running); }
