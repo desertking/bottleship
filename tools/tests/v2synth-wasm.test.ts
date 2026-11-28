@@ -10,8 +10,8 @@ const PATCH = 0x50000;
 const MIDI = 0x60000;
 const OUT = 0x70000;
 
-function machine() {
-    const memory = new WebAssembly.Memory({ initial: 64 });
+function machine(shared = false) {
+    const memory = new WebAssembly.Memory({ initial: 64, maximum: 64, shared });
     const u8 = new Uint8Array(memory.buffer);
     const sound = new Uint8Array(86);
     sound[0] = 64;
@@ -31,7 +31,10 @@ function machine() {
         tick: () => calls.push('tick'), process: () => calls.push('process'), noteOn: () => calls.push('on'),
         noteOff: () => calls.push('off'), setCtl: () => calls.push('ctl'), init: () => calls.push('init'), setSr: () => calls.push('sr'),
     });
-    const { api } = instantiateV2(WASM, memory);
+    const bytes = shared
+        ? readFileSync(new URL('../../public/v2synth-shared.wasm', import.meta.url))
+        : WASM;
+    const { api } = instantiateV2(bytes, memory);
     api.v2_init(0, BSS, DAT, PATCH, 44100, 1, 1234);
     const globals = new Uint8Array(22);
     globals.set([20, 64, 0, 100, 64, 64, 30, 30, 0, 0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -40,8 +43,8 @@ function machine() {
     return { memory, u8, api, calls };
 }
 
-function play(chunks: number[]): string {
-    const m = machine();
+function play(chunks: number[], shared = false): string {
+    const m = machine(shared);
     m.u8.set([0x90, 60, 100, 0x91, 67, 90, 0xfd], MIDI);
     expect(m.api.v2_midi(0, BSS, DAT, MIDI, 99)).toBe(0);
     const h = createHash('sha256');
@@ -78,6 +81,11 @@ describe('v2synth wasm', () => {
 
     test('the output does not depend on how the host slices the render calls', () => {
         expect(play([4410, 4410])).toBe(play([128, 1000, 3000, 2205, 2487]));
+    });
+
+    test('shared and unshared builds produce the same PCM and call Ronan', () => {
+        expect(play([4410], true)).toBe(play([4410]));
+        expect(machine(true).calls).toEqual(['sr', 'init']);
     });
 
     test('a note on channel 16 reaches Ronan', () => {

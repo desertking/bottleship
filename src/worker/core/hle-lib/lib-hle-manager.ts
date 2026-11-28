@@ -188,7 +188,7 @@ class LibHleManager {
     }
 
     callGuestSync(target: number, args: number[], convention: 'stdcall' | 'cdecl' = 'stdcall'): SyncCallResult {
-        const env = this.syncEnv();
+        const env = this.syncEnv(true);
         if (!env) return { ok: false, reason: 'no-export' };
         return callGuestFunctionSync(env, target, args, convention);
     }
@@ -686,12 +686,13 @@ class LibHleManager {
     }
 
     /** Assemble the sync-call environment (lazy sentinel, live wasm export). */
-    private syncEnv(): SyncCallEnv | null {
+    private syncEnv(leaf = false): SyncCallEnv | null {
         if (!this.init) return null;
         const cpu = this.init.getCpu();
         const mem = this.init.getMemory();
         if (!cpu || !mem) return null;
-        if (this.sentinelAddress === 0) {
+        const leafSentinel = leaf ? cpu.syncGuestLeafSentinel : undefined;
+        if (leafSentinel === undefined && this.sentinelAddress === 0) {
             this.sentinelAddress = this.init.thunkGenerator.allocateRawCodeArea(16);
             writeSentinelBytes(mem, this.sentinelAddress);
         }
@@ -700,8 +701,9 @@ class LibHleManager {
         return {
             cpu,
             mem,
-            runGuestUntil: ex?.run_guest_until,
-            sentinelAddress: this.sentinelAddress,
+            runGuestUntil: leafSentinel === undefined ? ex?.run_guest_until
+                : (_sentinel, _target, maxPolls, lo, hi) => cpu.runSyncGuestLeaf(maxPolls, lo, hi),
+            sentinelAddress: leafSentinel ?? this.sentinelAddress,
             // Whole thunk/callback/spin bucket: EIP re-entering it mid-run
             // means the callee tried to call a WinAPI import (the trampoline
             // itself is exempted by address inside run_guest_until).

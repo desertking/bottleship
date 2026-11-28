@@ -1,4 +1,4 @@
-export const V2SYNTH_URL = '/v2synth.wasm';
+export const V2SYNTH_URL = import.meta.env?.BASE_URL ?? '/';
 
 export interface V2Exports {
     v2_init(base: number, bss: number, dat: number, patchmap: number, sr: number, pc: number, seed: number): void;
@@ -70,7 +70,8 @@ export function loadV2Accel(memory: WebAssembly.Memory | null | undefined, reque
     current = null;
     loading = memory;
     (async () => {
-        const response = await request(V2SYNTH_URL);
+        const asset = memory.buffer instanceof SharedArrayBuffer ? 'v2synth-shared.wasm' : 'v2synth.wasm';
+        const response = await request(V2SYNTH_URL + asset);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const accel = instantiateV2(await response.arrayBuffer(), memory);
         if (loading === memory) { current = accel; failure = null; }
