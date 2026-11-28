@@ -3598,7 +3598,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           // After the clock advance, so the deadline is measured against this tick's now.
           const capTimers = !urgentExit && !(globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap;
           if (v86 instanceof WwtEmulator && v86.cpu.wallClockQuantumMs !== undefined) {
-            v86.cpu.setTimerSliceMs(capTimers ? system.scheduler.timerSliceBudgetMs() : 0);
+            v86.cpu.setTimerSliceMs(capTimers ? system.scheduler.timerSliceBudgetMs(false) : 0);
           } else if (capTimers) {
             preemptionManager.capSliceForTimerDeadline(system.scheduler.timerSliceBudgetInsns());
           }
