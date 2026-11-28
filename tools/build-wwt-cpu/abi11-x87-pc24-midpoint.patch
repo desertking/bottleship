@@ -1,0 +1,142 @@
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index 8f7fbd4..0b93483 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -15,6 +15,7 @@ pub(super) struct Locals {
+     a: u32,
+     b: u32,
+     result: u32,
++    error: u32,
+     bits: u32,
+     exponent: u32,
+     inexact: u32,
+@@ -30,6 +31,7 @@ impl FnGen<'_, '_> {
+                         a: self.new_local(ValType::F64),
+                         b: self.new_local(ValType::F64),
+                         result: self.new_local(ValType::F64),
++                        error: self.new_local(ValType::F64),
+                         bits: self.new_local(ValType::I64),
+                         exponent: self.new_local(ValType::I32),
+                         inexact: self.new_local(ValType::I32),
+@@ -301,49 +303,90 @@ impl FnGen<'_, '_> {
+                 W::I32And,
+             ]);
+         } else {
+-            // FastTwoSum: subtract the operand of greater magnitude from the
+-            // rounded sum. That subtraction is exact for a normal finite sum.
+-            if kind == 1 {
+-                self.x87_emit([W::LocalGet(s.b), W::F64Neg, W::LocalSet(s.b)]);
+-            }
+-            self.x87_emit([
+-                W::LocalGet(s.a),
+-                W::F64Abs,
+-                W::LocalGet(s.b),
+-                W::F64Abs,
+-                W::F64Ge,
+-                W::LocalTee(self.tmp_i32),
+-                W::If(BlockType::Result(ValType::F64)),
+-                W::LocalGet(s.b),
+-                W::Else,
+-                W::LocalGet(s.a),
+-                W::End,
+-                W::LocalGet(s.result),
+-                W::LocalGet(s.a),
+-                W::LocalGet(s.b),
+-                W::LocalGet(self.tmp_i32),
+-                W::Select,
+-                W::F64Sub,
+-                W::F64Sub,
+-                W::F64Const(0.0.into()),
+-                W::F64Ne,
+-            ]);
++            self.x87_sum_error(kind, s);
++            self.x87_emit([W::F64Const(0.0.into()), W::F64Ne]);
+         }
+         self.x87_emit([W::LocalSet(s.inexact), W::End]);
+     }
+ 
++    /// Exact error of the nearest binary64 sum (FastTwoSum).
++    fn x87_sum_error(&mut self, kind: u32, s: Locals) {
++        self.x87_emit([
++            W::LocalGet(s.a),
++            W::F64Abs,
++            W::LocalGet(s.b),
++            W::F64Abs,
++            W::F64Ge,
++            W::LocalSet(self.tmp_i32),
++            W::LocalGet(s.b),
++        ]);
++        if kind == 1 {
++            self.emit(W::F64Neg);
++        }
++        self.x87_emit([
++            W::LocalGet(s.a),
++            W::LocalGet(self.tmp_i32),
++            W::Select,
++            W::LocalGet(s.result),
++            W::LocalGet(s.a),
++            W::LocalGet(s.b),
++        ]);
++        if kind == 1 {
++            self.emit(W::F64Neg);
++        }
++        self.x87_emit([
++            W::LocalGet(self.tmp_i32),
++            W::Select,
++            W::F64Sub,
++            W::F64Sub,
++        ]);
++    }
++
+     fn x87_single_round(&mut self, kind: u32, args: &[V], s: Locals) {
+-        // The operands were exact binary64 values. Away from a binary32
+-        // midpoint, rounding the binary64 result to binary32 agrees with
+-        // rounding the exact result directly. At a midpoint use SoftFloat.
++        // A second rounding only risks changing the result at a binary32
++        // midpoint. For sums, the exact binary64 residual tells us which
++        // side to round to. Other operations use SoftFloat at midpoints.
+         self.x87_emit([
+             W::LocalGet(s.result),
+             W::I64ReinterpretF64,
++            W::LocalTee(s.bits),
+             W::I64Const((1 << 29) - 1),
+             W::I64And,
+             W::I64Const(1 << 28),
+             W::I64Eq,
+-            W::BrIf(1),
++        ]);
++        if kind <= 1 {
++            self.emit(W::If(BlockType::Empty));
++            self.x87_sum_error(kind, s);
++            self.emit(W::LocalSet(s.error));
++            // Move one binary64 ULP toward the exact sum if the midpoint
++            // was inexact. A true tie uses the midpoint unchanged.
++            self.x87_emit([
++                W::LocalGet(s.bits),
++                W::I64Const(1),
++                W::I64Const(-1),
++                W::LocalGet(s.error),
++                W::F64Const(0.0.into()),
++                W::F64Lt,
++                W::LocalGet(s.result),
++                W::F64Const(0.0.into()),
++                W::F64Lt,
++                W::I32Eq,
++                W::Select,
++                W::I64Const(0),
++                W::LocalGet(s.error),
++                W::F64Const(0.0.into()),
++                W::F64Ne,
++                W::Select,
++                W::I64Add,
++                W::F64ReinterpretI64,
++                W::LocalSet(s.result),
++                W::End,
++            ]);
++        } else {
++            self.emit(W::BrIf(1));
++        }
++        self.x87_emit([
+             W::LocalGet(s.result),
+             W::F32DemoteF64,
+             W::I32ReinterpretF32,

@@ -1,0 +1,101 @@
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 9387ff9..339ad69 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -134,6 +134,7 @@ struct Lifter<'a> {
+     // Scoped to one IR block; faults and exits still observe the state stores.
+     fpu_top: Option<(BlockId, V, u32)>,
+     fpu_slots: [Option<V>; 8],
++    fpu_extended: [Option<fpu::Ext>; 8],
+     fpu_tag: Option<(BlockId, V)>,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+@@ -260,6 +261,7 @@ pub fn lift_function(
+         fpu_int64: [None; 8],
+         fpu_top: None,
+         fpu_slots: [None; 8],
++        fpu_extended: [None; 8],
+         fpu_tag: None,
+         unsupported: vec![],
+         extra_entries: vec![],
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 525cf0b..36cb36b 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -85,6 +85,8 @@ impl<'a> Lifter<'a> {
+ 
+     pub(super) fn set_st(&mut self, i: u32, v: V) {
+         self.set_st_mirror(i, v);
++        let slot = self.fpu_slot(i);
++        self.fpu_extended[slot] = None;
+         let hi_addr = self.ext_hi_addr(i);
+         let invalid = self.c32(0);
+         self.effect(Op::Store {
+@@ -111,6 +113,8 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn save_ext(&mut self, i: u32, ext: Ext) {
++        let slot = self.fpu_slot(i);
++        self.fpu_extended[slot] = Some(ext);
+         let lo_addr = self.st_addr(i);
+         let hi_addr = self.ext_hi_addr(i);
+         let hi = self.bini(BinOp::I32Or, ext.hi, 0x1_0000);
+@@ -133,6 +137,10 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     pub(super) fn ext_st(&mut self, i: u32) -> Ext {
++        let slot = self.fpu_slot(i);
++        if let Some(ext) = self.fpu_extended[slot] {
++            return ext;
++        }
+         let lo_addr = self.st_addr(i);
+         let hi_addr = self.ext_hi_addr(i);
+         let lo = self.emit(
+@@ -151,10 +159,12 @@ impl<'a> Lifter<'a> {
+         );
+         let hi = self.bini(BinOp::I32And, tagged, 0xffff);
+         let f = self.st(i);
+-        Ext {
++        let ext = Ext {
+             lo: self.emit(Ty::I64, Op::CallHelper(Helper::ExtLoOrF64, vec![tagged, lo, f])),
+             hi: self.emit(Ty::I32, Op::CallHelper(Helper::ExtHiOrF64, vec![tagged, hi, f])),
+-        }
++        };
++        self.fpu_extended[slot] = Some(ext);
++        ext
+     }
+ 
+     pub(super) fn set_ext(&mut self, i: u32, ext: Ext) {
+@@ -244,20 +254,28 @@ impl<'a> Lifter<'a> {
+         let base = self.copy(FPU_TOP);
+         self.fpu_top = Some((self.cur, base, 0));
+         self.fpu_slots = [None; 8];
++        self.fpu_extended = [None; 8];
+         (base, 0)
+     }
+ 
++    /// Index relative to the first TOP in this block. A push or pop changes
++    /// logical ST(i), but leaves values cached by their underlying slot.
++    fn fpu_slot(&mut self, i: u32) -> usize {
++        let (_, displacement) = self.fpu_top_base();
++        ((displacement + i) & 7) as usize
++    }
++
+     fn fpu_phys(&mut self, i: u32) -> V {
+         let (base, displacement) = self.fpu_top_base();
+-        let slot = (displacement + i) & 7;
++        let slot = ((displacement + i) & 7) as usize;
+         if slot == 0 {
+             return base;
+         }
+-        if let Some(reg) = self.fpu_slots[slot as usize] {
++        if let Some(reg) = self.fpu_slots[slot] {
+             return reg;
+         }
+-        let reg = self.bini(BinOp::I32Add, base, slot);
++        let reg = self.bini(BinOp::I32Add, base, slot as u32);
+         let reg = self.bini(BinOp::I32And, reg, 7);
+-        self.fpu_slots[slot as usize] = Some(reg);
++        self.fpu_slots[slot] = Some(reg);
+         reg
+     }

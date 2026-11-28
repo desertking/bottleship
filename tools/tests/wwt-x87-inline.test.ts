@@ -83,6 +83,9 @@ test("inline x87 matches the extended path in results, flags and stack position"
         [2 ** -126 - 2 ** -150, 1], [2 ** -126, 0.5], [2 ** 127, 2],
         [2 ** 62 + 1024, 4], [2 ** 63, -4], [2.5, 1.5], [-2.5, 1.5],
         [Math.fround(1.01), Math.fround(1.02)], [1, 2 ** -30],
+        // Exact sums on either side of a binary32 midpoint can round to
+        // that very midpoint when first rounded to binary64.
+        [1 + 2 ** -24, 2 ** -54], [1 + 3 * 2 ** -24, -(2 ** -54)],
     ];
     try {
         for (const cw of [0x007f, 0x027f, 0x037f, 0x067f, 0x0a7f, 0x0e7f]) {
@@ -105,8 +108,22 @@ test("inline x87 matches the extended path in results, flags and stack position"
                     expect(fast.run(op, cw, 1.25, 2.5)).toBe(exact.run(op, cw, 1.25, 2.5));
                 }
             }
+            for (const op of ["add", "sub", "mul"] as const) {
+                expect(fast.run(op, 0x007f, 1.01, 1.02)).toBe(exact.run(op, 0x007f, 1.01, 1.02));
+            }
+            const midpoints = [
+                [1, 2 ** -24], [1 + 2 ** -24, 2 ** -54], [-1 - 2 ** -24, -(2 ** -54)],
+                [1 + 3 * 2 ** -24, -(2 ** -54)], [-1 - 3 * 2 ** -24, 2 ** -54],
+            ];
+            for (const op of ["add", "sub"] as const) {
+                for (const [a, b] of midpoints) {
+                    expect(fast.run(op, 0x007f, a, b)).toBe(exact.run(op, 0x007f, a, b));
+                }
+            }
             for (const op of ["divSticky", "sqrtSticky"] as const) {
-                expect(fast.run(op, 0x027f, 1.25, 2.5)).toBe(exact.run(op, 0x027f, 1.25, 2.5));
+                for (const cw of [0x007f, 0x027f]) {
+                    expect(fast.run(op, cw, 1.25, 2.5)).toBe(exact.run(op, cw, 1.25, 2.5));
+                }
             }
         } finally {
             functions.set(0, evalX87);

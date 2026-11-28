@@ -1,0 +1,141 @@
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index 4f4b57f..8f7fbd4 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -7,7 +7,6 @@ use crate::ir::V;
+ use wasm_encoder::{BlockType, Instruction as W, ValType};
+ 
+ const BIAS64: i32 = 16383 - 1023;
+-const BIAS32: i32 = 16383 - 127;
+ const FRACTION64: i64 = (1 << 52) - 1;
+ const PRECISION_FLAG: i32 = 1 << (16 + 5);
+ 
+@@ -139,8 +138,7 @@ impl FnGen<'_, '_> {
+         if matches!(kind, 0..=3 | 7..=10) {
+             self.get(cw);
+             let (mask, value) = match kind {
+-                0..=2 => (0xd3f, 0x3f), // 24 or 53 bits, nearest, masked exceptions
+-                3 | 10 => (0xf3f, 0x23f),
++                0..=3 | 10 => (0xd3f, 0x3f), // 24 or 53 bits, nearest, masked exceptions
+                 _ => (0xc3f, 0x3f), // stores ignore precision control
+             };
+             self.x87_emit([
+@@ -202,14 +200,14 @@ impl FnGen<'_, '_> {
+             W::LocalSet(s.inexact),
+         ]);
+ 
++        self.get(cw);
++        self.x87_emit([W::I32Const(0x200), W::I32And, W::If(BlockType::Empty)]);
+         if kind <= 2 {
+-            self.get(cw);
+-            self.x87_emit([W::I32Const(0x200), W::I32And, W::If(BlockType::Empty)]);
+             self.x87_double_inexact(kind, args, s);
+-            self.emit(W::Else);
+-            self.x87_single_round(kind, args, s);
+-            self.emit(W::End);
+         }
++        self.emit(W::Else);
++        self.x87_single_round(kind, args, s);
++        self.emit(W::End);
+         self.x87_emit([
+             W::LocalGet(s.result),
+             W::I64ReinterpretF64,
+@@ -335,32 +333,21 @@ impl FnGen<'_, '_> {
+     }
+ 
+     fn x87_single_round(&mut self, kind: u32, args: &[V], s: Locals) {
+-        for (lo, hi) in [(args[2], args[3]), (args[4], args[5])] {
+-            // Keep the PC=24 path to two exact normal binary32 values or zero.
+-            self.x87_exp(hi);
+-            self.x87_emit([
+-                W::I32Const(BIAS32 + 1),
+-                W::I32Sub,
+-                W::I32Const(253),
+-                W::I32GtU,
+-            ]);
+-            self.get(lo);
+-            self.x87_emit([W::I64Eqz, W::I32Eqz, W::I32And]);
+-            self.get(lo);
+-            self.x87_emit([
+-                W::I64Const((1 << 40) - 1),
+-                W::I64And,
+-                W::I64Eqz,
+-                W::I32Eqz,
+-                W::I32Or,
+-                W::BrIf(1),
+-            ]);
+-        }
++        // The operands were exact binary64 values. Away from a binary32
++        // midpoint, rounding the binary64 result to binary32 agrees with
++        // rounding the exact result directly. At a midpoint use SoftFloat.
+         self.x87_emit([
++            W::LocalGet(s.result),
++            W::I64ReinterpretF64,
++            W::I64Const((1 << 29) - 1),
++            W::I64And,
++            W::I64Const(1 << 28),
++            W::I64Eq,
++            W::BrIf(1),
+             W::LocalGet(s.result),
+             W::F32DemoteF64,
+             W::I32ReinterpretF32,
+-            W::LocalTee(self.tmp_i32),
++            W::LocalTee(s.exponent),
+             W::I32Const(23),
+             W::I32ShrU,
+             W::I32Const(255),
+@@ -368,34 +355,32 @@ impl FnGen<'_, '_> {
+             W::I32Const(2),
+             W::I32Sub,
+             W::I32Const(252),
+-            W::I32GtU,
+-            W::BrIf(1),
+-            W::LocalGet(self.tmp_i32),
+-            W::F32ReinterpretI32,
+-            W::F64PromoteF32,
++            W::I32LeU,
+             W::LocalGet(s.result),
+-            W::F64Ne,
++            W::F64Const(0.0.into()),
++            W::F64Eq,
++            W::I32Or,
++            W::I32Eqz,
++            W::BrIf(1),
+         ]);
+-        if kind != 2 {
+-            // A gap above 29 can hide the smaller operand in the f64 sum.
+-            self.x87_exp(args[3]);
+-            self.x87_exp(args[5]);
++        if kind <= 2 {
+             self.x87_emit([
+-                W::I32Sub,
+-                W::I32Const(29),
+-                W::I32Add,
+-                W::I32Const(58),
+-                W::I32GtU,
++                W::LocalGet(s.exponent),
++                W::F32ReinterpretI32,
++                W::F64PromoteF32,
++                W::LocalGet(s.result),
++                W::F64Ne,
++                W::LocalTee(s.inexact),
++                W::I32Eqz,
++                W::If(BlockType::Empty),
+             ]);
+-            for &lo in &[args[2], args[4]] {
+-                self.get(lo);
+-                self.x87_emit([W::I64Eqz, W::I32Eqz, W::I32And]);
+-            }
+-            self.emit(W::I32Or);
++            // The intermediate can hide an inexact result even when its
++            // rounded value already fits in binary32.
++            self.x87_double_inexact(kind, args, s);
++            self.emit(W::End);
+         }
+         self.x87_emit([
+-            W::LocalSet(s.inexact),
+-            W::LocalGet(self.tmp_i32),
++            W::LocalGet(s.exponent),
+             W::F32ReinterpretI32,
+             W::F64PromoteF32,
+             W::LocalSet(s.result),
