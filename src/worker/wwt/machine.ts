@@ -19,9 +19,14 @@ type WasmFn = (...args: number[]) => number;
 
 interface LinkedPeModule {
     sourcePages: Uint32Array;
-    entryPages: Set<number>;
+    entries: Uint32Array;
     firstSlot: number;
-    slotCount: number;
+}
+
+interface DemandTranslation {
+    source: Map<number, { start: number; end: number }[]>;
+    entries: Uint32Array;
+    firstSlot: number;
 }
 
 function x87Math(op: number, a: number, b: number): number {
@@ -56,6 +61,7 @@ export class BottleShipMachine implements WwtMachine {
     readonly stopAddress;
     readonly yieldAddress;
     private restartAfterSmc: number | undefined;
+    private readonly demandBySource = new Map<number, Set<DemandTranslation>>();
     private linkedPeBySource = new Map<number, Set<LinkedPeModule>>();
     readonly zeroL2;
     readonly storeMap;
@@ -145,11 +151,15 @@ export class BottleShipMachine implements WwtMachine {
         const helper = this.guestLimit - 0x20000;
         this.loadModuleSync(this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit), "flags");
         const helperPage = helper >>> 12;
-        this.setL1(helperPage, this.zeroL2);
-        this.entriesByPage.delete(helperPage);
-        this.traps?.remove(helper);
-        this.bytes[this.storeMap + helperPage] &= ~STORE_MAP_CODE;
-        this.writableCodePages.delete(helperPage);
+        if (this.abi.fault.SMC_CHECK !== undefined) {
+            this.invalidateTranslationPages(helperPage, helperPage + 1);
+        } else {
+            this.setL1(helperPage, this.zeroL2);
+            this.entriesByPage.delete(helperPage);
+            this.traps?.remove(helper);
+            this.bytes[this.storeMap + helperPage] &= ~STORE_MAP_CODE;
+            this.writableCodePages.delete(helperPage);
+        }
     }
 
     nativeAlloc(size: number, alignment = 8): number {
@@ -209,6 +219,9 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumeFault(cpu: number, code: number, eip: number, info: number): number {
         const fault = code >>> 0;
+        if (fault === this.abi.fault.SMC_CHECK) {
+            return Number(this.invalidateDemandCodeWrite(eip >>> 0, info >>> 0));
+        }
         if (fault === this.abi.fault.SMC_EVICT) {
             this.invalidateTranslationPages(info >>> 0, (info >>> 0) + 1);
             return 0;
@@ -231,15 +244,71 @@ export class BottleShipMachine implements WwtMachine {
         for (const page of module.sourcePages) {
             const dependencies = this.linkedPeBySource.get(page)!;
             dependencies.delete(module);
-            if (!dependencies.size) this.linkedPeBySource.delete(page);
+            if (!dependencies.size) {
+                this.linkedPeBySource.delete(page);
+                if (this.abi.fault.SMC_CHECK !== undefined) this.clearUnusedCodePage(page);
+            }
         }
-        for (const page of module.entryPages) {
-            this.setL1(page, this.zeroL2);
-            this.entriesByPage.delete(page);
+        this.unlinkEntries(module.entries, module.firstSlot);
+    }
+
+    private clearUnusedCodePage(page: number): void {
+        if (this.demandBySource.has(page) || this.linkedPeBySource.has(page)) return;
+        this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
+        this.writableCodePages.delete(page);
+    }
+
+    private unlinkDemand(translation: DemandTranslation): void {
+        for (const page of translation.source.keys()) {
+            const owners = this.demandBySource.get(page)!;
+            owners.delete(translation);
+            if (!owners.size) {
+                this.demandBySource.delete(page);
+                this.clearUnusedCodePage(page);
+            }
         }
-        for (let slot = module.firstSlot; slot < module.firstSlot + module.slotCount; slot++) {
+        this.unlinkEntries(translation.entries, translation.firstSlot);
+    }
+
+    private unlinkEntries(addresses: Uint32Array, firstSlot: number): void {
+        for (let i = 0; i < addresses.length; i++) {
+            const pc = addresses[i];
+            const slot = firstSlot + i;
+            if (this.lookup(pc) === slot) {
+                const page = pc >>> 12;
+                const l2 = this.l1At(page);
+                this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
+                const entries = this.entriesByPage.get(page)!;
+                entries.delete(pc);
+                this.traps?.remove(pc);
+                if (!entries.size) {
+                    this.setL1(page, this.zeroL2);
+                    this.entriesByPage.delete(page);
+                }
+            }
             this.table.set(slot, null);
         }
+    }
+
+    private invalidateDemandCodeWrite(start: number, size: number): boolean {
+        if (!size || start >= this.guestLimit) return false;
+        const end = Math.min(this.guestLimit, start + size);
+        let invalidated = false;
+        for (let page = start >>> 12; page <= (end - 1) >>> 12; page++) {
+            const owners = this.demandBySource.get(page);
+            if (owners) for (const translation of owners) {
+                if (!translation.source.get(page)!.some(range => range.start < end && start < range.end)) continue;
+                this.unlinkDemand(translation);
+                invalidated = true;
+            }
+            const peModules = this.linkedPeBySource.get(page);
+            if (peModules) for (const module of peModules) {
+                this.unlinkPeModule(module);
+                invalidated = true;
+            }
+        }
+        if (invalidated) this.publishCodeWritePolicy();
+        return invalidated;
     }
 
     invalidateTranslationPages(first: number, end: number): boolean {
@@ -250,6 +319,20 @@ export class BottleShipMachine implements WwtMachine {
                 this.unlinkPeModule(module);
                 invalidated = true;
             }
+        }
+        if (this.abi.fault.SMC_CHECK !== undefined) {
+            const pages = end - first > this.demandBySource.size
+                ? this.demandBySource.keys()
+                : (function* () { for (let page = first; page < end; page++) yield page; })();
+            for (const page of pages) {
+                if (page < first || page >= end) continue;
+                const owners = this.demandBySource.get(page);
+                if (!owners) continue;
+                for (const translation of owners) this.unlinkDemand(translation);
+                invalidated = true;
+            }
+            this.publishCodeWritePolicy();
+            return invalidated;
         }
         // A region can inline or directly link any entry in its source window.
         // A separate translation rooted anywhere in that window can publish entries.
@@ -420,7 +503,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         // ABI 11 publishes CODE when an entry first installs an L2 for its page.
         // A demand window contains potential input, including unused writable pages.
-        if (this.abi.fault.SMC_RESUME !== undefined) {
+        if (!this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
                 this.markCodePage(page);
             }
@@ -578,6 +661,8 @@ export class BottleShipMachine implements WwtMachine {
             }
             sourcePages = pages;
         }
+        const demandSource = !fullImage && this.abi.fault.SMC_CHECK !== undefined
+            ? this.readDemandSource(module, map.subarray(1), name) : undefined;
         const base = this.wallClock ? this.reserveUpstreamTableSlots(map[0]) : this.table.grow(map[0]);
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
@@ -595,17 +680,51 @@ export class BottleShipMachine implements WwtMachine {
         for (let i = 1; i < map.length; i++) {
             if (!keepExisting || !this.lookup(map[i])) this.installEntry(map[i], base + i - 1);
         }
+        if (demandSource?.size && map[0]) {
+            const translation = { source: demandSource, entries: map.subarray(1), firstSlot: base };
+            for (const page of demandSource.keys()) {
+                let owners = this.demandBySource.get(page);
+                if (!owners) this.demandBySource.set(page, owners = new Set());
+                owners.add(translation);
+                this.markCodePage(page);
+            }
+        }
         if (sourcePages?.length && map[0]) {
-            const linked: LinkedPeModule = { sourcePages, firstSlot: base, slotCount: map[0],
-                entryPages: new Set(map.subarray(1).map(pc => pc >>> 12)) };
+            const linked: LinkedPeModule = { sourcePages, firstSlot: base, entries: map.subarray(1) };
             for (const page of sourcePages) {
                 let dependencies = this.linkedPeBySource.get(page);
                 if (!dependencies) this.linkedPeBySource.set(page, dependencies = new Set());
                 dependencies.add(linked);
-                if (!this.wallClock) this.markCodePage(page);
+                if (!this.wallClock || this.abi.fault.SMC_CHECK !== undefined) this.markCodePage(page);
             }
         }
         return {instance, entries: map[0]};
+    }
+
+    private readDemandSource(module: WebAssembly.Module, entries: Uint32Array, name: string): DemandTranslation["source"] {
+        const [section] = WebAssembly.Module.customSections(module, "wwt.smc_ranges");
+        if (!section || section.byteLength % 8) throw new Error(`Invalid demand code ranges in ${name}`);
+        const data = new Uint32Array(section);
+        const source: DemandTranslation["source"] = new Map();
+        let previousEnd = 0;
+        for (let i = 0; i < data.length; i += 2) {
+            const start = data[i];
+            const end = data[i + 1];
+            if (start < previousEnd || start >= end || end > this.guestLimit) {
+                throw new Error(`Demand code range outside guest memory in ${name}`);
+            }
+            for (let at = start; at < end;) {
+                const page = at >>> 12;
+                const next = Math.min(end, (page + 1) * PAGE);
+                let ranges = source.get(page);
+                if (!ranges) source.set(page, ranges = []);
+                ranges.push({ start: at, end: next });
+                at = next;
+            }
+            previousEnd = end;
+        }
+        if (entries.some(pc => !source.has(pc >>> 12))) throw new Error(`Missing demand code ranges in ${name}`);
+        return source;
     }
 
     private reserveUpstreamTableSlots(count: number): number {
@@ -665,7 +784,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         // A write starting on the preceding page can straddle into this
         // code page. Keep that uncommon range check inside the map slow path.
-        if (page > 0 && this.abi.fault.SMC_RESUME !== undefined) {
+        if (page > 0 && !this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             this.bytes[this.storeMap + page - 1] |= STORE_MAP_CODE_NEXT;
         }
     }

@@ -19,7 +19,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `f2c9a7c01e6382f1b9798081ae2b0b8acd0709e5c2143b4cf64e1dd4e009c3a1`.
+The shipped fast compiler SHA-256 is `ce5540cfa82c6610728f68a18efbb69ae989cbfb055daf7df8b09124861d5855`.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
@@ -40,6 +40,6 @@ On a fresh browser profile, fast mode attempts to translate eligible read-only P
 
 A training session with `wwtAot=learn` records dynamically reached addresses in local OPFS. Play the desired workload once, then run with `wwtAot=on`. The compiler uses the recorded entry points for matching game binaries. Hints are stored as relative offsets keyed by the original file SHA-256 and can be reused across loads at different bases.
 
-Page-local AOT limits functions and links to one page. Adding `wwtLinkage=full` allows inter-function links across a PE. The protected compiler records source pages, including jump tables, so writes can evict dependent code and resume the guest. The upstream ABI 11 host watches writable pages with installed translation entries. It also drops linked PE translations when their executable sections become writable.
+Page-local AOT limits functions and links to one page. Adding `wwtLinkage=full` allows inter-function links across a PE. The protected compiler records source pages, including jump tables, so writes can evict dependent code and resume the guest. The fast compiler records the instruction and jump-table byte ranges used in each demand translation. A guest store that overlaps those inputs invalidates the dependent translations and returns through the dispatcher after completing the x86 instruction. Data writes elsewhere on the same page retain the translation. The host also drops linked PE translations when their executable sections become writable.
 
 Fast mode uses a flat guest RAM window. Programs that depend on trapping per-page access violations or external MMIO can select the protected compiler. Add `"wwtMode": "protected"` under `emulator` in the WGB manifest to keep this choice specific to the game. A URL selection takes precedence, so you can run the same scene in both modes with the same WGB. The protected compiler defaults to paged access. The current x87 arithmetic uses binary64. The [x87 int64 patch](abi11-x87-int64.patch) (and [its protected counterpart](protected-x87-int64.patch)) keeps an exact 64-bit integer beside each x87 register that `FILD m64` loaded. `FIST`, `FISTP`, `FISTTP` and `FBSTP` store that exact value until the register is written, across instructions and block boundaries. `FBSTP` and `FBLD` are implemented. The shadow and its validity mask live at the CPU state offsets `FPU_I64` and `FPU_I64_VALID`.

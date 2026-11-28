@@ -81,7 +81,8 @@ export class WwtCompiler {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
-            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0);
+            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+                | (this.abi.fault.SMC_CHECK !== undefined ? FLAG_SMC_DEOPT : 0);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
