@@ -15,6 +15,7 @@ const MODULES: Record<string, () => Promise<object>> = {
     msimg32: async () => new (await import("../../src/worker/modules/msimg32")).Msimg32(),
     wintrust: async () => new (await import("../../src/worker/modules/wintrust")).Wintrust(),
     wininet: async () => new (await import("../../src/worker/modules/wininet")).Wininet(),
+    iphlpapi: async () => new (await import("../../src/worker/modules/iphlpapi")).Iphlpapi(),
     crypt32: async () => new (await import("../../src/worker/modules/crypt32")).Crypt32(),
     winspool: async () => new (await import("../../src/worker/modules/winspool")).Winspool(),
     hid: async () => new (await import("../../src/worker/modules/hid")).Hid(),
@@ -24,15 +25,35 @@ const MODULES: Record<string, () => Promise<object>> = {
     advapi32: async () => new (await import("../../src/worker/modules/advapi32")).Advapi32(),
 };
 
+const DESCRIPTORS = {
+    dnsapi: async () => (await import("../../src/worker/api/dnsapi.api")).dnsapiModule,
+    winhttp: async () => (await import("../../src/worker/api/winhttp.api")).winhttpModule,
+};
+
 describe("stateless modules", () => {
     test("every declared module has an instance check here", () => {
-        expect(Object.keys(MODULES).sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
+        expect([...Object.keys(MODULES), ...Object.keys(DESCRIPTORS)].sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
     });
 
-    test("a declared module object holds nothing but its name, exports and process", async () => {
+    test("declared module instances only hold the expected host references", async () => {
         for (const [name, make] of Object.entries(MODULES)) {
-            const extra = Object.keys(await make()).filter(k => !HOST_FIELDS.has(k));
+            const instance = await make();
+            const extra = Object.keys(instance).filter(k => !HOST_FIELDS.has(k));
+            if (name === "iphlpapi") {
+                const { lanNetwork } = await import("../../src/worker/net/lan-network");
+                expect(extra).toEqual(["network"]);
+                expect(Reflect.get(instance, "network")).toBe(lanNetwork);
+                continue;
+            }
             expect({ name, extra }).toEqual({ name, extra: [] });
+        }
+    });
+
+    test("descriptor-only networking DLLs own no module state", async () => {
+        for (const [name, load] of Object.entries(DESCRIPTORS)) {
+            const descriptor = await load();
+            expect(descriptor.name).toBe(name);
+            expect(Object.keys(descriptor).sort()).toEqual(["description", "functions", "name"]);
         }
     });
 
