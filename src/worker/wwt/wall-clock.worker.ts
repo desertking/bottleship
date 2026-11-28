@@ -11,7 +11,9 @@ let cell: Uint32Array;
 let origin = 0;
 // @transient(ticker work is armed only while the guest runs)
 let running = false;
+// @transient(pending host task belongs to this ticker worker)
 let armQueued = false;
+// @transient(browser timer handle is cleared on pause and rebuilt on resume)
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 function update(): void {
