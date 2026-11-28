@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+
+from x87 import link_x87
 import tarfile
 import tempfile
 
@@ -15,7 +17,7 @@ RUST_HOST = "x86_64-unknown-linux-gnu"
 RUST_COMMIT = "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4"
 WINE_PROVIDER_SHA256 = "95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42"
 CI_REGISTRY = "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
-PATCHES = [ROOT / name for name in ("abi11-osr-preempt.patch", "abi11-pe-progress.patch", "abi11-x87-int64.patch", "abi11-smc.patch", "abi11-maskmov.patch")]
+PATCHES = [ROOT / name for name in ("abi11-osr-preempt.patch", "abi11-pe-progress.patch", "abi11-x87-int64.patch", "abi11-smc.patch", "abi11-maskmov.patch", "abi11-x87-extended.patch")]
 
 
 def sha256(file):
@@ -38,13 +40,12 @@ def main():
     registry = vendor or cargo_home / "registry/src/index.crates.io-1949cf8c6b5b557f"
     env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={registry}={CI_REGISTRY}")
 
-    command = ["cargo", "build", "--locked", "-p", "wwt-wasm", "-p", "wwt-heap", "-p", "wwt-strings",
-               "--target", "wasm32-unknown-unknown", "--profile", "release-wasm"]
+    build_options = ["--target", "wasm32-unknown-unknown", "--profile", "release-wasm"]
     if args.offline or vendor:
-        command.append("--offline")
+        build_options.append("--offline")
     if vendor:
-        command.extend(["--config", 'source.crates-io.replace-with="bottleship-vendor"',
-                        "--config", f"source.bottleship-vendor.directory={json.dumps(vendor.as_posix())}"])
+        build_options.extend(["--config", 'source.crates-io.replace-with="bottleship-vendor"',
+                              "--config", f"source.bottleship-vendor.directory={json.dumps(vendor.as_posix())}"])
 
     with tempfile.TemporaryDirectory(prefix="bottleship-abi11-") as tmp:
         workspace = Path(tmp) / f"WebWindows-{REVISION}"
@@ -58,10 +59,11 @@ def main():
         print(toolchain.rstrip(), flush=True)
 
         target = Path(os.environ.get("CARGO_TARGET_DIR", workspace / "target")).resolve()
-        command.extend(["--target-dir", str(target)])
+        build_options.extend(["--target-dir", str(target)])
         artifact = target / "wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm"
 
-        subprocess.run(command, cwd=workspace, env=env, check=True)
+        subprocess.run(["cargo", "build", "--locked", "-p", "wwt-wasm", "-p", "wwt-heap", "-p", "wwt-strings",
+                        *build_options], cwd=workspace, env=env, check=True)
         original = sha256(artifact)
         print(f"WebWindows + Wine reference SHA-256 {original}", flush=True)
         if original != WINE_PROVIDER_SHA256:
@@ -69,7 +71,8 @@ def main():
 
         for patch in PATCHES:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
-        subprocess.run(command, cwd=workspace, env=env, check=True)
+        x87_command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", *build_options]
+        link_x87(x87_command, workspace, env)
 
         args.output.mkdir(parents=True, exist_ok=True)
         dest = args.output / "wwt_abi11.wasm"

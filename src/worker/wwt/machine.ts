@@ -687,6 +687,11 @@ export class BottleShipMachine implements WwtMachine {
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
+            x87: (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => {
+                const [lo, status] = this.compiler.x87(op, cw, aLo, aHi, bLo, bHi);
+                this.words[(cpu + this.abi.cpu.FPU_EXT_RESULT!) >>> 2] = status;
+                return lo;
+            },
             mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
         }});

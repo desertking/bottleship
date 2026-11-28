@@ -30,6 +30,7 @@ const X87_I64_BYTES = 8 * 8 + 1;
 const REGISTER_BYTES = FPU_ST_OFFSET + 8 * F80_SIZE + 8 * 8 + X87_I64_BYTES;
 // The existing BottleShip FPU helpers use this marker for binary64 values stored in an F80 slot.
 const RELAXED_TAG = 0x7ffe;
+const EXT_PRESENT = 0x10000;
 
 type WritePort = (value: number) => void;
 type ReadPort = () => number;
@@ -644,7 +645,7 @@ export class WwtCpu {
     private readFpuSlot(index: number): number {
         const at = this.cpuStateBase + FPU_ST_OFFSET + index * F80_SIZE;
         const exponent = this.data.getUint16(at + 8, true);
-        return exponent === RELAXED_TAG
+        return exponent === RELAXED_TAG && this.data.getUint16(at + 10, true) === 0
             ? this.data.getFloat64(at, true)
             : decodeF80(this.data.getUint32(at, true), this.data.getUint32(at + 4, true), exponent);
     }
@@ -680,8 +681,27 @@ export class WwtCpu {
         for (let i = 0; i < 8; i++) {
             const value = this.readFpuSlot(i);
             this.data.setFloat64(cpu + A.FPU_ST + i * 8, value, true);
-            if ((i64Valid & (1 << i)) && Number(this.data.getBigInt64(this.exactX87Integers.byteOffset + i * 8, true)) !== value) {
-                i64Valid &= ~(1 << i);
+            const bit = 1 << i;
+            const integer = i64Valid & bit ? this.data.getBigInt64(this.exactX87Integers.byteOffset + i * 8, true) : undefined;
+            if (integer !== undefined && Number(integer) !== value) i64Valid &= ~bit;
+            if (A.FPU_EXT_HI !== undefined && A.FPU_EXT_LO !== undefined) {
+                const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
+                const exponent = this.data.getUint16(at + 8, true);
+                const raw = exponent !== RELAXED_TAG || this.data.getUint16(at + 10, true) !== 0;
+                let hi = 0;
+                let lo = 0n;
+                if (raw) {
+                    hi = exponent | EXT_PRESENT;
+                    lo = this.data.getBigUint64(at, true);
+                } else if (integer !== undefined && (i64Valid & bit)) {
+                    const negative = integer < 0n;
+                    const magnitude = negative ? -integer : integer;
+                    const exponent = magnitude === 0n ? 0 : magnitude.toString(2).length - 1;
+                    hi = EXT_PRESENT | (negative ? 0x8000 : 0) | (magnitude === 0n ? 0 : 0x3fff + exponent);
+                    lo = magnitude << BigInt(63 - exponent);
+                }
+                this.setCpuWord(cpu, A.FPU_EXT_HI + 4 * i, hi);
+                if (hi) this.data.setBigUint64(cpu + A.FPU_EXT_LO + i * 8, lo, true);
             }
         }
         if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
@@ -709,8 +729,16 @@ export class WwtCpu {
         this.fpu_stack_empty[0] = ~this.bytes[cpu + A.FPU_TAG];
         for (let i = 0; i < 8; i++) {
             const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
-            this.data.setFloat64(at, this.data.getFloat64(cpu + A.FPU_ST + i * 8, true), true);
-            this.data.setUint16(at + 8, RELAXED_TAG, true);
+            const hi = A.FPU_EXT_HI === undefined ? 0 : this.cpuWord(cpu, A.FPU_EXT_HI + i * 4);
+            if (hi && A.FPU_EXT_LO !== undefined) {
+                this.data.setBigUint64(at, this.data.getBigUint64(cpu + A.FPU_EXT_LO + i * 8, true), true);
+                this.data.setUint16(at + 8, hi, true);
+                this.data.setUint16(at + 10, 1, true);
+            } else {
+                this.data.setFloat64(at, this.data.getFloat64(cpu + A.FPU_ST + i * 8, true), true);
+                this.data.setUint16(at + 8, RELAXED_TAG, true);
+                this.data.setUint16(at + 10, 0, true);
+            }
         }
         if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
             const valid = this.bytes[cpu + A.FPU_I64_VALID];

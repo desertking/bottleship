@@ -8,6 +8,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from x87 import link_x87
+
 REVISION = "5c845c1b45659cfb5ed00a0da5d3870025c022f3"
 SHA256 = "80f1cf88b45436c0fa3765f1d2955f6faf000f971bf833c350273bd5b16b9408"
 ROOT = Path(__file__).resolve().parent
@@ -42,10 +44,10 @@ def main():
         shutil.copyfile(ROOT / "Cargo.lock", workspace / "Cargo.lock")
         crate = workspace / "crates/wwt/Cargo.toml"
         crate.write_text(crate.read_text().split("[dev-dependencies]")[0], encoding="utf-8")
-        for patch in ("bottleship.patch", "protected-x87-int64.patch"):
+        for patch in ("bottleship.patch", "protected-x87-int64.patch", "protected-maskmov.patch", "protected-x87-extended.patch"):
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(ROOT / patch)], cwd=workspace, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", workspace / "target")).resolve()
-        command = ["cargo", "build", "--locked", "-p", "wwt-wasm", "--target", "wasm32-unknown-unknown",
+        command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", "--target", "wasm32-unknown-unknown",
                    "--profile", "release-wasm", "--target-dir", str(target)]
         if args.offline or args.vendor:
             command.append("--offline")
@@ -53,7 +55,7 @@ def main():
             directory = args.vendor.resolve().as_posix().replace('"', '\\"')
             command += ["--config", 'source.crates-io.replace-with="bottleship-vendor"',
                         "--config", f'source.bottleship-vendor.directory="{directory}"']
-        subprocess.run(command, cwd=workspace, check=True)
+        link_x87(command, workspace)
         output.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(target / "wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm", output / "wwt_wasm.wasm")
 

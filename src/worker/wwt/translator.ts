@@ -34,6 +34,8 @@ interface TranslatorExports {
     wwt_alloc(length: number): number;
     wwt_free(address: number, length: number): void;
     wwt_kernel(): number;
+    wwt_x87_eval?(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): bigint;
+    wwt_x87_result?(): number;
     wwt_abi(): number;
     wwt_pe_aot_policy_version?(): number;
     wwt_translate_pe: TranslatePe;
@@ -87,6 +89,12 @@ export class WwtCompiler {
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
             | (this.abi.fault.SMC_RESUME !== undefined ? FLAG_SMC_DEOPT : 0);
+    }
+
+    x87(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): [bigint, number] {
+        const { wwt_x87_eval, wwt_x87_result } = this.wasm;
+        if (!wwt_x87_eval || !wwt_x87_result) throw new Error("WWT compiler lacks extended x87 arithmetic");
+        return [wwt_x87_eval(op, cw, aLo, aHi, bLo, bHi), wwt_x87_result()];
     }
 
     kernel(): Uint8Array<ArrayBuffer> {
