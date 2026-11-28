@@ -5,7 +5,7 @@ import { boundHleModules, markHleModuleLoaded } from '../../core/hle-module-imag
 import { pickDefined, stateKeys, type CaptureContext, type FieldPolicy, type Participant } from '../participant';
 import { sha256HexSync } from '../sha256';
 import type { SaveValue } from '../value-codec';
-import { sameTemporaryChildImage } from '../child-image-path';
+import { sameTemporaryChildImage, temporaryChildDirectory } from '../child-image-path';
 
 export const MODULE_IMAGE_FIELDS = {
     name: 'save', path: 'save', baseAddress: 'save', size: 'save', fileSize: 'save', entryPoint: 'save',
@@ -51,9 +51,20 @@ export function captureModuleImages(registry: ModuleRegistry, loader: ImageLoade
     };
 }
 
+function childPathAliases(state: ModuleImagesState, registry: ModuleRegistry, childExecutable?: string): (here: string, saved: string) => boolean {
+    const boot = childExecutable && registry.getAllModules().find(m => m.isExecutable && m.path === childExecutable);
+    const recorded = boot && state.images.find(image => image.baseAddress === boot.baseAddress);
+    if (!boot || !recorded || !sameTemporaryChildImage(boot.path, recorded.path)) return () => false;
+    const currentDirectory = temporaryChildDirectory(boot.path)!.toLowerCase();
+    const savedDirectory = temporaryChildDirectory(recorded.path)!.toLowerCase();
+    return (here, saved) => temporaryChildDirectory(here)?.toLowerCase() === currentDirectory &&
+        temporaryChildDirectory(saved)?.toLowerCase() === savedDirectory && sameTemporaryChildImage(here, saved);
+}
+
 export async function verifyModuleImages(state: ModuleImagesState, registry: ModuleRegistry, loader: ImageLoader, blob: BlobReader, childExecutable?: string): Promise<Map<number, Uint8Array>> {
     const files = new Map<number, Uint8Array>();
     const here = registry.getAllModules();
+    const childAlias = childPathAliases(state, registry, childExecutable);
     const saved = new Set(state.images.map(i => i.baseAddress));
     for (const m of here) {
         if (!saved.has(m.baseAddress)) throw new Error(`module images: this session loads ${m.path} at ${hex(m.baseAddress)}, the snapshot does not`);
@@ -61,9 +72,16 @@ export async function verifyModuleImages(state: ModuleImagesState, registry: Mod
     for (const image of state.images) {
         const have = registry.getByBase(image.baseAddress);
         if (have) {
-            const samePath = have.path === image.path || (
-                have.isExecutable && childExecutable === have.path && sameTemporaryChildImage(have.path, image.path)
-            );
+            const relatedPaths = childAlias(have.path, image.path);
+            const samePath = have.path === image.path || relatedPaths;
+            if (relatedPaths && !have.isExecutable && have.path !== image.path) {
+                const activeBytes = await loader.readImageFile(have.path);
+                const savedBytes = await loader.readImageFile(image.path);
+                if (!activeBytes || !savedBytes || activeBytes.length !== savedBytes.length ||
+                    sha256HexSync(activeBytes) !== sha256HexSync(savedBytes)) {
+                    throw new Error(`module images: child dependency ${image.path} differs from ${have.path}`);
+                }
+            }
             if (have.name !== image.name || !samePath || have.size !== image.size) {
                 throw new Error(`module images: ${hex(image.baseAddress)} holds ${have.path} here, the snapshot has ${image.path}`);
             }
@@ -86,10 +104,11 @@ export async function verifyModuleImages(state: ModuleImagesState, registry: Mod
 }
 
 export function restoreModuleImages(state: ModuleImagesState, files: ReadonlyMap<number, Uint8Array>, registry: ModuleRegistry, loader: ImageLoader, childExecutable?: string): void {
+    const childAlias = childPathAliases(state, registry, childExecutable);
     for (const image of state.images) {
         const current = registry.getByBase(image.baseAddress);
         if (current) {
-            if (current.isExecutable && current.path === childExecutable) current.path = image.path;
+            if (childAlias(current.path, image.path)) current.path = image.path;
             continue;
         }
         const bytes = files.get(image.baseAddress);

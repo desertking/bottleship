@@ -705,18 +705,26 @@ test("A freshly extracted child executable matches across temp directories", asy
     const newDir = temporaryChildDirectory(newPath);
     expect(childLaunchValue(`"${oldPath}" -arg`, oldDir)).toBe(childLaunchValue(`"${newPath}" -arg`, newDir));
     expect(childLaunchValue("C:\\TEMP\\mrtE028.tmp-archive", oldDir)).toBe("C:\\TEMP\\mrtE028.tmp-archive");
-    const host = await booted(FILES());
+    const previousDll = oldPath.replace("stdrt.exe", "mmfs2.dll");
+    const currentDll = newPath.replace("stdrt.exe", "mmfs2.dll");
+    const host = await booted({ ...FILES(), [previousDll]: image(), [currentDll]: image() });
     const exe: LoadedPEModule = {
         ...host.registry.getByName("boot.dll")!,
         name: "stdrt.exe", path: newPath, baseAddress: 0x400000, isExecutable: true,
     };
     host.registry.register(exe);
+    host.registry.register({ ...exe, path: currentDll, name: "mmfs2.dll", baseAddress: 0x10000000, isExecutable: false });
     const graph = newObjectGraph();
     const saved = captureModuleImages(host.registry, host.loader, graph);
     saved.images.find(m => m.name === "stdrt.exe")!.path = oldPath;
+    saved.images.find(m => m.name === "mmfs2.dll")!.path = previousDll;
     const loadBlob = restoreObjectGraph([], graph.blobs).blob;
     await expect(verifyModuleImages(saved, host.registry, host.loader, loadBlob)).rejects.toThrow("holds");
+    host.write(previousDll, image({ tag: 41 }));
+    await expect(verifyModuleImages(saved, host.registry, host.loader, loadBlob, newPath)).rejects.toThrow("child dependency");
+    host.write(previousDll, image());
     const verified = await verifyModuleImages(saved, host.registry, host.loader, loadBlob, newPath);
     restoreModuleImages(saved, verified, host.registry, host.loader, newPath);
     expect(host.registry.getByName("stdrt.exe")?.path).toBe(oldPath);
+    expect(host.registry.getByName("mmfs2.dll")?.path).toBe(previousDll);
 });
