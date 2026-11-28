@@ -19,7 +19,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `8754762cfd330a01c0109c5508bdaa707aecc53b92cf508a8b3b6c8c72d522fb`.
+The shipped fast compiler SHA-256 is `eebafa8b3ef06b75a73fdc3d0feb63a50dd938c257ab927c2459f4795e8ddf5e`.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
@@ -46,3 +46,5 @@ Fast mode uses a flat guest RAM window. Programs that depend on trapping per-pag
 
 The [fast compiler's x87 lowering](abi11-x87-inline.patch) emits scalar Wasm for nearest-mode arithmetic at PC=53 and [PC=24](abi11-x87-pc24.patch) when the operands are exact binary64 values. The PC=24 path uses the [exact rounding residual](abi11-x87-pc24-midpoint.patch) of addition and subtraction for binary32 midpoints. Other operations use the extended path at midpoints. The result retains the extended representation and sticky status bits. Division and square root use the scalar path once the precision exception is already sticky. Comparisons and common stores also lower to Wasm when their operands are exactly representable. The compiler tracks stack offsets and tag reads within each block. [Block-local stack forwarding](abi11-x87-stack-values.patch) reuses the exact extended values of physical slots while retaining the CPU state stores for faults and exits. Wider operands, special values and arithmetic outside the guarded exponent range fall back to the shared SoftFloat implementation.
 The [binary64 operand patch](abi11-x87-binary64-operands.patch) forwards exact operands from FLD m32/m64 and reuses block-local stack mirrors and slot addresses, including through FXCH. Guest loads use the existing address checks, and the F80 fallback receives the original extended operand bits.
+
+The [binary32 load and multiply patch](abi11-x87-f32-load-product.patch) encodes FLD m32 using the promoted operand bits directly. A product of two finite binary32 operands fits exactly in binary64. The compiler reuses that fact for operand checks, precision flags and rounding while keeping the extended fallback at the binary32 exponent boundaries.

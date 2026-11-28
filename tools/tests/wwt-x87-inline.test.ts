@@ -11,6 +11,8 @@ const operations = {
     add: [0xde, 0xc1],
     sub: [0xde, 0xe9],
     mul: [0xde, 0xc9],
+    mulMem32: [0xd8, 0x48, 32],
+    mulMem64: [0xdc, 0x48, 16],
     div: [0xde, 0xf9],
     divSticky: [0xde, 0xf9],
     sqrt: [0xd9, 0xfa],
@@ -44,10 +46,10 @@ async function makeMachine(file: string) {
             0xd9, 0x28, // fldcw [eax]
             // Set the sticky precision bit before exercising div or sqrt.
             ...(op.endsWith("Sticky") ? [0xd9, 0xe8, 0xdc, 0x40, 24, 0xdd, 0xd8] : []),
-            0xdd, 0x40, 8, // fld qword [eax+8]
+            ...(op === "mulMem32" ? [0xd9, 0x40, 36] : [0xdd, 0x40, 8]), // fld first operand
             ...(binary ? [0xdd, 0x40, 16] : []), // fld qword [eax+16]
             ...bytes,
-            ...(["add", "sub", "mul", "div", "divSticky", "sqrt", "sqrtSticky"].includes(op) ? [0xdb, 0x3a] : []), // fstp tbyte [edx]
+            ...(["add", "sub", "mul", "mulMem32", "mulMem64", "div", "divSticky", "sqrt", "sqrtSticky"].includes(op) ? [0xdb, 0x3a] : []), // fstp tbyte [edx]
             ...(op === "compareFlags" ? [0x9c, 0x8f, 0x42, 12] : []), // pushfd; pop [edx+12]
             0xdd, 0x7a, 16, // fnstsw [edx+16]
             0xc3,
@@ -67,6 +69,8 @@ async function makeMachine(file: string) {
         view.setFloat64(input + 8, first, true);
         view.setFloat64(input + 16, second, true);
         view.setFloat64(input + 24, 2 ** -100, true);
+        view.setFloat32(input + 32, second, true);
+        view.setFloat32(input + 36, first, true);
         mem.fill(0, output, output + 18);
         const next = machine.run(cpu, entries.get(op)!);
         if (next !== machine.stopAddress) throw new Error(`Unexpected end of ${op}: ${next.toString(16)}`);
@@ -105,7 +109,7 @@ test("inline x87 matches the extended path in results, flags and stack position"
         const evalX87 = functions.get(0);
         functions.set(0, null);
         try {
-            for (const op of ["add", "sub", "mul", "compare", "compareFlags", "storeFloat", "storeDouble", "storeInt"] as const) {
+            for (const op of ["add", "sub", "mul", "mulMem32", "mulMem64", "compare", "compareFlags", "storeFloat", "storeDouble", "storeInt"] as const) {
                 for (const cw of [0x007f, 0x027f]) {
                     expect(fast.run(op, cw, 1.25, 2.5)).toBe(exact.run(op, cw, 1.25, 2.5));
                 }
