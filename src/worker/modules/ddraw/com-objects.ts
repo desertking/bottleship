@@ -1582,6 +1582,31 @@ export class Direct3DViewport3Object extends BaseComObject {
         super(IID_IDirect3DViewport3, vtableAddress);
     }
 
+    static captureObject(o: Direct3DViewport3Object) {
+        return {
+            base: BaseComObject.captureComBase(o),
+            backgroundMaterial: o.backgroundMaterial,
+            backgroundColor: o.backgroundColor,
+            deviceAddr: o.deviceAddr,
+            viewport: { ...o.viewport },
+            clipVolume: { ...o.clipVolume },
+            clipSpace: { ...o.clipSpace },
+            viewport2Address: o.viewport2Address,
+        };
+    }
+
+    static restoreObject(state: ReturnType<typeof Direct3DViewport3Object.captureObject>): Direct3DViewport3Object {
+        const o = BaseComObject.restoreComBase(() => new Direct3DViewport3Object(0), state.base);
+        o.backgroundMaterial = state.backgroundMaterial;
+        o.backgroundColor = state.backgroundColor;
+        o.deviceAddr = state.deviceAddr;
+        o.viewport = { ...state.viewport };
+        o.clipVolume = { ...state.clipVolume };
+        o.clipSpace = { ...state.clipSpace };
+        o.viewport2Address = state.viewport2Address;
+        return o;
+    }
+
     setClipVolume(x: number, y: number, width: number, height: number): void {
         this.clipVolume = { x, y, width, height };
     }

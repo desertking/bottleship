@@ -9,7 +9,7 @@ import { isDDrawExclusiveFullscreen } from './gdi-visibility';
 import { surfaceAt } from './helpers';
 import { DDSCAPS_3DDEVICE } from './constants';
 import {
-    BITMAP_TEXTURE_FIELDS, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
+    BITMAP_TEXTURE_FIELDS, Direct3DViewport3Object, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
     gpuHoldsLatest, isRenderSurface, type DirectDrawSurfaceState, type SavedSurfaceObject,
 } from './com-objects';
 import { recountLostSurfaces } from '../../core/gpu/gpu-device-loss-contract';
@@ -147,6 +147,18 @@ function refusing<T>(run: () => T): T {
 }
 
 export function registerDDrawCodecs(): void {
+    objectCodecs.add<Direct3DViewport3Object>({
+        tag: 'ddraw-viewport3',
+        matches: (o): o is Direct3DViewport3Object => o instanceof Direct3DViewport3Object,
+        capture: (o) => ({ ...Direct3DViewport3Object.captureObject(o), tearOffs: captureTearOffs(o) }),
+        restore: (state: ReturnType<typeof Direct3DViewport3Object.captureObject> & {
+            tearOffs: Array<[string, number]> | null;
+        }) => {
+            const o = Direct3DViewport3Object.restoreObject(state);
+            restoreTearOffs(o, state.tearOffs);
+            return o;
+        },
+    });
     objectCodecs.add<DirectDrawSurfaceObject>({
         tag: 'ddraw-surface',
         matches: (o): o is DirectDrawSurfaceObject => o instanceof DirectDrawSurfaceObject,

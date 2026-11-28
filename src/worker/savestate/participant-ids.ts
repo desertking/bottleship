@@ -43,6 +43,7 @@ export const PARTICIPANT_IDS = [
     'msacm32',
     'dbghelp',
     'imagehlp',
+    'msvfw32',
     'd3d8',
     'dispatcher',
     'callback-frames',

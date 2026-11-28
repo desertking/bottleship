@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import {
-    BITMAP_TEXTURE_FIELDS, DirectDrawSurfaceObject, RENDER_SURFACE_FIELDS, SURFACE_FIELDS, awaitsTextureAfterRestore,
+    BITMAP_TEXTURE_FIELDS, Direct3DViewport3Object, DirectDrawSurfaceObject, RENDER_SURFACE_FIELDS, SURFACE_FIELDS, awaitsTextureAfterRestore,
     captureSurfaceState, restoreSurfaceState, textureCreatedAfterRestore, type DirectDrawSurfaceState,
 } from "../../src/worker/modules/ddraw/com-objects";
 import { DirectDrawClipperObject, DirectDrawObject, DirectDrawPaletteObject } from "../../src/worker/modules/ddraw/com-objects-ddraw";
@@ -79,6 +79,28 @@ function graphRoundTrip<T>(obj: T): { first: string; again: string; restored: T;
 }
 
 const comBase = (o: BaseComObject) => BaseComObject.captureComBase(o);
+
+test("Viewport3 restores COM identity, clipping and device state", () => {
+    const viewport = new Direct3DViewport3Object(0x2000);
+    viewport.setViewport(1, 2, 640, 480, 0.1, 0.9);
+    viewport.setClipVolume(-0.5, 0.5, 1, 1);
+    viewport.setClipSpace(1, 2, 3, 4, 5, 6);
+    viewport.setBackground(7);
+    viewport.setBackgroundColor(8);
+    viewport.setDevice(0x3000);
+    viewport.setViewport2Address(0x4000);
+    try {
+        const { first, again, restored } = graphRoundTrip(viewport);
+        expect(again).toBe(first);
+        expect(restored.getViewport()).toEqual(viewport.getViewport());
+        expect(restored.getClipSpace()).toEqual(viewport.getClipSpace());
+        expect(restored.getDevice()).toBe(0x3000);
+        expect(restored.getViewport2Address()).toBe(0x4000);
+        expect(comBase(restored)).toEqual(comBase(viewport));
+    } finally {
+        SystemResourceProvider.getInstance().unregisterComObject(comBase(viewport).handle);
+    }
+});
 
 describe("surface state", () => {
     test("capture → restore → capture is byte-identical for a render surface and a bitmap texture", () => {
