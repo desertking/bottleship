@@ -206,8 +206,20 @@ export const D3D9_RECORD_POLICIES = {
     presentationParameters: PRESENTATION_PARAMETER_FIELDS,
 };
 
+// These fields belong to the new renderer transport and carry no saved data.
+const {
+    splitReadSavestateBackbuffer: _backbuffer,
+    splitPresentReady: _presentReady,
+    presentParks: _parks,
+    presentsReleased: _released,
+    renderTargetShadowSerials: _serials,
+    renderTargetWriteLedger: _ledger,
+    skipCleanLockReadback: _skip,
+    ...persistedDeviceFields
+} = D3D9_DEVICE_FIELDS;
+
 export const D3D9_SCHEMA = {
-    device: D3D9_DEVICE_FIELDS,
+    device: persistedDeviceFields,
     tracker: D3D9_TRACKER_FIELDS,
     streams: D3D9_STREAM_FIELDS,
     vertexBufferStore: D3D9_VERTEX_BUFFER_FIELDS,

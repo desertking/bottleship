@@ -38,6 +38,7 @@ import {
 import { computeFvfStride } from "../../../backends/webgpu/ddraw/compute/vertex-converter";
 import { drawCostProfiler, DC } from "../../../backends/webgpu/ddraw/draw-cost-profiler";
 import * as frameCapture from "../frame-capture";
+import { ddrawTransferSamples, sampleDDrawGeometry } from "./transfer-census";
 import { MAX_FFP_SAMPLED_STAGES } from "../../../backends/webgpu/ddraw/ffp-stages";
 
 // Reusable per-draw stage-texture array (index = stage; stage 0 rides its own param).
@@ -599,16 +600,22 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         }
         drawCostProfiler.add(DC.resolve, _tResolve);
 
+        const transferSample = ddrawTransferSamples.get(context);
+        const geometry = transferSample && sampleDDrawGeometry(transferSample, mem, lpVertices >>> 0, count,
+            computeFvfStride(vtype), isIndexed ? lpIndices >>> 0 : 0, iCount);
+        const vertices = geometry?.vertexOffset ?? lpVertices;
+        const vertexCount = geometry?.vertexCount ?? count;
+        const drawMemory = geometry ?? mem;
         if (isIndexed) {
             context.executor.drawIndexedPrimitive(
                 rtState,
                 type,
                 vtype,
-                lpVertices,
-                count,
-                lpIndices,
+                vertices,
+                vertexCount,
+                geometry?.indexOffset ?? lpIndices,
                 iCount,
-                mem,
+                drawMemory,
                 viewportScratch,
                 texStateObj,
                 renderStates,
@@ -624,9 +631,9 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 rtState,
                 type,
                 vtype,
-                lpVertices,
-                count,
-                mem,
+                vertices,
+                vertexCount,
+                drawMemory,
                 viewportScratch,
                 texStateObj,
                 renderStates,

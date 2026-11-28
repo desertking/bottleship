@@ -319,6 +319,9 @@
     "VERIFIED_PARAMETERLESS",
     "apiCensus"
   ],
+  "src/worker/core/diagnostics/debug-output-ring.ts": [
+    "debugOutputRing"
+  ],
   "src/worker/core/diagnostics/get-proc-address-registry.ts": [
     "getProcAddressRegistry"
   ],
@@ -756,6 +759,9 @@
   "src/worker/harness/audio-sleep-probe.ts": [
     "audioSleepProbe"
   ],
+  "src/worker/harness/awaiting-input.ts": [
+    "CLICKABLE_CLASSES"
+  ],
   "src/worker/harness/break-events.ts": [
     "breakEvents"
   ],
@@ -827,9 +833,6 @@
   "src/worker/harness/commands.ts": [
     "installed"
   ],
-  "src/worker/harness/dlg.ts": [
-    "CLICKABLE_CLASSES"
-  ],
   "src/worker/harness/eip-breaks.ts": [
     "eipBreaks"
   ],
@@ -847,6 +850,7 @@
   ],
   "src/worker/harness/service.ts": [
     "NEEDS_LIVE_GUEST",
+    "WAIT_VERBS",
     "harnessService"
   ],
   "src/worker/harness/symbol-map.ts": [
@@ -877,120 +881,6 @@
   ],
   "src/worker/modules/crt-scanf.ts": [
     "warnedUnsupported"
-  ],
-  "src/worker/modules/d3d8/device-lifecycle.ts": [
-    "deviceInScene"
-  ],
-  "src/worker/modules/d3d8/factory.ts": [
-    "loggedD3D8AdapterIdentifier"
-  ],
-  "src/worker/modules/d3d8/resources.ts": [
-    "createResourcesExports.bitmapLockReadOnly",
-    "createResourcesExports.mipScratchBuffers"
-  ],
-  "src/worker/modules/d3d8/shared-state.ts": [
-    "comRefCounts",
-    "deviceBackBufferSurfaces",
-    "deviceBoundDepthStencil",
-    "deviceClipStatus",
-    "deviceRenderTargetOverride",
-    "deviceWindowed",
-    "devices",
-    "implicitDepthStencils",
-    "resourceToDevice",
-    "surfaceInfo",
-    "textureD3DFormat",
-    "textureLevelSurfaces",
-    "textureMeta",
-    "vtables"
-  ],
-  "src/worker/modules/d3d8/state.ts": [
-    "loggedViewportOverflow"
-  ],
-  "src/worker/modules/d3dx9/buffer.ts": [
-    "bufferVtable",
-    "buffers"
-  ],
-  "src/worker/modules/d3dx9/compile-shader.ts": [
-    "profileStrings",
-    "warnedLegacy"
-  ],
-  "src/worker/modules/d3dx9/constant-table.ts": [
-    "tableVtable",
-    "tables"
-  ],
-  "src/worker/modules/d3dx9/effect-apply.ts": [
-    "deferredByInstance",
-    "expressionResult",
-    "expressionScratch",
-    "parametersByName",
-    "pointerScratch",
-    "preshaders",
-    "shaderCaches",
-    "warnedOnce",
-    "zeroUploadCensus"
-  ],
-  "src/worker/modules/d3dx9/effect-pool.ts": [
-    "groupOf",
-    "poolVtable",
-    "pools"
-  ],
-  "src/worker/modules/d3dx9/effect-preshader.ts": [
-    "argScratch",
-    "indexScratch",
-    "lastError"
-  ],
-  "src/worker/modules/d3dx9/effect-shader-preshader.ts": [
-    "noFloatOutput",
-    "noGuestMemory"
-  ],
-  "src/worker/modules/d3dx9/effect-state.ts": [
-    "effectStampCounter",
-    "instances",
-    "objectParamStamps",
-    "valueBlockStamps"
-  ],
-  "src/worker/modules/d3dx9/effect-values.ts": [
-    "paramWriteCensus",
-    "pendingSourceCaller",
-    "pendingSourcePtr",
-    "writtenParams"
-  ],
-  "src/worker/modules/d3dx9/effects.ts": [
-    "HANDLE_RETURNING",
-    "createEffectExports.annotationReads",
-    "createEffectExports.annotationViews",
-    "createEffectExports.guestStrings",
-    "createEffectExports.scratch",
-    "createEffectExports.shaderBytes",
-    "dumpSeq",
-    "effectAnnotationReadCensus",
-    "effectVtable",
-    "loggedSkipLists",
-    "warnedNoSaveState"
-  ],
-  "src/worker/modules/d3dx9/image-decode.ts": [
-    "NUMERIC_FOURCC_FORMATS"
-  ],
-  "src/worker/modules/d3dx9/index.ts": [
-    "warnedStubs"
-  ],
-  "src/worker/modules/d3dx9/math.ts": [
-    "f32ScratchBuffer",
-    "f32ScratchF32",
-    "f32ScratchU32"
-  ],
-  "src/worker/modules/d3dx9/shader-asm.ts": [
-    "BLOCK_CLOSE",
-    "BLOCK_OPEN"
-  ],
-  "src/worker/modules/d3dx9/shaders.ts": [
-    "warnedColorCode",
-    "warnedNoCtab"
-  ],
-  "src/worker/modules/d3dx9/textures.ts": [
-    "infoAnswersLogged",
-    "substitutedFormats"
   ],
   "src/worker/modules/dpnet/executor.ts": [
     "executors"
@@ -1099,24 +989,25 @@
   "src/worker/net/relay-link.ts": [
     "clientIds"
   ],
-  "src/worker/render/d3d9-render-client.ts": [
+  "src/worker/render/split/render-client.ts": [
     "client",
     "renderWorkerFailed"
   ],
-  "src/worker/render/d3d9-render-worker.ts": [
+  "src/worker/render/split/render-worker.ts": [
     "argCounts",
     "chain",
     "gpuSnapshot",
     "handlerTable",
     "handlersByName",
-    "makeTwin",
     "pendingGpuErrors",
-    "perfSnapshot",
     "presentCanvas",
     "queryDrainScheduled",
     "renderBackend",
     "replayer",
     "unknownIds"
+  ],
+  "src/worker/render/split/stream.ts": [
+    "stream"
   ],
   "src/worker/runtime/archive/unpack-buffered.ts": [
     "initPromise"

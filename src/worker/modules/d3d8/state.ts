@@ -1,3 +1,4 @@
+import { resolveWindowedBackBufferExtent } from '../../runtime/windowing/fullscreen-window';
 /**
  * D3D8 State methods — SetRenderState, SetTransform, SetVertexShader,
  * SetStreamSource, SetIndices, SetTexture, SetTextureStageState, SetViewport + COM stubs
@@ -9,8 +10,8 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
 import { addComRef, createComObject, devices, deviceBoundDepthStencil, deviceClipStatus, deviceCreationParams, deviceRenderTargetOverride, deviceWindowed, getVTables, releaseComRef, resourceToDevice, surfaceInfo, textureD3DFormat, isComObjectLive } from './shared-state';
-import { bindAutoDepthStencil, invalidateDevicePresentationSurfaces, resizeFullscreenDeviceWindow } from './device-lifecycle';
-import { resolveWindowedBackBufferExtent } from '../../runtime/windowing/fullscreen-window';
+import { bindAutoDepthStencil, invalidateDevicePresentationSurfaces, readD3D8ResetParams, resizeFullscreenDeviceWindow } from './device-lifecycle';
+import { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
 import { isBitmapTexture } from '../ddraw/com-objects';
 import { D3DMaterial7Data, D3DLight7Data } from '../ddraw/d3d/types';
 import { gammaService } from '../../core/gamma-service';
@@ -21,7 +22,11 @@ import {
 } from '../../core/device-cursor';
 import { decodeSurfaceFormatToRgba8 } from '../../backends/webgpu/shared/texture-formats';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
-import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
+import { D3D8_MAX_PS_CONST, D3D8_MAX_STREAMS, D3D8_MAX_VS_CONST } from '../../backends/webgpu/d3d8/vsd-constants';
+import { readShaderTokens } from '../../backends/webgpu/d3d8/d3d8-shader-registry';
+import { readVsdDeclarationTokens } from '../../backends/webgpu/d3d8/vsd-parser';
+import { d3d8Census } from './census';
+import { deviceWindowClientOrigin } from '../../runtime/windowing/fullscreen-window';
 
 const D3D_OK = 0;
 const D3DFMT_A8R8G8B8 = 21;
@@ -85,6 +90,23 @@ function readConstantsForRecording(mem: Uint8Array, dataPtr: number, count: numb
     return data;
 }
 
+/** Set{Vertex,Pixel}ShaderConstant: the guest's `count` vec4 registers as raw dwords, in a
+ *  scratch reused across calls. Null when the range leaves guest memory.
+ *  @transient(scratch, rewritten by every call before it is read) */
+let constantBits = new Uint32Array(256 * 4);
+function readConstantBits(mem: Uint8Array, dataPtr: number, count: number): Uint32Array | null {
+    const floatCount = (count >>> 0) * 4;
+    if (dataPtr < 0 || dataPtr + floatCount * 4 > mem.byteLength) return null;
+    if (constantBits.length < floatCount) constantBits = new Uint32Array(floatCount);
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    for (let i = 0; i < floatCount; i++) constantBits[i] = view.getUint32(dataPtr + i * 4, true);
+    return constantBits;
+}
+
+/** SetPaletteEntries' 256 PALETTEENTRY dwords; the device keeps its own copy.
+ *  @transient(scratch, rewritten by every call before it is read) */
+const paletteScratch = new Uint32Array(256);
+
 function writeRequiredUint32(ptr: number, value: number): boolean {
     return ptr !== 0 && Mem.writeUint32(ptr, value);
 }
@@ -94,47 +116,53 @@ function writeRequiredUint32(ptr: number, value: number): boolean {
  * struct layout has ONE definition — a divergence here would only ever surface as a
  * wrongly-lit scene.
  */
-export function readD3DLight8(view: DataView, pLight: number): D3DLight7Data {
-    const light: D3DLight7Data = {
-        type: view.getUint32(pLight + 0, true),
-        diffuse: {
-            r: view.getFloat32(pLight + 4, true),
-            g: view.getFloat32(pLight + 8, true),
-            b: view.getFloat32(pLight + 12, true),
-            a: view.getFloat32(pLight + 16, true),
-        },
-        specular: {
-            r: view.getFloat32(pLight + 20, true),
-            g: view.getFloat32(pLight + 24, true),
-            b: view.getFloat32(pLight + 28, true),
-            a: view.getFloat32(pLight + 32, true),
-        },
-        ambient: {
-            r: view.getFloat32(pLight + 36, true),
-            g: view.getFloat32(pLight + 40, true),
-            b: view.getFloat32(pLight + 44, true),
-            a: view.getFloat32(pLight + 48, true),
-        },
-        position: {
-            x: view.getFloat32(pLight + 52, true),
-            y: view.getFloat32(pLight + 56, true),
-            z: view.getFloat32(pLight + 60, true),
-        },
-        direction: {
-            x: view.getFloat32(pLight + 64, true),
-            y: view.getFloat32(pLight + 68, true),
-            z: view.getFloat32(pLight + 72, true),
-        },
-        range: view.getFloat32(pLight + 76, true),
-        falloff: view.getFloat32(pLight + 80, true),
-        attenuation0: view.getFloat32(pLight + 84, true),
-        attenuation1: view.getFloat32(pLight + 88, true),
-        attenuation2: view.getFloat32(pLight + 92, true),
-        theta: view.getFloat32(pLight + 96, true),
-        phi: view.getFloat32(pLight + 100, true),
-    };
-    return light;
+export function readD3DLight8(view: DataView, pLight: number, out: D3DLight7Data = blankD3DLight()): D3DLight7Data {
+    out.type = view.getUint32(pLight + 0, true);
+    out.diffuse.r = view.getFloat32(pLight + 4, true);
+    out.diffuse.g = view.getFloat32(pLight + 8, true);
+    out.diffuse.b = view.getFloat32(pLight + 12, true);
+    out.diffuse.a = view.getFloat32(pLight + 16, true);
+    out.specular.r = view.getFloat32(pLight + 20, true);
+    out.specular.g = view.getFloat32(pLight + 24, true);
+    out.specular.b = view.getFloat32(pLight + 28, true);
+    out.specular.a = view.getFloat32(pLight + 32, true);
+    out.ambient.r = view.getFloat32(pLight + 36, true);
+    out.ambient.g = view.getFloat32(pLight + 40, true);
+    out.ambient.b = view.getFloat32(pLight + 44, true);
+    out.ambient.a = view.getFloat32(pLight + 48, true);
+    out.position.x = view.getFloat32(pLight + 52, true);
+    out.position.y = view.getFloat32(pLight + 56, true);
+    out.position.z = view.getFloat32(pLight + 60, true);
+    out.direction.x = view.getFloat32(pLight + 64, true);
+    out.direction.y = view.getFloat32(pLight + 68, true);
+    out.direction.z = view.getFloat32(pLight + 72, true);
+    out.range = view.getFloat32(pLight + 76, true);
+    out.falloff = view.getFloat32(pLight + 80, true);
+    out.attenuation0 = view.getFloat32(pLight + 84, true);
+    out.attenuation1 = view.getFloat32(pLight + 88, true);
+    out.attenuation2 = view.getFloat32(pLight + 92, true);
+    out.theta = view.getFloat32(pLight + 96, true);
+    out.phi = view.getFloat32(pLight + 100, true);
+    return out;
 }
+
+export function blankD3DLight(): D3DLight7Data {
+    return {
+        type: 0,
+        diffuse: { r: 0, g: 0, b: 0, a: 0 },
+        specular: { r: 0, g: 0, b: 0, a: 0 },
+        ambient: { r: 0, g: 0, b: 0, a: 0 },
+        position: { x: 0, y: 0, z: 0 },
+        direction: { x: 0, y: 0, z: 0 },
+        range: 0, falloff: 0, attenuation0: 0, attenuation1: 0, attenuation2: 0, theta: 0, phi: 0,
+    };
+}
+
+/** Call-time copies of a guest matrix / light; the device copies them into its own storage,
+ *  and a state-block entry takes its own copy, so one per handler is enough. */
+// @transient(call-time scratch, fully rewritten before every use)
+const transformScratch = new Float32Array(16);
+const lightScratch = blankD3DLight();
 
 /** One-shot: SetViewport now faithfully rejects a viewport that doesn't fit the active
  *  render target (see the handler below) instead of silently clamping it. That can newly
@@ -252,13 +280,13 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
 
         const pMatrix = args[2];
-        const matrix = new Float32Array(16);
+        const matrix = transformScratch;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         for (let i = 0; i < 16; i++) {
             matrix[i] = view.getFloat32(pMatrix + i * 4, true);
         }
         if (device.recordingStateBlock) {
-            device.recordStateBlock({ op: 'transform', state: args[1], matrix });
+            device.recordStateBlock({ op: 'transform', state: args[1], matrix: new Float32Array(matrix) });
             return D3D_OK;
         }
         device.setTransform(args[1], matrix);
@@ -387,18 +415,17 @@ export function createStateExports(): Record<string, ThunkImplementation> {
 
         if (texPtr === 0) {
             Logger.logLazy(LogCategory.SYSTEM, () => `D3D8 SetTexture stage=${stage} NULL`);
-            device.setTexture(stage, null, 0);
         } else {
-            const surface = device.texSurfaces.get(texPtr);
             Logger.logLazy(LogCategory.SYSTEM, () => {
+                const surface = device.texSurfaces.get(texPtr);
                 const fmt = textureD3DFormat.get(texPtr);
                 if (surface && surface.surfaceType === 'bitmap_texture') {
                     return `D3D8 SetTexture stage=${stage} tex=0x${texPtr.toString(16)} ${surface.width}x${surface.height} fmt=${fmt} bpp=${surface.format.bpp} aMask=0x${(surface.format.aMask >>> 0).toString(16)}`;
                 }
                 return `D3D8 SetTexture stage=${stage} tex=0x${texPtr.toString(16)} fmt=${fmt} surface=${surface ? surface.surfaceType : 'MISSING'}`;
             });
-            device.setTexture(stage, surface ?? null, texPtr);
         }
+        device.setTextureByPtr(stage, texPtr);
         return D3D_OK;
     };
 
@@ -455,11 +482,12 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         }
 
         const vp = sanitizeViewport(raw, rt.width, rt.height);
+        d3d8Census.setViewport++;
         if (device.recordingStateBlock) {
             device.recordStateBlock({ op: 'viewport', vp });
             return D3D_OK;
         }
-        device.viewport = vp;
+        device.setViewportValues(vp);
         return D3D_OK;
     };
 
@@ -569,17 +597,12 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         // No GPU device yet: a Reset cannot succeed, and real D3D8 says so rather than
         // pretending — that answer is what keeps the app's poll loop honest.
         if (!acknowledgeDeviceReset(devicePtr)) return D3DERR_DEVICELOST;
-        // A zero dimension of a windowed back buffer is resolved before the backend, the
-        // presentation surfaces and the auto depth-stencil read the struct.
-        if (args[1] && isValidAddress(mem, args[1] >>> 0, 32)) {
-            const rv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const pp = args[1] >>> 0;
-            resolveWindowedBackBufferExtent(
-                mem, pp,
-                (rv.getUint32(pp + 24, true) || deviceCreationParams.get(devicePtr)?.hFocusWindow || 0) >>> 0,
-                rv.getUint32(pp + 28, true) === 0, 'D3D8 Reset', LogCategory.SYSTEM);
+        const params = readD3D8ResetParams(mem, args[1]);
+        if (params?.windowed && (!params.width || !params.height)) {
+            const href = params.deviceWindow || deviceCreationParams.get(devicePtr)?.hFocusWindow || device.presentWindow || 0;
+            Object.assign(params, resolveWindowedBackBufferExtent(mem, args[1], href, false, "D3D8 Reset", LogCategory.D3D9));
         }
-        const hr = device.reset(args[1], mem);
+        const hr = device.reset(params);
         if (hr !== D3D_OK) return hr;
         invalidateDevicePresentationSurfaces(args[0]);
         bindAutoDepthStencil(args[0], mem, args[1]);
@@ -635,17 +658,19 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         return D3DERR_INVALIDCALL;
     };
 
-    // Front buffer
-    exports['IDirect3DDevice8_GetFrontBuffer'] = async (_ctx, _mem, args) => {
+    // Front buffer. Windowed, the front buffer is the desktop and the device's picture sits
+    // at its window's client origin; fullscreen it is the screen.
+    exports['IDirect3DDevice8_GetFrontBuffer'] = (_ctx, _mem, args): number | Promise<number> => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
         const pDestSurface = args[1];
         if (!pDestSurface) return D3DERR_INVALIDCALL;
         const destInfo = surfaceInfo.get(pDestSurface);
         if (!destInfo || !isBitmapTexture(destInfo.surface)) return D3DERR_INVALIDCALL;
-        return (await device.readRenderTargetToBitmapSurface(destInfo.surface))
-            ? D3D_OK
-            : D3DERR_INVALIDCALL;
+        const origin = device.presentsExclusiveFullscreen ? null : deviceWindowClientOrigin(device.presentWindow);
+        const result = device.getFrontBuffer(pDestSurface, origin?.x ?? 0, origin?.y ?? 0);
+        if (typeof result === 'boolean') return result ? D3D_OK : D3DERR_INVALIDCALL;
+        return result.then((ok) => (ok ? D3D_OK : D3DERR_INVALIDCALL));
     };
 
     // Material & lighting
@@ -724,12 +749,11 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
         const index = args[1], pLight = args[2];
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const light = readD3DLight8(view, pLight);
         if (device.recordingStateBlock) {
-            device.recordStateBlock({ op: 'light', index, light });
+            device.recordStateBlock({ op: 'light', index, light: readD3DLight8(view, pLight) });
             return D3D_OK;
         }
-        device.setLight(index, light);
+        device.setLight(index, readD3DLight8(view, pLight, lightScratch));
         return D3D_OK;
     };
 
@@ -831,7 +855,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const pMatrix = args[2];
         if (!pMatrix) return D3DERR_INVALIDCALL;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const matrix = new Float32Array(16);
+        const matrix = transformScratch;
         for (let i = 0; i < 16; i++) matrix[i] = view.getFloat32(pMatrix + i * 4, true);
         device.multiplyTransform(args[1], matrix);
         return D3D_OK;
@@ -851,6 +875,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const devicePtr = args[0];
         const device = devices.get(devicePtr);
         if (!device) return D3DERR_INVALIDCALL;
+        d3d8Census.setRenderTarget++;
 
         const pRenderTarget = args[1] >>> 0;
         const pZStencil = args[2] >>> 0;
@@ -879,11 +904,11 @@ export function createStateExports(): Record<string, ThunkImplementation> {
             if (!info) return D3DERR_INVALIDCALL;
             if (info.role === 'backbuffer' || info.surface === device.renderTarget) {
                 deviceRenderTargetOverride.delete(devicePtr);
-                device.setRenderTargetOverride(null);
+                device.setRenderTargetOverride(D3D8DeviceAdapter.BACK_BUFFER_ID);
                 Logger.log(LogCategory.SYSTEM, `D3D8 SetRenderTarget -> back buffer`);
             } else if (info.surface.surfaceType === 'render_surface') {
                 deviceRenderTargetOverride.set(devicePtr, pRenderTarget);
-                device.setRenderTargetOverride(info.surface);
+                device.setRenderTargetOverride(pRenderTarget);
                 Logger.log(LogCategory.SYSTEM,
                     `D3D8 SetRenderTarget -> offscreen 0x${pRenderTarget.toString(16)} ` +
                     `${info.surface.width}x${info.surface.height}` +
@@ -896,9 +921,9 @@ export function createStateExports(): Record<string, ThunkImplementation> {
             }
         }
 
-        device.setDepthStencilSurface(pZStencil, dsInfo?.d3dFormat);
-        if (pZStencil) deviceBoundDepthStencil.set(devicePtr, pZStencil);
-        else deviceBoundDepthStencil.delete(devicePtr);
+        device.setDepthStencilSurfacePtr(pZStencil);
+        if (pZStencil === 0) deviceBoundDepthStencil.delete(devicePtr);
+        else deviceBoundDepthStencil.set(devicePtr, pZStencil);
         return D3D_OK;
     };
 
@@ -987,7 +1012,11 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
         const pEntries = args[2];
         if (!pEntries) return D3DERR_INVALIDCALL;
-        device.setPaletteEntries(args[1] >>> 0, pEntries, mem);
+        // Fewer than 256 readable entries is accepted and changes nothing.
+        if (pEntries + 256 * 4 > mem.length) return D3D_OK;
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        for (let i = 0; i < 256; i++) paletteScratch[i] = view.getUint32(pEntries + i * 4, true);
+        device.setPaletteEntries(args[1] >>> 0, paletteScratch);
         return D3D_OK;
     };
     exports['IDirect3DDevice8_GetPaletteEntries'] = (_ctx, mem, args) => {
@@ -1016,7 +1045,10 @@ export function createStateExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_CreateVertexShader'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
-        const result = device.shaders.createVertexShader(args[1], args[2], mem);
+        const result = args[1]
+            ? device.createVertexShader(readVsdDeclarationTokens(mem, args[1]), args[2] ? readShaderTokens(args[2], mem) : null)
+            : { hr: D3DERR_INVALIDCALL, handle: 0 };
+        d3d8Census.createShader++;
         if (args[3]) Mem.writeUint32(args[3], result.handle);
         return result.hr;
     };
@@ -1028,13 +1060,17 @@ export function createStateExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_SetVertexShaderConstant'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
+        d3d8Census.vsConstantCalls++;
+        d3d8Census.vsConstantBytes += (args[3] >>> 0) * 16;
         if (device.recordingStateBlock) {
             const data = readConstantsForRecording(mem, args[2], args[3]);
             if (!data) return D3DERR_INVALIDCALL;
             device.recordStateBlock({ op: 'vsConstant', start: args[1] >>> 0, data });
             return D3D_OK;
         }
-        return device.shaders.setVertexShaderConstant(args[1], args[2], args[3], mem);
+        if ((args[1] >>> 0) + (args[3] >>> 0) > D3D8_MAX_VS_CONST) return D3DERR_INVALIDCALL;
+        const bits = readConstantBits(mem, args[2], args[3]);
+        return bits ? device.setVertexShaderConstant(args[1], args[3], bits) : D3DERR_INVALIDCALL;
     };
     exports['IDirect3DDevice8_GetVertexShaderConstant'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
@@ -1061,7 +1097,10 @@ export function createStateExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_CreatePixelShader'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
-        const result = device.shaders.createPixelShader(args[1], mem);
+        const result = args[1]
+            ? device.createPixelShader(readShaderTokens(args[1], mem))
+            : { hr: D3DERR_INVALIDCALL, handle: 0 };
+        d3d8Census.createShader++;
         if (args[2]) Mem.writeUint32(args[2], result.handle);
         return result.hr;
     };
@@ -1090,13 +1129,17 @@ export function createStateExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_SetPixelShaderConstant'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
+        d3d8Census.psConstantCalls++;
+        d3d8Census.psConstantBytes += (args[3] >>> 0) * 16;
         if (device.recordingStateBlock) {
             const data = readConstantsForRecording(mem, args[2], args[3]);
             if (!data) return D3DERR_INVALIDCALL;
             device.recordStateBlock({ op: 'psConstant', start: args[1] >>> 0, data });
             return D3D_OK;
         }
-        return device.shaders.setPixelShaderConstant(args[1], args[2], args[3], mem);
+        if ((args[1] >>> 0) + (args[3] >>> 0) > D3D8_MAX_PS_CONST) return D3DERR_INVALIDCALL;
+        const bits = readConstantBits(mem, args[2], args[3]);
+        return bits ? device.setPixelShaderConstant(args[1], args[3], bits) : D3DERR_INVALIDCALL;
     };
     exports['IDirect3DDevice8_GetPixelShaderConstant'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);

@@ -44,7 +44,7 @@ def main():
         shutil.copyfile(ROOT / "Cargo.lock", workspace / "Cargo.lock")
         crate = workspace / "crates/wwt/Cargo.toml"
         crate.write_text(crate.read_text().split("[dev-dependencies]")[0], encoding="utf-8")
-        for patch in ("bottleship.patch", "protected-x87-int64.patch", "protected-maskmov.patch", "protected-x87-extended.patch"):
+        for patch in ("bottleship.patch", "protected-x87-int64.patch", "protected-maskmov.patch", "protected-x87-extended.patch", "protected-instruction-coverage.patch"):
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(ROOT / patch)], cwd=workspace, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", workspace / "target")).resolve()
         command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", "--target", "wasm32-unknown-unknown",

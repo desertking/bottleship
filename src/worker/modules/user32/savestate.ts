@@ -10,6 +10,7 @@ import {
     LIST_CONTROL_FIELDS, TRACKBAR_FIELDS, WINDOW_INFO_FIELDS, captureUser32Windows, restoreUser32Windows,
     type CursorClipRect, type User32WindowState,
 } from './shared-state';
+import { noteOverlayFormsRestored } from './dialog-overlay';
 import { USER32_CLASS_FIELDS, captureUser32Classes, restoreUser32Classes, type User32ClassState } from './class';
 import { capturePaintRegions, restorePaintRegions, type ClientRect } from './paint-region';
 import { captureHooks, restoreHooks, type HookRegistration, type HookState } from './hooks';
@@ -180,6 +181,7 @@ export function restoreUser32State(s: User32State): void {
     restoreEditControls(s.editControls);
     restoreUser32Windows(s.windows);
     restoreListViewControls(s.listViewControls);
+    noteOverlayFormsRestored();
 }
 
 function refusing<T>(run: () => T): T {

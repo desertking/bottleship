@@ -2446,7 +2446,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                                         otherState.rgbaScratchVersion = undefined;
                                         // version was ASSIGNED from a sibling, so it can land on a
                                         // number this surface already read back — drop the memo.
-                                        invalidateCpuSyncedVersion(otherState);
+                                        invalidateCpuSyncedVersion(otherState, state);
                                     }
                                     if (gpuTex && otherState.gpuTexture !== gpuTex) {
                                         otherState.gpuTexture = gpuTex;
@@ -2517,7 +2517,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                                             otherState.gpuDirty = true; // CPU writes, mark GPU as stale
                                             otherState.version = state.version;
                                             otherState.surfaceEverWritten = true;
-                                            invalidateCpuSyncedVersion(otherState);
+                                            invalidateCpuSyncedVersion(otherState, state);
                                         }
                                         // BitmapTextureSurface doesn't need authority updates (immutable)
                                     }
@@ -3086,7 +3086,7 @@ export function registerFastPathSurfaceFunctions(dispatcher: HleDispatcher, cont
         const obj = resourceProvider.getComObjectByAddressFast(thisPtr) as DirectDrawSurfaceObject | null;
         if (!(obj instanceof DirectDrawSurfaceObject)) return null;
         const state = obj.getState();
-        if (isZBufferSurface(state) || surfaceSyncManager.needsCPUSync(state).needed) return null;
+        if (isZBufferSurface(state) || (isRenderSurface(state) && state.mode === "GPU_ONLY") || surfaceSyncManager.needsCPUSync(state).needed) return null;
         const impl = exports["IDirectDrawSurface_Lock"];
         if (!impl) return null;
         const args = [thisPtr, view.getUint32(esp + 8, true), view.getUint32(esp + 12, true),

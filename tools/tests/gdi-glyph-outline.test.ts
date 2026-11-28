@@ -5,7 +5,6 @@ import { EmulatorConfig, getCodePageDecoder, encodeAnsiString } from "../../src/
 import { getGlyphOutline } from "../../src/worker/modules/gdi32/gdi-text";
 import { GDIContext } from "../../src/worker/modules/gdi32/context";
 import { createPaintingExports } from "../../src/worker/modules/gdi32/painting";
-import { registerFontExtraExports } from "../../src/worker/modules/gdi32/font-extra";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 const GGO_METRICS = 0, GGO_BITMAP = 1, GGO_NATIVE = 2, GGO_BEZIER = 3, GGO_GRAY8_BITMAP = 6;
@@ -333,9 +332,7 @@ test("GetGlyphOutlineA rasterizes the index returned by GetCharacterPlacementA",
         scenario = { ...freshScenario(), width: 4, abRight: 2, abAscent: 1, alpha: [[255, 0]] };
         const hdc = gdi.createCompatibleDC(0);
         expect(hdc).toBeGreaterThan(0);
-        const fontExports = {} as Parameters<typeof registerFontExtraExports>[0];
-        registerFontExtraExports(fontExports);
-        const place = fontExports.GetCharacterPlacementA as Thunk;
+        const place = exports.GetCharacterPlacementA as Thunk;
         const view = new DataView(mem.buffer);
         mem[0x100] = 0x80;
         view.setUint32(0x200 + 24, 0x300, true);

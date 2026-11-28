@@ -257,7 +257,7 @@ import { debugSession } from "./core/debug/debug-session";
 import { harnessService } from "./harness/service";
 import { HARNESS_RPC, HARNESS_CANCEL } from "./harness/rpc";
 import "./harness/commands"; // side-effect: register all harness commands
-import { noteAppliedWorkerFlag } from "./harness/cmds/dbg";
+import { appliedWorkerFlags, noteAppliedWorkerFlag } from "./harness/cmds/dbg";
 // onmessage handler families (static imports — worker bundled with inlineDynamicImports).
 import { handleAudioBridgeMessage } from "./worker-handlers/audio-bridge";
 import { handleLoggingMessage } from "./worker-handlers/logging";
@@ -2318,6 +2318,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const emulatorConfig = EmulatorConfig.getInstance();
     emulatorConfig.reset();
     emulatorConfig.applyFromManifest(bundle.manifest);
+    system.process?.applyOsEnvironment();
     // Overlap package IO with image loading. A slow lookup must not hold up guest
     // startup. A matching pack that finishes later uses the running-guest replay path.
     const aotFlags = globalThis as { __aotNoAutoLoad?: boolean; __aotNoShipped?: boolean; __aotNoPageSeed?: boolean; __aotBoot?: unknown };
@@ -3600,6 +3601,13 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           const capTimers = !urgentExit && !(globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap;
           if (v86 instanceof WwtEmulator && v86.cpu.wallClockQuantumMs !== undefined) {
             v86.cpu.setTimerSliceMs(capTimers ? system.scheduler.timerSliceBudgetMs() : 0);
+            v86.cpu.timerFiredByKind ??= () => system.scheduler.timerWheel.firedByKind;
+            v86.cpu.onTimerDeadline ??= () => {
+              const scheduler = system.scheduler;
+              scheduler.timerWheel.poll(TimeService.getInstance().nowMs());
+              if (scheduler.hasRunnableThread()) return -1;
+              return (globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap ? 0 : scheduler.timerSliceBudgetMs();
+            };
           } else if (capTimers) {
             preemptionManager.capSliceForTimerDeadline(system.scheduler.timerSliceBudgetInsns());
           }

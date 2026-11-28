@@ -125,6 +125,9 @@ export interface ChildBoot extends ChildProcessRequest {
     wwtMode?: import("../wwt/mode").WwtMode;
     /** Why the page chose it, so the child labels its own JIT mode the same way. */
     jitReason?: 'default' | 'query' | 'ios-webkit-27' | 'mobile';
+    /** The debug flags the parent applied, applied before the child boots: the host replays
+     *  its own copy only once the child takes the screen, after the guest has started. */
+    debugFlags?: Record<string, unknown>;
 }
 
 export interface ChildProcessRecord extends ChildProcessRequest {

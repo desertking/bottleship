@@ -3,6 +3,7 @@ import { WebGPUBackend } from "../webgpu-backend";
 import { RenderFramePool, type ProgrammableDrawState, type RenderFrame } from "../render-frame";
 import { LruCache } from "../../../core/collections/lru-cache";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
+import { GpuWriteLedger } from "../../../core/gpu/gpu-write-ledger";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 // Side-effect import: the surface-side device-loss observer. A pure-d3d9 title never loads the
@@ -34,7 +35,7 @@ import { resolveD3D9ClearRegion, resolveD3D9RectClearPolicy } from "./clear-poli
 import { D3D9QueryManager } from "../../../modules/d3d9/query-manager";
 import { textureWriteLog } from "../../../modules/d3d9/texture-write-log";
 import { SplitQueryHost } from "./split-query-host";
-import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/d3d9-remote-state";
+import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
 import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
 import { copyD3D9SurfaceRectCpu, isD3D9CpuCopyDestinationFormat, writeD3D9Pixel } from "./copy-cpu";
@@ -52,7 +53,7 @@ import {
 import { TexturePaletteStore } from "../shared/texture-palette-store";
 import { makeD3D9Unorm16Upload, normalized16TexturePolicy } from "../shared/unorm16-texture-policy";
 import { decodeD3d9Sampler, d3d9SamplerStateDefault } from "./d3d9-sampler";
-import { readGpuTextureRgba, readGpuTextureStats } from "../shared/gpu-readback";
+import { readGpuTextureRgba, readGpuTextureStats, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import {
     buildColorTargetState, computeBlendKey, buildDepthStencilState, computeDepthKey,
     D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDFACTOR,
@@ -635,7 +636,7 @@ export interface D3D9ResetParams {
 
 export interface D3D9ViewportValues { x: number; y: number; width: number; height: number; minZ: number; maxZ: number }
 
-/** True inside the split D3D9 render worker (render/d3d9-render-worker.ts). */
+/** True inside the split engine's render worker (set by modules/d3d9/split-twin-kind.ts). */
 function inRenderWorker(): boolean {
     return (globalThis as { __d3d9RenderWorker?: boolean }).__d3d9RenderWorker === true;
 }
@@ -704,6 +705,10 @@ export class D3D9Device {
     /** On a front whose twin is in another worker: resolves when the twin is close enough
      *  behind that another frame may be recorded (back-pressure; see split.ts). */
     splitPresentGate: (() => Promise<void>) | null = null;
+    splitPresentReady: (() => boolean) | null = null;
+    /** Guest-side Presents that completed synchronously / that parked the guest thread. */
+    presentsReleased = 0;
+    presentParks = 0;
     /** A split front whose frames come from the render worker: the canvas edge arrives with them. */
     splitFramesRemote = false;
     splitReadSavestateBackbuffer: (() => Promise<{ rgba: Uint8Array; width: number; height: number } | null>) | null = null;
@@ -2042,6 +2047,7 @@ export class D3D9Device {
     }
 
     releaseComBindings(): void {
+        releaseReadbackStaging(this);
         this.activeVertexShaderComPtr = this.replaceHeldComRef(this.activeVertexShaderComPtr, 0);
         this.activePixelShaderComPtr = this.replaceHeldComRef(this.activePixelShaderComPtr, 0);
         this.activeVertexDeclComPtr = this.replaceHeldComRef(this.activeVertexDeclComPtr, 0);
@@ -2229,6 +2235,7 @@ export class D3D9Device {
 
     private onDeviceLost(): void {
         this.gpuResourceGeneration++;
+        releaseReadbackStaging(this);
         this.gpuQueryManager?.destroy();
         this.gpuQueryManager = null;
         this.backendExecutor.dropDeviceResources();
@@ -5171,6 +5178,16 @@ export class D3D9Device {
         return true;
     }
 
+    skipCleanLockReadback = (globalThis as { __d3d9SkipCleanLockReadback?: boolean }).__d3d9SkipCleanLockReadback === true;
+    private renderTargetWriteLedger: GpuWriteLedger | null = null;
+    private readonly renderTargetShadowSerials = new WeakMap<GPUTexture, number>();
+
+    private noteRenderTargetWrite(index: number): void {
+        if (!this.renderTargetWriteLedger) return;
+        const texture = this.textures.getGpuTexture(index);
+        if (texture) this.renderTargetWriteLedger.noteGpuWrite(texture);
+    }
+
     /**
      * Copy one level-0 GPU image into a CPU (`data`) store, converted to the destination's D3D
      * format layout. The one downloader behind both GetRenderTargetData and the read-lock of a
@@ -5335,11 +5352,15 @@ export class D3D9Device {
      * and shipped before the twin is asked.
      */
     private async adoptTwinReadback(texPtr: number, method: string): Promise<unknown> {
+        const index = this.textures.getIndex(texPtr);
+        if (index === null) return undefined;
+        const data = this.textures.getData(index);
+        const serial = this.textures.getDataSerial(index);
         await null;
         const fetched = await this.splitFetchTexture?.(texPtr, method);
-        const index = this.textures.getIndex(texPtr);
-        const data = index === null ? null : this.textures.getData(index);
-        if (!fetched?.data || index === null || !data) return undefined;
+        if (!fetched || (fetched.answer !== true && fetched.answer !== 0)) return fetched?.answer;
+        if (!fetched.data || !data || this.textures.getData(index) !== data ||
+            this.textures.getDataSerial(index) !== serial) return undefined;
         data.set(fetched.data.subarray(0, data.length));
         this.textures.noteDataWritten(index);
         if (!this.publishBorrowedTexturePixels(texPtr, data)) return undefined;
@@ -5392,6 +5413,9 @@ export class D3D9Device {
         }
 
         this.submitFrame(false);
+        const dstData = this.textures.getData(dstIdx);
+        if (!dstData) return D3DERR_INVALIDCALL;
+        const dstSerial = this.textures.getDataSerial(dstIdx);
         let shot: { rgba: Uint8Array; width: number; height: number };
         try {
             shot = await this.backendExecutor.readPresentedRgba({ live: true });
@@ -5402,8 +5426,8 @@ export class D3D9Device {
             return D3DERR_INVALIDCALL;
         }
 
-        const dstData = this.textures.getData(dstIdx);
-        if (!dstData) return D3DERR_INVALIDCALL;
+        if (this.textures.getData(dstIdx) !== dstData ||
+            this.textures.getDataSerial(dstIdx) !== dstSerial) return D3DERR_INVALIDCALL;
         const dstPitch = this.textures.getPitch(dstIdx);
         const width = Math.min(shot.width, this.textures.getWidth(dstIdx));
         const height = Math.min(shot.height, this.textures.getHeight(dstIdx));
@@ -5455,7 +5479,22 @@ export class D3D9Device {
             d3d9ReadbackCounters.lockReadbacks++;
             return this.adoptTwinReadback(texPtr, "textureReadbackForLock").then((answer) => answer === true);
         }
-        if (!this.textures.isRenderTarget(index) || !this.textures.getGpuTexture(index)) return null;
+        const texture = this.textures.getGpuTexture(index);
+        if (!this.textures.isRenderTarget(index) || !texture) return null;
+        if (this.skipCleanLockReadback && !this.textures.isCubeMap(index) && !this.borrowedTextureMemory?.has(texPtr)) {
+            const ledger = this.renderTargetWriteLedger ??= new GpuWriteLedger();
+            const shadow = this.renderTargetShadowSerials.get(texture);
+            if (shadow !== undefined) {
+                // Queued draws can target this texture. Flush before checking the ledger.
+                this.submitFrame(false);
+                if (!ledger.needsReadback(texture) && this.textures.getGpuTexture(index) === texture &&
+                    shadow === this.textures.getDataSerial(index)) {
+                    d3d9ReadbackCounters.lockReadbacksSkipped++;
+                    // A recorded split readback still owes its front a successful answer.
+                    return this.role === "render" ? Promise.resolve(true) : null;
+                }
+            }
+        }
         d3d9ReadbackCounters.lockReadbacks++;
         return this.downloadGpuTextureIntoData(index, index);
     }
@@ -6646,6 +6685,7 @@ export class D3D9Device {
                         : gpuTex.createView())
                     : null;
                 if (!view || !format) { ok = false; break; }
+                this.noteRenderTargetWrite(index);
                 const width = this.textures.getWidth(index);
                 const height = this.textures.getHeight(index);
                 for (const rect of rects) {
@@ -9355,24 +9395,41 @@ export class D3D9Device {
         this.swapEffect = rawSwapEffect >>> 0;
     }
 
-    async present(): Promise<number> {
+    /**
+     * IDirect3DDevice9::Present. Completes synchronously when neither the frame pacer nor the
+     * render worker's backlog has anything to hold it for, so the guest thread parks only for
+     * a wait that exists.
+     */
+    present(): number | Promise<number> {
         d3d9PerfInc("present");
         // Nothing to present onto. Returning D3D_OK is the faithful answer for a Present on a
         // lost device: real D3D9 answers D3DERR_DEVICELOST there, and TestCooperativeLevel
         // (which the app polls for exactly this) already says so — see the loss contract.
         if (this.gpuGone) return 0x88760868;
         const presentStart = frameProfiler.startTimer();
-        const guestSide = this.role !== "render";
-
+        if (this.role === "render") return this.presentReleased(presentStart, false);
         // Frame Pacer: hold for the swap interval the device was created with. An rAF permit,
         // not a GPU fence — counted apart from the readback fences for exactly that reason.
-        if (guestSide) {
-            if (this.splitPresentGate) await this.splitPresentGate();
+        if ((!this.splitPresentGate || this.splitPresentReady?.() === true) &&
+            framePacer.tryReleasePresent(this.presentInterval)) {
             d3d9NoteFence("presentPermit");
-            await framePacer.waitForPresentInterval(this.presentInterval);
             framePacer.reserveFrameSlot();
+            this.presentsReleased++;
+            return this.presentReleased(presentStart, true);
         }
+        this.presentParks++;
+        return this.parkPresent(presentStart);
+    }
 
+    private async parkPresent(presentStart: number): Promise<number> {
+        if (this.splitPresentGate) await this.splitPresentGate();
+        d3d9NoteFence("presentPermit");
+        await framePacer.waitForPresentInterval(this.presentInterval);
+        framePacer.reserveFrameSlot();
+        return this.presentReleased(presentStart, true);
+    }
+
+    private presentReleased(presentStart: number, guestSide: boolean): number {
         this.lastActualPresent = performance.now();
         // Where the canvas present places this frame inside the host view.
         if (guestSide) publishPresentedClient(this.deviceIsWindowed ? this.deviceWindowHwnd : 0);
@@ -9458,7 +9515,7 @@ export class D3D9Device {
      * command batch still has work, return WASSTILLDRAWING instead of silently entering the
      * ordinary throttled Present path.  The remaining documented flags only describe the
      * content/monitor policy and are harmless for this single-output presenter. */
-    async presentEx(flags: number): Promise<number> {
+    presentEx(flags: number): number | Promise<number> {
         const known = 0x1f; // D3DPRESENT_DONOTWAIT plus the Ex content/monitor flags
         if ((flags >>> 0) & ~known) return 0x8876086c; // D3DERR_INVALIDCALL
         if ((flags & 0x1) !== 0 && this.hasPendingWork()) return 0x8876021c;
@@ -9758,6 +9815,8 @@ export class D3D9Device {
         const source = src ? resolve(src) : null;
         const destination = dst ? resolve(dst) : null;
         if ((src && !source) || (dst && !destination)) return false;
+        const dstIndex = dst ? this.textures.getIndex(dst.texturePtr) : null;
+        if (dstIndex !== null) this.noteRenderTargetWrite(dstIndex);
         return this.backendExecutor.stretchRect(source, destination, srcRect, dstRect, linear);
     }
 
@@ -9802,6 +9861,7 @@ export class D3D9Device {
             this.submitFrame(false);
             const targetFormat = this.renderTargetGpuFormats.get(index) ?? this.backend.getFormat();
             if (!targetFormat) return false;
+            this.noteRenderTargetWrite(index);
             if (!full) {
                 return this.backendExecutor.colorFillRect(
                     gpuTex.createView(), targetFormat, w, h,
@@ -12642,6 +12702,13 @@ export class D3D9Device {
             this.backendExecutor.drainArenaVerifyOnly();
         }
 
+        // Includes every MRT and its resolve image. Conservatively invalidate if
+        // the executor later drops the pass or the color write mask was empty.
+        if (hasExplicitTarget && this.renderTargetWriteLedger) {
+            for (const index of this.renderTargetIndices) {
+                if (index !== null) this.noteRenderTargetWrite(index);
+            }
+        }
         this.backendExecutor.execute(frame, uniforms, textureView, present, {
             videoOverlayCanvas,
             gdiOverlayCanvas,

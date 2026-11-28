@@ -78,6 +78,8 @@ function fileIoCompletionAssociation(fileHandle: number): IoCompletionAssociatio
 }
 
 const ERROR_INVALID_PARAMETER = 87;
+const ERROR_NOACCESS = 998;
+const MAXIMUM_WAIT_OBJECTS = 64;
 
 /** Kernel ReadFile/WriteFile can defer their IOSB until an IOCP packet is removed. */
 export interface IoCompletionPublication {
@@ -967,7 +969,7 @@ const syncModule = (() => {
         if (fileHandle !== 0xffffffff) {
             const process = System.getInstance().process;
             const socketTable = process && getWsaNativeSocketTable(process, fileHandle);
-            if (!resourceProvider.getFileHandle(fileHandle) && !socketTable) {
+            if (!resourceProvider.getFileHandle(fileHandle) && !resourceProvider.getDirectoryHandle(fileHandle) && !socketTable) {
                 scheduler.setLastError(6); // ERROR_INVALID_HANDLE
                 return 0;
             }
@@ -1432,6 +1434,14 @@ const syncModule = (() => {
         return result === WAIT_FAILED ? 0xFFFFFFFF : result;
     };
 
+    // nCount outside 1..MAXIMUM_WAIT_OBJECTS is ERROR_INVALID_PARAMETER; an array the caller
+    // cannot read is ERROR_NOACCESS.
+    const waitCountError = (nCount: number, lpHandles: number, memLength: number): number => {
+        if (nCount === 0 || nCount > MAXIMUM_WAIT_OBJECTS) return ERROR_INVALID_PARAMETER;
+        if (lpHandles === 0 || lpHandles + nCount * 4 > memLength) return ERROR_NOACCESS;
+        return 0;
+    };
+
     exports['WaitForMultipleObjects'] = (ctx, mem, args) => {
         const nCount = args[0] >>> 0;
         const lpHandles = args[1];
@@ -1440,8 +1450,9 @@ const syncModule = (() => {
         const system = System.getInstance();
         const sched = system.scheduler;
 
-        if (nCount === 0 || lpHandles === 0 || lpHandles + nCount * 4 > mem.length) {
-            sched.setLastError(6);
+        const badCount = waitCountError(nCount, lpHandles, mem.length);
+        if (badCount) {
+            sched.setLastError(badCount);
             return WAIT_FAILED;
         }
 
@@ -1503,8 +1514,9 @@ const syncModule = (() => {
         const system = System.getInstance();
         const sched = system.scheduler;
 
-        if (nCount === 0 || lpHandles === 0 || lpHandles + nCount * 4 > mem.length) {
-            sched.setLastError(6);
+        const badCount = waitCountError(nCount, lpHandles, mem.length);
+        if (badCount) {
+            sched.setLastError(badCount);
             return WAIT_FAILED;
         }
 

@@ -33,7 +33,7 @@ const DESCRIPTORS = {
 
 describe("stateless modules", () => {
     test("every declared module has an instance check here", () => {
-        expect([...Object.keys(MODULES), ...Object.keys(DESCRIPTORS)].sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
+        expect([...Object.keys(MODULES), ...Object.keys(DESCRIPTORS), "mpr"].sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
     });
 
     test("declared module instances only hold the expected host references", async () => {

@@ -1,7 +1,8 @@
+import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
-import { deliverProtectedFault, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
+import { emulateDescriptorInstruction, deliverProtectedFault, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe } from "./pe-aot";
 import { PeAotCompileTimeoutError } from "./pe-aot-compiler";
@@ -276,6 +277,15 @@ export class WwtCpu {
 
     private peAotGeneration = 0;
     private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array }>;
+    private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
+    private readonly untranslatable = new Set<number>();
+    private inlineReturn = true;
+    private readonly contract = { thunks: 0, integerThunks: 0, inlineReturns: 0, unwinds: 0, thunkYields: 0, preemptYields: 0, timerExtensions: 0 };
+    private sliceStart = 0;
+    private sliceCapped = false;
+    private inbandTimers = true;
+    timerFiredByKind?: () => readonly number[];
+    onTimerDeadline?: () => number;
     private wallDeadline = 0;
     private timerSliceMs = 0;
     private readCodePermission?: (address: number) => boolean;
@@ -339,6 +349,8 @@ export class WwtCpu {
         this.moduleRanges.length = 0;
         this.codeWriteOverrides.clear();
         this.timerSliceMs = 0;
+        this.peImages.length = 0;
+        this.untranslatable.clear();
         this.machine.wallClock?.reset();
         this.invalidateCode(0, this.mem8.length);
         this.machine.freeCpu(this.cpu);
@@ -474,7 +486,7 @@ export class WwtCpu {
     }
 
     getTranslationStats() {
-        return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
+        return { ...this.machine.translationStats, contract: { ...this.contract }, untranslatable: [...this.untranslatable], peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
     }
 
     prepareWarmPackage(url?: string, recording?: unknown) {
@@ -500,10 +512,15 @@ export class WwtCpu {
         const clock = this.machine.wallClock;
         if (clock) {
             clock.setRunning(true);
+            const flags = globalThis as { __wwtNoInlineReturn?: boolean; __wwtNoInbandTimers?: boolean };
+            this.inlineReturn = !flags.__wwtNoInlineReturn;
+            this.inbandTimers = !flags.__wwtNoInbandTimers;
             const duration = this.timerSliceMs > 0 ? Math.min(this.timerSliceMs, SLICE_MS) : SLICE_MS;
             const deadline = clock.arm(duration);
             if (deadline === undefined) return 1;
             this.wallDeadline = deadline;
+            this.sliceStart = deadline - Math.ceil(duration);
+            this.sliceCapped = duration < WWT_WALL_QUANTUM_MS;
         } else {
             this.sliceDeadline = performance.now() + SLICE_MS;
         }
@@ -553,6 +570,7 @@ export class WwtCpu {
     }
 
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array, cacheOnly = false): Promise<void> {
+        if (!this.peImages.some(range => range.base === base && range.end === base + size)) this.peImages.push({ name, base, end: base + size });
         if (this.deferredPeImages) {
             this.deferredPeImages.push({ name, base, size, file });
             return;
@@ -757,10 +775,14 @@ export class WwtCpu {
         return clock ? clock.now() >= this.wallDeadline : performance.now() >= this.sliceDeadline;
     }
 
+    private readonly allowOpenBus = () =>
+        EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS;
+
     private preempt(cpu: number, eip: number): boolean {
         const A = this.machine.abi.cpu;
         if (this.machine.wallClock) {
-            if (!this.shouldYield()) return false;
+            if (!this.yieldAtDeadline(cpu, eip, true)) return false;
+            this.contract.preemptYields++;
             this.publishGuestState(cpu, eip);
             return true;
         }
@@ -774,15 +796,46 @@ export class WwtCpu {
         return true;
     }
 
+    private yieldAtDeadline(cpu: number, eip: number, publish: boolean): boolean {
+        if (!this.shouldYield()) return false;
+        const clock = this.machine.wallClock;
+        if (this.yieldRequested || this.cycleBudget[0] === 0 || !clock || !this.sliceCapped || !this.onTimerDeadline
+            || !this.inbandTimers) return true;
+        const now = clock.now();
+        const end = this.sliceStart + WWT_WALL_QUANTUM_MS;
+        if (now >= end) return true;
+        if (publish) this.publishGuestState(cpu, eip);
+        const ip = this.instruction_pointer[0], sp = this.reg32[4], fs = this.segment_offsets[4];
+        const budget = this.onTimerDeadline();
+        // A timer that redirected this thread or woke another needs the boundary.
+        if (budget < 0 || this.yieldRequested || ip !== this.instruction_pointer[0] || sp !== this.reg32[4]
+            || fs !== this.segment_offsets[4]) return true;
+        const next = budget > 0 ? Math.min(end, now + Math.ceil(budget)) : end;
+        this.sliceCapped = next < end;
+        this.wallDeadline = next;
+        this.setCpuWord(cpu, this.machine.abi.cpu.PREEMPT_AT, next);
+        this.contract.timerExtensions++;
+        return false;
+    }
+
     private retireEmulatedInstruction(cpu: number): void {
         const retired = this.machine.abi.cpu.RETIRED_INSNS;
         this.instruction_counter[0]++;
         if (retired !== undefined) this.setCpuWord(cpu, retired, this.instruction_counter[0]);
     }
 
+    /** Bytes a RET at `at` pops after the return address, or -1 when `at` holds no RET. */
+    private returnPop(at: number): number {
+        if (at + 3 > this.mem8.length) return -1;
+        const opcode = this.mem8[at];
+        if (opcode === 0xc3) return 0;
+        return opcode === 0xc2 ? this.mem8[at + 1] | (this.mem8[at + 2] << 8) : -1;
+    }
+
     /** Exact OUT DX,EAX used by the BottleShip thunk stubs. Leaves that only
-     *  consume integer state can stay in the native WWT register file. */
-    private dispatchIntegerPort(cpu: number, eip: number): boolean | null {
+     *  consume integer state can stay in the native WWT register file.
+     *  Returns the next guest address, false when declined, null when not a stub. */
+    private dispatchIntegerPort(cpu: number, eip: number): number | false | null {
         if (this.mem8[eip] !== 0xef || !this.io.ports[0xb077]?.write32) return null;
         const A = this.machine.abi.cpu;
         const regs = (cpu + A.GPR) >>> 2;
@@ -802,20 +855,34 @@ export class WwtCpu {
             return dispatched;
         }
         this.words[regs] = this.reg32[0];
-        this.setCpuWord(cpu, A.EIP, eip + 1);
-        if (retired !== undefined) this.setCpuWord(cpu, retired, nextCounter);
-        return true;
+        let next = eip + 1;
+        let counter = nextCounter;
+        const pop = this.inlineReturn ? this.returnPop(next) : -1;
+        const esp = this.words[regs + 4] >>> 0;
+        if (pop >= 0 && esp + 4 <= this.mem8.length) {
+            next = this.data.getUint32(esp, true);
+            this.words[regs + 4] = esp + 4 + pop;
+            this.instruction_counter[0] = counter = (counter + 1) >>> 0;
+            this.contract.inlineReturns++;
+        }
+        this.contract.integerThunks++;
+        this.setCpuWord(cpu, A.EIP, next);
+        if (retired !== undefined) this.setCpuWord(cpu, retired, counter);
+        return next;
     }
 
     private handleFault(cpu: number, code: number, eip: number, info: number): number | undefined {
+        // Misses between a slice resuming and its first HLE call are mostly the outer frames
+        // of an unwound stack re-entering at their return addresses.
         const F = this.machine.abi.fault;
         const directDeclined = code === F.PORT_OUT32 && (info | 0) < 0;
         if (code === F.PORT_OUT32) code = F.PRIVILEGED_INSTRUCTION;
         const portable = directDeclined ? false
             : code === F.PRIVILEGED_INSTRUCTION ? this.dispatchIntegerPort(cpu, eip) : null;
-        if (portable) {
-            if (!this.shouldYield()) return eip + 1;
-            this.publishGuestState(cpu, eip + 1);
+        if (typeof portable === "number") {
+            if (!this.yieldAtDeadline(cpu, portable, true)) return portable;
+            this.contract.thunkYields++;
+            this.publishGuestState(cpu, portable);
             this.previous_ip[0] = eip;
             return this.machine.yieldAddress;
         }
@@ -826,7 +893,7 @@ export class WwtCpu {
         const esp = this.reg32[4] >>> 0;
         const returnAddress = esp + 4 <= this.mem8.length ? this.data.getUint32(esp, true) : 0;
         const portIo = (code === F.PRIVILEGED_INSTRUCTION || code === F.ILLEGAL_INSTRUCTION)
-            && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false);
+            && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false, this.allowOpenBus);
         if (portIo) {
             const index = (this.portCursor++ % (this.recentPorts.length / 6)) * 6;
             this.recentPorts[index] = id;
@@ -836,17 +903,53 @@ export class WwtCpu {
             this.recentPorts[index + 4] = this.instruction_pointer[0];
             this.recentPorts[index + 5] = this.reg32[4];
         }
-        const privileged = (code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
-            && emulateProtectedInstruction(this, this.data, eip);
+        const privileged = ((code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
+            && emulateProtectedInstruction(this, this.data, eip))
+            || ((code === F.GENERAL_PROTECTION || code === F.UNSUPPORTED || code === F.ILLEGAL_INSTRUCTION)
+                && emulateDescriptorInstruction(this, this.data, eip));
         if (!portIo && !privileged) {
+            if (code === F.UNSUPPORTED) this.logUntranslatable(eip);
             if (this.faultCount++ < 8) this.logGuestFault(code, eip, info);
             const present = (this.cr[0] & 0x80000000) !== 0 && this.translateAddress(info, false, true) !== undefined;
             if (!deliverProtectedFault(this, this.data, F, code, eip, info, present)) return undefined;
         } else if (privileged) {
             this.retireEmulatedInstruction(cpu);
         }
+        if (portIo) {
+            this.contract.thunks++;
+            // A handler that completed synchronously leaves EIP on the instruction after OUT.
+            // Running that RET here is what the guest would execute next, including a parked
+            // thunk whose [ESP] now names the spin loop.
+            const after = (eip + 1) >>> 0;
+            const pop = this.inlineReturn && this.mem8[eip] === 0xef && (this.instruction_pointer[0] >>> 0) === after
+                ? this.returnPop(after) : -1;
+            const esp = this.reg32[4] >>> 0;
+            if (pop >= 0 && esp + 4 <= this.mem8.length) {
+                this.instruction_pointer[0] = this.data.getUint32(esp, true);
+                this.reg32[4] = esp + 4 + pop;
+                this.retireEmulatedInstruction(cpu);
+                this.contract.inlineReturns++;
+            } else {
+                this.contract.unwinds++;
+            }
+        }
+        const yieldNow = this.in_hlt[0] !== 0 || this.yieldAtDeadline(cpu, this.instruction_pointer[0] >>> 0, false);
         this.applyHostState(cpu);
-        return this.in_hlt[0] || this.shouldYield() ? this.machine.yieldAddress : this.instruction_pointer[0] >>> 0;
+        if (yieldNow) {
+            if (portIo) this.contract.thunkYields++;
+            return this.machine.yieldAddress;
+        }
+        return this.instruction_pointer[0] >>> 0;
+    }
+
+    /** Once per address: the instruction the compiler could not translate, raised as #UD. */
+    private logUntranslatable(eip: number): void {
+        if (this.untranslatable.has(eip)) return;
+        this.untranslatable.add(eip);
+        const image = this.peImages.find(range => range.base <= eip && eip < range.end);
+        const at = image ? `${image.name}+0x${(eip - image.base).toString(16)}` : `0x${eip.toString(16)}`;
+        const bytes = Array.from(this.mem8.subarray(eip, eip + 15), value => value.toString(16).padStart(2, "0")).join(" ");
+        console.warn(`[WWT] untranslatable instruction at ${at} bytes=[${bytes}]: raising #UD (STATUS_ILLEGAL_INSTRUCTION)`);
     }
 
     private logGuestFault(code: number, eip: number, info: number): void {

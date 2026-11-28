@@ -15,7 +15,7 @@
 
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { createBootloader, PF_HALT_TARGET } from "../../src/worker/core/bootloader";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { CallbackManager } from "../../src/worker/core/thunking/callback-manager";
 import {
@@ -632,12 +632,25 @@ function blockOn(s: Scheduler, t: Thread, handles: number[], timeoutMs: number |
     return t;
 }
 
-// Resuming a thread readies it, and the resumer is normally waiting on what it released —
-// the same reason wakeThread asks for a switch. Only the SUSPENDED->READY transition asks:
+// Resuming a thread readies it, and like any readied thread it takes the CPU at once only
+// from a lower-priority resumer (KeResumeThread releases the suspend semaphore with
+// RESUME_INCREMENT 0, so it carries no boost). Only the SUSPENDED->READY transition asks:
 // an engine that calls ResumeThread once per main-loop iteration (Discworld Noir, ~11k per
 // frame) would otherwise force a context switch on every one.
 describe("scheduler/resumeThread — switch policy", () => {
-    test("the transition out of SUSPENDED requests a switch", () => {
+    test("the transition out of SUSPENDED preempts a lower-priority resumer", () => {
+        const s = new Scheduler();
+        inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        const t = inject(s, mkThread(2, ThreadState.RUNNING));
+        t.priority = 1;
+        s.suspendThread(t.handle);
+        (s as any).switchRequested = false;
+        s.resumeThread(t.handle);
+        expect(t.state).toBe(ThreadState.READY);
+        expect((s as any).switchRequested).toBe(true);
+    });
+
+    test("an equal-priority resumed thread waits for the resumer to give the CPU up", () => {
         const s = new Scheduler();
         inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
         const t = inject(s, mkThread(2, ThreadState.RUNNING));
@@ -645,7 +658,7 @@ describe("scheduler/resumeThread — switch policy", () => {
         (s as any).switchRequested = false;
         s.resumeThread(t.handle);
         expect(t.state).toBe(ThreadState.READY);
-        expect((s as any).switchRequested).toBe(true);
+        expect((s as any).switchRequested).toBe(false);
     });
 
     test("a resume of an already-runnable thread does not", () => {
@@ -1812,6 +1825,30 @@ describe("scheduler/preemption quantum is instruction-based (deterministic)", ()
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM - 1 }))).toBe(false);
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 5 }))).toBe(true);
+    });
+
+    test("XP foreground policy extends a normal process quantum and preserves the idle quantum", () => {
+        const flags = globalThis as { __ntForegroundQuantum?: boolean };
+        const oldFlag = flags.__ntForegroundQuantum;
+        const foreground = spyOn(System.getInstance().windowManager, "getForegroundHwnd").mockReturnValue(1);
+        try {
+            flags.__ntForegroundQuantum = true;
+            const s = new Scheduler();
+            const t = mkThread(2, ThreadState.RUNNING);
+            t.lastSwitchInsn = 1000;
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 3 - 1 }))).toBe(false);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 3 }))).toBe(true);
+
+            foreground.mockReturnValue(0);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
+
+            foreground.mockReturnValue(1);
+            s.setProcessPriorityClass(0x40);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
+        } finally {
+            foreground.mockRestore();
+            flags.__ntForegroundQuantum = oldFlag;
+        }
     });
 
     test("decision is a pure function of instruction state (no wall-clock dependence)", () => {

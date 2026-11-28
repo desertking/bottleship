@@ -11,6 +11,8 @@ Both CPU modes run PE code with BottleShip’s PE loader, Win32 HLE and graphics
 
 The WebWindows + Wine reference uses unmodified WebWindows commit `5c845c1b45659cfb5ed00a0da5d3870025c022f3` and Rust 1.99.0. Its compiler SHA-256 is `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. BottleShip builds its fast compiler from the same commit and adds [a patch for scheduler preemption, flat data segments and exact x87 integer copies](abi11-osr-preempt.patch). The compiler checks the deadline at a synthetic loop latch before setting the OSR resume token. It also retains the original block identity for back edges when OSR moves the function entry. Backward direct jumps out of a translated region also check the deadline before dispatch. Each check resumes the guest at the corresponding x86 address. The compiler accepts selector `0x10` for ES and DS when SS uses the flat data segment from BottleShip’s boot GDT.
 
+The fast and protected compilers apply the upstream instruction coverage on top of the local x87 and masked-store implementations.
+
 To reproduce `wwt_abi11.wasm`, initialize the v86 submodule, install Clang with its wasm32 target, and select Rust 1.99.0 for x86-64 Linux and install its `wasm32-unknown-unknown` target. Use Python 3.12 or newer. The script checks the source archive SHA-256, builds the unmodified compiler with the upstream lockfile and profile, and compares it with the Wine reference before applying the BottleShip patches and rebuilding.
 
 ```sh
@@ -19,7 +21,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `93e5b8ded8b2888404f69599c588271908e888c41cc73e7320f5b9c1b7e340d8`.
+The shipped fast compiler SHA-256 is `1e424b5a171e644da663bf09a142f07b09a13ec5d5c4814e41604bf32f469257`.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 

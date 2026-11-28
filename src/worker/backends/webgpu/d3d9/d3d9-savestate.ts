@@ -19,6 +19,8 @@ export type D3D9FieldPolicy = FieldPolicy | "refuse";
 export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     isExtended: "save", role: "host", renderTwin: "host", splitFrontResult: "host", splitPresentGate: "host",
     splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitQueries: "host", splitLossSource: "host",
+    splitPresentReady: "host", presentParks: "transient", presentsReleased: "transient",
+    renderTargetShadowSerials: "derive", renderTargetWriteLedger: "derive", skipCleanLockReadback: "host",
     unregisterGpuObserver: "host", splitQueryHost: "host", suppressGdiOverlay: "derive",
     frameCount: "transient", lastOverlayClearFrame: "transient", prevPresentTime: "transient",
     megaBatchCensus: "transient", wbufRunAccepted: "transient", wbufRunTryMs: "transient",
@@ -763,6 +765,7 @@ export async function readBackDevice(
             problems.push({ what, why: e instanceof Error ? e.message : String(e) });
         }
     }
+    if (lost) return { problems, backbuffer: null };
     let backbuffer: { rgba: Uint8Array; width: number; height: number } | null = null;
     try {
         backbuffer = await device.readSavestateBackbuffer();

@@ -78,6 +78,8 @@ export interface FakeBuffer {
 }
 
 export class FakeGpu {
+    constructor() { this.device.queue = this.queue; }
+
     textures: FakeTexture[] = [];
     buffers: FakeBuffer[] = [];
     writes: Array<{ texture: FakeTexture; width: number; height: number }> = [];
@@ -86,6 +88,7 @@ export class FakeGpu {
     readonly limits = { maxTextureDimension2D: 8192, maxBufferSize: 1 << 28 };
 
     readonly device = {
+        queue: undefined as unknown as FakeGpu["queue"],
         limits: this.limits,
         createTexture: (desc: { size: { width: number; height: number; depthOrArrayLayers?: number }; format: string; mipLevelCount?: number }): FakeTexture => {
             const layers = desc.size.depthOrArrayLayers ?? 1;

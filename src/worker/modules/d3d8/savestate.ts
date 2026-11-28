@@ -41,7 +41,20 @@ export const D3D8_DEVICE_FIELDS = {
     declScratchVertexKey: 'derive',
     directDeclLayouts: 'derive',
     directFvfLayouts: 'derive',
-} as const satisfies Record<string, FieldPolicy>;
+    arena: 'host', bytes: 'host', drawOutcomes: 'transient', drawPlan: 'transient',
+    drawScrubMaxShadow: 'derive', ffpVertexPlanner: 'derive', frameHandoffFormat: 'host',
+    frameSink: 'host', frameSinkSerial: 'transient', frameVehicle: 'host',
+    frontBufferArmed: 'transient', frontBufferCopy: 'derive', frontBufferLanding: 'derive',
+    gpuWrites: 'derive', lastFrameDrawCount: 'transient', lastPresentSource: 'derive',
+    lockRanges: 'refuse', multiplyScratch: 'transient', prefetchEpoch: 'transient',
+    presentSerial: 'transient', programmableLinkAvailable: 'derive', readLockCandidates: 'transient',
+    readbackRgba: 'transient', readbacksInFlight: 'refuse', renderTwin: 'host', role: 'host',
+    splitDrainDrawMark: 'transient', splitFetchTexture: 'host', splitFramesRemote: 'host',
+    splitFrontResult: 'transient', splitLossSource: 'host', splitPresentGate: 'host', splitScreen: 'host',
+    staleServeBytes: 'transient', surfaces: 'derive', twinAddresses: 'derive',
+    unregisterGpuObserver: 'host', upScratchOff: 'transient', upScratchSize: 'transient',
+    warnedUnarmedFrontBuffer: 'transient',
+} as const satisfies Record<string, FieldPolicy | 'refuse'>;
 
 interface SavedSurfaceInfo { ptr: number; texturePtr: number; level: number; surface: number; d3dFormat: number; role?: string; pool?: number }
 
@@ -84,13 +97,11 @@ function* liveSurfaces(): Iterable<DirectDrawSurfaceState> {
 export async function readBackD3D8Surfaces(): Promise<number> {
     let read = 0;
     for (const d of devices.values()) {
-        const executor = d.renderer as unknown as { syncSurfaceToMemory?: (st: DirectDrawSurfaceState) => Promise<void> };
-        if (!executor.syncSurfaceToMemory) continue;
         const seen = new Set<DirectDrawSurfaceState>();
         for (const st of liveSurfaces()) {
             if (seen.has(st) || !gpuHoldsLatest(st)) continue;
             seen.add(st);
-            await executor.syncSurfaceToMemory(st);
+            await d.readSavestateSurface(st);
             read++;
         }
         break;

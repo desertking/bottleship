@@ -902,6 +902,12 @@ export class PipelineFactory {
                     (zEnable !== 0 && !this.debugFlags.forceDisableZTest)
                         ? mapDepthCompareFunction(zFunc)
                         : "always",
+                // Coplanar overlay pass (see effectiveZFunc): nudge it toward the camera so it
+                // survives the depth compare. The SLOPE term carries grazing-angle surfaces,
+                // where dz/dx across a pixel dwarfs any constant. Keyed on coplanarPass, never
+                // on writes-off alone — every blended particle and HUD quad is writes-off, and
+                // biasing those would pull them through geometry that occludes them. A
+                // game-supplied ZBIAS still wins.
                 ...(fromD3D8
                     ? legacyDepthBias(zBias, zEnable !== 0 && !this.debugFlags.forceDisableZTest, topology, coplanarPass !== 0)
                     : {
@@ -1109,6 +1115,13 @@ export class PipelineFactory {
                     (zEnable !== 0 && !this.debugFlags.forceDisableZTest)
                         ? mapDepthCompareFunction(zFunc)
                         : "always",
+                // D3DRENDERSTATE_ZBIAS: 0-16, used to reduce z-fighting for coplanar polygons
+                // Coplanar overlay pass (see effectiveZFunc): nudge it toward the camera so it
+                // survives the depth compare. The SLOPE term carries grazing-angle surfaces,
+                // where dz/dx across a pixel dwarfs any constant. Keyed on coplanarPass, never
+                // on writes-off alone — every blended particle and HUD quad is writes-off, and
+                // biasing those would pull them through geometry that occludes them. A
+                // game-supplied ZBIAS still wins.
                 ...(fromD3D8
                     ? legacyDepthBias(zBias, zEnable !== 0 && !this.debugFlags.forceDisableZTest, topology, coplanarPass !== 0)
                     : {

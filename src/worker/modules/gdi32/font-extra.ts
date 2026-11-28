@@ -3,7 +3,6 @@ import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { addMemoryFontResource, removeMemoryFontResource, installedFontCoverage } from './font-resource';
 import { writeGlyphSet } from './sfnt-coverage.mjs';
-import { decodeAnsiString, EmulatorConfig } from '../../core/emulator-config-manager';
 
 export function registerFontExtraExports(exports: Record<string, ThunkImplementation>): void {
     exports['AddFontMemResourceEx'] = (_ctx, mem, args): number | Promise<number> => {
@@ -43,46 +42,13 @@ export function registerFontExtraExports(exports: Record<string, ThunkImplementa
         if (!gdi.hdcStates.has(args[0])) return 0;
         const coverage = installedFontCoverage(gdi.getSelectedFontFace(args[0]));
         if (!coverage) return 0;
-        return writeGlyphSet(new DataView(mem.buffer, mem.byteOffset, mem.byteLength), args[1] >>> 0, coverage);
+        const out = args[1] >>> 0;
+        const size = writeGlyphSet(new DataView(new ArrayBuffer(0)), 0, coverage);
+        if (!out) return size;
+        if (out + size > mem.length) return 0;
+        const bytes = new Uint8Array(size + 1);
+        writeGlyphSet(new DataView(bytes.buffer), 1, coverage);
+        return Mem.writeBytes(out, bytes.subarray(1)) === size ? size : 0;
     };
 
-    // GetCharacterPlacementA hands out glyph "indices" that are the characters' UTF-16 code
-    // units; GetGlyphOutline with GGO_GLYPH_INDEX reads them back the same way.
-
-    // GCP_RESULTSA: lStructSize, lpOutString, lpOrder, lpDx, lpCaretPos, lpClass, lpGlyphs, nGlyphs, nMaxFit.
-    // Left-to-right, no ligatures or reordering: one glyph per character, glyph = UTF-16 unit.
-    exports['GetCharacterPlacementA'] = (_ctx, mem, args) => {
-        const [hdc, str, count, , results] = args.map(n => n >>> 0);
-        const gdi = System.getInstance().gdiContext, state = gdi.hdcStates.get(hdc);
-        if (!state || (count && (!str || str + count > mem.length))) return 0;
-        const bytes = mem.slice(str, str + count);
-        const text = decodeAnsiString(bytes, 0, count, EmulatorConfig.getInstance().ansiCodePage);
-        const c = new OffscreenCanvas(1, 1).getContext('2d');
-        if (!c) return 0;
-        c.font = state.font;
-        const widths: number[] = [];
-        let prev = 0;
-        for (let i = 1; i <= text.length; i++) { const w = Math.round(c.measureText(text.slice(0, i)).width); widths.push(w - prev); prev = w; }
-        const m = c.measureText('Hg');
-        const height = Math.ceil((m.fontBoundingBoxAscent ?? 12) + (m.fontBoundingBoxDescent ?? 4));
-        if (results && results + 36 <= mem.length) {
-            const v = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const n = Math.min(text.length, v.getUint32(results + 28, true) || text.length);
-            const outStr = v.getUint32(results + 4, true), order = v.getUint32(results + 8, true), dx = v.getUint32(results + 12, true);
-            const caret = v.getUint32(results + 16, true), cls = v.getUint32(results + 20, true), glyphs = v.getUint32(results + 24, true);
-            let x = 0;
-            for (let i = 0; i < n; i++) {
-                if (outStr) Mem.writeUint8(outStr + i, bytes[i]);
-                if (order) Mem.writeUint32(order + i * 4, i);
-                if (dx) Mem.writeUint32(dx + i * 4, widths[i] | 0);
-                if (caret) Mem.writeUint32(caret + i * 4, x);
-                if (cls) Mem.writeUint8(cls + i, 0);
-                if (glyphs) Mem.writeUint16(glyphs + i * 2, text.charCodeAt(i));
-                x += widths[i];
-            }
-            v.setUint32(results + 28, n, true);
-            v.setUint32(results + 32, n, true);
-        }
-        return ((Math.min(height, 0xffff) << 16) | (Math.min(prev, 0xffff) & 0xffff)) >>> 0;
-    };
 }

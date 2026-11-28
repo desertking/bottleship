@@ -12,11 +12,12 @@ const legacyOnly = [
     "tools/aot/lib/shufps-specialize.test.mjs",
     "tools/tests/cpu-views-legacy.test.ts",
     "tools/tests/delphi-rtl-record-exec.test.ts",
-    "tools/tests/jit-publications.test.ts",
+    "tools/tests/fn-unit-exec.test.ts",
     "tools/tests/kernel32-fibers-exec.test.ts",
     "tools/tests/native-ftol-exec.test.ts",
     "tools/tests/native-splice-sjlj-exec.test.ts",
     "tools/tests/native-tls-hypercall.test.ts",
+    "tools/tests/ntqit-stub.test.ts",
     "tools/tests/scheduler-self-suspend-exec.test.ts",
     "tools/tests/stub-trampolines-exec.test.ts",
     "tools/tests/tls-set-value-hypercall.test.ts",
@@ -24,6 +25,7 @@ const legacyOnly = [
 const mixed = [
     "tools/tests/dll-thread-notify.test.ts",
     "tools/tests/jit-exec-density.test.ts",
+    "tools/tests/jit-publications.test.ts",
     "tools/tests/teb-stubs.test.ts",
 ];
 

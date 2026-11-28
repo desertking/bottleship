@@ -83,9 +83,11 @@ export class BottleShipMachine implements WwtMachine {
     private readonly bytes;
     private readonly words;
     private readonly allocatedL2 = new Map<number, number>();
+    private readonly jumpAliases = new Map<number, number>();
+    private aliasDepth = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
-    readonly translationStats = { compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0 };
+    readonly translationStats = { jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0 };
     private peAotWrites = Promise.resolve();
     private warmPackage?: WwtWarmPackage;
     private warmRecorder?: WwtWarmRecorder;
@@ -258,7 +260,8 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private clearUnusedCodePage(page: number): void {
-        if (this.demandBySource.has(page) || this.linkedPeBySource.has(page)) return;
+        if (this.demandBySource.has(page) || this.linkedPeBySource.has(page) ||
+            [...(this.entriesByPage.get(page) ?? [])].some(pc => this.jumpAliases.has(pc))) return;
         this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
         this.writableCodePages.delete(page);
     }
@@ -291,6 +294,7 @@ export class BottleShipMachine implements WwtMachine {
                     this.entriesByPage.delete(page);
                 }
             }
+            if (this.jumpAliases.size) this.removeJumpAliases((_pc, targetSlot) => targetSlot === slot);
             this.table.set(slot, null);
         }
     }
@@ -298,7 +302,7 @@ export class BottleShipMachine implements WwtMachine {
     private invalidateDemandCodeWrite(start: number, size: number): boolean {
         if (!size || start >= this.guestLimit) return false;
         const end = Math.min(this.guestLimit, start + size);
-        let invalidated = false;
+        let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => pc < end && pc + 5 > start);
         for (let page = start >>> 12; page <= (end - 1) >>> 12; page++) {
             const owners = this.demandBySource.get(page);
             if (owners) for (const translation of owners) {
@@ -317,7 +321,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     invalidateTranslationPages(first: number, end: number): boolean {
-        let invalidated = false;
+        let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => (pc >>> 12) >= first && (pc >>> 12) < end);
         for (let page = first; page < end && this.linkedPeBySource.size; page++) {
             const dependencies = this.linkedPeBySource.get(page);
             if (dependencies) for (const module of dependencies) {
@@ -345,6 +349,7 @@ export class BottleShipMachine implements WwtMachine {
         const reach = this.abi.fault.SMC_RESUME === undefined && !this.wallClock ? 0 : this.regionWindow / PAGE;
         first = Math.max(0, first - Math.max(1, reach));
         end = Math.min(PAGE_COUNT, end + reach);
+        if (this.jumpAliases.size) invalidated = this.removeJumpAliases(() => true) || invalidated;
         for (let page = first; page < end; page++) {
             if (this.l1At(page) !== this.zeroL2) {
                 this.setL1(page, this.zeroL2);
@@ -442,6 +447,55 @@ export class BottleShipMachine implements WwtMachine {
         this.table.set(slot, wrapped.exports.enter as WasmFn);
     }
 
+    /**
+     * A miss on a direct JMP reuses its target's translation. Translated, the JMP is an
+     * exit from its own region whenever the target lies outside it, and an exit returns the
+     * target to the caller, which then unwinds every frame to the dispatcher. HLE export
+     * bodies redirected to inline stubs are exactly that shape, on the hottest calls.
+     */
+    private aliasJump(cpu: number, address: number): number {
+        if (!this.wallClock || this.aliasDepth !== 0 || (address & (PAGE - 1)) > PAGE - 5) return 0;
+        const b = this.bytes;
+        let target: number;
+        if (b[address] === 0xe9) {
+            target = (address + 5 + (b[address + 1] | (b[address + 2] << 8) | (b[address + 3] << 16) | (b[address + 4] << 24))) >>> 0;
+        } else if (b[address] === 0xeb) {
+            target = (address + 2 + ((b[address + 1] << 24) >> 24)) >>> 0;
+        } else {
+            return 0;
+        }
+        if (target === address || target < this.abi.null_limit || target >= this.guestLimit ||
+            (this.canExecute && !this.canExecute(target))) return 0;
+        let slot = this.lookup(target);
+        if (!slot) {
+            this.aliasDepth++;
+            try { slot = this.translateAt(cpu, target); } finally { this.aliasDepth--; }
+        }
+        if (slot <= 1 || this.jumpAliases.has(target)) return 0;
+        this.installEntry(address, slot);
+        this.jumpAliases.set(address, slot);
+        this.markCodePage(address >>> 12);
+        this.translationStats.jumpAliases++;
+        return slot;
+    }
+
+    private removeJumpAliases(match: (pc: number, targetSlot: number) => boolean): boolean {
+        let removed = false;
+        for (const [pc, slot] of this.jumpAliases) {
+            if (!match(pc, slot)) continue;
+            this.jumpAliases.delete(pc);
+            this.traps?.remove(pc);
+            const page = pc >>> 12;
+            const l2 = this.l1At(page);
+            if (l2 !== this.zeroL2 && this.words[l2 / 4 + (pc & (PAGE - 1))] === slot) {
+                this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
+                this.entriesByPage.get(page)?.delete(pc);
+            }
+            removed = true;
+        }
+        return removed;
+    }
+
     private zeroRunEnd(address: number, end: number): number {
         const words = ZERO_RUN >>> 2;
         let run = 0;
@@ -459,6 +513,10 @@ export class BottleShipMachine implements WwtMachine {
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
             return 1;
+        }
+        if (!(globalThis as { __wwtNoJumpAlias?: boolean }).__wwtNoJumpAlias) {
+            const alias = this.aliasJump(cpu, address);
+            if (alias) return alias;
         }
         const codeEnd = this.codeEnd?.(address) ?? this.guestLimit;
         let end = Math.min(address + this.regionWindow, codeEnd, this.guestLimit);
