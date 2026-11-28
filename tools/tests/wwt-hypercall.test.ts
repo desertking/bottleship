@@ -246,6 +246,54 @@ test("slab bump, free and reuse preserve the guest heap headers and counters", (
     expect(get32(control + 0x24)).toBe(0);
 });
 
+test("native CRT malloc and free share the FIFO slab with HeapAlloc", () => {
+    const control = 0x20000, base = 0x21000;
+    set32(page + 0x1444, control);
+    set32(control, base);
+    set32(control + 4, 0x29000);
+    set32(control + 8, base);
+    expect(portable.supportsHandler(87)).toBe(true);
+    expect(portable.supportsHandler(88)).toBe(true);
+
+    for (const size of [0, 4097]) {
+        bind(20, 87, [size]);
+        expect(portable.dispatchInteger(20)).toBe(false);
+        expect(get32(control + 8)).toBe(base);
+    }
+
+    bind(20, 87, [1024]);
+    expect(portable.dispatchInteger(20)).toBe(true);
+    const first = cpu.reg32[0];
+    expect(first).toBe(base + 16);
+    bind(20, 87, [1024]);
+    expect(portable.dispatchInteger(20)).toBe(true);
+    const second = cpu.reg32[0];
+    expect(second).toBe(first + 1040);
+
+    set32(first, 0x12345678);
+    bind(21, 88, [first]);
+    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(cpu.reg32[0]).toBe(0);
+    bind(21, 88, [second]);
+    expect(portable.dispatchInteger(21)).toBe(true);
+    bind(21, 88, [second]);
+    expect(portable.dispatchInteger(21)).toBe(false);
+
+    bind(22, 70, [0, 0, 1024]);
+    expect(portable.dispatchInteger(22)).toBe(true);
+    expect(cpu.reg32[0]).toBe(first);
+    expect(get32(first)).toBe(0x12345678);
+    bind(20, 87, [1024]);
+    expect(portable.dispatchInteger(20)).toBe(true);
+    expect(cpu.reg32[0]).toBe(second);
+
+    bind(21, 88, [0]);
+    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(cpu.reg32[0]).toBe(0);
+    expect(get32(control + 0x10)).toBe(4);
+    expect(get32(control + 0x14)).toBe(2);
+});
+
 test("EAGL token routing appends validated state and class-6 records to the existing WBUF", () => {
     const config = 0x20000, table = 0x21000, control = 0x22000, ring = 0x23000;
     const context = 0x24000, device = 0x25000, vtable = 0x26000, stub = 0x27000, node = 0x28000;

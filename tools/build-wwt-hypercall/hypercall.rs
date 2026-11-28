@@ -859,7 +859,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         76 => atoi(guest),
         68 => wcsncpy(guest),
-        70 | 71 => heap_slab::dispatch(guest, page, id == 70),
+        70 | 71 | 87 | 88 => heap_slab::dispatch(guest, page, id),
         72 | 80 | 81 => synchronization_mirror(guest, page, id),
         73 => {
             let tid = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
@@ -920,7 +920,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 46 | 47 | 51..=68 | 70..=86 | 128..=132) as u32
+    matches!(id, 1 | 3..=17 | 40 | 46 | 47 | 51..=68 | 70..=88 | 128..=132) as u32
 }
 
 #[no_mangle]

@@ -167,6 +167,8 @@ const HANDLER_FLS_GET_VALUE = 69;
 // Heap arena hypercalls (Tier 5)
 const HANDLER_HEAP_ALLOC = 70;
 const HANDLER_HEAP_FREE = 71;
+const WWT_HANDLER_CRT_MALLOC = 87;
+const WWT_HANDLER_CRT_FREE = 88;
 const HANDLER_SET_EVENT = 72;
 // Tier 1/3 additions
 const HANDLER_GET_CURRENT_THREAD_ID = 73;
@@ -429,6 +431,10 @@ const HANDLER_MAP: Record<string, number> = {
     // Heap arena hypercalls
     'kernel32.heapalloc': HANDLER_HEAP_ALLOC,
     'kernel32.heapfree': HANDLER_HEAP_FREE,
+    'msvcrt.malloc': WWT_HANDLER_CRT_MALLOC,
+    'msvcrt._malloc': WWT_HANDLER_CRT_MALLOC,
+    'msvcrt.free': WWT_HANDLER_CRT_FREE,
+    'msvcrt._free': WWT_HANDLER_CRT_FREE,
 };
 
 // Mirror msvcrt hypercall entries for msvcr90 (VC9 CRT alias).
@@ -1207,6 +1213,8 @@ export class HypercallDataManager {
         const key = `${dllName.toLowerCase()}.${functionName.toLowerCase()}`;
         const handlerId = HANDLER_MAP[key];
         if (!handlerId || this.backendSupportsHandler?.(handlerId) === false) return;
+        if ((handlerId === WWT_HANDLER_CRT_MALLOC || handlerId === WWT_HANDLER_CRT_FREE) &&
+            (!this.backendSupportsHandler || (globalThis as { __noHeapSlab?: boolean }).__noHeapSlab)) return;
         // A v86 built before these kernels has no handler behind the id, and an unhandled
         // dispatch answers with an untouched EAX rather than declining. Registering only
         // when the engine reports the ABI keeps such a build on its JS fallbacks.

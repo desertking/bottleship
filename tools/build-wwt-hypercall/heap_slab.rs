@@ -64,9 +64,7 @@ impl Slab {
         self.writable_block(ptr, size) && u32_at(ptr - 4) == MAGIC_FREE | bin
     }
 
-    unsafe fn alloc(self) -> Option<u32> {
-        let flags = self.guest.arg(1)?;
-        let requested = self.guest.arg(2)?;
+    unsafe fn alloc(self, requested: u32, zero: bool) -> Option<u32> {
         if requested == 0 {
             return None;
         }
@@ -105,15 +103,14 @@ impl Slab {
             ptr
         };
         put_u32(pointer - 4, MAGIC_BUSY | bin);
-        if flags & 8 != 0 {
+        if zero {
             write_bytes(pointer as *mut u8, 0, size as usize);
         }
         self.bump_counter(ALLOC_COUNT);
         Some(pointer)
     }
 
-    unsafe fn free(self) -> Option<u32> {
-        let ptr = self.guest.arg(2)?;
+    unsafe fn free(self, ptr: u32) -> Option<u32> {
         if ptr == 0 {
             return Some(1);
         }
@@ -157,11 +154,24 @@ impl Slab {
     }
 }
 
-pub(super) unsafe fn dispatch(guest: Guest, page: u32, alloc: bool) -> Option<u32> {
-    let slab = Slab::new(guest, page)?;
-    if alloc {
-        slab.alloc()
-    } else {
-        slab.free()
+pub(super) unsafe fn dispatch(guest: Guest, page: u32, id: u8) -> Option<u32> {
+    match id {
+        70 => Slab::new(guest, page)?.alloc(guest.arg(2)?, guest.arg(1)? & 8 != 0),
+        71 => Slab::new(guest, page)?.free(guest.arg(2)?),
+        87 => {
+            let requested = guest.arg(0)?;
+            if !(1..=4096).contains(&requested) {
+                return None;
+            }
+            Slab::new(guest, page)?.alloc(requested, false)
+        }
+        88 => {
+            let ptr = guest.arg(0)?;
+            if ptr != 0 {
+                Slab::new(guest, page)?.free(ptr)?;
+            }
+            Some(0)
+        }
+        _ => None,
     }
 }
