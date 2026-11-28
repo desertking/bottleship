@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
 import { StreamBindingTable } from "../../src/worker/backends/webgpu/shared/vertex-streams";
 import { attachD3D9Split, resetD3D9SplitStreamForTests } from "../../src/worker/modules/d3d9/split";
-import { SplitDecoder } from "../../src/worker/backends/webgpu/d3d9/split-codec";
+import { SplitDecoder } from "../../src/worker/render/split/codec";
 
 const noRefs = { idOf: () => undefined, twinOf: () => undefined };
 
