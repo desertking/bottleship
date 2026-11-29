@@ -213,6 +213,13 @@ export class VertexBufferStore {
         return { offset: this.lockedOffsets[index], size: this.lockedSizes[index] };
     }
 
+    restoreLock(index: number, offset: number, size: number, nested: number): void {
+        this.lockedPtrs[index] = this.guestPtrs[index] + offset;
+        this.lockedOffsets[index] = offset;
+        this.lockedSizes[index] = size;
+        if (nested > 0) this.nestedLocks.set(index, nested);
+    }
+
     unlock(index: number, memory: Uint8Array): void {
         const guestBase = this.guestPtrs[index];
         if (guestBase < 0 || this.lockedPtrs[index] === -1) return;

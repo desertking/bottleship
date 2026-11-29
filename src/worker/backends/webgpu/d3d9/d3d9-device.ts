@@ -4352,6 +4352,14 @@ export class D3D9Device {
         return ptr >= 0 ? ptr : 0;
     }
 
+    restoreVertexBufferLock(vbPtr: number, offset: number, size: number, nested: number, flags: number, discarded: boolean): void {
+        const index = this.vertexBuffers.getIndex(vbPtr);
+        if (index === null) throw new Error("d3d9: saved vertex buffer is missing");
+        this.vertexBuffers.restoreLock(index, offset, size, nested);
+        this.vbLastLockFlags.set(index, flags);
+        if (discarded) this.discardedVb.add(index);
+    }
+
     unlockVertexBuffer(vbPtr: number, memory: Uint8Array): number {
         const index = this.vertexBuffers.getIndex(vbPtr);
         if (index === null) return 0;

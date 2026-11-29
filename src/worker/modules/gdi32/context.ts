@@ -203,6 +203,12 @@ export const SAVED_DC_FIELDS = {
 
 export interface SavedCanvas { width: number; height: number; pixels: Uint8Array }
 
+interface SavedPatternBrush {
+    kind: 'pattern';
+    sourceBitmap: number;
+    tile: SavedCanvas;
+}
+
 export interface SavedDc {
     hdc: number;
     state: ReturnType<typeof savedDcState>;
@@ -2706,9 +2712,16 @@ export class GDIContext {
         // of the image: settle every deferred mirror first.
         for (const hdc of [...this.contexts.stale.keys()]) this.materializeDibSection(hdc);
         const objects = [...this.objects.values()].map(o => {
-            const data = o.data as { tileCanvas?: unknown } | null;
-            if (data && typeof data === 'object' && 'tileCanvas' in data) throw new Error('gdi32: pattern brushes are not part of a v1 savestate');
-            return pickDefined(o, GDI_OBJECT_FIELDS) as GDIObject;
+            const saved = pickDefined(o, GDI_OBJECT_FIELDS) as GDIObject;
+            if (o.type === 'BRUSH' && o.data?.kind === 'pattern') {
+                const ctx = o.data.tileCanvas.getContext('2d');
+                if (!ctx) throw new Error('gdi32: cannot read pattern brush tiles');
+                const pattern: SavedPatternBrush = {
+                    kind: 'pattern', sourceBitmap: o.data.sourceBitmap, tile: readCanvas(ctx),
+                };
+                saved.data = pattern;
+            }
+            return saved;
         });
         const dcs: SavedDc[] = [];
         for (const [hdc, ctx] of this.contexts) {
@@ -2751,10 +2764,15 @@ export class GDIContext {
         }
         this.overlayHasContent = s.overlayHasContent;
         this.overlayDirty = true;
-        this.objects = new Map(s.objects.map(o => [o.handle, {
-            ...o,
-            data: o.type === 'FONT' && typeof o.data === 'string' ? restoreCanvasFont(o.data) : o.data,
-        }]));
+        this.objects = new Map(s.objects.map(o => {
+            let data = o.data;
+            if (o.type === 'FONT' && typeof data === 'string') data = restoreCanvasFont(data);
+            if (o.type === 'BRUSH' && data?.kind === 'pattern') {
+                const { sourceBitmap, tile } = data as SavedPatternBrush;
+                data = { kind: 'pattern', sourceBitmap, tileCanvas: newCanvasContext(tile).canvas };
+            }
+            return [o.handle, { ...o, data }];
+        }));
         this.nextHdc = s.nextHdc;
         this.nextHgdiobj = s.nextHgdiobj;
         this.idleMemoryDCs.length = 0;

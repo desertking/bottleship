@@ -31,6 +31,7 @@ import { Msacm32 } from "../../../src/worker/modules/msacm32";
 import { Msvcrt } from "../../../src/worker/modules/msvcrt";
 import { Msvfw32 } from "../../../src/worker/modules/msvfw32";
 import { Ole32 } from "../../../src/worker/modules/ole32";
+import { Quartz } from "../../../src/worker/modules/quartz";
 import { Oleaut32 } from "../../../src/worker/modules/oleaut32";
 import { OpenGL32 } from "../../../src/worker/modules/opengl32";
 import { SmackW32 } from "../../../src/worker/modules/smackw32";
@@ -78,7 +79,7 @@ export function registerGoldenParticipants() {
         new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new DbgHelp(),
         new DInput(), new DMusic(), new DPlayX(), dsound, new GdiPlus(),
         new ImageHlp(), new Imm32(), new Msacm32(), new Msvcrt(), new Msvfw32(),
-        new Ole32(), new Oleaut32(), new SmackW32(), new Version(),
+        new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),
         new WinMM(), new XInput1_3(),
     ]) owner.registerSavestate();
     return { registry: savestateParticipants, legacyCpu };

@@ -20,6 +20,7 @@ import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { videoEngine } from "../../../video/video-engine";
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, type AudioContainer } from "@bottleship/formats/audio";
+import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import { FilterGraphObject } from "./com-objects";
 import {
     IID_IGraphBuilder,
@@ -97,8 +98,19 @@ export class Quartz implements IModule {
     vtables: Record<string, VTableInfo> = {};
     private process!: Process;
 
+    registerSavestate(): () => void {
+        FilterGraphObject.registerSavestateCodec();
+        return savestateParticipants.add({
+            id: 'quartz', version: 1, order: 66, covers: ["quartz"],
+            schema: { resources: "quartz-filter-graph-v1" },
+            capture: () => null,
+            restore: () => {},
+        });
+    }
+
     initialize(process: Process): void {
         this.process = process;
+        if (savestatesEnabled()) this.registerSavestate();
 
         // Register interfaces in the registry
         const interfaceRegistry = InterfaceRegistry.getInstance();

@@ -10,6 +10,7 @@ const { registry, legacyCpu } = registerGoldenParticipants();
 const current = registry.schemas();
 const url = (name: string) => new URL(`../../fixtures/savestate-golden/${name}.bss`, import.meta.url);
 const baseline = decodeSavestate(new Uint8Array(await Bun.file(url("wwt-baseline")).arrayBuffer()));
+const extended = decodeSavestate(new Uint8Array(await Bun.file(url("graphics-and-quartz")).arrayBuffer()));
 const previous = decodeSavestate(new Uint8Array(await Bun.file(url("older-sections")).arrayBuffer()));
 
 const capture = {
@@ -28,12 +29,12 @@ describe("saved participant schemas", () => {
     test("every participant has a fixed reference section", () => {
         const ids = [...new Set(PARTICIPANT_IDS)].sort();
         expect(Object.keys(current).sort()).toEqual(ids);
-        expect([...baseline.sections.keys()].sort()).toEqual(ids);
-        expect(Object.keys(baseline.header.key.participants).sort()).toEqual(ids);
+        expect([...new Set([...baseline.sections.keys(), ...extended.sections.keys()])].sort()).toEqual(ids);
+        expect([...new Set([...Object.keys(baseline.header.key.participants), ...Object.keys(extended.header.key.participants)])].sort()).toEqual(ids);
         expect(legacyCpu).toEqual(legacySchema);
     });
 
-    for (const [label, saved] of [["baseline", baseline], ["previous versions", previous]] as const) {
+    for (const [label, saved] of [["baseline", baseline], ["previous versions", previous], ["graphics and Quartz", extended]] as const) {
         test(`${label}: all sections still match or have a migration`, () => {
             expect(compatibility(saved)).toEqual([]);
             expect([...saved.sections.keys()].sort()).toEqual(Object.keys(saved.header.key.participants).sort());
@@ -45,7 +46,7 @@ describe("saved participant schemas", () => {
     }
 
     for (const [id, saved] of [
-        ["d3d8", baseline], ["d3d9", baseline], ["ddraw", previous],
+        ["d3d8", baseline], ["d3d9", baseline], ["d3d9", extended], ["quartz", extended], ["ddraw", previous],
         ["dsound", previous], ["winmm", previous], ["imagehlp", baseline],
         ["msvfw32", baseline], ["mss32", previous],
     ] as const) {

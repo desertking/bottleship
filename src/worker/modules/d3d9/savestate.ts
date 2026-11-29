@@ -218,7 +218,7 @@ const {
     ...persistedDeviceFields
 } = D3D9_DEVICE_FIELDS;
 
-export const D3D9_SCHEMA = {
+const D3D9_V1_SCHEMA = {
     device: persistedDeviceFields,
     tracker: D3D9_TRACKER_FIELDS,
     streams: D3D9_STREAM_FIELDS,
@@ -266,7 +266,7 @@ export const D3D9_SCHEMA = {
             faces: true,
         }),
         buffer: stateKeys<SavedBufferObject>({ ptr: true, devicePtr: true, meta: true, store: true }),
-        bufferStore: stateKeys<SavedBuffer>({ size: true, pool: true, kind: true, guestPtr: true, data: true }),
+        bufferStore: stateKeys<Omit<SavedBuffer, "lock">>({ size: true, pool: true, kind: true, guestPtr: true, data: true }),
         volume: stateKeys<SavedVolume>({
             ptr: true, devicePtr: true, width: true, height: true, depth: true, levels: true, usage: true, pool: true,
             format: true, levelData: true, levelObjects: true,
@@ -307,6 +307,19 @@ function vtableNames(): Map<number, string> {
 function name32(ptr: number): string {
     return `0x${(ptr >>> 0).toString(16)}`;
 }
+
+export const D3D9_SCHEMA = {
+    ...D3D9_V1_SCHEMA,
+    vertexBufferStore: {
+        ...D3D9_VERTEX_BUFFER_FIELDS,
+        lockedPtrs: "derive", lockedSizes: "save", lockedOffsets: "save", nestedLocks: "save",
+    },
+    saved: {
+        ...D3D9_V1_SCHEMA.saved,
+        bufferStore: stateKeys<SavedBuffer>({ size: true, pool: true, kind: true, guestPtr: true, data: true, lock: true }),
+    },
+    vertexLock: ["offset", "size", "nested", "flags", "discarded"],
+};
 
 export async function prepareD3D9(): Promise<void> {
     readbackResult = null;
@@ -587,6 +600,14 @@ export function eachSavedBlob(state: D3D9SavedState, visit: (hash: string, bytes
 }
 
 export function verifyD3D9(state: D3D9SavedState, blob: BlobSource): void {
+    for (const { ptr, store } of state.vertexBuffers) {
+        const lock = store.lock;
+        if (!lock) continue;
+        if (![lock.offset, lock.size, lock.nested, lock.flags].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) ||
+            lock.offset + lock.size > store.size || typeof lock.discarded !== "boolean") {
+            throw new Error(`d3d9: invalid saved lock for vertex buffer ${name32(ptr)}`);
+        }
+    }
     eachSavedBlob(state, (hash, bytes, what) => {
         let data: Uint8Array;
         try {
@@ -841,7 +862,8 @@ function splitEncodeErrors(): number {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 1, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 2, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        migrations: { 1: { schemaHash: "420e07fb58d49c1d", migrate: s => s } },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),
         capture: (io) => captureD3D9(io) as unknown as SaveValue,

@@ -211,7 +211,7 @@ export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
     kind: "d3d9",
     logCategory: LogCategory.D3D9,
     recorded: [...RECORDED,
-        "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
+        "writeVertexBufferContents", "restoreVertexBufferLock", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
         "restoreTransform", "restoreDeviceWindow", "restoreRecordingEntries", "restoreShaderBooleanMasks",
         "createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
     ],

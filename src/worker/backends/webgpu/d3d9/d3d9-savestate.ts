@@ -200,9 +200,6 @@ export function refuseIfLocked(device: D3D9Device, devicePtr: number): void {
     if (d.mipLevelLocks.size > 0) throw new CaptureRefusal(`d3d9: ${who} has a texture mip level locked`);
     if (d.cubeFaceLocks.size > 0) throw new CaptureRefusal(`d3d9: ${who} has a cube face locked`);
     if (d.suppressStateBlockRecording === true) throw new CaptureRefusal(`d3d9: ${who} is applying a state block`);
-    for (const [handle, index] of liveStoreEntries(d.vertexBuffers)) {
-        if (d.vertexBuffers.isLocked(index) || priv(d.vertexBuffers).nestedLocks.has(index)) throw new CaptureRefusal(`d3d9: vertex buffer 0x${handle.toString(16)} is locked`);
-    }
     for (const [handle, index] of liveStoreEntries(d.indexBuffers)) {
         if (d.indexBuffers.lockedRange(index) !== null || priv(d.indexBuffers).nestedLocks.has(index)) throw new CaptureRefusal(`d3d9: index buffer 0x${handle.toString(16)} is locked`);
     }
@@ -223,12 +220,21 @@ export function liveStoreEntries(store: VertexBufferStore | IndexBufferStore | T
     return out.sort((a, b) => a[0] - b[0]);
 }
 
+export interface SavedVertexLock {
+    offset: number;
+    size: number;
+    nested: number;
+    flags: number;
+    discarded: boolean;
+}
+
 export interface SavedBuffer {
     size: number;
     pool: number;
     kind: number;
     guestPtr: number;
     data: string | null;
+    lock?: SavedVertexLock;
 }
 
 /** @transient(the last copy handed to the blob store per buffer array; reused while the bytes are equal, so an unchanged buffer is not hashed again) */
@@ -258,9 +264,17 @@ export function captureVertexBuffer(device: D3D9Device, ptr: number, io: Io): Sa
     const index = store.getIndex(ptr);
     if (index === null) return null;
     const data = store.getData(index);
+    const range = store.lockedRange(index);
+    const lock = range && {
+        ...range,
+        nested: priv(store).nestedLocks.get(index) ?? 0,
+        flags: priv(device).vbLastLockFlags.get(index) ?? 0,
+        discarded: priv(device).discardedVb.has(index),
+    };
     return {
         size: store.getSize(index), pool: store.getPool(index), kind: store.getFvf(index),
         guestPtr: store.getGuestPtr(index), data: data && data.length > 0 ? io.blob(stableCopy(data)) : null,
+        ...(lock && { lock }),
     };
 }
 
@@ -286,6 +300,10 @@ export function adoptVertexBuffer(device: D3D9Device, ptr: number, s: SavedBuffe
     if (device.createVertexBuffer(ptr, s.size, s.kind, s.pool, s.guestPtr) === 0) throw new Error(`d3d9: ${what} could not be recreated`);
     if (s.data !== null && !device.writeVertexBufferContents(ptr, savedBytes(s.data, blob, s.size, what))) {
         throw new Error(`d3d9: the contents of ${what} could not be written back`);
+    }
+    if (s.lock) {
+        const { offset, size, nested, flags, discarded } = s.lock;
+        device.restoreVertexBufferLock(ptr, offset, size, nested, flags, discarded);
     }
 }
 

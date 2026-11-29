@@ -117,11 +117,16 @@ const GDI32_V3_SCHEMA = {
     userImage: USER_IMAGE_FIELDS,
 } as const;
 
-export const GDI32_SCHEMA = {
+const GDI32_V4_SCHEMA = {
     ...GDI32_V3_SCHEMA,
     state: keys<Gdi32State>({ context: true, regions: true, nextMetafile: true, painting: true, fonts: true }),
     fonts: keys<FontResourceState>({ installed: true, memoryHandles: true, nextMemoryHandle: true }),
     installedFont: keys<SavedFontResource>({ key: true, bytes: true, references: true }),
+} as const;
+
+export const GDI32_SCHEMA = {
+    ...GDI32_V4_SCHEMA,
+    patternBrush: ['kind', 'sourceBitmap', 'tile'],
 } as const;
 
 export function captureGdi32State(): Gdi32State {
@@ -151,8 +156,9 @@ export function registerGdi32Participants(): void {
         restore: (d: Record<string, SaveValue>) => restoreUserImage(d),
     });
     savestateParticipants.add({
-        id: 'gdi32', version: 4, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
+        id: 'gdi32', version: 5, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
         migrations: {
+            4: { schemaHash: schemaHash(GDI32_V4_SCHEMA as unknown as SaveValue), migrate: s => s },
             3: {
                 schemaHash: schemaHash(GDI32_V3_SCHEMA as unknown as SaveValue),
                 migrate: s => {

@@ -107,6 +107,22 @@ describe("GDI context", () => {
         expect(fresh.hdcStates.get(memDc!.hdc)!.appliedFont).toBe("");
     });
 
+    test("restores pattern brush pixels after the source bitmap is gone", () => {
+        const source = populated();
+        const tile = new FakeCanvas(2, 1);
+        const pixels = new Uint8ClampedArray([11, 22, 33, 255, 44, 55, 66, 255]);
+        tile.getContext().putImageData(new FakeImageData(pixels, 2, 1), 0, 0);
+        const brush = source.nextHgdiobj++;
+        source.objects.set(brush, { handle: brush, type: "BRUSH", data: { kind: "pattern", sourceBitmap: 99, tileCanvas: tile } });
+        const state = structuredClone(source.captureState());
+        const fresh = populated();
+        fresh.restoreState(state);
+        const restored = fresh.objects.get(brush)!.data;
+        expect(restored.sourceBitmap).toBe(99);
+        expect(restored.tileCanvas.getContext("2d").getImageData(0, 0, 2, 1).data).toEqual(pixels);
+        expect(bytes(fresh.captureState())).toEqual(bytes(state));
+    });
+
     test("refuses while a bitmap is still being decoded", () => {
         const gdi = populated();
         gdi.bitmapImageBitmapCache.set(0x30001, new Promise(() => undefined));
