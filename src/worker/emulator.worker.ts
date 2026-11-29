@@ -48,7 +48,7 @@ setChildSessionPublisher((port, record) => {
 let hostJitMode: HostJitMode = "on";
 const wwtOnly = import.meta.env.VITE_CPU_BACKEND !== "v86";
 // @transient(worker CPU backend applies to all guest sessions in this worker)
-let cpuBackend: "v86" | "wwt" = wwtOnly ? "wwt" : "v86";
+let cpuBackend: "v86" | "wwt" = wwtOnly || import.meta.env.VITE_WWT_DEFAULT === "1" ? "wwt" : "v86";
 // @transient(a worker cannot replace its initialized CPU backend in place)
 let cpuBackendLocked = false;
 // @transient(explicit page CPU mode; manifests are resolved independently on each boot)
@@ -2874,6 +2874,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
   if (earlyDeploymentFlags) await earlyDeploymentFlags;
   try {
+    const staged = !wwtOnly && import.meta.env.VITE_WWT_EXPERIMENT === "1" &&
+      hostJitMode !== "off" && (globalThis as { __wwtStagedStart?: boolean }).__wwtStagedStart === true;
+    if (staged) cpuBackend = "v86";
     const wwt = cpuBackend === "wwt";
     const createWwtRuntime = async () => {
       const { createWwtCpu } = await import("./wwt/cpu");
@@ -2897,8 +2900,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         threadId: System.getInstance().scheduler.getCurrentThreadId(),
       }));
     };
-    const staged = !wwtOnly && !wwt && import.meta.env.VITE_WWT_EXPERIMENT === "1" &&
-      hostJitMode !== "off" && (globalThis as { __wwtStagedStart?: boolean }).__wwtStagedStart === true;
     let v86 = await (wwtOnly || wwt ? createWwtRuntime() : createV86Runtime(canvas, ramSize, staged));
     if (previousWwt) {
       previousWwt.dispose();
