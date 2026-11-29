@@ -12,8 +12,16 @@ const [compilerBytes, hypercall, d3d9Arena] = await Promise.all([
     load("wwt-provider/wwt_wasm.wasm"), load("wwt-hypercall.wasm"), load("wwt-d3d9-arena.wasm"),
 ]);
 
-const fast = await WwtCompiler.fromBytes(await load("wwt-provider/wwt_abi11.wasm"), true);
-assert.equal(fast.cacheId, WWT_ABI11_SHA256, "The fast compiler must match the pinned BottleShip artifact");
+const fastBytes = await load("wwt-provider/wwt_abi11.wasm");
+const fast = await WwtCompiler.fromBytes(fastBytes, true, false, true);
+const strict = await WwtCompiler.fromBytes(fastBytes, true);
+assert.equal(fast.sourceDigest, WWT_ABI11_SHA256, "The fast compiler must match the pinned BottleShip artifact");
+assert.equal(fast.cacheId, fast.sourceDigest, "The default mode must use the offline package compiler ID");
+assert.notEqual(strict.cacheId, fast.cacheId, "Strict and relaxed translations must have separate cache keys");
+// FLD1; FADD ST(0), ST(0); RET
+const x87Code = Uint8Array.of(0xd9, 0xe8, 0xd8, 0xc0, 0xc3);
+assert.notDeepEqual(fast.translate(x87Code, 0x20000, [], 4 << 20),
+    strict.translate(x87Code, 0x20000, [], 4 << 20), "The x87 policy must reach the Wasm translator");
 assert.equal(fast.abi.version, 11);
 assert(WebAssembly.validate(fast.kernel()), "Invalid ABI 11 i386 kernel");
 console.log("WWT fast compiler OK (ABI 11 with OSR preemption)");

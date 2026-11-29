@@ -7,7 +7,7 @@ const FLAG_INLINE_PAGE_WALK = 1 << 8;
 const FLAG_LINKED_PE = 1 << 9;
 const FLAG_SMC_DEOPT = 1 << 10;
 const FLAG_MEM_TRAPS = 1 << 4;
-const FLAG_RELAXED_X87 = 1 << 11;
+const FLAG_STRICT_X87 = 1 << 11;
 
 type X87Import = (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => bigint;
 
@@ -125,7 +125,7 @@ export class WwtCompiler {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
-            return fixedLimit | (this.relaxedX87 ? FLAG_RELAXED_X87 : 0) | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+            return fixedLimit | (this.relaxedX87 ? 0 : FLAG_STRICT_X87) | (this.memTraps ? FLAG_MEM_TRAPS : 0)
                 | (this.abi.fault.SMC_CHECK !== undefined ? FLAG_SMC_DEOPT : 0);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)

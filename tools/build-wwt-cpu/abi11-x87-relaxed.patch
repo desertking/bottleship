@@ -6,7 +6,7 @@ index ba2a8a5..a17de76 100644
  const FLAG_MEM64: u32 = 8;
  const FLAG_MEM_TRAPS: u32 = 16;
  const FLAG_SMC_DEOPT: u32 = 1 << 10;
-+const FLAG_RELAXED_X87: u32 = 1 << 11;
++const FLAG_STRICT_X87: u32 = 1 << 11;
  
  fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
      let mut cfg = cfg;
@@ -14,7 +14,7 @@ index ba2a8a5..a17de76 100644
      cfg.codegen.smc_checks = sc;
      cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
      cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
-+    cfg.lift.relaxed_x87 = flags & FLAG_RELAXED_X87 != 0;
++    cfg.lift.relaxed_x87 = flags & FLAG_STRICT_X87 == 0;
      let mode = if flags & FLAG_X64 != 0 {
          wwt::ir::Mode::X64
      } else {
