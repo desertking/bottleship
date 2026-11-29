@@ -6,6 +6,8 @@
 // assert what the code does TODAY. Pin first, slice second.
 
 import { afterEach, beforeEach, describe, it, expect } from 'bun:test';
+import { CallbackManager } from '../../src/worker/core/thunking/callback-manager';
+import { cpuViewsForBuffer } from '../../src/worker/core/cpu/cpu-views';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { Logger } from '../../src/worker/core/logger';
 import { stubRegistry } from '../../src/worker/core/diagnostics/stub-registry';
@@ -45,6 +47,36 @@ describe('ThunkDispatcher — instantiation', () => {
     it('constructs in isolation with a fake v86 (no WASM/DOM)', () => {
         expect(mkDispatcher()).toBeTruthy();
     });
+});
+
+it('rebinds the thunk port and callbacks when two CPUs share guest memory', () => {
+    const buffer = new SharedArrayBuffer(0x20000);
+    const mem8 = new Uint8Array(buffer, 0x2000, 0x10000);
+    const emulatorAt = (cpuStateBase: number) => {
+        const views = cpuViewsForBuffer(buffer, cpuStateBase);
+        const ports: Array<{ write32(id: number): void } | undefined> = [];
+        return { mem8, cpu: {
+            cpuStateBase, reg32: views.reg32, instruction_pointer: views.instructionPointer,
+            flags: views.flags, io: { ports },
+        } };
+    };
+    const v86 = emulatorAt(0);
+    const wwt = emulatorAt(0x16000);
+    const d = mkDispatcher();
+    const callbacks = new CallbackManager(v86, d.thunkGenerator, () => mem8);
+    d._callbackManager = callbacks;
+    d.handlePortWrite = (id: number) => { d.cachedReg32Raw[0] = id; };
+
+    d.bindEmulator(v86);
+    v86.cpu.io.ports[0xb077]!.write32(17);
+    d.bindEmulator(wwt);
+    wwt.cpu.io.ports[0xb077]!.write32(22);
+
+    expect(v86.cpu.reg32[0]).toBe(17);
+    expect(wwt.cpu.reg32[0]).toBe(22);
+    expect(d.callbackManager).toBe(callbacks);
+    expect((callbacks as unknown as { v86: unknown }).v86).toBe(wwt);
+    expect(d.cachedDataView.byteOffset).toBe(mem8.byteOffset);
 });
 
 describe('ThunkDispatcher — failed sync call ABI', () => {
