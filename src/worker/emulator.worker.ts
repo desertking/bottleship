@@ -2061,7 +2061,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const recording = (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording;
     const hotEnabled = deployment.wwtHot === true && !recording;
     const warm = active instanceof WwtEmulator
-      ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled)
+      ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true)
       : undefined;
     if (active instanceof WwtEmulator && hotEnabled) {
       const publishWarmActivity = () => {
@@ -3072,6 +3072,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
       system.services.render.onFirstPresent(() => {
         bootMark("first-present");
+        const engine = system.process?.v86;
+        if (engine instanceof WwtEmulator) engine.cpu.startWarmDemand();
         setBootOverlayActive(false);
         (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.markFirstFrame();
         (globalThis as { __wgbBlockCache?: { setProfilePhase(phase: string): void } }).__wgbBlockCache?.setProfilePhase("gameplay");

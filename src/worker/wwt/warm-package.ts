@@ -152,8 +152,11 @@ export class WwtWarmPackage {
         manifestLoaded: false, demandPending: false,
     };
     readonly ready: Promise<void> = Promise.resolve();
+    private demandAllowed: boolean;
+    private demandStarted = false;
 
-    constructor(root: string | undefined, compilerHash: string, private readonly measureDownloads = false) {
+    constructor(root: string | undefined, compilerHash: string, private readonly measureDownloads = false, deferDemand = false) {
+        this.demandAllowed = !deferDemand;
         if (!root) return;
         let base: URL;
         try { base = new URL(root, globalThis.location.href); } catch { return; }
@@ -201,16 +204,22 @@ export class WwtWarmPackage {
                 if (this.controller.signal.aborted) return;
                 this.manifest = manifest;
                 this.stats.manifestLoaded = true;
-                if (manifest.demand) {
-                    this.stats.demandPending = true;
-                    void this.loadDemand(root, manifest.demand).finally(() => { this.stats.demandPending = false; });
-                }
+                if (this.demandAllowed) this.startDemand();
             } finally {
                 await reader.cancel().catch(() => {});
             }
         } catch {
             if (!this.controller.signal.aborted) this.stats.errors++;
         }
+    }
+
+    startDemand(): void {
+        this.demandAllowed = true;
+        const spec = this.manifest?.demand;
+        if (!this.root || !spec || this.demandStarted || this.controller.signal.aborted) return;
+        this.demandStarted = true;
+        this.stats.demandPending = true;
+        void this.loadDemand(this.root, spec).finally(() => { this.stats.demandPending = false; });
     }
 
     profile(digest: string): readonly number[] {

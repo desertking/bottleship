@@ -522,11 +522,13 @@ export class WwtCpu {
         return { ...this.machine.translationStats, contract: { ...this.contract }, untranslatable: [...this.untranslatable], peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
     }
 
-    prepareWarmPackage(url?: string, recording?: unknown, hot = false) {
+    prepareWarmPackage(url?: string, recording?: unknown, hot = false, deferDemand = false) {
         if (!this.machine.wallClock) return;
         this.machine.hotBlocks = hot ? new WwtHotBlocks() : undefined;
-        return this.machine.prepareWarmPackage?.(url, recording, hot);
+        return this.machine.prepareWarmPackage?.(url, recording, hot, deferDemand);
     }
+
+    startWarmDemand(): void { this.machine.startWarmDemand?.(); }
 
     drainWarmActivity() {
         return { blocks: this.machine.hotBlocks?.drain(), stats: this.machine.warmStats?.() };

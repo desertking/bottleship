@@ -55,12 +55,27 @@ test("a 2 GiB warm package prepares demand modules before the rest of the stream
         expect(server.lookupDemand(address, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
         expect(server.stats.demandBytes).toBe(wasm.length);
 
+        stream?.close();
+        const deferred = new WwtWarmPackage("/game/wwt", compiler, false, true);
+        try {
+            await deferred.ready;
+            expect(demandRequests).toBe(1);
+            expect(deferred.stats.demandPending).toBe(false);
+            deferred.startDemand();
+            deferred.startDemand();
+            for (let i = 0; i < 100 && deferred.stats.demandPrepared === 0; i++) await Bun.sleep(5);
+            expect(demandRequests).toBe(2);
+            expect(deferred.lookupDemand(address, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        } finally {
+            deferred.close();
+        }
+
         manifest.demand.size++;
         const oversized = new WwtWarmPackage("/game/wwt", compiler);
         try {
             await oversized.ready;
             expect(oversized.stats.errors).toBe(1);
-            expect(demandRequests).toBe(1);
+            expect(demandRequests).toBe(2);
         } finally {
             oversized.close();
         }

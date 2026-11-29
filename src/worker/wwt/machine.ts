@@ -106,14 +106,16 @@ export class BottleShipMachine implements WwtMachine {
     private warmRecorder?: WwtWarmRecorder;
     hotBlocks?: import("./hot-blocks").WwtHotBlocks;
 
-    async prepareWarmPackage(url?: string, recording?: unknown, measure?: boolean): Promise<void> {
+    async prepareWarmPackage(url?: string, recording?: unknown, measure?: boolean, deferDemand?: boolean): Promise<void> {
         if (this.guestOffset && (url || recording)) throw new Error("Relocated RAM cannot use existing WWT warm packages");
         this.warmPackage?.close();
         this.warmRecorder?.close();
-        this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId, measure) : undefined;
+        this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId, measure, deferDemand) : undefined;
         this.warmRecorder = await WwtWarmRecorder.open(recording, this.compiler.cacheId);
         await this.warmPackage?.ready;
     }
+
+    startWarmDemand(): void { this.warmPackage?.startDemand(); }
 
     warmProfile(digest: string): readonly number[] { return this.warmPackage?.profile(digest) ?? []; }
     warmStats() { return this.warmPackage && { ...this.warmPackage.stats }; }
