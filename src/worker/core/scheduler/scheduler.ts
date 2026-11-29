@@ -4872,6 +4872,20 @@ export class Scheduler {
     // Async Completion (ThunkDispatcher interface)
     // ═══════════════════════════════════════════════════════════════════════
 
+    parkWwtProbe(cpu: V86Cpu): (() => void) | undefined {
+        const thread = this.getCurrentThread();
+        if (!thread || thread.state !== ThreadState.RUNNING) return;
+        const context = this.saveCurrentThreadContext(cpu);
+        this.blockThread(thread, WaitReason.ASYNC_THUNK, [], false, null, false, 0, context);
+        this.requestSwitch();
+        return () => {
+            if (this.threads.get(thread.id) === thread && thread.state === ThreadState.WAITING
+                && thread.context === context && thread.waitInfo?.reason === WaitReason.ASYNC_THUNK) {
+                this.wakeThread(thread, context.eax);
+            }
+        };
+    }
+
     wakeThreadForAsyncCompletion(threadId: number): boolean {
         const thread = this.threads.get(threadId);
         if (!thread) return false;

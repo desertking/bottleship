@@ -4209,6 +4209,15 @@ function resumeEmulator(): void {
   if (raced) void raced.then(kick, kick);
 }
 // Harness hooks (cmds/time.ts park, cmds/breakpoints.ts pause/resume, eip-breaks).
+(globalThis as any).__a2InstallV2RenderProbe = async () => {
+  if ((globalThis as { __a2V2Probe?: boolean }).__a2V2Probe !== true) throw new Error("V2 probe is disabled");
+  const system = System.getInstance();
+  const cpu = system.process?.v86?.cpu;
+  if (!cpu?.machine) throw new Error("Expected the WWT CPU");
+  const { installV2RenderProbe } = await import("./wwt/v2-render-probe");
+  return installV2RenderProbe(cpu.machine, cpu, () => system.scheduler.getCurrentThreadId(),
+    () => system.scheduler.parkWwtProbe(cpu), () => system.services.render.getGuestPresentSerial());
+};
 (globalThis as any).__harnessPause = pauseEmulator;
 (globalThis as any).__harnessResume = resumeEmulator;
 

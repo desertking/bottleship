@@ -844,7 +844,7 @@ export class WwtCpu {
         this.bytes.set(this.independentMmxRegisters, cpu + A.MMX);
     }
 
-    private publishGuestState(cpu: number, eip: number): void {
+    publishGuestState(cpu: number, eip: number): void {
         const A = this.machine.abi.cpu;
         if (A.RETIRED_INSNS !== undefined) this.instruction_counter[0] = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
         this.reg32.set(this.words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8));

@@ -97,6 +97,16 @@ export class BottleShipMachine implements WwtMachine {
     private parkExit?: { address: number; publish: (cpu: number, pc: number) => void };
     private entryTrampoline?: WebAssembly.Module;
     private physx?: PhysxBinding;
+    private probeEntry?: { pc: number; decide: (cpu: number) => number };
+
+    get probeCompiler() { return { module: this.compiler.module, relaxed: this.compiler.relaxedX87 }; }
+
+    setProbeEntry(pc: number, decide: (cpu: number) => number): void {
+        if (this.probeEntry || this.parkExit?.address === pc) throw new Error("WWT probe entry is already in use");
+        this.probeEntry = { pc, decide };
+        const slot = this.lookup(pc);
+        if (slot > 1) this.wrapEntry(slot, decide);
+    }
     readonly natives: Record<string, WebAssembly.ImportValue> = {};
     private readonly lookupL1;
     private readonly bytes;
@@ -1254,6 +1264,7 @@ export class BottleShipMachine implements WwtMachine {
         this.entriesByPage.get(page)!.add(pc);
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
         if (this.physx?.stats.active) this.wrapPhysxEntry(pc, slot);
+        if (this.probeEntry?.pc === pc) this.wrapEntry(slot, this.probeEntry.decide);
     }
 
     eflags(cpu: number): number {
