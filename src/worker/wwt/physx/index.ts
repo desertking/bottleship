@@ -32,12 +32,12 @@ export function physxMode(value: unknown): PhysxMode | undefined {
     return undefined;
 }
 
-function matchCode(bytes: Uint8Array, signature: Signature, root: number, section: Section) {
+function matchCode(bytes: Uint8Array, signature: Signature, root: number, section: Section, fixedLayout = false) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const ids = new Map([[signature.root, root]]);
     const pages = new Set<number>();
     for (const block of signature.blocks) {
-        const pc = ids.get(block.id);
+        const pc = fixedLayout ? block.id : ids.get(block.id);
         const code = block.bytes.match(/../g)!.map(hex => Number.parseInt(hex, 16));
         if (pc === undefined || pc < section.start || pc + code.length > section.end) return;
         for (let page = pc >>> 12, last = (pc + code.length - 1) >>> 12; page <= last; page++) {
@@ -99,7 +99,7 @@ export async function bindPhysx(machine: BottleShipMachine, mode: PhysxMode, mod
     if (mode !== "filter") {
         const shapeRoutine = actor.ids.get(0xae11b0);
         if (shapeRoutine === undefined || shapeRoutine + 0xdf !== boundsSignature.root) return;
-        const bounds = matchCode(bytes, boundsSignature, boundsSignature.root, actor.section);
+        const bounds = matchCode(bytes, boundsSignature, boundsSignature.root, actor.section, true);
         if (!bounds) return;
         bounds.pages.forEach(page => actor.pages.add(page));
         split = boundsSignature.root;

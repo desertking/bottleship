@@ -4,8 +4,8 @@
          }
      }
  
-+    /// Tail-chain a constant exit inside guest RAM through the live lookup.
-+    /// The table still observes SMC invalidation and miss handling.
++
++
 +    fn chain_direct_exit(&mut self, addr: u32) {
 +        self.residue.lookups += 1;
 +        self.emit(W::LocalGet(0));
