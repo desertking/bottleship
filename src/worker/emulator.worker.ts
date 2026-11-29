@@ -1,6 +1,7 @@
 import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig } from "../deployment-config";
 import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
+import { physxMode } from "./wwt/physx";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
@@ -2059,7 +2060,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       ? new URL(deployment.wwtWarm, gameBase).href : undefined);
     const active = system.process?.v86;
     const recording = (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording;
-    const hotEnabled = deployment.wwtHot === true && !recording;
+    const hotEnabled = deployment.spielerpakete !== false && deployment.wwtHot === true && !recording;
     const warm = active instanceof WwtEmulator
       ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true)
       : undefined;
@@ -2481,6 +2482,18 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       return;
     }
     bootMark("pe-loaded");
+    const workerFlags = globalThis as { __wwtPhysx?: unknown; __wwtPhysxStats?: unknown };
+    const requestedPhysx = physxMode(workerFlags.__wwtPhysx ?? deployment.wwtPhysx);
+    workerFlags.__wwtPhysxStats = undefined;
+    const enablePhysx = async () => {
+      const process = system.process;
+      if (!requestedPhysx || !(process?.v86 instanceof WwtEmulator)) return;
+      const generation = process.resetGeneration;
+      await process.v86.cpu.enablePhysx(requestedPhysx, () =>
+        system.process === process && process.resetGeneration === generation ? process.moduleRegistry.getAllModules() : []
+      ).then(stats => { workerFlags.__wwtPhysxStats = stats; }).catch(error =>
+        Logger.warn(LogCategory.SYSTEM, `[WWT] PhysX: ${error}`));
+    };
     if (savestatesEnabled()) {
       pauseEmulator();
       let savestateStep = "participants";
@@ -2557,6 +2570,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       } finally {
         await startupWwt?.finishStartupPeAot(!restored && loadFailed === null);
         if (loadFailed === null) {
+          if (requestedPhysx) await enablePhysx();
           if (!(aotState.ready && "loaded" in aotState.ready && aotState.ready.loaded > 0)) resumeRestoredServices();
           resumeEmulator();
           if (startupWwt) framePacer.start();
@@ -2571,6 +2585,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         return;
       }
     }
+
+    if (requestedPhysx && !savestatesEnabled()) await enablePhysx();
 
     const recordAotBoot = (loaded: Prepared, replayed: unknown, ms: number, late: boolean) => {
       aotFlags.__aotBoot = { loaded, replayed, ms, late };

@@ -1,3 +1,5 @@
+import { bindPhysx, type PhysxMode, type PhysxModule } from "./physx";
+import { BottleShipMachine } from "./machine";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
@@ -520,6 +522,14 @@ export class WwtCpu {
 
     getTranslationStats() {
         return { ...this.machine.translationStats, contract: { ...this.contract }, untranslatable: [...this.untranslatable], peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
+    }
+
+    async enablePhysx(mode: PhysxMode, modules: () => Iterable<PhysxModule>) {
+        if (!(this.machine instanceof BottleShipMachine)) return;
+        const binding = await bindPhysx(this.machine, mode, modules);
+        if (!binding) return;
+        this.machine.setPhysx(binding);
+        return binding.stats;
     }
 
     prepareWarmPackage(url?: string, recording?: unknown, hot = false, deferDemand = false) {

@@ -31,6 +31,8 @@ export interface DeploymentConfig {
     /** Keep bulk WWT demand artifacts off the first-frame network path. */
     wwtWarmDeferDemand?: boolean;
     wwtHot?: boolean;
+    spielerpakete?: boolean;
+    wwtPhysx?: "off" | "filter" | "bounds" | "shape";
     wwtAot?: "off";
     /** Worker flags set before the game boots, as names (true) or a name→value map. */
     workerFlags?: string[] | Record<string, unknown>;

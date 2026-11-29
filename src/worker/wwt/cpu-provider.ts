@@ -5,7 +5,7 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import type { WarmPackageStats } from "./warm-package";
 
-export const WWT_ABI11_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
+export const WWT_ABI11_SHA256 = "c453251140198a2cbd91dbc24f57c1b9f4bdd70250cc3609828d81ade925ee15";
 
 export interface WwtAbi {
     version: number;

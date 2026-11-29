@@ -4,6 +4,7 @@ import { notePeAotLookup, peAotKey, planPeAot, readPeAot, writePeAot } from "./p
 import { compileAbi11Pe } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
 import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
+import type { PhysxBinding } from "./physx";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 
@@ -87,7 +88,8 @@ export class BottleShipMachine implements WwtMachine {
     private readonly cpus = new Set<number>();
     private tableUsed = 2;
     private parkExit?: { address: number; publish: (cpu: number, pc: number) => void };
-    private parkTrampoline?: WebAssembly.Module;
+    private entryTrampoline?: WebAssembly.Module;
+    private physx?: PhysxBinding;
     readonly natives: Record<string, WebAssembly.ImportValue> = {};
     private readonly lookupL1;
     private readonly bytes;
@@ -136,7 +138,7 @@ export class BottleShipMachine implements WwtMachine {
     onMmio?: WwtMachine["onMmio"];
     onMiss = (cpu: number, address: number): number => this.translateAt(cpu, address >>> 0);
 
-    constructor(private readonly compiler: WwtCompiler, readonly guestLimit: number,
+    constructor(readonly compiler: WwtCompiler, readonly guestLimit: number,
         private readonly regionWindow = TRANSLATION_WINDOW, private readonly regionOpt = 1,
         sharedRam?: { memory: WebAssembly.Memory; offset: number }) {
         if (![PAGE, TRANSLATION_WINDOW, 0x10000, 0x40000].includes(regionWindow) || (regionOpt !== 0 && regionOpt !== 1)) {
@@ -242,6 +244,36 @@ export class BottleShipMachine implements WwtMachine {
     setL1(page: number, value: number): void { this.words[this.lookupL1 / 4 + page] = value; }
     lookup(address: number): number {
         return this.words[this.l1At(address >>> 12) / 4 + (address & (PAGE - 1))];
+    }
+
+    setPhysx(binding: PhysxBinding): void {
+        if (this.physx) this.physx.stats.active = false;
+        if (binding.split !== undefined) {
+            const page = binding.split >>> 12;
+            this.invalidateTranslationPages(page, page + 1);
+        }
+        this.physx = binding;
+        for (const pc of binding.entries.keys()) {
+            const slot = this.lookup(pc);
+            if (slot > 1) this.wrapPhysxEntry(pc, slot);
+        }
+    }
+
+    private invalidatePhysx(first: number, end: number): void {
+        const binding = this.physx;
+        if (!binding?.stats.active) return;
+        for (const page of binding.pages) {
+            if (page >= first && page < end) {
+                binding.stats.active = false;
+                return;
+            }
+        }
+    }
+
+    private wrapPhysxEntry(pc: number, slot: number): void {
+        const binding = this.physx;
+        const decide = binding?.stats.active ? binding.entries.get(pc) : undefined;
+        if (decide) this.wrapEntry(slot, decide);
     }
 
     private flushSmc(cpu: number): boolean {
@@ -361,6 +393,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     invalidateTranslationPages(first: number, end: number): boolean {
+        this.invalidatePhysx(first, end);
         let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => (pc >>> 12) >= first && (pc >>> 12) < end);
         for (let page = first; page < end && this.linkedPeBySource.size; page++) {
             const dependencies = this.linkedPeBySource.get(page);
@@ -455,8 +488,6 @@ export class BottleShipMachine implements WwtMachine {
     private wrapParkEntry(address: number, slot: number): void {
         const binding = this.parkExit;
         if (binding?.address !== address || !this.isParkInstruction(address)) return;
-        const original = this.table.get(slot);
-        if (typeof original !== "function") throw new Error("Missing WWT scheduler park entry");
         const decide = (cpu: number): number => {
             if (!this.isParkInstruction(address) || this.canExecute?.(address) === false ||
                 ((address & (PAGE - 1)) === PAGE - 1 && this.canExecute?.(address + 1) === false)) {
@@ -470,21 +501,25 @@ export class BottleShipMachine implements WwtMachine {
             binding.publish(cpu, address);
             return this.yieldAddress;
         };
-        // A park decision exits the kernel; otherwise tail-call the original entry.
-        // Both functions and the dispatcher use the same (cpu: i32) -> pc signature.
+        this.wrapEntry(slot, decide);
+    }
+
+    private wrapEntry(slot: number, decide: (cpu: number) => number): void {
+        const original = this.table.get(slot);
+        if (typeof original !== "function") throw new Error("Missing WWT translation entry");
         const body = [1, 1, 0x7f, 0x20, 0, 0x10, 0, 0x22, 1, 0x04, 0x40,
             0x20, 1, 0x0f, 0x0b, 0x20, 0, 0x12, 1, 0x0b];
         const name = (value: string) => [value.length, ...new TextEncoder().encode(value)];
         const section = (id: number, data: number[]) => [id, data.length, ...data];
         const imported = (field: string) => [...name("env"), ...name(field), 0, 0];
-        this.parkTrampoline ??= new WebAssembly.Module(Uint8Array.of(
+        this.entryTrampoline ??= new WebAssembly.Module(Uint8Array.of(
             0, 97, 115, 109, 1, 0, 0, 0,
             ...section(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
             ...section(2, [2, ...imported("decide"), ...imported("original")]),
             ...section(3, [1, 0]), ...section(7, [1, ...name("enter"), 0, 2]),
             ...section(10, [1, body.length, ...body]),
         ));
-        const wrapped = new WebAssembly.Instance(this.parkTrampoline, { env: { decide, original } });
+        const wrapped = new WebAssembly.Instance(this.entryTrampoline, { env: { decide, original } });
         this.table.set(slot, wrapped.exports.enter as WasmFn);
     }
 
@@ -584,7 +619,9 @@ export class BottleShipMachine implements WwtMachine {
             const alias = this.aliasJump(cpu, address);
             if (alias) return alias;
         }
-        const codeEnd = this.codeEnd?.(address) ?? this.guestLimit;
+        let codeEnd = this.codeEnd?.(address) ?? this.guestLimit;
+        const split = this.physx?.stats.active ? this.physx.split : undefined;
+        if (split !== undefined && address < split && address + this.regionWindow > split) codeEnd = Math.min(codeEnd, split);
         let end = Math.min(address + this.regionWindow, codeEnd, this.guestLimit);
         if (codeEnd >= this.guestLimit) {
             // Runtime-generated code can share an allocation with writable data.
@@ -921,6 +958,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     updateCodePermissions(first: number, end: number): boolean {
+        this.invalidatePhysx(first, end);
         if (!this.wallClock) return false;
         let invalidated = false;
         for (let page = first; page < end; page++) {
@@ -963,6 +1001,7 @@ export class BottleShipMachine implements WwtMachine {
         this.words[l2 / 4 + (pc & (PAGE - 1))] = slot;
         this.entriesByPage.get(page)!.add(pc);
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
+        if (this.physx?.stats.active) this.wrapPhysxEntry(pc, slot);
     }
 
     eflags(cpu: number): number {
