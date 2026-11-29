@@ -44,7 +44,7 @@ export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean,
         run(task: V2RenderTask) {
             const [image] = task.slices;
             if (image.address !== V2_IMAGE_START || image.bytes.length !== V2_IMAGE_END - V2_IMAGE_START
-                || task.state.length !== abi.SIZE || task.slices.length !== 3 || machine.canExecute!(task.returnPc)) {
+                || task.state.length !== abi.SIZE || task.slices.length !== 3 || task.returnPc === sentinel) {
                 throw new Error("Unexpected V2 render state");
             }
             for (const slice of task.slices) {
@@ -53,8 +53,16 @@ export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean,
                 }
             }
             const code = image.bytes.subarray(0, V2_CODE_END - V2_IMAGE_START);
-            if (codeReady && code.some((byte, index) => byte !== ram[V2_IMAGE_START + index])) {
-                throw new Error("V2 executable bytes changed");
+            if (codeReady) {
+                // The unpacked image includes writable pages. Refresh translations at
+                // the handoff before using any code that the guest changed between calls.
+                for (let offset = 0; offset < code.length; offset += 0x1000) {
+                    const page = V2_IMAGE_START + offset;
+                    const source = code.subarray(offset, offset + 0x1000);
+                    if (source.some((byte, i) => byte !== ram[page + i])) {
+                        machine.invalidateTranslationPages(page >>> 12, (page >>> 12) + 1);
+                    }
+                }
             }
             for (const slice of task.slices) ram.set(slice.bytes, slice.address);
             codeReady = true;
