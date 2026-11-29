@@ -9,14 +9,14 @@ import type { HarnessService } from "../service";
 import { guestMem } from "../serialize";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { libHleManager } from "../../core/hle-lib/lib-hle-manager";
-import { NATIVE_LEAVES } from "../../core/hle-lib/native-leaves";
+import { DELPHI_TRUNC, NATIVE_LEAVES } from "../../core/hle-lib/native-leaves";
 
 export function registerHleCommands(svc: HarnessService): void {
     svc.register("hleReport", () => {
         const cfg = EmulatorConfig.getInstance().hleLibs;
         const mem = guestMem();
         const nativeLeaves = libHleManager.getNativeLeafSites().map((s) => {
-            const leaf = NATIVE_LEAVES.find((l) => l.name === s.name && l.crt === s.crt);
+            const leaf = [...NATIVE_LEAVES, DELPHI_TRUNC].find((l) => l.name === s.name && l.crt === s.crt);
             const intact = !!leaf && !!mem
                 && leaf.replacement.every((b, i) => mem[s.address + i] === b);
             return { module: s.module, name: s.name, crt: s.crt, addr: "0x" + s.address.toString(16), intact };
