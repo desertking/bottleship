@@ -5,7 +5,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { checkStartImageAfterLoad, currentBootIdentity, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, type BootLayout, type BundleEntryKey } from "./savestate/host";
+import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerCoreParticipants } from "./savestate/core-participants";
@@ -234,6 +234,7 @@ import { bootMark, dumpBootTimeline } from "./core/boot-timer";
 import { setBootOverlayActive } from "./runtime/boot-status";
 import { ThreadState } from "./core/scheduler/types";
 import { libHleManager } from "./core/hle-lib/lib-hle-manager";
+import { prepareV2Synth, v2SynthReady } from "./core/hle-lib/libs/v2synth/descriptor";
 import { hookRegistry } from "./core/hooks";
 import { Galaxy } from "./modules/galaxy";
 import { registerWin32FastDispatch } from "./modules/win32-fast-dispatch";
@@ -3469,6 +3470,31 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         }
       }
       bootMark("hypercall-init-done");
+
+      const v2Requested = (globalThis as { __v2SynthHle?: boolean }).__v2SynthHle === true;
+      const v2Cpu = v86?.cpu || v86?.v86?.cpu;
+      if (v2Requested && v2Cpu?.syncGuestLeafSentinel === undefined
+        && typeof preemptionManager.getWasmExports()?.run_guest_until !== "function") {
+        Logger.warn(LogCategory.SYSTEM, "[v2synth] synchronous guest calls are unavailable on this CPU backend");
+      } else if (v2Requested) {
+        prepareV2Synth();
+        let v2Tries = 0;
+        const v2Timer = setInterval(() => {
+          v2Tries++;
+          if (v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
+          let staged = false;
+          let loaded = false;
+          try {
+            staged = startImageStatus()?.kind === "staged";
+            loaded = lastLoad() !== null;
+          } catch {
+            staged = false;
+            loaded = false;
+          }
+          if (!v2SynthReady(staged, loaded)) { prepareV2Synth(); return; }
+          if (libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
+        }, 2000);
+      }
 
       system.scheduler.config.pollBackoff = (globalThis as { __schedulerPollBackoff?: boolean }).__schedulerPollBackoff === true;
       hypercallDataManager.setPollBackoff(system.scheduler.config.pollBackoff);
