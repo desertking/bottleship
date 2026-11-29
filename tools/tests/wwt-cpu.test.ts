@@ -663,6 +663,7 @@ test("fast WWT runs a library leaf inside a guest port dispatch and resumes the 
         const outer = 0x1f000;
         const leaf = 0x20000;
         const forbidden = 0x22000;
+        const trampoline = forbidden + 32;
         const spin = 0x23000;
         const invalid = 0x24000;
         const output = 0x25000;
@@ -673,12 +674,14 @@ test("fast WWT runs a library leaf inside a guest port dispatch and resumes the 
         core.mem8.set([0x8b, 0x44, 0x24, 4, 0x40, 0xc2, 4, 0], leaf);
         core.mem8.set([0xe9, 0, 0, 0, 0], leaf + 16);
         view.setInt32(leaf + 17, forbidden - (leaf + 21), true);
+        core.mem8[trampoline] = 0xe9;
+        view.setInt32(trampoline + 1, leaf - (trampoline + 5), true);
         core.mem8.set([0xeb, 0xfe], spin);
         core.mem8.set([0xef, 0xc3], invalid);
-        const call = (target: number, args: number[]) => callGuestFunctionSync({
+        const call = (target: number, args: number[], originalEntry?: number) => callGuestFunctionSync({
             cpu: core,
             mem: core.mem8,
-            runGuestUntil: (_sentinel, _entry, budget, lo, hi) => core.runSyncGuestLeaf(budget, lo, hi),
+            runGuestUntil: (_sentinel, _entry, budget, lo, hi) => core.runSyncGuestLeaf(budget, lo, hi, originalEntry),
             sentinelAddress: core.syncGuestLeafSentinel!,
             abortLo: forbidden,
             abortHi: forbidden + 4096,
@@ -688,6 +691,8 @@ test("fast WWT runs a library leaf inside a guest port dispatch and resumes the 
             calls++;
             expect(value).toBe(42);
             expect(call(leaf, [99])).toEqual({ ok: true, eax: 100 });
+            expect(call(trampoline, [99])).toEqual({ ok: false, reason: "thunk-entry" });
+            expect(call(trampoline, [99], trampoline)).toEqual({ ok: true, eax: 100 });
             expect(call(leaf + 16, [])).toEqual({ ok: false, reason: "thunk-entry" });
             expect(call(spin, [])).toEqual({ ok: false, reason: "budget" });
             expect(call(invalid, [])).toEqual({ ok: false, reason: "hlt" });

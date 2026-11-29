@@ -173,6 +173,7 @@ export class WwtCpu {
         cpu: number;
         abortLo: number;
         abortHi: number;
+        trampoline?: number;
         deadline: number;
         remainingPolls: number;
         failure: number;
@@ -268,7 +269,7 @@ export class WwtCpu {
         if (translateMiss) {
             machine.onMiss = (cpu, address) => {
                 const leaf = this.syncLeaf;
-                if (leaf?.cpu === cpu && address >= leaf.abortLo && address < leaf.abortHi) {
+                if (leaf?.cpu === cpu && address >= leaf.abortLo && address < leaf.abortHi && address !== leaf.trampoline) {
                     leaf.failure = 3;
                     this.setCpuWord(cpu, this.machine.abi.cpu.EIP, this.machine.yieldAddress);
                     return 1;
@@ -515,12 +516,12 @@ export class WwtCpu {
 
     /** Run a synchronous library leaf on a separate native CPU state. The
      * caller owns the guest ABI frame and restores the interrupted registers. */
-    runSyncGuestLeaf(maxPolls: number, abortLo: number, abortHi: number): number {
+    runSyncGuestLeaf(maxPolls: number, abortLo: number, abortHi: number, trampoline?: number): number {
         const entry = this.instruction_pointer[0] >>> 0;
         if (this.syncGuestLeafSentinel === undefined || this.syncLeaf || !maxPolls) return 1;
-        if (entry >= abortLo && entry < abortHi) return 3;
+        if (entry >= abortLo && entry < abortHi && entry !== trampoline) return 3;
         const cpu = this.machine.newCpu();
-        const leaf = { cpu, abortLo, abortHi, deadline: performance.now() + SYNC_LEAF_TIMEOUT_MS,
+        const leaf = { cpu, abortLo, abortHi, trampoline, deadline: performance.now() + SYNC_LEAF_TIMEOUT_MS,
             remainingPolls: maxPolls, failure: 1 };
         const restoreDispatch = this.wwtHypercall.suspendDispatch!();
         this.syncLeaf = leaf;
