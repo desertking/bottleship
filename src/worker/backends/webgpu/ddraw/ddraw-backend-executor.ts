@@ -1514,9 +1514,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     state.gpuTextureFormat = format;
                     if (isRenderSurface(state)) {
                         state.lastUploadVersion = -1;
-                    }
-                    // Only mark stale when CPU already has pixel data (Load/Unlock/Blt).
-                    if (isRenderSurface(state)) {
+                        state.dirtyRegion = undefined;
+                        // Only mark stale when CPU already has pixel data (Load/Unlock/Blt).
                         if (state.surfaceEverWritten || state.everLocked || state.version > 0) {
                             state.gpuDirty = true;
                         }
@@ -4105,6 +4104,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         state.gpuTextureFormat = format;
         if (isRenderSurface(state)) {
             state.lastUploadVersion = -1;
+            // A new texture has no copy of the unchanged pixels outside the dirty rectangle.
+            state.dirtyRegion = undefined;
         }
 
         // Clear newly created texture to transparent black to prevent uninitialized GPU memory
