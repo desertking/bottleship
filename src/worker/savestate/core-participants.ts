@@ -1,5 +1,4 @@
 import { System } from '../core/system';
-import { restoreBootExceptionHandler } from '../core/bootloader';
 import { dispatchFrameSavestates } from '../core/thunking/callback-resume';
 import { loadedHleModules, restoreHleImageExportIndexes } from '../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
@@ -328,19 +327,13 @@ export function registerCoreParticipants(childExecutable?: string): void {
             },
             capture: (ctx) => engine.cpu.saveRegisters(ctx.cpuOverride()),
             verify: (s) => { engine.cpu.validateRegisterSnapshot(s); },
-            restore: (s) => {
-                engine.cpu.restoreRegisters(s);
-                restoreBootExceptionHandler(engine.mem8);
-            },
+            restore: (s) => engine.cpu.restoreRegisters(s),
         });
     } else {
         savestateParticipants.add({
             id: 'cpu', version: 1, order: 99, schema: schema(SCHEMAS.cpu),
             capture: (ctx) => captureCpu(v86Cpu(), ctx.cpuOverride()),
-            restore: (s) => {
-                restoreCpu(v86Cpu(), s);
-                restoreBootExceptionHandler(process().getCurrentMemory());
-            },
+            restore: (s) => restoreCpu(v86Cpu(), s),
         });
     }
 }
