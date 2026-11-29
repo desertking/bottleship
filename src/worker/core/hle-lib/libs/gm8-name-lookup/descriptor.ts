@@ -1,9 +1,7 @@
-import { isValidUserAddress } from '../../../memory/address-guard';
 import { writeGuestCode } from '../../../memory/guest-code';
 import { Mem } from '../../../memory/mem-accessor';
 import { System } from '../../../system';
-import { recordHleHit } from '../../lib-hle-manager';
-import type { ThunkImplementation } from '../../../thunking/thunk-dispatcher';
+import { HANDLER_WWT_GM8_NAME_LOOKUP } from '../../../../wwt/hypercall';
 import type { EntryFilterInfo, HookedFunction, LibDescriptor, ResolverModuleView } from '../../types';
 
 const hex = (text: string) => Uint8Array.from(text.match(/../g)!, value => parseInt(value, 16));
@@ -18,7 +16,6 @@ const OPERANDS = [14, 22, 37, 50, 61, 72, 95, 103, 109];
 const ENTRY = 0x23;
 const EPILOGUE = 0x56;
 const DECLINE = -2;
-const MAX_SCAN = 1 << 20;
 
 const findMask = Array.from(FIND, (_, index) =>
     OPERANDS.some(offset => index >= offset && index < offset + 4) ? '?' : 'x').join('');
@@ -74,65 +71,12 @@ function emitFilter(info: EntryFilterInfo): number | null {
     return writeGuestCode(info.mem, Uint8Array.from(code), at) ? at : null;
 }
 
-export function lookupName(
-    mem: Uint8Array, countAt: number, flagsAt: number, namesAt: number, query: number,
-    readable: (address: number, size: number) => boolean,
-): number {
-    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const u32 = (at: number) => view.getUint32(at, true);
-    if (!readable(countAt, 4)) return DECLINE;
-    const count = u32(countAt) | 0;
-    if (count === -0x80000000 || count > 0x10000) return DECLINE;
-    if (count <= 0) return -1;
-    if (!readable(flagsAt, 4) || !readable(namesAt, 4)) return DECLINE;
-    const flags = u32(flagsAt), entries = u32(namesAt);
-    const size = count * 4;
-    if (!readable(flags, size) || !readable(entries, size)) return DECLINE;
-    let queryLength: number | undefined;
-    let remaining = MAX_SCAN;
-    for (let index = 0; index < count; index++) {
-        if (u32(flags + index * 4) === 0) continue;
-        const candidate = u32(entries + index * 4);
-        if (candidate === query) return index;
-        if (queryLength === undefined) {
-            if (query && !readable(query - 4, 4)) return DECLINE;
-            queryLength = query ? u32(query - 4) : 0;
-        }
-        if (candidate && !readable(candidate - 4, 4)) return DECLINE;
-        const length = candidate ? u32(candidate - 4) : 0;
-        if (length > MAX_SCAN || queryLength > MAX_SCAN) return DECLINE;
-        const compared = Math.min(length, queryLength);
-        // The original comparison reads full dwords even for its byte tail.
-        const span = (compared + 3) & ~3;
-        if (span && (!readable(candidate, span) || !readable(query, span) || (remaining -= span) < 0)) {
-            return DECLINE;
-        }
-        if (length !== queryLength) continue;
-        let offset = 0;
-        while (offset + 4 <= length && u32(candidate + offset) === u32(query + offset)) offset += 4;
-        if (offset + 4 <= length) continue;
-        while (offset < length && mem[candidate + offset] === mem[query + offset]) offset++;
-        if (offset === length) return index;
-    }
-    return -1;
-}
-
-const handler = (name: string): ThunkImplementation => (_ctx, _mem, [count, flags, entries, query]) => {
-    let mem: Uint8Array | null;
-    try { mem = Mem.getView(); } catch { return DECLINE; }
-    if (!mem) return DECLINE;
-    const view = mem;
-    const result = lookupName(view, count! >>> 0, flags! >>> 0, entries! >>> 0, query! >>> 0,
-        (at, size) => isValidUserAddress(view, at, size, 'r'));
-    if (result !== DECLINE) recordHleHit('gm8-name-lookup', name);
-    return result;
-};
-
 const names = Array.from({ length: 9 }, (_, index) => 'FindName' + index);
 const functions = Object.fromEntries(names.map(name => [name, {
     name, externallyResolved: true, required: false,
     entryProbe: { kind: 'prologue', pattern: new Uint8Array(0), mask: '' },
     callingConvention: 'stdcall', argCount: 4, prologueLen: 6, entryFilter: emitFilter,
+    hypercallHandlerId: HANDLER_WWT_GM8_NAME_LOOKUP,
 } satisfies HookedFunction]));
 
 export const gm8NameLookupDescriptor: LibDescriptor = {
@@ -141,7 +85,7 @@ export const gm8NameLookupDescriptor: LibDescriptor = {
     minConfidence: 1,
     enabled() {
         const app = System.getInstance().process?.v86;
-        return !!(app?.cpu ?? app?.v86?.cpu)?.machine &&
+        return !!(app?.cpu ?? app?.v86?.cpu)?.supportsNativeHandler?.(HANDLER_WWT_GM8_NAME_LOOKUP) &&
             (globalThis as { __gm8NameLookupHle?: boolean }).__gm8NameLookupHle === true;
     },
     signatures: {
@@ -149,6 +93,6 @@ export const gm8NameLookupDescriptor: LibDescriptor = {
         code: { kind: 'bytes', section: 'CODE', pattern: FIND, mask: findMask, weight: 1 },
     },
     functions,
-    handlers: Object.fromEntries(names.map(name => [name, handler(name)])),
+    handlers: Object.fromEntries(names.map(name => [name, () => DECLINE])),
     resolveAdditionalFunctions: resolve,
 };

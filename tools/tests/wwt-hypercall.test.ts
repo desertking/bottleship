@@ -348,3 +348,40 @@ test("original D3D9 arena copies WWT guest vertices into a programmable draw", (
     expect(d3d9WasmArena.getCommandTypes()[commandCount - 1]).toBe(7);
     expect(record(0, 3, guestSize - 32, 16, 48, 0)).toBe(-1n);
 });
+
+test("GM8 name lookup avoids Win32 dispatch and uses the original on unsafe reads", () => {
+    const id = 60000, handler = 135;
+    const native = 0x80000;
+    const { dispatch, configAddress } = portable.directInteger!;
+    function run(query: number) {
+        bind(id, handler, [0x20000, 0x20004, 0x20008, query]);
+        set32(native + 32, id);
+        set32(native + 40, 0xb077);
+        set32(native + 48, stack);
+        expect(dispatch(configAddress, native)).toBe(1);
+        return get32(native + 32) | 0;
+    }
+    function name(at: number, text: string) {
+        set32(at - 4, text.length);
+        bytes.set(new TextEncoder().encode(text), at);
+        return at;
+    }
+    set32(0x20000, 5);
+    set32(0x20004, 0x20100);
+    set32(0x20008, 0x20200);
+    const words = [name(0x21004, "speed"), name(0x21104, "speedy"), name(0x21204, "speed"), 0, name(0x21304, "dir")];
+    words.forEach((address, i) => {
+        set32(0x20100 + 4 * i, Number(i !== 0));
+        set32(0x20200 + 4 * i, address);
+    });
+    expect(run(words[0]!)).toBe(2);
+    expect(run(words[1]!)).toBe(1);
+    expect(run(name(0x21404, "missing"))).toBe(-1);
+    expect(run(0)).toBe(3);
+    expect(run(name(0x21504, ""))).toBe(3);
+    expect(run(guestSize + 4)).toBe(-2);
+    set32(guestSize - 7, 5);
+    expect(run(guestSize - 3)).toBe(-2);
+    set32(0x20000, 0x80000000);
+    expect(run(0)).toBe(-2);
+});

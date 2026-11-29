@@ -909,6 +909,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         128 => eagl_shader_constants(guest),
         129..=131 => eagl_apply::dispatch_apply(guest, id),
         132 => eagl_token::dispatch(guest, page),
+        135 => Some(gm8_find_name(guest).unwrap_or(0xfffffffe)),
         _ => None,
     }
 }
@@ -920,7 +921,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 46 | 47 | 51..=68 | 70..=88 | 128..=132) as u32
+    matches!(id, 1 | 3..=17 | 40 | 46 | 47 | 51..=68 | 70..=88 | 128..=132 | 135) as u32
 }
 
 #[no_mangle]
@@ -1006,6 +1007,67 @@ unsafe fn record_success(page: u32, handler: u8, regs: u32, eax: u32) {
     put_u32(counter, u32_at(counter).saturating_add(1));
     put_u32(regs, eax);
     put_u32(page + OFF_HC_CALL_COUNT, u32_at(page + OFF_HC_CALL_COUNT).wrapping_add(1));
+}
+
+/// GM8's Delphi string-table search, called after the runner retained the
+/// query and installed its SEH frame. The runner still finalizes both.
+unsafe fn gm8_find_name(guest: Guest) -> Option<u32> {
+    const MAX_BYTES: u32 = 1 << 20;
+    let count = guest.read32(guest.arg(0)?)? as i32;
+    if count == i32::MIN || count > 0x10000 {
+        return None;
+    }
+    if count <= 0 {
+        return Some(u32::MAX);
+    }
+    let flags = guest.read32(guest.arg(1)?)?;
+    let entries = guest.read32(guest.arg(2)?)?;
+    let query = guest.arg(3)?;
+    let count = count as u32;
+    if !guest.span(flags, count * 4, false) || !guest.span(entries, count * 4, false) {
+        return None;
+    }
+    let mut query_length = None;
+    let mut remaining = MAX_BYTES;
+    for index in 0..count {
+        if u32_at(flags + 4 * index) == 0 {
+            continue;
+        }
+        let candidate = u32_at(entries + 4 * index);
+        if candidate == query {
+            return Some(index);
+        }
+        let query_len = match query_length {
+            Some(len) => len,
+            None => {
+                let len = if query == 0 { 0 } else { guest.read32(query.checked_sub(4)?)? };
+                query_length = Some(len);
+                len
+            }
+        };
+        let len = if candidate == 0 { 0 } else { guest.read32(candidate.checked_sub(4)?)? };
+        if len > MAX_BYTES || query_len > MAX_BYTES {
+            return None;
+        }
+        // Delphi compares whole dwords, including a partial tail.
+        let span = (len.min(query_len) + 3) & !3;
+        remaining = remaining.checked_sub(span)?;
+        if !guest.span(candidate, span, false) || !guest.span(query, span, false) {
+            return None;
+        }
+        if len != query_len {
+            continue;
+        }
+        if len == 0 {
+            return Some(index);
+        }
+        let candidate_bytes = core::slice::from_raw_parts(candidate as *const u8, len as usize);
+        let query_bytes = core::slice::from_raw_parts(query as *const u8, len as usize);
+        if candidate_bytes == query_bytes {
+            return Some(index);
+        }
+    }
+    Some(u32::MAX)
 }
 
 unsafe fn dispatch_handler(guest: Guest, page: u32, handler: u8) -> bool {

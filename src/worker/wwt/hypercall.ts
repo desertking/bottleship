@@ -14,6 +14,8 @@ interface HypercallExports extends WebAssembly.Exports {
     dispatch_integer_native(config: number, wwtCpu: number): number;
 }
 
+export const HANDLER_WWT_GM8_NAME_LOOKUP = 135;
+
 export interface WwtHypercall {
     readonly pageAddress: number;
     readonly d3d9ArenaExports: WebAssembly.Exports;
