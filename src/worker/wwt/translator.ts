@@ -7,6 +7,7 @@ const FLAG_INLINE_PAGE_WALK = 1 << 8;
 const FLAG_LINKED_PE = 1 << 9;
 const FLAG_SMC_DEOPT = 1 << 10;
 const FLAG_GUEST_OFFSET = 1 << 13;
+const FLAG_SHARED_STAGED_HELPERS = 1 << 14;
 const FLAG_MEM_TRAPS = 1 << 4;
 const FLAG_STRICT_X87 = 1 << 11;
 
@@ -165,7 +166,7 @@ export class WwtCompiler {
     }
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
-        guestMmio = false, optLevel = 1, relocatedRam = false): Uint8Array<ArrayBuffer> {
+        guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false): Uint8Array<ArrayBuffer> {
         if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
             throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
         }
@@ -178,7 +179,8 @@ export class WwtCompiler {
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio) | (relocatedRam ? FLAG_GUEST_OFFSET : 0);
+            const flags = this.flags(guestLimit, guestMmio) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
+                | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);

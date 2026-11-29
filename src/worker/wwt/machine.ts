@@ -125,6 +125,7 @@ export class BottleShipMachine implements WwtMachine {
     private guestMmio = false;
     private kernelRun!: WasmFn;
     private evalFlags!: WasmFn;
+    private stagedHelpers?: { eflags: WasmFn; eval_cond: WasmFn; page_walk: WasmFn };
     codeEnd?: (address: number) => number;
     canExecute?: (address: number) => boolean;
     onFault?: WwtMachine["onFault"];
@@ -187,8 +188,12 @@ export class BottleShipMachine implements WwtMachine {
         this.table.set(1, kernel.exports.resume as WasmFn);
         this.kernelRun = kernel.exports.run as WasmFn;
         const helper = this.guestLimit - 0x20000;
-        this.loadModuleSync(this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit,
+        const { instance } = this.loadModuleSync(this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit,
             false, 1, this.guestOffset !== 0), "flags");
+        const { eflags, eval_cond, page_walk } = instance.exports;
+        if (this.guestOffset && typeof eflags === "function" && typeof eval_cond === "function" && typeof page_walk === "function") {
+            this.stagedHelpers = { eflags: eflags as WasmFn, eval_cond: eval_cond as WasmFn, page_walk: page_walk as WasmFn };
+        }
         const helperPage = helper >>> 12;
         if (this.abi.fault.SMC_CHECK !== undefined) {
             this.invalidateTranslationPages(helperPage, helperPage + 1);
@@ -618,7 +623,7 @@ export class BottleShipMachine implements WwtMachine {
             }
             try {
                 wasm = this.compiler.translate(code, address, known, this.guestLimit, this.guestMmio, this.regionOpt,
-                    this.guestOffset !== 0);
+                    this.guestOffset !== 0, this.stagedHelpers !== undefined);
                 built = performance.now();
                 compiled = new WebAssembly.Module(wasm);
             } catch (error) {
@@ -811,7 +816,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         const demandSource = !fullImage && this.abi.fault.SMC_CHECK !== undefined
             ? this.readDemandSource(module, map.subarray(1), name) : undefined;
-        const base = this.wallClock ? this.reserveUpstreamTableSlots(map[0]) : this.table.grow(map[0]);
+        const base = this.wallClock || this.guestOffset ? this.reserveTableSlots(map[0]) : this.table.grow(map[0]);
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
@@ -820,6 +825,7 @@ export class BottleShipMachine implements WwtMachine {
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
+            ...this.stagedHelpers,
             ...(this.x87 && { x87: this.x87 }),
             mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
@@ -877,7 +883,7 @@ export class BottleShipMachine implements WwtMachine {
         return source;
     }
 
-    private reserveUpstreamTableSlots(count: number): number {
+    private reserveTableSlots(count: number): number {
         const base = this.tableUsed;
         const end = base + count;
         if (end > this.table.length) this.table.grow(Math.max(this.table.length, end - this.table.length));
