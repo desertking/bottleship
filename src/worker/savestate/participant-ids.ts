@@ -25,6 +25,7 @@ export const PARTICIPANT_IDS = [
     'imm32',
     'ole32',
     'quartz',
+    'avifil32',
     'oleaut32',
     'child-working-directory',
     'ddraw',

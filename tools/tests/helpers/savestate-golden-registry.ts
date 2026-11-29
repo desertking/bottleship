@@ -15,6 +15,7 @@ import { createPaintingExports } from "../../../src/worker/modules/gdi32/paintin
 import { createInputExports } from "../../../src/worker/modules/user32/input";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
 import { createSystemExports } from "../../../src/worker/modules/user32/system";
+import { Avifil32 } from "../../../src/worker/modules/avifil32";
 import { BinkW32 } from "../../../src/worker/modules/binkw32";
 import { Comctl32 } from "../../../src/worker/modules/comctl32";
 import { Comdlg32 } from "../../../src/worker/modules/comdlg32";
@@ -76,7 +77,7 @@ export function registerGoldenParticipants() {
     const dsound = new DSound();
     Object.assign(dsound, { process });
     for (const owner of [
-        new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new DbgHelp(),
+        new Avifil32(), new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new DbgHelp(),
         new DInput(), new DMusic(), new DPlayX(), dsound, new GdiPlus(),
         new ImageHlp(), new Imm32(), new Msacm32(), new Msvcrt(), new Msvfw32(),
         new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),

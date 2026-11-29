@@ -42,6 +42,8 @@ import { System } from "../core/system";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { videoEngine } from "../../video/video-engine";
 import { TimeService } from "../runtime/time";
+import { CaptureRefusal } from "../savestate/object-codecs";
+import { savestateParticipants, savestatesEnabled, stateKeys } from "../savestate/participant";
 import { readAnsiFromGuest, encodeAnsi } from "./codepage-utils";
 
 /** AVISTREAMINFOA is 140 bytes on 32-bit Windows */
@@ -89,14 +91,17 @@ interface AviSession {
     fileHandle?:  number;
 }
 
-/** Unique handle counters — odd numbers to be distinguishable from other module handles */
-let nextAviHandle = 0xAF000001;
-let nextAviFileHandle = 0xAF100001;
+interface AviFileState {
+    nextAviHandle: number;
+    nextAviFileHandle: number;
+}
 
 export class Avifil32 implements IModule {
     name = "avifil32";
     exports: Record<string, ThunkImplementation> = {};
     private process!: Process;
+    private nextAviHandle = 0xAF000001;
+    private nextAviFileHandle = 0xAF100001;
 
     /** Map from guest stream handle value → session state */
     private sessions: Map<number, AviSession> = new Map();
@@ -357,7 +362,7 @@ export class Avifil32 implements IModule {
                 return 0x80044065;
             }
 
-            const handle = nextAviFileHandle++;
+            const handle = this.nextAviFileHandle++;
             const fileSession: AviFileSession = {
                 engineHandle,
                 width: info.width,
@@ -382,8 +387,27 @@ export class Avifil32 implements IModule {
         }
     }
 
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'avifil32', version: 1, order: 79, covers: ['avifil32'],
+            schema: stateKeys<AviFileState>({ nextAviHandle: true, nextAviFileHandle: true }),
+            capture: () => {
+                if (this.sessions.size || this.fileSessions.size) {
+                    throw new CaptureRefusal('avifil32: an AVI file or stream is open');
+                }
+                return { nextAviHandle: this.nextAviHandle, nextAviFileHandle: this.nextAviFileHandle };
+            },
+            restore: value => {
+                const state = value as unknown as AviFileState;
+                this.nextAviHandle = state.nextAviHandle;
+                this.nextAviFileHandle = state.nextAviFileHandle;
+            },
+        });
+    }
+
     initialize(process: Process): void {
         this.process = process;
+        if (savestatesEnabled()) this.registerSavestate();
 
         // ── AVIFileInit() — one-time library initialization ──────────────────
         this.exports["AVIFileInit"] = (_ctx, _mem, _args) => {
@@ -435,7 +459,7 @@ export class Avifil32 implements IModule {
                 return 0x8004406E;
             }
 
-            const handle = nextAviHandle++;
+            const handle = this.nextAviHandle++;
             const session = this.createFileStreamSession(file, pfile);
             this.sessions.set(handle, session);
             file.streamHandles.add(handle);
@@ -484,7 +508,7 @@ export class Avifil32 implements IModule {
                     return 0x80044065;
                 }
 
-                const handle = nextAviHandle++;
+                const handle = this.nextAviHandle++;
                 const session = this.createOwnedStreamSession(
                     engineHandle,
                     info.width,

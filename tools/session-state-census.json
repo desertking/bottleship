@@ -863,10 +863,6 @@
     "masterStatsSab",
     "statsSab"
   ],
-  "src/worker/modules/avifil32.ts": [
-    "nextAviFileHandle",
-    "nextAviHandle"
-  ],
   "src/worker/modules/crt-cbsearch.ts": [
     "sharedBsearchCodeAddr",
     "sharedBsearchGeneration"

@@ -46,7 +46,7 @@ describe("saved participant schemas", () => {
     }
 
     for (const [id, saved] of [
-        ["d3d8", baseline], ["d3d9", baseline], ["d3d9", extended], ["quartz", extended], ["ddraw", previous],
+        ["d3d8", baseline], ["d3d9", baseline], ["d3d9", extended], ["quartz", extended], ["avifil32", extended], ["ddraw", previous],
         ["dsound", previous], ["winmm", previous], ["imagehlp", baseline],
         ["msvfw32", baseline], ["mss32", previous],
     ] as const) {
