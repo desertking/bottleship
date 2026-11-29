@@ -244,3 +244,58 @@ test("fast FPATAN preserves extended results and flags across rounding boundarie
         exact.machine.dispose();
     }
 });
+
+test("WWT Delphi Trunc preserves the original CPU and stack results", async () => {
+    const { machine } = await makeMachine("wwt_abi11.wasm");
+    const a = machine.abi.cpu;
+    const mem = new Uint8Array(machine.memory.buffer);
+    const view = new DataView(mem.buffer);
+    const original = code + 0x1000;
+    const fast = original + 0x40;
+    const setup = original + 0x80;
+    const { assembleGuardedDelphiTrunc, DELPHI_TRUNC } = await import("../../src/worker/core/hle-lib/native-leaves");
+    mem.set(DELPHI_TRUNC.body, original);
+    mem.set(assembleGuardedDelphiTrunc(fast, original), fast);
+    mem.set([0xdb, 0xe3, 0xd9, 0x28, 0xdb, 0x68, 8, 0xc3], setup); // fninit; fldcw; fld m80; ret
+    machine.onFault = (_cpu, kind, eip) => { throw new Error(`Guest fault ${kind} at ${eip.toString(16)}`); };
+    const cpu = machine.newCpu();
+    const reg = (index: number) => cpu + a.GPR + index * 4;
+    const run = (entry: number, cw: number, exponent: number, significand: bigint) => {
+        view.setUint16(input, cw, true);
+        view.setBigUint64(input + 8, significand, true);
+        view.setUint16(input + 16, exponent, true);
+        view.setUint32(reg(0), input, true);
+        view.setUint32(reg(4), stack, true);
+        view.setUint32(stack, machine.stopAddress, true);
+        view.setUint32(cpu + a.PREEMPT_AT, 0x70000000, true);
+        expect(machine.run(cpu, setup)).toBe(machine.stopAddress);
+        view.setUint32(reg(4), stack, true);
+        mem.fill(0xbb, stack - 12, stack);
+        expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+        return {
+            gpr: [...new Uint32Array(mem.buffer, reg(0), 8)].slice(0, 5),
+            flags: machine.eflags(cpu) & 0x8c5, // AF is undefined after OR.
+            x87: [view.getUint16(cpu + a.FPU_CW, true), view.getUint16(cpu + a.FPU_SW, true),
+                view.getUint8(cpu + a.FPU_TAG), view.getUint32(cpu + a.FPU_TOP, true)],
+            scratch: Array.from(mem.subarray(stack - 12, stack)),
+        };
+    };
+    try {
+        for (const cw of [0x007f, 0x027f, 0x037f, 0x077f, 0x0b7f, 0x0f7f]) {
+            for (const [exponent, significand] of [
+                [0, 0n], [0x8000, 0n], [0, 1n], [0x3ffd, 0x8000_0000_0000_0000n],
+                [0x3fff, 0xe000_0000_0000_0000n], [0xbfff, 0xe000_0000_0000_0000n],
+                [0x403d, 0xffff_ffff_ffff_ffffn], [0x403e, 0x8000_0000_0000_0000n],
+                [0xc03e, 0x8000_0000_0000_0000n], [0xffff, 0xc000_0000_0000_0000n],
+            ] as const) {
+                expect(run(fast, cw, exponent, significand)).toEqual(run(original, cw, exponent, significand));
+            }
+        }
+        // Exact input with the invalid and precision exceptions unmasked.
+        expect(run(fast, 0x035e, 0x3fff, 0x8000_0000_0000_0000n))
+            .toEqual(run(original, 0x035e, 0x3fff, 0x8000_0000_0000_0000n));
+    } finally {
+        machine.freeCpu(cpu);
+        machine.dispose();
+    }
+});
