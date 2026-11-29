@@ -17,6 +17,7 @@ export interface ReadinessProbe {
     asyncParks(): Array<{ name: string; threadId: number | null; restartable: boolean }>;
     pendingAsyncRestores(): number;
     pendingCallbacks(): number;
+    multimediaCallbackBlocker(): string | null;
     suspendedFrames(): Array<{ threadId: number; source: string }>;
     modalPumpArmed(): boolean;
     pendingModals(): number;
@@ -42,6 +43,8 @@ export function assessReadiness(p: ReadinessProbe): Readiness {
     };
     count('async-restore', p.pendingAsyncRestores(), 'completed async thunk(s) not yet resumed');
     count('callback', p.pendingCallbacks(), 'guest callback(s) in flight');
+    const multimediaCallback = p.multimediaCallbackBlocker();
+    if (multimediaCallback) blockers.push({ kind: 'callback', detail: multimediaCallback });
     for (const frame of p.suspendedFrames()) {
         blockers.push({ kind: 'suspended-frame', detail: `thread ${frame.threadId} in ${frame.source}` });
     }

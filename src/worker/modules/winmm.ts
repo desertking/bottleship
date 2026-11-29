@@ -642,18 +642,24 @@ export class WinMM implements IModule {
     private midiOut: WinmmMidiOut | null = null;
     private periodRefCounts: Map<number, number> = new Map();
 
-    captureSavestate(): WinMMState {
+    savestateCallbackBlocker(): string | null {
         const queued = this.pendingTimerCallbacks.slice(this.pendingTimerHead);
-        const inCallback = this.dispatchingPosted ? [...queued, this.dispatchingPosted] : queued;
-        if (inCallback.some(cb => cb.midi === true)) {
-            throw new Error('winmm: a MIDI output callback (MOM_OPEN, MOM_CLOSE or MOM_DONE) is queued or running; try saving again');
+        if (this.dispatchingPosted?.midi === true || queued.some(cb => cb.midi === true)) {
+            return 'winmm: a MIDI output callback (MOM_OPEN, MOM_CLOSE or MOM_DONE) is queued or running; try saving again';
         }
         if (queued.some(cb => cb.onReturn) || this.dispatchingPosted) {
-            throw new Error('winmm: a posted callback with a completion is queued or running; try saving again');
+            return 'winmm: a posted callback with a completion is queued or running; try saving again';
         }
         if (this.dispatchingTimerCallback && this.hasActiveTimerCallbackInFlight()) {
-            throw new Error('winmm: a multimedia timer callback is running; try saving again');
+            return 'winmm: a multimedia timer callback is running; try saving again';
         }
+        return null;
+    }
+
+    captureSavestate(): WinMMState {
+        const blocker = this.savestateCallbackBlocker();
+        if (blocker) throw new Error(blocker);
+        const queued = this.pendingTimerCallbacks.slice(this.pendingTimerHead);
         for (const [wheelId, t] of this.timersByWheel) {
             if (t.wheelId !== wheelId || this.timers.get(t.wTimerID) !== t) throw new Error(`winmm: timer ${t.wTimerID} is not indexed by its wheel id`);
         }

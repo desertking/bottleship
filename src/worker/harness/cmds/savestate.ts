@@ -10,6 +10,7 @@ import { liveChildProcessCount } from "../../core/child-process";
 import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
 import { videoEngine } from "../../../video/video-engine";
+import type { WinMM } from "../../modules/winmm";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
 import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, readStartImageFile, requestLoadOnNextBoot, saveToSlot, startImageFileList, startImageStatus } from "../../savestate/host";
 import { haltAtSafePoint, type HaltIo } from "../../savestate/halt";
@@ -50,10 +51,12 @@ export function registerSavestateCommands(svc: HarnessService): void {
 function readiness(): Readiness {
     const system = System.getInstance();
     const dispatcher = system.process?.dispatcher;
+    const winmm = system.process?.getModule?.('winmm') as WinMM | undefined;
     return assessReadiness({
         asyncParks: () => dispatcher?.asyncParks() ?? [],
         pendingAsyncRestores: () => dispatcher?.pendingAsyncRestoreCount() ?? 0,
         pendingCallbacks: () => (inFlightSaved() ? 0 : dispatcher?.callbackManager?.pendingCallbackCount() ?? 0),
+        multimediaCallbackBlocker: () => winmm?.savestateCallbackBlocker() ?? null,
         suspendedFrames: () => (inFlightSaved() ? [] : dispatcher?.callbackManager?.suspendedFrames() ?? []),
         modalPumpArmed: hasWaitingModalPump,
         pendingModals: () => pendingMessageBoxes().length,
