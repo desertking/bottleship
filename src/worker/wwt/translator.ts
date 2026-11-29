@@ -178,12 +178,18 @@ export class WwtCompiler {
         try {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
             const args = new DataView(ex.memory.buffer, entries, count * 8);
-            args.setBigUint64(0, BigInt(address), true);
-            known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
+            const base = BigInt(address);
+            args.setBigUint64(0, base, true);
+            // The ABI uses u64 entries. Known x86 addresses only occupy the low word.
+            for (let index = 0; index < known.length; index++) {
+                const offset = (index + 1) * 8;
+                args.setUint32(offset, known[index], true);
+                args.setUint32(offset + 4, 0, true);
+            }
             const flags = this.flags(guestLimit, guestMmio) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
                 | (relocatedRam && this.relaxedX87 ? FLAG_STAGED_RELAXED_X87 : 0)
                 | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0);
-            const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
+            const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, base, entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
             return output;

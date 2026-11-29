@@ -10,8 +10,11 @@ const MAX_MODULE = 128 * 1024 * 1024;
 const MAX_HEADER = 256 * 1024;
 const MAX_MANIFEST = 4 * 1024 * 1024;
 const MAX_RECORDS = 262144;
+const DEMAND_COMPILE_JOBS = 4;
+const DEMAND_COMPILE_BYTES = 8 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const EMPTY_KNOWN_HASH = sha256HexSync(new Uint8Array());
 
 type DemandInput = {
     address: number;
@@ -123,7 +126,7 @@ async function openFile(url: URL, signal: AbortSignal, spec: WarmFile,
 type DemandEntries = Map<string, Map<string, WebAssembly.Module>>;
 
 function knownHash(known: readonly number[]): string {
-    return sha256HexSync(encoder.encode(known.join(",")));
+    return known.length ? sha256HexSync(encoder.encode(known.join(","))) : EMPTY_KNOWN_HASH;
 }
 
 function demandContext(input: DemandInput, known: string): string {
@@ -250,6 +253,8 @@ export class WwtWarmPackage {
 
     private async loadDemand(root: URL, spec: NonNullable<WarmManifest["demand"]>): Promise<void> {
         let reader: PackageReader | undefined;
+        const pending: { ready: Promise<void>; bytes: number }[] = [];
+        let pendingBytes = 0;
         try {
             const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(180000)]);
             const extension = spec.gzipSize ? "-gzip.bin" : ".bin";
@@ -269,7 +274,6 @@ export class WwtWarmPackage {
                     known?: unknown;
                     knownAliases?: unknown;
                 };
-                const wasm = await reader.exact(wasmSize);
                 if (record?.kind !== "demand" || !uint32(record.address) || !uint32(record.length)
                     || record.length === 0 || record.length > 0x40000 || !uint32(record.flags)
                     || (record.opt !== 0 && record.opt !== 1)
@@ -278,35 +282,56 @@ export class WwtWarmPackage {
                 if (known === undefined) throw new Error("Invalid WWT demand entries");
                 const aliases = record.knownAliases ?? [];
                 if (!Array.isArray(aliases) || !aliases.every(hash)) throw new Error("Invalid WWT demand aliases");
-                try {
-                    if (await sha256Hex(wasm) !== record.sha256) throw new Error("Invalid WWT demand artifact");
-                    const module = await WebAssembly.compile(wasm);
-                    if (this.controller.signal.aborted) return;
-                    let contexts = this.demand.get(record.address);
-                    if (!contexts) this.demand.set(record.address, contexts = new Map());
-                    for (const entries of [known, ...aliases]) {
-                        const context = demandContext(record, entries);
-                        let codes = contexts.get(context);
-                        if (!codes) contexts.set(context, codes = new Map());
-                        codes.set(record.code, module);
-                    }
-                    this.stats.demandPrepared++;
-                    this.stats.demandBytes += wasmSize;
-                } catch {
-                    this.stats.errors++;
+                while (pending.length && (pending.length >= DEMAND_COMPILE_JOBS
+                    || pendingBytes + wasmSize > DEMAND_COMPILE_BYTES)) {
+                    const next = pending.shift()!;
+                    await next.ready;
+                    pendingBytes -= next.bytes;
                 }
+                if (signal.aborted) return;
+                const wasm = await reader.exact(wasmSize);
+                const previous = pending.at(-1)?.ready;
+                const ready = this.prepareDemandRecord(record, known, aliases, wasm, previous);
+                pending.push({ ready, bytes: wasmSize });
+                pendingBytes += wasmSize;
             }
             if (!(await reader.end())) throw new Error("Unexpected WWT demand pack trailer");
         } catch {
             if (!this.controller.signal.aborted) this.stats.errors++;
         } finally {
             await reader?.close();
+            await Promise.all(pending.map(job => job.ready));
         }
+    }
+
+    private async prepareDemandRecord(record: DemandRecord, known: string, aliases: string[],
+        wasm: Uint8Array<ArrayBuffer>, previous: Promise<void> | undefined): Promise<void> {
+        let module: WebAssembly.Module | undefined;
+        try {
+            if (await sha256Hex(wasm) !== record.sha256) throw new Error("Invalid WWT demand artifact");
+            if (!this.controller.signal.aborted) module = await WebAssembly.compile(wasm);
+        } catch {
+            if (!this.controller.signal.aborted) this.stats.errors++;
+        }
+        // Verify and compile in parallel, then publish in archive order even if a later job fails.
+        await previous;
+        if (!module || this.controller.signal.aborted) return;
+        let contexts = this.demand.get(record.address);
+        if (!contexts) this.demand.set(record.address, contexts = new Map());
+        for (const entries of [known, ...aliases]) {
+            const context = demandContext(record, entries);
+            let codes = contexts.get(context);
+            if (!codes) contexts.set(context, codes = new Map());
+            codes.set(record.code, module);
+        }
+        this.stats.demandPrepared++;
+        this.stats.demandBytes += wasm.length;
     }
 
     lookupDemand(address: number, code: Uint8Array, known: number[], flags: number, opt: number): WebAssembly.Module | undefined {
         const contexts = this.demand.get(address);
-        const candidates = contexts?.get(demandContext({ address, length: code.length, flags, opt }, knownHash(known)));
+        if (!contexts) return undefined;
+        const candidates = contexts.get(demandContext({ address, length: code.length, flags, opt }, knownHash(known)));
         return candidates?.get(sha256HexSync(code));
     }
 
