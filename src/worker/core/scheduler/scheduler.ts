@@ -5359,7 +5359,7 @@ export class Scheduler {
         else this.requestSwitch();
     }
 
-    yieldForPollSpin(wallClock: boolean): boolean {
+    yieldForPollSpin(wallClock: boolean, maxDelayMs?: number): boolean {
         const thread = this.getCurrentThread();
         if (!thread || thread.state !== ThreadState.RUNNING) return false;
         if (this.hasOtherRunnableThreads(thread.id)) {
@@ -5367,7 +5367,7 @@ export class Scheduler {
             return false;
         }
         if (!wallClock) return false;
-        const ms = this.computeYieldMs(POLL_SPIN_YIELD_MS);
+        const ms = this.computeYieldMs(POLL_SPIN_YIELD_MS, maxDelayMs);
         if (!(ms > 0)) return false;
         this.creditVirtualTimeForSoleRunnableSleep(ms);
         this.requestYieldToHost(ms, "pollSpin");

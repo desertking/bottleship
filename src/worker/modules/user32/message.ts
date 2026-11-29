@@ -17,6 +17,7 @@ import { setTimerHandler } from '../../core/scheduler/timer-wheel';
 import { savestateParticipants, savestatesEnabled, stateKeys, pickDefined, type FieldPolicy } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
+import { preemptionManager } from '../../core/cpu/preemption-manager';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
 import { applyDefaultSetText, finishSubclassedControlPaint, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
@@ -2164,6 +2165,11 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
 
     const WM_QUIT = 0x0012;
 
+    let lastPoll: ReturnType<typeof hypercallDataManager.sampleWallClockMessagePoll>;
+    let lastPollThread = 0;
+    let lastPollCaller = 0;
+    let lastPollEsp = 0;
+
     const fastPathPeekMessage: FastPathImplementation = (esp: number, dataView: DataView, mem8: Uint8Array): number | null => {
 
         // PeekMessageA/W(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
@@ -2239,11 +2245,37 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
                 }
             }
             // No quit pending — keep flag set if paint/mouse still pending
-            hypercallDataManager.updateMessageQueueFlag(
-                system.windowManager.hasMessages(wMsgFilterMin, wMsgFilterMax, callerThreadId),
-            );
+            const hasMessages = system.windowManager.hasMessages(wMsgFilterMin, wMsgFilterMax, callerThreadId);
+            hypercallDataManager.updateMessageQueueFlag(hasMessages);
+            if (!hasMessages && dataView.getUint32(esp + 8, true) === 0 &&
+                wMsgFilterMin === 0 && wMsgFilterMax === 0 && wRemoveMsg === 1 &&
+                !(globalThis as { __noWwtMessagePollYield?: boolean }).__noWwtMessagePollYield) {
+                const poll = hypercallDataManager.sampleWallClockMessagePoll();
+                const caller = dataView.getUint32(esp, true);
+                if (poll && lastPoll && callerThreadId === lastPollThread &&
+                    caller === lastPollCaller && esp === lastPollEsp && poll.clock === lastPoll.clock) {
+                    const peeks = poll.peeks - lastPoll.peeks;
+                    const ticks = poll.ticks - lastPoll.ticks;
+                    // A complete native Peek burst, with one timer read per iteration and
+                    // little other guest work. Resume at the ordinary FALSE return.
+                    if (peeks >= 256 && ticks === peeks + 1 &&
+                        ((poll.calls - lastPoll.calls) >>> 0) === peeks + ticks &&
+                        ((poll.insns - lastPoll.insns) >>> 0) <= 64 * ticks &&
+                        system.scheduler.yieldForPollSpin(true, 2)) {
+                        preemptionManager.requestImmediateExit();
+                    }
+                }
+                lastPoll = poll;
+                lastPollThread = callerThreadId;
+                lastPollCaller = caller;
+                lastPollEsp = esp;
+            } else {
+                lastPoll = undefined;
+            }
             return 0;
         }
+
+        lastPoll = undefined;
 
         // Match the slow PeekMessage path: USER restarts a synthesized timer when
         // its WM_TIMER is removed from the queue. Omitting this in the fast path

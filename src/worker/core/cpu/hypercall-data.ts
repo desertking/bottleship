@@ -1733,6 +1733,23 @@ export class HypercallDataManager {
     }
 
     /** Get total WASM-handled call count (diagnostic) */
+    /**
+     * Sample only at the empty PeekMessage fallback. Calls to other WASM
+     * handlers, and any change to the guest clock, break the observed streak.
+     */
+    sampleWallClockMessagePoll(): { clock: number; ticks: number; peeks: number; calls: number; insns: number } | undefined {
+        if (!this.initialized || !this.view || this.hpBase === 0 ||
+            !this.cpu?.machine?.wallClock) return undefined;
+        const base = this.hpBase;
+        return {
+            clock: this.view.getUint32(base + OFF_HC_TICK_COUNT, true),
+            ticks: this.view.getUint32(base + OFF_HC_HANDLER_CALLS + 4 * HANDLER_GET_TICK_COUNT, true),
+            peeks: this.view.getUint32(base + OFF_HC_HANDLER_CALLS + 4 * HANDLER_PEEK_MESSAGE, true),
+            calls: this.getCallCount(),
+            insns: readRetiredInsns(this.cpu),
+        };
+    }
+
     getCallCount(): number {
         if (!this.initialized || !this.view) return 0;
         this.refreshViews();
