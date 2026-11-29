@@ -1732,7 +1732,6 @@ export class HypercallDataManager {
         this.view.setUint32(this.hpBase + OFF_HC_LAST_ERROR, value >>> 0, true);
     }
 
-    /** Get total WASM-handled call count (diagnostic) */
     /**
      * Sample only at the empty PeekMessage fallback. Calls to other WASM
      * handlers, and any change to the guest clock, break the observed streak.
@@ -1750,6 +1749,7 @@ export class HypercallDataManager {
         };
     }
 
+    /** Get total WASM-handled call count (diagnostic) */
     getCallCount(): number {
         if (!this.initialized || !this.view) return 0;
         this.refreshViews();
