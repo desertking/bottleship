@@ -132,6 +132,29 @@ describe('binding policy', () => {
         expect(current.legacyLayouts).toContain(original.bootLayout);
     });
 
+    it('finds the legacy start image with or without the newer CRT exports when GM8 leaves are enabled', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['kernel32', 'msvcrt', 'game.exe'];
+        const original = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'kernel32:CloseHandle'], [11, 'kernel32:Sleep'],
+        ], modules } });
+        const upstream = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'msvcrt:_ltow'], [11, 'kernel32:CloseHandle'], [12, 'kernel32:Sleep'],
+        ], modules } });
+        const withGm8 = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'msvcrt:_ltow'], [11, 'kernel32:CloseHandle'],
+            [12, 'gm8-collision-hle@game.exe:UnscaledMaskOverlap'],
+            [13, 'gm8-name-lookup-hle@game.exe:FindName0'], [14, 'kernel32:Sleep'],
+        ], modules } });
+        const withGm8Key = { ...KEY, ...withGm8 };
+        const keys = await startImageKeys(withGm8Key, withGm8.legacyLayouts);
+        for (const previous of [original, upstream]) {
+            const [, legacyKey] = await startImageKeys({ ...KEY, ...previous }, []);
+            expect(keys).toContain(legacyKey);
+            expect(withGm8.legacyLayouts).toContain(previous.bootLayout);
+        }
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];

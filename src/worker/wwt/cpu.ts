@@ -859,7 +859,6 @@ export class WwtCpu {
         if (this.yieldRequested || this.cycleBudget[0] === 0 || !clock || !this.sliceCapped || !this.onTimerDeadline
             || !this.inbandTimers) return true;
         const now = clock.now();
-        // Timer polling may extend a shortened slice only up to the host loop budget.
         const end = this.sliceStart + SLICE_MS;
         if (now >= end) return true;
         if (publish) this.publishGuestState(cpu, eip);

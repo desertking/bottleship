@@ -78,6 +78,19 @@ export async function noteBootIdentity(input: {
     const legacyLayouts: string[] = [];
     let thunks = layout.thunks;
     let modules = layout.modules;
+    const addLegacyLayout = async (current: BootLayout, includeCurrent = true): Promise<void> => {
+        if (includeCurrent) legacyLayouts.push(await sha256Hex(text(safeJson(current))));
+        const withoutGm8: Array<[number, string]> = [];
+        let removed = 0;
+        for (const [id, name] of current.thunks) {
+            if (/^gm8-(?:collision|name-lookup)-hle@/i.test(name)) removed++;
+            else withoutGm8.push([id - removed, name]);
+        }
+        if (removed) {
+            legacyLayouts.push(await sha256Hex(text(safeJson({ thunks: withoutGm8, modules: current.modules }))));
+        }
+    };
+    await addLegacyLayout(layout, false);
     const beforeUpstreamSync = new Set([
         'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',
         'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
@@ -107,7 +120,7 @@ export async function noteBootIdentity(input: {
     if (added || input.legacyMprImports?.size || earlierModules.length !== modules.length) {
         thunks = earlier;
         modules = earlierModules;
-        legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules }))));
+        await addLegacyLayout({ thunks, modules });
     }
     for (const exports of [
         ['kernel32:addvectoredexceptionhandler', 'kernel32:removevectoredexceptionhandler',
@@ -124,7 +137,7 @@ export async function noteBootIdentity(input: {
         }
         if (removed === 0) continue;
         thunks = prior;
-        legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules }))));
+        await addLegacyLayout({ thunks, modules });
     }
     boot = {
         gameId: input.gameId,
