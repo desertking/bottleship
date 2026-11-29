@@ -14,7 +14,7 @@ let failure, loaded = false, running = false, lastPhase = "";
 const started = performance.now();
 const pending = new Map();
 let endpoint = worker;
-let childReady = false, rootRestore;
+let childReady = false, rootRestore, rootBaseline;
 let id = 0;
 const details = {};
 function fail(reason) { failure ??= String(reason); }
@@ -36,6 +36,7 @@ function receive(message, source) {
     switch (message.type) {
         case "node_worker_loaded": loaded = true; break;
         case "node_restore_report": rootRestore = [message.image, message.restore]; break;
+        case "node_restore_baseline": rootBaseline = message.progress; break;
         case "cpu_backend_ready":
             if (message.backend !== "wwt") fail("Candidate did not start the WWT CPU");
             break;
@@ -135,7 +136,7 @@ try {
     if (image?.kind !== "staged" || restore?.kind !== "restored" || !restore.participants) {
         throw new Error(restore?.error ?? image?.reason ?? "Start image was not restored");
     }
-    const before = await sample();
+    const before = endpoint === worker && rootBaseline ? rootBaseline : await sample();
     let instructions = 0, presents = 0, rendererFrames = 0, previous = before;
     const end = performance.now() + config.seconds * 1000;
     do {
@@ -143,7 +144,7 @@ try {
         const now = await sample();
         instructions += now.instructions == null ? 0 : counterDelta(previous.instructions, now.instructions);
         presents += now.presents == null ? 0 : counterDelta(previous.presents, now.presents);
-        if (now.renderer === previous.renderer) {
+        if (now.renderer === previous.renderer || previous.rendererFrames == null) {
             rendererFrames += Math.max(0, (now.rendererFrames ?? 0) - (previous.rendererFrames ?? 0));
         }
         previous = now;

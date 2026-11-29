@@ -9,6 +9,7 @@ const sitePath = new URL(site).pathname;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input, origin);
+    if (url.protocol === "blob:" || url.protocol === "data:") return realFetch(input, init);
     if (url.origin === origin && url.pathname.startsWith(sitePath)) {
         if (!mirror) return realFetch(url, init);
         return diskResponse(within(mirror, url.pathname.slice(sitePath.length)), init);
@@ -26,13 +27,22 @@ function within(root, path) {
 }
 
 const listeners = new EventTarget();
+const BASELINE_RPC_ID = -1;
 const publish = (message, transfer) => {
+    if (message?.type === "harness_reply" && message.id === BASELINE_RPC_ID) {
+        parentPort.postMessage({ type: "node_restore_baseline", progress: message.result });
+        return;
+    }
     if (main && message?.type === "loading_progress" && message.phase === "done") {
         parentPort.postMessage({
             type: "node_restore_report",
             image: globalThis.__bsStartImage,
             restore: globalThis.__bsSavestateRestored,
         });
+        if (globalThis.__bsSavestateRestored?.kind === "restored") {
+            // Sample on this thread before the first queued guest slice can run.
+            receive({ type: "harness_rpc", cmd: "startImageProgress", id: BASELINE_RPC_ID, args: [] });
+        }
     }
     parentPort.postMessage(message, transfer);
 };
