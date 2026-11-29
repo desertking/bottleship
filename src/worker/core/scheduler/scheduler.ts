@@ -1527,6 +1527,12 @@ export class Scheduler {
         this.ensureMainThread();
     }
 
+    rearmCpuParkExit(): void {
+        this.releaseWwtPark?.();
+        this.releaseWwtPark = undefined;
+        this.parkEipArmed = false;
+    }
+
     /**
      * Called from tick_hooks_after — clean instruction boundary.
      */

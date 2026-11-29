@@ -158,6 +158,7 @@ export class WwtCpu {
 
     is_jumping = false;
     private readonly data: DataView;
+    private readonly guestData: DataView;
     private readonly words: Int32Array;
     private readonly bytes: Uint8Array;
     private readonly cycleBudget: Uint32Array;
@@ -200,9 +201,11 @@ export class WwtCpu {
         this.bytes = new Uint8Array(buffer);
         this.words = new Int32Array(buffer);
         this.data = new DataView(buffer);
-        this.mem8 = new Uint8Array(buffer, 0, memorySize);
-        this.mem16 = new Uint16Array(buffer, 0, memorySize >>> 1);
-        this.mem32s = new Int32Array(buffer, 0, memorySize >>> 2);
+        const guestOffset = machine.guestOffset ?? 0;
+        this.mem8 = new Uint8Array(buffer, guestOffset, memorySize);
+        this.mem16 = new Uint16Array(buffer, guestOffset, memorySize >>> 1);
+        this.mem32s = new Int32Array(buffer, guestOffset, memorySize >>> 2);
+        this.guestData = guestOffset ? new DataView(buffer, guestOffset, memorySize) : this.data;
         this.pageLimit = memorySize / PAGE;
         const views = cpuViewsForBuffer(buffer, cpuStateBase);
         this.reg32 = views.reg32;
@@ -252,7 +255,7 @@ export class WwtCpu {
             wasm_table: machine.table,
             exports: {
                 memory: this.wasm_memory,
-                ...(machine.wallClock && machine.setParkExit ? {
+                ...(machine.setParkExit ? {
                     set_wwt_park_exit: (address: number) =>
                         machine.setParkExit!(address, (cpu, eip) => this.publishGuestState(cpu, eip)),
                 } : {}),
@@ -304,11 +307,16 @@ export class WwtCpu {
     onTimerDeadline?: () => number;
     private wallDeadline = 0;
     private timerSliceMs = 0;
+    private relocatedClock?: { baseMs: number; baseTsc: bigint };
     private readCodePermission?: (address: number) => boolean;
     private readonly codeWriteOverrides = new Map<number, boolean>();
 
     get wallClockQuantumMs(): number | undefined {
         return this.machine.wallClock ? WWT_WALL_QUANTUM_MS : undefined;
+    }
+
+    get supportsPagedExecution(): boolean {
+        return this.machine.abi.cpu.PAGE_DIRECTORY !== undefined;
     }
 
     setTimerSliceMs(ms: number): void { this.timerSliceMs = ms; }
@@ -365,6 +373,7 @@ export class WwtCpu {
         this.moduleRanges.length = 0;
         this.codeWriteOverrides.clear();
         this.timerSliceMs = 0;
+        this.relocatedClock = undefined;
         this.peImages.length = 0;
         this.untranslatable.clear();
         this.machine.wallClock?.reset();
@@ -387,7 +396,7 @@ export class WwtCpu {
         this.idtr_size[0] = 2047;
         this.sreg.set([0x10, 0x08, 0x10, 0x10, 0x18, 0x10]);
         for (let segment = 0; segment < 6; segment++) {
-            updateSegment(this, this.data, segment, this.sreg[segment]);
+            updateSegment(this, this.guestData, segment, this.sreg[segment]);
         }
         this.cr[0] = 0x23; // PE, MP and NE; no x87 emulation.
         this.protected_mode[0] = 1;
@@ -452,6 +461,12 @@ export class WwtCpu {
             this.setCpuWord(this.cpu, SCRATCH, tsc[0]);
             this.setCpuWord(this.cpu, SCRATCH + 4, tsc[1]);
             this.machine.wallClock?.reset(Math.floor((tsc[1] * 2 ** 32 + tsc[0]) / 3_000_000));
+            if (this.machine.guestOffset) {
+                this.relocatedClock = {
+                    baseMs: TimeService.getInstance().nowMs(),
+                    baseTsc: (BigInt(tsc[1]) << 32n) | BigInt(tsc[0]),
+                };
+            }
         }
         this.yieldRequested = false;
     }
@@ -487,11 +502,11 @@ export class WwtCpu {
         if (directory === 0) return undefined;
         const pdeAt = directory + (address >>> 22) * 4;
         if (pdeAt + 4 > this.mem8.length) return undefined;
-        const pde = this.data.getUint32(pdeAt, true);
+        const pde = this.guestData.getUint32(pdeAt, true);
         if ((pde & 0x81) !== 1 || (write && !(pde & 2))) return undefined;
         const pteAt = ((pde & -PAGE) >>> 0) + ((address >>> 12) & 1023) * 4;
         if (pteAt + 4 > this.mem8.length) return undefined;
-        const pte = this.data.getUint32(pteAt, true);
+        const pte = this.guestData.getUint32(pteAt, true);
         if ((pte & 1) === 0 || (write && !(pte & 2))) return undefined;
         const physical = ((pte & -PAGE) | (address & (PAGE - 1))) >>> 0;
         return physical < this.mem8.length || external ? physical : undefined;
@@ -582,7 +597,18 @@ export class WwtCpu {
         this.running = true;
         try {
             // RDTSC uses the same virtual clock as QPC and GetTickCount.
-            if (!clock) this.words[this.machine.tickAddr >>> 2] = TimeService.getInstance().nowMs();
+            if (!clock) {
+                const now = TimeService.getInstance().nowMs();
+                if (this.relocatedClock) {
+                    const { baseMs, baseTsc } = this.relocatedClock;
+                    // The running guest has already calibrated against v86's 2^32 cycles/s.
+                    const elapsed = Math.max(0, now - baseMs);
+                    const tsc = baseTsc + BigInt(Math.floor(elapsed * (2 ** 32 / 1000)));
+                    this.data.setBigUint64(this.machine.tickAddr, tsc, true);
+                } else {
+                    this.words[this.machine.tickAddr >>> 2] = now;
+                }
+            }
             const A = this.machine.abi.cpu;
             if (clock) {
                 this.setCpuWord(this.cpu, A.PREEMPT_AT, this.wallDeadline);
@@ -636,7 +662,7 @@ export class WwtCpu {
         const hasOpfs = typeof globalThis.navigator?.storage?.getDirectory === "function";
         const selector = options.__wwtPeAot ?? (fast ? true : hasOpfs ? "auto" : undefined);
         if (selector !== true && selector !== "learn" && selector !== "auto" && (!Array.isArray(selector) || !selector.includes(name.toLowerCase()))) return;
-        if (base < 0 || size <= 0 || base + size > this.mem8.length) return;
+        if (this.machine.guestOffset || base < 0 || size <= 0 || base + size > this.mem8.length) return;
         const ranges = this.moduleRanges.filter(range => range.start >= base && range.end <= base + size);
         if (ranges.length === 0) return;
         const reportFailure = (error: unknown) => console.warn(`[WWT AOT] ${name}: ${String(error)}`);
@@ -917,7 +943,7 @@ export class WwtCpu {
         const pop = this.inlineReturn ? this.returnPop(next) : -1;
         const esp = this.words[regs + 4] >>> 0;
         if (pop >= 0 && esp + 4 <= this.mem8.length) {
-            next = this.data.getUint32(esp, true);
+            next = this.guestData.getUint32(esp, true);
             this.words[regs + 4] = esp + 4 + pop;
             this.instruction_counter[0] = counter = (counter + 1) >>> 0;
             this.contract.inlineReturns++;
@@ -953,7 +979,7 @@ export class WwtCpu {
 
         const id = this.reg32[0];
         const esp = this.reg32[4] >>> 0;
-        const returnAddress = esp + 4 <= this.mem8.length ? this.data.getUint32(esp, true) : 0;
+        const returnAddress = esp + 4 <= this.mem8.length ? this.guestData.getUint32(esp, true) : 0;
         const portIo = (code === F.PRIVILEGED_INSTRUCTION || code === F.ILLEGAL_INSTRUCTION)
             && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false, this.allowOpenBus);
         if (portIo) {
@@ -966,14 +992,14 @@ export class WwtCpu {
             this.recentPorts[index + 5] = this.reg32[4];
         }
         const privileged = ((code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
-            && emulateProtectedInstruction(this, this.data, eip))
+            && emulateProtectedInstruction(this, this.guestData, eip))
             || ((code === F.GENERAL_PROTECTION || code === F.UNSUPPORTED || code === F.ILLEGAL_INSTRUCTION)
-                && emulateDescriptorInstruction(this, this.data, eip));
+                && emulateDescriptorInstruction(this, this.guestData, eip));
         if (!portIo && !privileged) {
             if (code === F.UNSUPPORTED) this.logUntranslatable(eip);
             if (this.faultCount++ < 8) this.logGuestFault(code, eip, info);
             const present = (this.cr[0] & 0x80000000) !== 0 && this.translateAddress(info, false, true) !== undefined;
-            if (!deliverProtectedFault(this, this.data, F, code, eip, info, present)) return undefined;
+            if (!deliverProtectedFault(this, this.guestData, F, code, eip, info, present)) return undefined;
         } else if (privileged) {
             this.retireEmulatedInstruction(cpu);
         }
@@ -987,7 +1013,7 @@ export class WwtCpu {
                 ? this.returnPop(after) : -1;
             const esp = this.reg32[4] >>> 0;
             if (pop >= 0 && esp + 4 <= this.mem8.length) {
-                this.instruction_pointer[0] = this.data.getUint32(esp, true);
+                this.instruction_pointer[0] = this.guestData.getUint32(esp, true);
                 this.reg32[4] = esp + 4 + pop;
                 this.retireEmulatedInstruction(cpu);
                 this.contract.inlineReturns++;

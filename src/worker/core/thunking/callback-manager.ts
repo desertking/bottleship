@@ -256,6 +256,10 @@ export class CallbackManager {
     private lastReturnForensics: CallbackForensicRecord | null = null;
     private lastWinMmForensicLogMs = 0;
 
+    bindEmulator(v86: unknown): void {
+        this.v86 = v86;
+    }
+
     constructor(v86: any, thunkGenerator: ThunkGenerator, getMemory: () => Uint8Array) {
         this.v86 = v86;
         this.thunkGenerator = thunkGenerator;

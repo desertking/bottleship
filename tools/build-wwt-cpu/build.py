@@ -21,6 +21,7 @@ def main():
     parser.add_argument("output", type=Path, help="directory passed to BS_WWT_PROVIDER_DIR")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="optional cargo-vendor directory for an offline build")
+    parser.add_argument("--shared-handoff", action="store_true", help="enable relocated guest RAM for the v86 handoff probe")
     args = parser.parse_args()
     if hashlib.sha256(args.archive.read_bytes()).hexdigest() != SHA256:
         parser.error(f"archive checksum mismatch for {REVISION}")
@@ -44,7 +45,13 @@ def main():
         shutil.copyfile(ROOT / "Cargo.lock", workspace / "Cargo.lock")
         crate = workspace / "crates/wwt/Cargo.toml"
         crate.write_text(crate.read_text().split("[dev-dependencies]")[0], encoding="utf-8")
-        for patch in ("bottleship.patch", "protected-x87-int64.patch", "protected-maskmov.patch", "protected-x87-extended.patch", "protected-instruction-coverage.patch"):
+        patches = ["bottleship.patch", "protected-x87-int64.patch", "protected-maskmov.patch", "protected-x87-extended.patch", "protected-instruction-coverage.patch"]
+        if args.shared_handoff:
+            # Keep the strict arithmetic and paging contract while adopting the
+            # ABI 11 x87 operand fast paths in the staged provider.
+            patches.extend(["protected-shared-guest.patch", "protected-x87-staged-inline.patch",
+                            "protected-staged-helpers.patch", "protected-staged-relaxed-x87.patch"])
+        for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(ROOT / patch)], cwd=workspace, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", workspace / "target")).resolve()
         command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", "--target", "wasm32-unknown-unknown",

@@ -1,0 +1,45 @@
+--- a/build-wasm.sh
++++ b/build-wasm.sh
+@@ -53,7 +53,7 @@
+     -- \
+     -C linker=$LINKER_WRAPPER \
+-    -C "link-args=--import-table --global-base=4096" \
++    -C "link-args=--import-table --global-base=4096 --shared-memory --max-memory=2147483648 --no-check-features" \
+     -C "link-args=build/zstddeclib.o build/x87.o" \
+-    -C target-feature=+bulk-memory \
++    -C target-feature=+bulk-memory,+atomics,+mutable-globals \
+     -C target-feature=+multivalue \
+     -C target-feature=+simd128
+@@ -66,4 +66,7 @@
+ node tools/check-wasm-exports.mjs build/v86.wasm
+
++# The probe keeps the initialized submodule and its normal build untouched.
++exit 0
++
+ # BottleShip: Vite serves v86.wasm from public/ (dev) and dist/ (prod build).
+ # Keeping them in sync with vendor/v86/build/v86.wasm is easy to forget and
+--- a/src/rust/wasmgen/wasm_builder.rs
++++ b/src/rust/wasmgen/wasm_builder.rs
+@@ -844,4 +844,5 @@
+
+     pub fn write_memory_import(&mut self) {
++        let start = self.output.len();
+         self.output.push(1);
+         self.output.push('e' as u8);
+@@ -851,11 +852,13 @@
+         self.output.push(op::EXT_MEMORY);
+
+-        self.output.push(0); // memory flag, 0 for no maximum memory limit present
+-        write_leb_u32(&mut self.output, 64); // initial memory length of 64 pages, takes 1 bytes in leb128
++        self.output.push(3); // shared with a declared maximum
++        write_leb_u32(&mut self.output, 64);
++        // Match the host engine's 2 GiB link limit.
++        write_leb_u32(&mut self.output, 32768);
+
+         let new_import_count = self.import_count + 1;
+         self.set_import_count(new_import_count);
+
+-        let new_table_size = self.import_table_size + 7;
++        let new_table_size = self.import_table_size + (self.output.len() - start);
+         self.set_import_table_size(new_table_size);
+     }

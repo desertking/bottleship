@@ -1,0 +1,313 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -32,6 +32,8 @@
+
+ #[derive(Debug, Clone)]
+ pub struct CodegenConfig {
++    /// Add an imported host offset only to guest RAM operands.
++    pub guest_offset: bool,
+     pub mem_checks: bool,
+     /// Fast mode: plain guest loads and stores have no explicit check and
+     /// rely on the engine's bounds trap instead (see `Fun::trap_access`).
+@@ -81,6 +83,7 @@
+             outline_page_walk: false,
+             mem64: false,
+             guest_limit: None,
++            guest_offset: false,
+             osr: true,
+             atomics: false,
+         }
+@@ -120,6 +123,7 @@
+ const G_STORE_MAP: u32 = 3;
+ const G_ZERO_L2: u32 = 4;
+ const G_TICK: u32 = 5;
++const G_FIRST_OPTIONAL: u32 = 6;
+ /// 64-bit code only.
+ const G_CODE_PAGES: u32 = 6;
+ /// i386 modules with a scalar native port call.
+@@ -281,6 +285,10 @@
+         self.num_func_imports() + self.helpers.iter().position(|x| *x == h).unwrap() as u32
+     }
+
++    fn guest_offset_global(&self) -> u32 {
++        G_FIRST_OPTIONAL + u32::from(self.code64) + u32::from(self.has_hle_out32)
++    }
++
+     fn outlines_page_walk(&self) -> bool {
+         self.cfg.outline_page_walk && !self.cfg.guest_flat && !self.cfg.mem64 && !self.code64
+     }
+@@ -464,6 +472,10 @@
+         if self.has_hle_out32 {
+             globals.push(imports::HLE_OUT32_CONFIG);
+         }
++        if self.cfg.guest_offset {
++            debug_assert!(!self.code64 && !self.cfg.mem64);
++            globals.push("guest_offset");
++        }
+         for name in globals {
+             imp.import(
+                 imports::MODULE,
+@@ -526,10 +538,10 @@
+                 Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
+                 _ => eflags,
+             };
+-            code.function(&gen_helper(h, eflags));
++            code.function(&gen_helper(h, eflags, self.cfg.guest_offset));
+         }
+         if self.outlines_page_walk() {
+-            code.function(&page_walk::generate());
++            code.function(&page_walk::generate(self.cfg.guest_offset.then(|| self.guest_offset_global())));
+         }
+         let mut residue = Vec::with_capacity(funcs.len());
+         // Trapping accesses, at first by their offset in the code section's
+@@ -2904,6 +2916,20 @@
+         }
+     }
+
++    fn add_guest_offset(&mut self) {
++        if self.m.cfg.guest_offset {
++            self.emit(W::GlobalGet(self.m.guest_offset_global()));
++            self.emit(W::I32Add);
++        }
++    }
++
++    fn guest_local(&mut self, local: u32, mem: &Mem) {
++        self.emit(W::LocalGet(local));
++        if mem.space != Space::Native {
++            self.add_guest_offset();
++        }
++    }
++
+     fn mmio_scratch_address(&mut self) {
+         self.emit(W::LocalGet(0));
+         self.emit(W::I32Const(cpu::MMIO_DATA as i32));
+@@ -3010,14 +3036,14 @@
+                     // Atomics trap when misaligned; fall back to a plain load.
+                     self.misaligned(la, mem.offset, mem.size);
+                     self.emit(W::If(BlockType::Result(val_type(ty))));
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.emit(load_instr(ty, mem, false));
+                     self.emit(W::Else);
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.emit(load_instr(ty, mem, true));
+                     self.emit(W::End);
+                 } else {
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.covered_trap_site(*addr, mem, inst.eip, false);
+                     self.emit(load_instr(ty, mem, mem.atomic));
+                 }
+@@ -3066,16 +3092,16 @@
+                 if mem.atomic && mem.size > 1 {
+                     self.misaligned(la, mem.offset, mem.size);
+                     self.emit(W::If(BlockType::Empty));
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.get(*val);
+                     self.emit(store_instr(vty, mem, false));
+                     self.emit(W::Else);
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.get(*val);
+                     self.emit(store_instr(vty, mem, true));
+                     self.emit(W::End);
+                 } else {
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.get(*val);
+                     self.covered_trap_site(*addr, mem, inst.eip, true);
+                     self.emit(store_instr(vty, mem, mem.atomic));
+@@ -3110,10 +3136,10 @@
+                     self.emit(W::If(BlockType::Result(val_type(ty))));
+                 }
+                 {
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.emit(load_instr(ty, mem, false));
+                     self.emit(W::LocalSet(tmp));
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     match op {
+                         RmwOp::Xchg => self.get(*val),
+                         _ => {
+@@ -3138,7 +3164,7 @@
+                 }
+                 if atomics {
+                     self.emit(W::Else);
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.get(*val);
+                     self.emit(rmw_instr(*op, mem, wide));
+                     self.emit(W::End);
+@@ -3180,10 +3206,10 @@
+                 }
+                 {
+                     // old = [a]; [a] = old == expected ? new : old
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.emit(load_instr(ty, mem, false));
+                     self.emit(W::LocalSet(tmp));
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.get(*new);
+                     self.emit(W::LocalGet(tmp));
+                     self.emit(W::LocalGet(tmp));
+@@ -3195,7 +3221,7 @@
+                 }
+                 if atomics {
+                     self.emit(W::Else);
+-                    self.emit(W::LocalGet(la));
++                    self.guest_local(la, mem);
+                     self.get(*expected);
+                     self.get(*new);
+                     self.emit(cmpxchg_instr(ty, mem));
+@@ -3211,7 +3237,9 @@
+                     self.check_range(*dst, *len, true, dirty, inst.eip);
+                 }
+                 self.get_ma(*dst);
++                self.add_guest_offset();
+                 self.get_ma(*src);
++                self.add_guest_offset();
+                 self.get_ma(*len);
+                 self.emit(W::MemoryCopy {
+                     src_mem: 0,
+@@ -3226,6 +3254,7 @@
+                     self.check_range(*dst, *len, true, dirty, inst.eip);
+                 }
+                 self.get_ma(*dst);
++                self.add_guest_offset();
+                 self.get(*val);
+                 self.get_ma(*len);
+                 self.emit(W::MemoryFill(0));
+@@ -3894,7 +3923,7 @@
+ }
+
+ /// `eflags`: the function index of the Eflags helper.
+-fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
++fn gen_helper(h: Helper, eflags: u32, relocated_ram: bool) -> wasm_encoder::Function {
+     let mut out: Vec<W<'static>> = vec![];
+     let mut locals: Vec<ValType> = vec![];
+     match h {
+@@ -4015,17 +4044,18 @@
+             // param: previous (i64); local 1: the clock's value.
+             locals.push(ValType::I64);
+             out.push(W::GlobalGet(G_TICK));
+-            out.push(W::I32Load(MemArg {
+-                offset: 0,
+-                align: 2,
+-                memory_index: 0,
+-            }));
+-            out.push(W::I64ExtendI32U);
+-            out.push(W::I64Const(3_000_000));
+-            out.push(W::I64Mul);
++            if relocated_ram {
++                // The host publishes TSC cycles at the calibrated v86 rate.
++                out.push(W::I64Load(memarg(0, 3)));
++            } else {
++                out.push(W::I32Load(memarg(0, 2)));
++                out.push(W::I64ExtendI32U);
++                out.push(W::I64Const(3_000_000));
++                out.push(W::I64Mul);
++            }
+             out.push(W::LocalSet(1));
+             out.push(W::LocalGet(0));
+-            out.push(W::I64Const(64));
++            out.push(W::I64Const(if relocated_ram { 1 } else { 64 }));
+             out.push(W::I64Add);
+             out.push(W::LocalTee(0));
+             out.push(W::LocalGet(1));
+--- a/crates/wwt/src/page_walk.rs
++++ b/crates/wwt/src/page_walk.rs
+@@ -16,7 +16,7 @@
+ /// (cpu, first, last-inclusive, requested permissions and mode) -> route.
+ /// Returns 0 for RAM, 1 for MMIO, or -1 with the first failing linear
+ /// address recorded in cpu::FAULT_ADDR. The caller delivers the x86 fault.
+-pub fn generate() -> Function {
++pub fn generate(guest_offset: Option<u32>) -> Function {
+     const CPU: u32 = 0;
+     const ADDRESS: u32 = 1;
+     const LAST: u32 = 2;
+@@ -57,13 +57,21 @@
+         W::BrIf(1),
+         // PDE Present/RW and regular 4 KiB pages only.
+         W::LocalGet(DIRECTORY), W::LocalGet(ADDRESS), W::I32Const(22), W::I32ShrU,
+-        W::I32Const(2), W::I32Shl, W::I32Add, W::I32Load(mem(0)), W::LocalTee(PDE),
++        W::I32Const(2), W::I32Shl, W::I32Add,
++    );
++    if let Some(global) = guest_offset { emit!(W::GlobalGet(global), W::I32Add); }
++    emit!(
++        W::I32Load(mem(0)), W::LocalTee(PDE),
+         W::LocalGet(PERM), W::I32Const(0x80), W::I32Or, W::I32And, W::LocalGet(PERM), W::I32Ne,
+         W::LocalGet(PDE), W::I32Const(FRAME), W::I32And, W::LocalTee(PDE),
+         W::LocalGet(RAM), W::I32GeU, W::I32Or, W::BrIf(1),
+
+         W::LocalGet(PDE), W::LocalGet(ADDRESS), W::I32Const(10), W::I32ShrU,
+-        W::I32Const(0xffc), W::I32And, W::I32Add, W::I32Load(mem(0)), W::LocalTee(PTE),
++        W::I32Const(0xffc), W::I32And, W::I32Add,
++    );
++    if let Some(global) = guest_offset { emit!(W::GlobalGet(global), W::I32Add); }
++    emit!(
++        W::I32Load(mem(0)), W::LocalTee(PTE),
+         W::LocalGet(PERM), W::I32And, W::LocalGet(PERM), W::I32Ne, W::BrIf(1),
+         W::LocalGet(PTE), W::I32Const(FRAME), W::I32And, W::LocalTee(PTE),
+         W::LocalGet(ADDRESS), W::I32Const(FRAME), W::I32And, W::I32Ne,
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -28,6 +28,7 @@
+ const FLAG_MEM_TRAPS: u32 = 16;
+ const FLAG_GUEST_MMIO: u32 = 32;
+ const FLAG_FLAT_RAM: u32 = 64;
++const FLAG_GUEST_OFFSET: u32 = 1 << 13;
+ const FLAG_INLINE_PAGE_WALK: u32 = 1 << 8;
+
+ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+@@ -39,7 +40,8 @@
+     cfg.codegen.guest_flat = flags & (FLAG_FLAT_RAM | FLAG_GUEST_MMIO) == FLAG_FLAT_RAM;
+     cfg.codegen.guest_mmio = flags & FLAG_GUEST_MMIO != 0;
+     cfg.codegen.guest_page_tlb = true;
+-    cfg.codegen.outline_page_walk = flags & FLAG_INLINE_PAGE_WALK == 0;
++    cfg.codegen.guest_offset = flags & FLAG_GUEST_OFFSET != 0;
++    cfg.codegen.outline_page_walk = cfg.codegen.guest_offset || flags & FLAG_INLINE_PAGE_WALK == 0;
+     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
+     cfg.lift.smc_checks = sc;
+     cfg.codegen.smc_checks = sc;
+@@ -100,6 +102,11 @@
+     opt_level: u32,
+     flags: u32,
+ ) -> *mut u8 {
++    if flags & FLAG_GUEST_OFFSET != 0
++        && flags & (FLAG_NO_MEM_CHECKS | FLAG_X64 | FLAG_MEM64 | FLAG_MEM_TRAPS | FLAG_GUEST_MMIO | FLAG_FLAT_RAM) != 0
++    {
++        return result(vec![]);
++    }
+     let code = std::slice::from_raw_parts(code, code_len).to_vec();
+     let entries = std::slice::from_raw_parts(entries, n_entries).to_vec();
+     let known = if n_known == 0 {
+@@ -115,7 +122,7 @@
+         },
+         flags,
+     );
+-    cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.codegen.guest_limit = if cfg.codegen.guest_offset { None } else { guest_limit(flags) };
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),
+@@ -138,6 +145,9 @@
+     opt_level: u32,
+     flags: u32,
+ ) -> *mut u8 {
++    if flags & FLAG_GUEST_OFFSET != 0 {
++        return result(vec![]);
++    }
+     let data = std::slice::from_raw_parts(file, file_len).to_vec();
+     let profile = if n_profile == 0 {
+         vec![]
+@@ -219,3 +229,6 @@
+ pub extern "C" fn wwt_x87_result() -> u32 {
+     unsafe { x87_result() }
+ }
++
++#[no_mangle]
++pub extern "C" fn wwt_guest_offset_version() -> u32 { 1 }

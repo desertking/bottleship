@@ -589,7 +589,7 @@ export class PELoader {
         }
     }
 
-    async replayWwtPeImages(cpu: import('../wwt/cpu').WwtCpu, executable: Uint8Array): Promise<void> {
+    restoreWwtExecutableRanges(cpu: import('../wwt/cpu').WwtCpu) {
         const images = (this.moduleRegistry?.getAllModules() ?? []).filter(m => m.sections?.length);
         cpu.clearPeCodeRanges();
         for (const m of images) this.registerWwtExecutableRanges(cpu, m.baseAddress, m.size, m.sections!);
@@ -599,6 +599,11 @@ export class PELoader {
                 if (region.protection !== undefined) cpu.updateCodePermissions(region.base, region.size);
             }
         }
+        return images;
+    }
+
+    async replayWwtPeImages(cpu: import('../wwt/cpu').WwtCpu, executable: Uint8Array): Promise<void> {
+        const images = this.restoreWwtExecutableRanges(cpu);
         for (const m of images) {
             try {
                 const file = m.isExecutable ? executable : m.imageBytes ?? await this.readImageFile(m.path);

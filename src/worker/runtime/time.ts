@@ -65,14 +65,15 @@ export class TimeService {
         this.manualUnixMs += delta;
     }
 
-    /**
-     * Enable instruction-based virtual time.
-     * Initializes virtual clock to current wall-clock to avoid discontinuity.
-     */
-    useWallTime(): void {
+    /** Start a wall-paced clock at the current guest time when changing CPU backends. */
+    useWallTime(preserveGuestTime = false): void {
+        if (preserveGuestTime && this.virtualTimeActive) {
+            this.wallOffsetMs = Math.max(this.virtualTimeMs, this.lastReturnedMs) - performance.now();
+        }
         this.virtualTimeActive = false;
     }
 
+    /** Start instruction-paced time at the current wall clock. */
     enableVirtualTime(): void {
         if (this.virtualTimeActive) return;
         this.virtualTimeActive = true;

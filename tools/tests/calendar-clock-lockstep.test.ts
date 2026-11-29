@@ -9,7 +9,7 @@
  * (Super PI mod 1.5 compares both deltas every timing call and jumps to garbage beyond
  * 20 ms) die with an access violation right after GetLocalTime.
  */
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { TimeService } from "../../src/worker/runtime/time";
 import { exports as time } from "../../src/worker/modules/kernel32/time/time";
 
@@ -64,4 +64,23 @@ describe("calendar clock follows the guest clock", () => {
     test("the calendar starts at the host date", () => {
         expect(Math.abs(fileTimeMs() - Date.now())).toBeLessThan(1000);
     });
+});
+
+test("switching CPU clock pacing keeps existing timer deadlines and the calendar epoch", () => {
+    const clock = new TimeService();
+    const hostNow = spyOn(performance, "now").mockReturnValue(100);
+    try {
+        clock.enableVirtualTime();
+        clock.advanceVirtualTime(15);
+        const guestNow = clock.nowMs();
+        const calendarNow = clock.nowUnixMs();
+        hostNow.mockReturnValue(20_000);
+        clock.useWallTime(true);
+        expect(clock.nowMs()).toBe(guestNow);
+        hostNow.mockReturnValue(20_040);
+        expect(clock.nowMs()).toBe(guestNow + 40);
+        expect(clock.nowUnixMs()).toBe(calendarNow + 40);
+    } finally {
+        hostNow.mockRestore();
+    }
 });

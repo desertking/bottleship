@@ -1,0 +1,146 @@
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -29,6 +29,7 @@
+ const FLAG_GUEST_MMIO: u32 = 32;
+ const FLAG_FLAT_RAM: u32 = 64;
+ const FLAG_GUEST_OFFSET: u32 = 1 << 13;
++const FLAG_SHARED_STAGED_HELPERS: u32 = 1 << 14;
+ const FLAG_INLINE_PAGE_WALK: u32 = 1 << 8;
+
+ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+@@ -41,6 +42,7 @@
+     cfg.codegen.guest_mmio = flags & FLAG_GUEST_MMIO != 0;
+     cfg.codegen.guest_page_tlb = true;
+     cfg.codegen.guest_offset = flags & FLAG_GUEST_OFFSET != 0;
++    cfg.codegen.shared_staged_helpers = cfg.codegen.guest_offset && flags & FLAG_SHARED_STAGED_HELPERS != 0;
+     cfg.codegen.outline_page_walk = cfg.codegen.guest_offset || flags & FLAG_INLINE_PAGE_WALK == 0;
+     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
+     cfg.lift.smc_checks = sc;
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -37,6 +37,8 @@
+ pub struct CodegenConfig {
+     /// Add an imported host offset only to guest RAM operands.
+     pub guest_offset: bool,
++    /// Import the fixed helpers from the bootstrap for this staged machine.
++    pub shared_staged_helpers: bool,
+     pub mem_checks: bool,
+     /// Fast mode: plain guest loads and stores have no explicit check and
+     /// rely on the engine's bounds trap instead (see `Fun::trap_access`).
+@@ -87,6 +89,7 @@
+             mem64: false,
+             guest_limit: None,
+             guest_offset: false,
++            shared_staged_helpers: false,
+             osr: true,
+             atomics: false,
+         }
+@@ -286,7 +289,8 @@
+     }
+
+     fn helper_func_index(&self, h: Helper) -> u32 {
+-        self.num_func_imports() + self.helpers.iter().position(|x| *x == h).unwrap() as u32
++        let i = self.helpers.iter().position(|x| *x == h).unwrap() as u32;
++        self.num_func_imports() + i + u32::from(self.cfg.shared_staged_helpers && i >= 2)
+     }
+
+     fn guest_offset_global(&self) -> u32 {
+@@ -298,11 +302,12 @@
+     }
+
+     fn page_walk_index(&self) -> u32 {
+-        self.num_func_imports() + self.helpers.len() as u32
++        let offset = if self.cfg.shared_staged_helpers { 2 } else { self.helpers.len() as u32 };
++        self.num_func_imports() + offset
+     }
+
+     fn translated_func_index(&self, i: u32) -> u32 {
+-        self.page_walk_index() + u32::from(self.outlines_page_walk()) + i
++        self.num_func_imports() + self.helpers.len() as u32 + u32::from(self.outlines_page_walk()) + i
+     }
+
+     pub fn direct_target(&self, addr: u64) -> Option<u32> {
+@@ -404,6 +409,9 @@
+         }
+         module.section(&types);
+
++        let shared_helper_count = if self.cfg.shared_staged_helpers { 2 } else { 0 };
++        let define_page_walk = self.outlines_page_walk() && !self.cfg.shared_staged_helpers;
++
+         // Imports.
+         let mut imp = ImportSection::new();
+         imp.import(
+@@ -439,6 +447,12 @@
+         // Native implementations follow the optional MMIO and port imports.
+         for (&(n, _), &t) in self.natives.iter().zip(&native_type_idx) {
+             imp.import(imports::MODULE, n, EntityType::Function(t));
++        }
++        if self.cfg.shared_staged_helpers {
++            debug_assert!(self.outlines_page_walk());
++            imp.import(imports::MODULE, abi::EFLAGS_EXPORT, EntityType::Function(helper_type_idx[0]));
++            imp.import(imports::MODULE, "eval_cond", EntityType::Function(helper_type_idx[1]));
++            imp.import(imports::MODULE, "page_walk", EntityType::Function(T_FAULT));
+         }
+         imp.import(
+             imports::MODULE,
+@@ -499,10 +513,10 @@
+
+         // Functions.
+         let mut fsec = FunctionSection::new();
+-        for &t in &helper_type_idx {
++        for &t in &helper_type_idx[shared_helper_count..] {
+             fsec.function(t);
+         }
+-        if self.outlines_page_walk() {
++        if define_page_walk {
+             // Same four i32 parameters and i32 result as the i386 fault import.
+             fsec.function(T_FAULT);
+         }
+@@ -530,6 +544,10 @@
+             ExportKind::Func,
+             self.helper_func_index(Helper::Eflags),
+         );
++        if self.cfg.guest_offset && define_page_walk {
++            exports.export("eval_cond", ExportKind::Func, self.helper_func_index(Helper::EvalCond));
++            exports.export("page_walk", ExportKind::Func, self.page_walk_index());
++        }
+         module.section(&exports);
+
+         module.section(&elems);
+@@ -537,14 +555,14 @@
+         // Code.
+         let mut code = CodeSection::new();
+         let eflags = self.helper_func_index(Helper::Eflags);
+-        for h in self.helpers.clone() {
++        for &h in &self.helpers[shared_helper_count..] {
+             let eflags = match h {
+                 Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
+                 _ => eflags,
+             };
+             code.function(&gen_helper(h, eflags, self.cfg.guest_offset));
+         }
+-        if self.outlines_page_walk() {
++        if define_page_walk {
+             code.function(&page_walk::generate(self.cfg.guest_offset.then(|| self.guest_offset_global())));
+         }
+         let mut residue = Vec::with_capacity(funcs.len());
+@@ -562,7 +580,7 @@
+             residue.push(r);
+         }
+         // The entries start after the section's id, size and count.
+-        let count = (self.helpers.len() + funcs.len()) as u32;
++        let count = (self.helpers.len() - shared_helper_count + funcs.len() + usize::from(define_page_walk)) as u32;
+         let entries = module.len()
+             + 1
+             + leb_len(leb_len(count as usize) + code.byte_len())
+@@ -572,8 +590,8 @@
+         // Names, for profilers and debuggers: `symbol@address` or
+         // `x86_address`.
+         let mut fnames = NameMap::new();
+-        for (i, h) in self.helpers.iter().enumerate() {
+-            fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
++        for &h in &self.helpers {
++            fnames.append(self.helper_func_index(h), &format!("helper_{h:?}"));
+         }
+         for (i, f) in funcs.iter().enumerate() {
+             let name = match self.names.get(&f.entry) {
