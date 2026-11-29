@@ -2904,7 +2904,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         apiRegistry
       );
       process.canvas = canvas;
-      let firstStagedPresent = 0;
+      let prepareStagedCpu: (() => void) | undefined;
       let stage: import("./wwt/staged-start").StagedWwtStart | undefined;
       let stageResult: Awaited<ReturnType<NonNullable<typeof stage>["createCpu"]>> | undefined;
       let minStagedCoverage: number;
@@ -2920,21 +2920,23 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         };
         flags.__wwtStagedStatus = stagedStatus;
         const source = v86.v86.cpu;
-        void Promise.all([import("./wwt/staged-start"), import("../experimental/wwt-handoff")]).then(async ([tool, handoff]) => {
-          minStagedCoverage = tool.MIN_STAGED_COVERAGE;
-          migrateRegisters = handoff.handoffV86ToWwt;
-          const relaxedX87 = flags.__wwtStagedRelaxedX87 !== false && !EmulatorConfig.getInstance().fpuStrict
-            && preemptionManager.isRelaxedFpuEnabled();
-          stage = new tool.StagedWwtStart(source, relaxedX87);
-          stagedStatus.relaxedX87 = relaxedX87;
-          stageResult = await stage.createCpu(source.wm.exports.get_hypercall_page_ptr(), source.wm.exports);
-          stagedStatus.state = "ready";
-        }).catch(error => {
-          stage?.dispose();
-          stage = undefined;
-          stagedStatus.state = "error";
-          stagedStatus.error = String(error);
-        });
+        prepareStagedCpu = () => {
+          prepareStagedCpu = undefined;
+          const relaxedX87 = flags.__wwtStagedRelaxedX87 !== false && source.wm.exports.get_relaxed_fpu?.() === 1;
+          void Promise.all([import("./wwt/staged-start"), import("../experimental/wwt-handoff")]).then(async ([tool, handoff]) => {
+            minStagedCoverage = tool.MIN_STAGED_COVERAGE;
+            migrateRegisters = handoff.handoffV86ToWwt;
+            stage = new tool.StagedWwtStart(source, relaxedX87);
+            stagedStatus.relaxedX87 = relaxedX87;
+            stageResult = await stage.createCpu(source.wm.exports.get_hypercall_page_ptr(), source.wm.exports);
+            stagedStatus.state = "ready";
+          }).catch(error => {
+            stage?.dispose();
+            stage = undefined;
+            stagedStatus.state = "error";
+            stagedStatus.error = String(error);
+          });
+        };
       }
 
       // Initialize System singleton
@@ -3043,12 +3045,12 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
       system.services.render.onFirstPresent(() => {
         bootMark("first-present");
-        if (staged) firstStagedPresent = performance.now();
         setBootOverlayActive(false);
         (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.markFirstFrame();
         (globalThis as { __wgbBlockCache?: { setProfilePhase(phase: string): void } }).__wgbBlockCache?.setProfilePhase("gameplay");
         execHealth.noteFirstPresent(performance.now());
         self.postMessage({ type: "first_present" });
+        prepareStagedCpu?.();
       });
 
       // Initialize WebGPU backend immediately if possible
@@ -3742,7 +3744,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
               allocateHeapSlab();
             }
           }
-          if (stage && stageResult && firstStagedPresent) {
+          if (stage && stageResult) {
             const now = performance.now();
             const render = system.services.render;
             const playing = stage.observePresents(now, render.getGuestPresentSerial(), render.getLastPresenterKind());
