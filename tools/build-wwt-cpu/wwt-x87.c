@@ -1,4 +1,7 @@
 #include "x87.c"
+#ifdef WWT_FAST_ABI11
+#include "wwt-x87-atan.h"
+#endif
 
 static uint32_t eval_status;
 
@@ -17,7 +20,12 @@ uint64_t x87_eval(uint32_t op, uint32_t cw, uint64_t a_lo, uint32_t a_hi, uint64
     case 1: extF80M_sub(&a, &b, &result); break;
     case 2: extF80M_mul(&a, &b, &result); break;
     case 3: extF80M_div(&a, &b, &result); break;
-    case 4: x87_fpatan(&a, &b, &result); break;
+    case 4:
+#ifdef WWT_FAST_ABI11
+        if (wwt_fast_atan2(&a, &b, &result)) break;
+#endif
+        x87_fpatan(&a, &b, &result);
+        break;
     case 5:
     case 6: {
         bool (*less)(const extFloat80_t *, const extFloat80_t *) =

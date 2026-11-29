@@ -72,7 +72,7 @@ def main():
         for patch in PATCHES:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         x87_command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", *build_options]
-        link_x87(x87_command, workspace, env)
+        link_x87(x87_command, workspace, env, fast=True)
 
         args.output.mkdir(parents=True, exist_ok=True)
         dest = args.output / "wwt_abi11.wasm"

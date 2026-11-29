@@ -21,7 +21,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `1e424b5a171e644da663bf09a142f07b09a13ec5d5c4814e41604bf32f469257`.
+The shipped fast compiler SHA-256 is `eaf1aa950b679f02f7dfa127da5f51d0db45eaa3d28c47d0b72f77a2567d5b3d`.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
@@ -50,3 +50,5 @@ The [fast compiler's x87 lowering](abi11-x87-inline.patch) emits scalar Wasm for
 The [binary64 operand patch](abi11-x87-binary64-operands.patch) forwards exact operands from FLD m32/m64 and reuses block-local stack mirrors and slot addresses, including through FXCH. Guest loads use the existing address checks, and the F80 fallback receives the original extended operand bits.
 
 The [binary32 load and multiply patch](abi11-x87-f32-load-product.patch) encodes FLD m32 using the promoted operand bits directly. A product of two finite binary32 operands fits exactly in binary64. The compiler reuses that fact for operand checks, precision flags and rounding while keeping the extended fallback at the binary32 exponent boundaries.
+
+The [fast FPATAN evaluator](wwt-x87-atan.h) reduces ordinary finite operands to a shorter binary128 series. The original evaluator handles special operands, small ratios and results near an extended-precision rounding boundary.

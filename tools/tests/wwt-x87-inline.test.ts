@@ -196,3 +196,51 @@ test("FLD m32/m64 and FXCH preserve exact stack values and NaN mirrors", async (
     }
     expect(await run("wwt_abi11.wasm")).toEqual(await run("wwt_wasm.wasm"));
 });
+
+test("fast FPATAN preserves extended results and flags across rounding boundaries", async () => {
+    const fast = await makeMachine("wwt_abi11.wasm");
+    const exact = await makeMachine("wwt_wasm.wasm");
+    const one = 0x8000000000000000n;
+    const cases = [
+        [one, 0x3fff, one, 0x3fff],
+        [one, 0x3ff9, one, 0x3fff],
+        [0x999999999999999an, 0x3ffe, one, 0x3fff],
+        [0xaaaaaaaaaaaaaaabn, 0x3ffd, one, 0x3fff],
+        [0n, 0, one, 0x3fff],
+        [one, 0x7fff, one, 0x7fff],
+        [0x8000000000000001n, 0x7fff, one, 0x3fff],
+        [one, 1, one, 0x7ffe],
+        // Ratios whose angles straddle the 5/8 encoding and the following
+        // F80 midpoint by roughly 2^-97.
+        [0xb62b42eec5d3ca91n, 0x403e, 0xfc7dee50b4ac0b53n, 0x403e],
+        [0x8059260fb41cdd20n, 0x403b, 0xb1e50922fed03ed8n, 0x403b],
+        [0x952c49b6aaee4440n, 0x403e, 0xcec22954a04735e1n, 0x403e],
+        [0xe17e24e4a99f023an, 0x403d, 0x9c451ede34a98e80n, 0x403e],
+    ] as const;
+    const evaluate = (compiler: WwtCompiler) => {
+        const table = Reflect.get(compiler, "x87Functions") as WebAssembly.Table;
+        const atan = table.get(0) as (op: number, cw: number, a: bigint, se: number, b: bigint, be: number) => bigint;
+        const status = table.get(1) as () => number;
+        return (cw: number, a: bigint, se: number, b: bigint, be: number) => {
+            const significand = atan(4, cw, a, se, b, be);
+            return [significand, status()];
+        };
+    };
+    try {
+        const checkFast = evaluate(fast.compiler);
+        const checkExact = evaluate(exact.compiler);
+        for (const [y, yExp, x, xExp] of cases) {
+            for (const signY of [0, 0x8000]) {
+                for (const signX of [0, 0x8000]) {
+                    for (const cw of [0x037f, 0x077f, 0x0b7f, 0x0f7f]) {
+                        expect(checkFast(cw, y, yExp | signY, x, xExp | signX))
+                            .toEqual(checkExact(cw, y, yExp | signY, x, xExp | signX));
+                    }
+                }
+            }
+        }
+    } finally {
+        fast.machine.dispose();
+        exact.machine.dispose();
+    }
+});
