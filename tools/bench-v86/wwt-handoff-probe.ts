@@ -40,6 +40,7 @@ const GDTR = GDT + 32;
 const RELEASE = RESULT + 16;
 const EXIT_PORT = 0x1234;
 const START_PORT = 0xe0;
+const HLE_PORT = 0xb077;
 
 function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer; resume: number; end: number; physicalResult: number } {
     const image = new ArrayBuffer(paged ? 0x6000 : 0x2000);
@@ -102,9 +103,14 @@ function makeImage(paged: boolean, aliasDataPage: boolean): { image: ArrayBuffer
     emit(0xa3); imm(RESULT + 20);                         // mov [result+20], eax
     emit(0x0f, 0x31, 0xa3); imm(RESULT + 80);            // rdtsc; mov [result+80], eax
     emit(0x89, 0x15); imm(RESULT + 84);                   // mov [result+84], edx
+    emit(0xba); imm(HLE_PORT);
+    emit(0xb8); imm(17);
+    emit(0xe8); imm(18);                                 // call the usual OUT/RET thunk
+    emit(0xa3); imm(RESULT + 28);                        // caller sees the thunk result
     emit(0xba); imm(EXIT_PORT);
     emit(0xa1); imm(RESULT);                              // mov eax, [result]
     emit(0xef, 0xf4);                                    // out dx, eax; hlt
+    emit(0x90, 0xef, 0xc3);                              // padding; thunk: out dx, eax; ret
     return { image, resume, end: BASE + cursor, physicalResult };
 }
 
@@ -190,10 +196,13 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
         // The fixture assigns this range to code. Verify the captured source
         // against the transferred RAM before publishing the compiled entries.
         const warm = code.bytes.every((byte, i) => cpu.mem8[resume + i] === byte);
-        if (warm) {
+        if (machine.guestOffset) {
+            machine.seedPreparedDemand(new Map([[resume, { address: resume, bytes: code.bytes, module: compiled }]]));
+        } else if (warm) {
             machine.loadModuleSync(compiled, "handoff probe", address => address >= resume && address < end);
         }
         const handoffMs = performance.now() - handoffStarted;
+        cpu.io.register_write(HLE_PORT, null, undefined, undefined, value => { cpu.reg32[0] = value + 5; });
         let port: number | undefined;
         cpu.io.register_write(EXIT_PORT, null, undefined, undefined, value => {
             port = value;
@@ -213,6 +222,8 @@ export async function runHandoffProbe(makeV86: () => ProbeV86,
             v86Tsc, wwtTsc: Number(result.getBigUint64(80, true)),
             xmm: result.getUint32(4, true), x87: result.getFloat64(8, true), fs: result.getUint32(20, true),
             compiled: cpu.getTranslationStats().compiled,
+            stagedHits: machine.stagedDemandHits,
+            hleResult: result.getUint32(28, true),
         };
     } finally {
         globals.__jitCompileStats = previousStats;

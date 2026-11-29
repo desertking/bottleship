@@ -81,6 +81,8 @@ test.skipIf(!sharedAssets)("protected WWT continues in v86's shared RAM at a non
             sharedRam: true, warm: !changeCode, before: 41, port: expected,
             integer: expected, resultInV86Ram: expected, ...liveRegisters,
         });
+        expect(result.stagedHits).toBe(changeCode ? 0 : 1);
+        expect(result.hleResult).toBe(22);
         expect(result.compiled > 0).toBe(changeCode);
         expect(result.wwtTsc).toBeGreaterThan(result.v86Tsc);
     }
