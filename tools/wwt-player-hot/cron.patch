@@ -1,14 +1,15 @@
 --- a/einspielen.py
 +++ b/einspielen.py
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,8 @@
  HASH = re.compile(r'[a-f0-9]{64}')
  MIB = 1024 ** 2
  MAX_PACKAGE = 2048 * MIB
 +MAX_PLAYER_PACKAGE = 16 * MIB
++MAX_PLAYER_ARCHIVE = 192 * MIB
  MAX_MODULE = 128 * MIB
  MAX_HEADER = 256 * 1024
  MAX_RECORDS = 262144
-@@ -192,6 +193,9 @@
+@@ -192,6 +194,9 @@
      used = sum(spec['size'] for spec in pe.values()) + (manifest.get('demand') or {}).get('size', 0)
      if not 0 <= used <= MAX_PACKAGE:
          raise ValueError('Vorhandenes Paket überschreitet das Größenlimit')
@@ -18,8 +19,8 @@
      existing = []
      groups = {}
      covered = set()
-@@ -250,6 +254,10 @@
- 
+@@ -250,6 +255,10 @@
+
              if header['kind'] != 'demand':
                  raise ValueError('Unbekannter WWT-Datensatz')
 +            from_player = header.get('player') is True
@@ -29,7 +30,7 @@
              context = demand_context(header)
              known = known_hash(header)
              key = (*context, known)
-@@ -266,12 +274,14 @@
+@@ -266,12 +275,14 @@
                  replacement = {**previous_header, 'knownAliases': [*previous_header.get('knownAliases', []), known]}
                  encoded = encode(replacement)
                  growth = len(encoded) - len(previous[4])
@@ -45,7 +46,7 @@
                  counts['alias'] += 1
              else:
                  new = {'kind': 'demand', 'address': address, 'length': length, 'flags': flags,
-@@ -281,13 +291,15 @@
+@@ -281,13 +292,15 @@
                      new['compilerMs'] = duration
                  encoded = encode(new)
                  cost = 8 + len(encoded) + size
@@ -61,8 +62,8 @@
 +                    player_used += cost
                  counts['demand'] += 1
              covered.add(key)
- 
-@@ -306,6 +318,8 @@
+
+@@ -306,6 +319,8 @@
          file = work / ('demand-' + digest + '-gzip.bin')
          temp.rename(file)
          manifest['demand'] = {'sha256': digest, 'size': size, 'gzipSize': file.stat().st_size}
@@ -70,8 +71,8 @@
 +            manifest['playerBytes'] = player_used
          created.append(file)
      return created, counts
- 
-@@ -499,6 +513,13 @@
+
+@@ -499,6 +514,13 @@
                  except (OSError, ValueError, KeyError, TypeError, RuntimeError, struct.error, requests.RequestException) as error:
                      print(folder, 'offline:', str(error), file=sys.stderr, flush=True)
                      errors = True
@@ -89,8 +90,8 @@
 +++ b/hot.py
 @@ -757,7 +757,8 @@
      return (*mode, row['rva'], row['length'], row['opt'], row['code'], known)
- 
- 
+
+
 -def build(document, modules, compiler, compiler_file, work, expected=None, image_input=read_input):
 +def build(document, modules, compiler, compiler_file, work, expected=None, image_input=read_input, *,
 +          max_trace=pack.MAX_PACKAGE, timeout=None):
@@ -113,7 +114,19 @@
      try:
          reply = subprocess.run([*command, str(TOOL / 'offline.mjs'), str(compiler_file), str(plan_path), str(trace)],
                                 stdout=subprocess.PIPE, text=True, timeout=timeout, check=False)
-@@ -875,21 +878,32 @@
+@@ -820,6 +823,11 @@
+ HOT_FILE = 'hot-v1.json'
+ MAX_HOT = 512 * pack.MIB
+ MAX_HOT_INDEX = 4 * pack.MIB
++MAX_PLAYER_RECIPE_ARCHIVE = 128 * pack.MIB
++
++
++class PlayerHotLimit(ValueError):
++    pass
+
+
+ def hot_path(folder):
+@@ -875,24 +883,45 @@
          return new
      rows = {row_key(row): row for row in old['rows']}
      for row in new['rows']:
@@ -136,10 +149,10 @@
 -    return {'version': 1, 'modules': {**old['modules'], **new['modules']},
 +    return {**old, 'version': 1, 'modules': {**old['modules'], **new['modules']},
              'rows': list(rows.values()), 'profile': dict(sorted(profiles.items()))}
- 
- 
+
+
 -def publish_hot(sftp, folder, document, work):
-+def publish_hot(sftp, folder, document, work, *, player_batches=()):
++def publish_hot(sftp, folder, document, work, *, player_batches=(), before_publish=None):
      previous, old = read_hot(sftp, folder)
      if not document['rows'] and not document['profile']:
          return old
@@ -147,12 +160,46 @@
 +    if player_batches:
 +        merged['playerBatches'] = list(dict.fromkeys([*merged.get('playerBatches', []), *player_batches]))[-64:]
      data = pack.encode(merged)
++    if player_batches and len(data) > MAX_HOT_INDEX:
++        # Budget conservatively for a new immutable gzip revision. Small
++        # documents replace their index directly and need no archive artifact.
++        archive = merged.get('playerRecipeArchiveBytes', 0) + len(data) + 65536
++        if archive > MAX_PLAYER_RECIPE_ARCHIVE:
++            raise PlayerHotLimit('Archivbudget für Spielerrezepte erreicht')
++        merged['playerRecipeArchiveBytes'] = archive
++        data = pack.encode(merged)
      if len(data) > MAX_HOT:
          raise ValueError('hot-v1 überschreitet das Größenlimit')
++    if before_publish:
++        before_publish()
+     dest = hot_path(folder)
+     prefix = posixpath.dirname(dest) + '/'
+     if len(data) > MAX_HOT_INDEX:
+@@ -963,7 +992,7 @@
+                  image_input=lambda digest: stored_input(sftp, digest))
+
+
+-def install(sftp, folder, compiler, trace, profile, work):
++def install(sftp, folder, compiler, trace, profile, work, *, player_only=False):
+     remote = pack.ROOT + folder + '/wwt/' + compiler + '/'
+     previous = pack.optional_read(sftp, remote + 'index.json')
+     manifest = json.loads(previous) if previous is not None else {'version': 1, 'compiler': compiler, 'pe': {}}
+@@ -977,6 +1006,11 @@
+     includes_demand = trace and any(r[0]['kind'] == 'demand' for r in pack.records(trace, 74))
+     old_demand = pack.load_demand(sftp, remote, manifest['demand'], work) if includes_demand and 'demand' in manifest else None
+     created, counts = pack.merge(manifest, old_demand, [trace] if trace else [], work)
++    if player_only and created:
++        archive = manifest.get('playerArchiveBytes', 0) + sum(file.stat().st_size for file in created)
++        if archive > pack.MAX_PLAYER_ARCHIVE:
++            return {'limit': counts['limit'] + counts['demand'] + counts['alias']}
++        manifest['playerArchiveBytes'] = archive
+     if not created and not profile and previous is None:
+         return counts
+     if len(pack.encode(manifest)) > pack.MAX_MANIFEST:
 --- a/offline.mjs
 +++ b/offline.mjs
 @@ -49,7 +49,7 @@
- 
+
  function frame(header, wasm) {
      const json = Buffer.from(JSON.stringify(header));
 -    if (json.length > 256 * 1024 || offset + 8 + json.length + wasm.length > 2 * 1024 ** 3) {

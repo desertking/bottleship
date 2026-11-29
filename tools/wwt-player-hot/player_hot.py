@@ -4,11 +4,14 @@ import errno
 import json
 from pathlib import Path
 import re
+import struct
+import sys
 import tempfile
 import time
 
 import einspielen as pack
 import hot
+import requests
 
 SPOOL = '.wwt-player-hot/'
 REPORT = re.compile(r'[0-9]{10}-[a-f0-9]{24}\.json')
@@ -18,6 +21,10 @@ MAX_PLAYER_ROWS = 4096
 MAX_PER_GAME = 4
 MAX_GAMES = 4
 RETENTION = 86400
+
+
+def live_topics(sftp):
+    return json.loads(pack.optional_read(sftp, SPOOL + 'live.json') or '{}')
 
 
 def report_files(sftp, folder):
@@ -166,15 +173,24 @@ def scan_game(sftp, folder, engine, compilers, dry_run, *, pin_file=pack.ENGINE_
                     if token in compiled:
                         accepted.append(row)
                 if accepted and not dry_run:
-                    current = json.loads(pack.portal.read(sftp, pin_file))
-                    if current['pins'].get(folder) != engine:
-                        raise ValueError('Live-Pin wurde während der Prüfung geändert')
-                    counts = hot.install(sftp, folder, compiler, trace, {}, work)
+                    def install_package():
+                        nonlocal counts
+                        current = json.loads(pack.portal.read(sftp, pin_file))
+                        if current['pins'].get(folder) != engine or not live_topics(sftp).get(folder):
+                            raise ValueError('Live-Freigabe wurde während der Prüfung geändert')
+                        counts = hot.install(sftp, folder, compiler, trace, {}, work, player_only=True)
+
                     document['rows'] = accepted
                     # Module paths are informational. The allowlist identity is
                     # always the full hash of the actual WGB member.
                     document['modules'] = {row['module']: {'path': modules[row['module']].path} for row in accepted}
-                    hot.publish_hot(sftp, folder, document, work, player_batches=[pack.sha(name.encode()) for name in reports])
+                    try:
+                        hot.publish_hot(sftp, folder, document, work,
+                                        player_batches=[pack.sha(name.encode()) for name in reports],
+                                        before_publish=install_package)
+                    except hot.PlayerHotLimit:
+                        counts = {'limit': len(accepted)}
+                        accepted = []
     if not dry_run:
         for name in reports:
             remove(sftp, SPOOL + folder + '/' + name)
@@ -185,11 +201,8 @@ def scan_game(sftp, folder, engine, compilers, dry_run, *, pin_file=pack.ENGINE_
 
 
 def drain(sftp, pins, folders, compilers, dry_run):
-    raw = pack.optional_read(sftp, SPOOL + 'live.json')
-    if raw is None:
-        return
-    live = json.loads(raw)
-    candidates = sorted(folder for folder in folders if folder in live)
+    live = live_topics(sftp)
+    candidates = sorted(folder for folder in folders if pack.uint(live.get(folder)) and live[folder])
     if not candidates:
         return
     cursor = pack.STATE / 'player-cursor'
@@ -202,8 +215,8 @@ def drain(sftp, pins, folders, compilers, dry_run):
             continue
         try:
             scan_game(sftp, folder, pins[folder], compilers, dry_run)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, pack.struct.error, pack.requests.RequestException) as error:
-            print(folder, 'Spielermeldungen:', str(error), file=pack.sys.stderr, flush=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, struct.error, requests.RequestException) as error:
+            print(folder, 'Spielermeldungen:', str(error), file=sys.stderr, flush=True)
             had_error = True
         if not dry_run:
             cursor.write_text(folder)
