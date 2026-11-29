@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'bun:test';
 import { MemoryChunkStore, sha256Hex } from '../../src/worker/savestate/chunk-store';
 import { MemoryDir, SlotStore } from '../../src/worker/savestate/slots';
-import { encodeSavestate, type CompatibilityKey } from '../../src/worker/savestate/container';
+import { decodeSavestate, encodeSavestate, type CompatibilityKey } from '../../src/worker/savestate/container';
 import { checkSavestate, type SavestateTarget } from '../../src/worker/savestate/session';
 import { noteBootIdentity } from '../../src/worker/savestate/host';
 import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import {
-    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, stageStartImage, stageStartImageCandidates, startImageKey, startImageKeys, type StartImageIo,
+    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, stageStartImage, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, type StartImageIo,
 } from '../../src/worker/savestate/start-image';
 
 const KEY: CompatibilityKey = { buildSha: 'b', contentHash: 'c', configHash: 'f', bootLayout: 'l', participants: { cpu: { version: 1, schemaHash: 'x' } } };
@@ -61,6 +61,32 @@ describe('start image', () => {
         for (const [hash] of out.manifest.chunks) expect(await v.chunks.get(hash)).toEqual(await src.chunks.get(hash));
         const again = await stageStartImage(v.io, key, 'ov');
         expect(again).toMatchObject({ kind: 'staged', downloaded: 0 });
+    });
+
+    it('keeps the registry with the slot and protects different local registry values', async () => {
+        const { key, src, served } = await serve();
+        const state = decodeSavestate(src.state);
+        const registryKey = 'HKCU\\software\\game';
+        const profile = { name: 'Profile', type: 'REG_BINARY', data: '50000000' };
+        const volume = { name: 'Volume', type: 'REG_DWORD', data: 42 };
+        const registry = { [registryKey]: { profile, volume } };
+        state.header.registry = registry;
+        await src.store.save(START_IMAGE_SLOT, encodeSavestate(state), 303);
+        const image = await exportStartImage(src.store, START_IMAGE_SLOT, key, 'g', 'ov', 5);
+        served.set(`${key}.json`, new TextEncoder().encode(JSON.stringify(image.manifest)));
+        served.set(`${key}.bss`, image.slot);
+
+        const visitorWithRegistry = await visitor(served);
+        visitorWithRegistry.io.verifySlot = bytes => {
+            const saved = decodeSavestate(bytes).header.registry!;
+            expect(startImageRegistryFits(saved, {})).toBe(true);
+            expect(startImageRegistryFits(saved, { [registryKey]: { volume } })).toBe(true);
+        };
+        expect((await stageStartImage(visitorWithRegistry.io, key, 'ov')).kind).toBe('staged');
+        const loaded = await visitorWithRegistry.store.read(START_IMAGE_SLOT);
+        expect(decodeSavestate(loaded!).header.registry).toEqual(registry);
+        expect(startImageRegistryFits(registry, { [registryKey]: { volume: { ...volume, data: 7 } } })).toBe(false);
+        expect(startImageRegistryFits(registry, { [registryKey]: { own: profile } })).toBe(false);
     });
 
     it('boots normally when there is no image, the visitor has own files, or the image failed before', async () => {

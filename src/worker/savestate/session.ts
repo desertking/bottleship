@@ -2,7 +2,7 @@ import { savestateParticipants, uncoveredModules, type CaptureContext, type CpuO
 import { copyRam, hashRamCopy, restoreRam, validateRamManifest, type RamCaptureStats, type RamManifest, type RamPatch } from './ram';
 import type { ChunkStore } from './chunk-store';
 import {
-    decodeSavestate, encodeSavestateSections, incompatibilities, type CompatibilityKey, type Savestate,
+    decodeSavestate, encodeSavestateSections, incompatibilities, type CompatibilityKey, type Savestate, type SavestateHeader,
     bindingPolicy,
 } from './container';
 import { encodeValue, type EncodedValue, type SaveValue } from './value-codec';
@@ -16,6 +16,7 @@ export interface SavestateTarget {
     compatibilityKey(): CompatibilityKey;
     acceptsBootLayout?(layout: string): boolean;
     overlayState(): string;
+    registryState?(): NonNullable<SavestateHeader['registry']>;
     gameId(): string;
     touchedModules(): Iterable<string>;
 }
@@ -97,7 +98,11 @@ export async function captureSession(
     const copy = copyRam(target.guestMemory(), known, run.ramPatches);
     const t1 = performance.now();
     stillReady();
-    const header = { key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId() };
+    const registry = target.registryState?.();
+    const header = {
+        key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId(),
+        ...(registry ? { registry } : {}),
+    };
     captured();
     const snap = await hashRamCopy(copy, known);
     const ramHashMs = performance.now() - t1;

@@ -2494,7 +2494,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           legacyMprImports: system.process?.loader.legacyMprImports,
         });
         savestateStep = "start image";
-        const image = await stageStartImageAtEntry(bootsInThisWorker === 1 && !payload.skipStartImage);
+        const image = await stageStartImageAtEntry(bootsInThisWorker === 1 && !payload.skipStartImage, persistedState);
         (globalThis as Record<string, unknown>).__bsStartImage = image;
         fromImage = image.kind === "staged";
         if (image.kind === "failed") reportImageFailure(image.reason, false);

@@ -1,3 +1,4 @@
+import type { PersistedRegistryState } from '../runtime/filesystem/registry-persistence';
 import { System } from '../core/system';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { restoreBootExceptionHandler } from '../core/bootloader';
@@ -16,7 +17,7 @@ import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
 import { gameBaseUrl } from '../../deployment-config';
-import { exportStartImage, markStartImageFailed, stageStartImageCandidates, startImageKey, startImageKeys, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
+import { exportStartImage, markStartImageFailed, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, START_IMAGE_SLOT, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
 
 declare const __BUILD_SHA__: string;
 
@@ -181,6 +182,7 @@ function target(overlay: string): SavestateTarget {
             participants: savestateParticipants.schemas(),
         }),
         overlayState: () => overlay,
+        registryState: () => System.getInstance().registry.serialize().keys,
         acceptsBootLayout: (layout) => identity.legacyLayouts.includes(layout),
         gameId: () => identity.gameId,
         touchedModules: () => coverageModules(),
@@ -413,7 +415,7 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
 }
 
 /** @transient(start image staged for this worker's entry-point load, named when that load fails) */
-let stagedStartImage: string | null = null;
+let stagedStartImage: { key: string; registry?: PersistedRegistryState['keys'] } | null = null;
 
 /** @transient(outcome of this worker's start image staging, reported by startImageStatus) */
 let startImageOutcome: StartImageOutcome | null = null;
@@ -447,10 +449,11 @@ async function fetchStartImageFile(gameId: string, file: string, limit: number):
     return bytes;
 }
 
-export async function stageStartImageAtEntry(freshWorker: boolean): Promise<StartImageOutcome> {
+export async function stageStartImageAtEntry(freshWorker: boolean, ownRegistry?: PersistedRegistryState | null): Promise<StartImageOutcome> {
     stagedStartImage = null;
     if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
     let keys: string[] = [];
+    let registry: PersistedRegistryState['keys'] | undefined;
     try {
         const identity = requireBoot();
         const game = gameDir();
@@ -474,6 +477,10 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
                 verifySlot: (bytes) => {
                     const check = checkSavestate(bootTarget, bytes);
                     if (!check.ok) throw new Error(`start image does not fit this boot: ${check.reasons.join(', ')}`);
+                    registry = check.state.header.registry;
+                    if (registry && ownRegistry && !startImageRegistryFits(registry, ownRegistry.keys)) {
+                        return 'the game registry differs from the start image (own settings)';
+                    }
                 },
                 writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
                 now: () => performance.now(),
@@ -487,7 +494,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
     } catch (e) {
         startImageOutcome = { kind: 'failed', reason: e instanceof Error ? e.message : String(e) };
     }
-    if (startImageOutcome.kind === 'staged') stagedStartImage = startImageOutcome.key;
+    if (startImageOutcome.kind === 'staged') stagedStartImage = { key: startImageOutcome.key, registry };
     Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${keys.join(', ')}: ${JSON.stringify(startImageOutcome)}`);
     return startImageOutcome;
 }
@@ -601,14 +608,22 @@ export async function restorePendingAtEntry(freshWorker: boolean): Promise<Pendi
     try {
         const outcome = await runPendingLoad({ storage: opfsStorage, game: gameDir(), target: target(await overlayDigest()), freshWorker, now: Date.now() });
         lastLoadOutcome = outcome;
-        if (outcome.kind === 'restored' && stagedStartImage) stagedAfterLoad = stagedStartImage;
+        if (outcome.kind === 'restored' && outcome.name === START_IMAGE_SLOT && stagedStartImage) {
+            const { key, registry } = stagedStartImage;
+            if (registry) {
+                const store = System.getInstance().registry;
+                store.restore({ version: 2, gameId: requireBoot().gameId, lastModified: Date.now(), keys: registry });
+                await store.flush();
+            }
+            stagedAfterLoad = key;
+        }
         stagedStartImage = null;
         if (outcome.kind === 'restored') Logger.log(LogCategory.SYSTEM, `[SAVESTATE] restored ${outcome.name} in ${outcome.ms} ms`);
         return outcome;
     } catch (e) {
         const error = e instanceof Error ? e.message : String(e);
         if (stagedStartImage) {
-            const key = stagedStartImage;
+            const { key } = stagedStartImage;
             stagedStartImage = null;
             await opfsStorage.gameDir(gameDir()).then(dir => markStartImageFailed(dir, key, error, currentBuildSha())).catch(() => undefined);
         }

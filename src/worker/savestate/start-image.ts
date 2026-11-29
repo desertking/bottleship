@@ -1,3 +1,4 @@
+import type { PersistedRegistryState } from '../runtime/filesystem/registry-persistence';
 import { Logger, LogCategory } from '../core/logger';
 import { sha256Hex, isChunkHash } from './chunk-store';
 import { inLanes } from './ram';
@@ -38,13 +39,22 @@ export type StartImageOutcome =
     | { kind: 'skipped'; reason: string }
     | { kind: 'staged'; key: string; downloaded: number; reused: number; bytes: number; ms: number };
 
+export function startImageRegistryFits(saved: PersistedRegistryState['keys'], own: PersistedRegistryState['keys']): boolean {
+    return Object.entries(own).every(([key, values]) => Object.hasOwn(saved, key) &&
+        Object.entries(values).every(([name, entry]) => {
+            const candidate = saved[key]?.[name];
+            return candidate?.type === entry.type && candidate?.data === entry.data;
+        }));
+}
+
 export interface StartImageIo {
     fetchBytes(file: string, limit: number): Promise<Uint8Array | null>;
     store: SlotStore;
     gameDir: Dir;
     writePending(slot: string): Promise<void>;
     now(): number;
-    verifySlot?(bytes: Uint8Array): void;
+    /** A reason skips an otherwise valid image. Throw for a damaged or incompatible slot. */
+    verifySlot?(bytes: Uint8Array): void | string;
     build?: string;
     overlayFits?(files: StartImageFile[]): Promise<string | null>;
     importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
@@ -140,7 +150,8 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     const slotFile = m.slotByHash === true ? `${m.slotHash}.bss` : `${key}.bss`;
     const slot = local ?? await io.fetchBytes(slotFile, Math.min(MAX_FILE_BYTES, m.slotBytes));
     if (!slot || (!local && (await sha256Hex(slot)) !== m.slotHash)) throw new Error('start image state is missing or does not match its manifest');
-    io.verifySlot?.(slot);
+    const misfit = io.verifySlot?.(slot);
+    if (misfit) return { kind: 'skipped', reason: misfit };
     const needed = slotChunks(slot);
     const listed = new Set(m.chunks.map(([h]) => h));
     const absent = needed.filter(h => !listed.has(h));

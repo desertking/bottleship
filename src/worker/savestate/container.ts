@@ -1,3 +1,4 @@
+import type { PersistedRegistryState } from '../runtime/filesystem/registry-persistence';
 import { decodeValue, encodeValue, type EncodedValue, type SaveValue } from './value-codec';
 import { validateRamManifest, type RamManifest } from './ram';
 
@@ -24,6 +25,7 @@ export interface SavestateHeader {
     createdAt: number;
     gameId: string;
     ram: RamManifest;
+    registry?: PersistedRegistryState['keys'];
 }
 
 export interface Savestate {
@@ -129,6 +131,18 @@ export function validateHeader(value: unknown): SavestateHeader {
     checkString(value.overlay, 'overlay');
     checkString(value.gameId, 'gameId');
     if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) throw new SavestateFormatError('savestate: createdAt is not a number');
+    if (value.registry !== undefined) {
+        if (!isRecord(value.registry)) throw new SavestateFormatError('savestate: invalid registry');
+        for (const values of Object.values(value.registry)) {
+            if (!isRecord(values)) throw new SavestateFormatError('savestate: invalid registry key');
+            for (const entry of Object.values(values)) {
+                if (!isRecord(entry) || typeof entry.name !== 'string') throw new SavestateFormatError('savestate: invalid registry value');
+                const valid = entry.type === 'REG_DWORD' ? typeof entry.data === 'number' && Number.isInteger(entry.data)
+                    : (entry.type === 'REG_SZ' || entry.type === 'REG_BINARY' || entry.type === 'REG_MULTI_SZ') && typeof entry.data === 'string';
+                if (!valid) throw new SavestateFormatError('savestate: invalid registry data');
+            }
+        }
+    }
     try { validateRamManifest(value.ram); } catch (e) { throw new SavestateFormatError(`savestate: ${(e as Error).message}`); }
     return value as unknown as SavestateHeader;
 }
