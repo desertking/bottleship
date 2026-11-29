@@ -39,6 +39,29 @@ function valid_metrics($metrics): bool {
         && uint_between($metrics[3], 0, 4 * 1024 ** 3) && uint_between($metrics[4], 0, 3600000);
 }
 
+function client_ip(string $spool): string|false {
+    $peer = @inet_pton($_SERVER['REMOTE_ADDR'] ?? '');
+    $visitor = @inet_pton($_SERVER['HTTP_CF_CONNECTING_IP'] ?? '');
+    if ($peer === false || $visitor === false) return $peer;
+
+    // Trust Cloudflare's header only when PHP is directly connected to an
+    // operator-configured Cloudflare network. Direct clients can set the header.
+    $json = @file_get_contents($spool . '/cloudflare.json', false, null, 0, 16384);
+    $ranges = json_decode($json ?: '[]');
+    if (!is_array($ranges) || count($ranges) > 128) return $peer;
+    foreach ($ranges as $range) {
+        if (!is_string($range) || !preg_match('/\A([0-9a-fA-F:.]+)\/([1-9][0-9]{0,2})\z/', $range, $match)) continue;
+        $network = @inet_pton($match[1]);
+        $prefix = (int) $match[2];
+        if ($network === false || strlen($network) !== strlen($peer) || $prefix > strlen($peer) * 8) continue;
+        $whole = intdiv($prefix, 8);
+        $bits = $prefix % 8;
+        if (substr($network, 0, $whole) !== substr($peer, 0, $whole)) continue;
+        if (!$bits || ((ord($network[$whole]) ^ ord($peer[$whole])) >> (8 - $bits)) === 0) return $visitor;
+    }
+    return $peer;
+}
+
 // PHP and SFTP share the web volume. Apache must deny every request into the spool.
 umask(0077);
 $spool = __DIR__ . '/.wwt-player-hot';
@@ -62,7 +85,7 @@ $pins = json_decode(@file_get_contents(dirname(__DIR__) . '/_engine/current.json
 $pin = $pins['pins'][$folder] ?? null;
 if (!is_string($pin) || !preg_match('/\A[a-f0-9]{8}-wwt[a-z0-9]+\z/', $pin)) finish(404);
 
-$ip = @inet_pton($_SERVER['REMOTE_ADDR'] ?? '');
+$ip = client_ip($spool);
 $secret = @file_get_contents($spool . '/rate.key');
 if ($ip === false || !is_string($secret) || strlen($secret) !== 32) finish(503);
 if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 61440) finish(413);
