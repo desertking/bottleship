@@ -2907,9 +2907,10 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       let firstStagedPresent = 0;
       let stage: import("./wwt/staged-start").StagedWwtStart | undefined;
       let stageResult: Awaited<ReturnType<NonNullable<typeof stage>["createCpu"]>> | undefined;
+      let minStagedCoverage: number;
       let migrateRegisters: typeof import("../experimental/wwt-handoff").handoffV86ToWwt;
       const stagedStatus = {
-        state: "preparing", prepared: 0, error: "", eip: 0, threads: 0,
+        state: "preparing", prepared: 0, coverage: 0, sampledEntries: 0, sampledHits: 0, error: "", eip: 0, threads: 0,
         switchMs: 0, afterPresents: 0, afterInsns: 0, demandHits: 0, firstWwtPresentMs: 0,
         wait: "", switchedAt: 0, sourceWasm: "",
       };
@@ -2920,6 +2921,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         flags.__wwtStagedStatus = stagedStatus;
         const source = v86.v86.cpu;
         void Promise.all([import("./wwt/staged-start"), import("../experimental/wwt-handoff")]).then(async ([tool, handoff]) => {
+          minStagedCoverage = tool.MIN_STAGED_COVERAGE;
           migrateRegisters = handoff.handoffV86ToWwt;
           stage = new tool.StagedWwtStart(source);
           stageResult = await stage.createCpu(source.wm.exports.get_hypercall_page_ptr(), source.wm.exports);
@@ -3737,20 +3739,30 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
               allocateHeapSlab();
             }
           }
-          if (stage && stageResult && !firstWwtSlice) {
-            stagedStatus.prepared = stage.pendingCode.size;
-            const pc = readEip(cpu);
-            stage.sample(pc, () => {
-              const image = process.moduleRegistry.getModuleContainingAddress(pc);
+          if (stage && stageResult && firstStagedPresent) {
+            const now = performance.now();
+            const render = system.services.render;
+            const playing = stage.observePresents(now, render.getGuestPresentSerial(), render.getLastPresenterKind());
+            const updated = stage.warm(now, address => {
+              const image = process.moduleRegistry.getModuleContainingAddress(address);
               if (!image) return;
-              const rva = pc - image.baseAddress;
+              const rva = address - image.baseAddress;
               for (const section of image.sections ?? []) {
                 if ((section.characteristics & 0xa0000000) !== 0x20000000) continue;
                 const end = Math.min(image.size, section.virtualAddress + Math.max(section.virtualSize, section.rawSize));
                 if (rva >= section.virtualAddress && rva < end) return image.baseAddress + end;
               }
             });
-            if (firstStagedPresent && performance.now() - firstStagedPresent >= 1500) switchAtBoundary(pc);
+            if (updated) {
+              Object.assign(stagedStatus, stage.coverage());
+              stagedStatus.prepared = stage.pendingCode.size;
+            }
+            if (!playing) stagedStatus.wait = "present cadence";
+            else if (stagedStatus.coverage < minStagedCoverage || stagedStatus.sampledHits < 64) {
+              stagedStatus.wait = "hot code coverage";
+            } else {
+              switchAtBoundary(readEip(cpu));
+            }
           } else if (firstWwtSlice && stageResult) {
             stagedStatus.afterPresents = system.services.render.getGuestPresentSerial() - firstWwtSlice.presents;
             stagedStatus.afterInsns = (readRetiredInsns(cpu) - firstWwtSlice.insns) >>> 0;
@@ -3773,6 +3785,12 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           }
           if (process.pageTableManager?.hasExternalDataPages()) {
             stagedStatus.wait = "external data mappings";
+            return;
+          }
+          // Source bytes may have changed since the last profile window.
+          Object.assign(stagedStatus, stage.coverage());
+          if (stagedStatus.coverage < minStagedCoverage) {
+            stagedStatus.wait = "hot code coverage";
             return;
           }
           const { cpu: target, machine } = stageResult;
