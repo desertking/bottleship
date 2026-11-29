@@ -5,13 +5,13 @@ import { WwtEmulator } from '../wwt/emulator';
 import { Logger, LogCategory } from '../core/logger';
 import { OpfsPackDir, PackedChunkStore, sha256Hex } from './chunk-store';
 import { inLanes, STORE_LANES, writeRamChunks } from './ram';
-import { captureSession, checkSavestate, coverageRefusal, restoreSession, RestoreFailed, type SavestateTarget } from './session';
+import { captureSession, checkSavestate, coverageRefusal, restoreSession, RestoreFailed, savestateIncompatibilities, type SavestateTarget } from './session';
 import { CaptureRefusal } from './object-codecs';
 import type { ChunkStore } from './chunk-store';
 import type { SafePoint } from './halt';
 import { savestateParticipants, savestatesEnabled, type ParticipantRegistry } from './participant';
 import { coverageModules } from './core-participants';
-import { incompatibilities, type CompatibilityKey } from './container';
+import type { CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
@@ -327,11 +327,8 @@ export function lastLoad(): LastLoad | null {
 export async function listSlots(): Promise<{ gameId: string; game: string; slots: SlotInfo[] }> {
     const game = gameDir();
     const t = target('');
-    const list = await withGameLock(game, async () => (await gameStore(game)).list((state) => {
-        const reasons = incompatibilities(state.header.key, t.compatibilityKey());
-        if (state.header.gameId !== t.gameId()) reasons.unshift('other game');
-        return reasons;
-    }));
+    const list = await withGameLock(game, async () =>
+        (await gameStore(game)).list(state => savestateIncompatibilities(t, state.header)));
     return { gameId: t.gameId(), game, slots: list };
 }
 

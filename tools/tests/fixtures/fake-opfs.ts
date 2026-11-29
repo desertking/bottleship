@@ -149,6 +149,7 @@ export class FakeDirHandle {
         this.children.delete(name);
     }
     async *entries() { yield* this.children.entries(); }
+    async *keys() { yield* this.children.keys(); }
 }
 
 /** Install the fake as `navigator.storage`; returns the OPFS root. */
