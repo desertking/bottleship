@@ -131,3 +131,39 @@ test.skipIf(!sharedAssets)("protected WWT yields at the scheduler park without s
         machine.dispose();
     }
 });
+
+test.skipIf(!sharedAssets)("staged WWT honors the selected x87 precision mode", async () => {
+    const bytes = await Bun.file(`${sharedAssets}/wwt_wasm.wasm`).arrayBuffer();
+    const offset = 0x10000;
+    const entry = 0x100000;
+    const data = 0x101000;
+    const stack = 0x200000;
+    for (const relaxed of [false, true]) {
+        const compiler = await WwtCompiler.fromBytes(bytes, false, false, relaxed);
+        const memory = new WebAssembly.Memory({ initial: (offset + ramSize) / 0x10000, maximum: 65536, shared: true });
+        const machine = new BottleShipMachine(compiler, ramSize, 0x1000, 0, { memory, offset });
+        try {
+            await machine.init();
+            const cpu = machine.newCpu();
+            const guest = new DataView(memory.buffer, offset, ramSize);
+            new Uint8Array(memory.buffer, offset + entry, 27).set([
+                0xdb, 0xe3,                         // fninit (PC=64)
+                0xdd, 0x05, 0, 0x10, 0x10, 0,      // fld qword [data]
+                0xdc, 0x05, 8, 0x10, 0x10, 0,      // fadd qword [data+8]
+                0xdc, 0x25, 0, 0x10, 0x10, 0,      // fsub qword [data]
+                0xdd, 0x1d, 16, 0x10, 0x10, 0,     // fstp qword [data+16]
+                0xc3,
+            ]);
+            guest.setFloat64(data, 1, true);
+            guest.setFloat64(data + 8, 2 ** -55, true);
+            guest.setUint32(stack, machine.stopAddress, true);
+            const native = new DataView(memory.buffer);
+            native.setUint32(cpu + machine.abi.cpu.GPR + 16, stack, true);
+            native.setUint32(cpu + machine.abi.cpu.PREEMPT_AT, 0x70000000, true);
+            expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+            expect(guest.getFloat64(data + 16, true)).toBe(relaxed ? 0 : 2 ** -55);
+        } finally {
+            machine.dispose();
+        }
+    }
+});
