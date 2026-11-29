@@ -1,6 +1,7 @@
 import type { WwtMachine } from "./cpu-provider";
 
 const ABI_VERSION = 1;
+const ENABLED_OFFSET = 8;
 const PAGE_SIZE = 0x14000;
 const STACK_SIZE = 0x10000;
 
@@ -13,9 +14,13 @@ interface HypercallExports extends WebAssembly.Exports {
     dispatch_integer_native(config: number, wwtCpu: number): number;
 }
 
+export const HANDLER_WWT_GM8_NAME_LOOKUP = 135;
+export const HANDLER_WWT_GM8_UNSCALED_COLLISION = 136;
+
 export interface WwtHypercall {
     readonly pageAddress: number;
     readonly d3d9ArenaExports: WebAssembly.Exports;
+    suspendDispatch?(): () => void;
     readonly directInteger?: {
         readonly configAddress: number;
         dispatch(configAddress: number, wwtCpu: number): number;
@@ -57,6 +62,7 @@ export async function installWwtHypercall(
     wasm.__stack_pointer.value = stackBottom + STACK_SIZE;
     const storeMap = machine.storeMap;
     const page = new Uint8Array(machine.memory.buffer, pageAddress, PAGE_SIZE);
+    const enabled = new Uint32Array(machine.memory.buffer, pageAddress + ENABLED_OFFSET, 1);
     const clock = machine.wallClock;
     let publishedTimerTick = -1;
     const dispatch = (id: number) => {
@@ -103,10 +109,15 @@ export async function installWwtHypercall(
         pageAddress,
         d3d9ArenaExports: arena.exports,
         directInteger,
+        suspendDispatch: () => {
+            const previous = enabled[0];
+            enabled[0] = 0;
+            return () => { enabled[0] = previous; };
+        },
         supportsHandler: id => supported[id] === 1,
         dispatch,
         dispatchInteger: id => {
-            if (id <= 0 || id >= 0x10000 || page[8] === 0) return null;
+            if (id <= 0 || id >= 0x10000 || enabled[0] === 0) return null;
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
             if ((handler >= 17 && handler <= 45) || supported[handler] !== 1) return null;
             return dispatch(id);

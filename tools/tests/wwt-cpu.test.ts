@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { callGuestFunctionSync } from "../../src/worker/core/hle-lib/sync-guest-call";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { WwtEmulator } from "../../src/worker/wwt/emulator";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
@@ -646,4 +647,60 @@ test("guest page-table writes revoke cached permissions before the next access",
     run(pc, data, 0xfeedbeef);
     expect(fault).toEqual([host.abi.fault.ACCESS_VIOLATION_WRITE, pc, data]);
     expect(view.getUint32(data, true)).toBe(0x11223344);
+});
+
+test("fast WWT runs a library leaf inside a guest port dispatch and resumes the outer state", async () => {
+    const size = 4 << 20;
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), size);
+    await host.init();
+    try {
+        const state = host.nativeAlloc(4096, 4096);
+        const hypercall = await installWwtHypercall(host, size, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const core = new WwtCpu(host, size, hypercall, state);
+        const outer = 0x1f000;
+        const leaf = 0x20000;
+        const forbidden = 0x22000;
+        const trampoline = forbidden + 32;
+        const spin = 0x23000;
+        const invalid = 0x24000;
+        const output = 0x25000;
+        core.enterProtectedMode({ eip: outer, esp: 0x50000, gdtBase: 0, idtBase: 0 });
+        const view = new DataView(core.mem8.buffer);
+        core.mem8.set([0xba, 0x34, 0x12, 0, 0, 0xb8, 42, 0, 0, 0, 0xef, 0xa3, 0, 0, 0, 0, 0xf4], outer);
+        view.setUint32(outer + 12, output, true);
+        core.mem8.set([0x8b, 0x44, 0x24, 4, 0x40, 0xc2, 4, 0], leaf);
+        core.mem8.set([0xe9, 0, 0, 0, 0], leaf + 16);
+        view.setInt32(leaf + 17, forbidden - (leaf + 21), true);
+        core.mem8[trampoline] = 0xe9;
+        view.setInt32(trampoline + 1, leaf - (trampoline + 5), true);
+        core.mem8.set([0xeb, 0xfe], spin);
+        core.mem8.set([0xef, 0xc3], invalid);
+        const call = (target: number, args: number[], originalEntry?: number) => callGuestFunctionSync({
+            cpu: core,
+            mem: core.mem8,
+            runGuestUntil: (_sentinel, _entry, budget, lo, hi) => core.runSyncGuestLeaf(budget, lo, hi, originalEntry),
+            sentinelAddress: core.syncGuestLeafSentinel!,
+            abortLo: forbidden,
+            abortHi: forbidden + 4096,
+        }, target, args, "stdcall", 100);
+        let calls = 0;
+        core.io.register_write(0x1234, null, undefined, undefined, value => {
+            calls++;
+            expect(value).toBe(42);
+            expect(call(leaf, [99])).toEqual({ ok: true, eax: 100 });
+            expect(call(trampoline, [99])).toEqual({ ok: false, reason: "thunk-entry" });
+            expect(call(trampoline, [99], trampoline)).toEqual({ ok: true, eax: 100 });
+            expect(call(leaf + 16, [])).toEqual({ ok: false, reason: "thunk-entry" });
+            expect(call(spin, [])).toEqual({ ok: false, reason: "budget" });
+            expect(call(invalid, [])).toEqual({ ok: false, reason: "hlt" });
+        });
+        core.main_loop();
+        expect(calls).toBe(1);
+        expect(view.getUint32(output, true)).toBe(42);
+    } finally {
+        host.dispose();
+    }
 });
