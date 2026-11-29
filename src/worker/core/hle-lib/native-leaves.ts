@@ -52,6 +52,16 @@ export const NATIVE_LEAVES: readonly NativeLeaf[] = [
     },
 ];
 
+// Delphi's Trunc returns an int64 in EDX:EAX and exposes both control-word
+// copies in ECX. FISTTP uses the same rounding direction as the temporary
+// control word while keeping the guest's exception masks in effect.
+export const DELPHI_TRUNC: NativeLeaf = {
+    name: 'Trunc',
+    crt: 'delphi',
+    body: hex('83ec0cd93c24d97c24029b66814c2402000fd96c2402df7c24049bd92c2459585ac3'),
+    replacement: hex('83ec0cd93c24d97c24029b66814c2402000fdd4c24049b59585ac3'),
+};
+
 export interface NativeLeafSite {
     module: string;
     name: string;
@@ -88,9 +98,11 @@ export function findNativeLeaves(
 }
 
 /** Replace every leaf found in `module`; returns what was replaced. */
-export function applyNativeLeaves(mem: Uint8Array, module: LoadedPEModule): NativeLeafSite[] {
+export function applyNativeLeaves(
+    mem: Uint8Array, module: LoadedPEModule, leaves: readonly NativeLeaf[] = NATIVE_LEAVES,
+): NativeLeafSite[] {
     const replaced: NativeLeafSite[] = [];
-    for (const { leaf, ...site } of findNativeLeaves(mem, module)) {
+    for (const { leaf, ...site } of findNativeLeaves(mem, module, leaves)) {
         if (!writeGuestCode(mem, leaf.replacement, site.address)) continue;
         replaced.push(site);
         Logger.log(LogCategory.SYSTEM,

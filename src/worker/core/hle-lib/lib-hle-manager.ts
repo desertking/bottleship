@@ -22,7 +22,7 @@ import { EmulatorConfig } from '../emulator-config-manager';
 import { runDetector } from './lib-detector';
 import { libRegistry } from './lib-registry';
 import { applyPatch, PatchContext } from './lib-patcher';
-import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices } from './native-leaves';
+import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices, DELPHI_TRUNC, NATIVE_LEAVES } from './native-leaves';
 import {
     LiveShadowView,
     ScratchShadowView,
@@ -285,13 +285,16 @@ class LibHleManager {
         if ((globalThis as { __noNativeLeaves?: boolean }).__noNativeLeaves === true) return;
         const image = this.init?.getMemory();
         if (!image) return;
+        const delphi = this.init?.getCpu()?.syncGuestLeafSentinel !== undefined
+            && (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion === true;
+        const leaves = delphi ? [...NATIVE_LEAVES, DELPHI_TRUNC] : NATIVE_LEAVES;
         if (logOnly) {
-            for (const s of findNativeLeaves(image, module)) {
+            for (const s of findNativeLeaves(image, module, leaves)) {
                 Logger.log(LogCategory.SYSTEM, `[HLE-lib] logOnly=true — native leaf ${s.crt} ${s.name} @ 0x${s.address.toString(16)} NOT replaced`);
             }
             return;
         }
-        this.nativeLeafSites.push(...applyNativeLeaves(image, module));
+        this.nativeLeafSites.push(...applyNativeLeaves(image, module, leaves));
         this.nativeLeafSites.push(...applyNativeSplices(image, module, System.getInstance().process?.thunkMemoryManager?.stubAllocator));
     }
 
