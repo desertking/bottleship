@@ -54,8 +54,6 @@ export class Netapi32 implements IModule {
             return NRC_ENVNOTDEF;
         };
 
-        // No workstation/server statistics provider. Success would promise an allocated
-        // STAT_* buffer, so callers must receive a failure and take their fallback path.
         this.exports["NetStatisticsGet"] = () => ERROR_NOT_SUPPORTED;
 
         // NET_API_STATUS NetWkstaGetInfo(LMSTR servername, DWORD level, LPBYTE *bufptr)

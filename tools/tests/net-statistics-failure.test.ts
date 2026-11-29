@@ -21,7 +21,7 @@ test("statistics callers take the failure path without consuming or allocating a
         view.setUint32(128, 0xdeadbeef, true);
         const status = mod.exports.NetStatisticsGet!({} as any, mem, [0, 32, 0, 0, 128]);
         expect(status).toBe(50);
-        expect(status === 0).toBe(false); // the caller must not dereference the output
+        expect(status === 0).toBe(false);
         expect(view.getUint32(128, true)).toBe(0xdeadbeef);
     }
     mod.reset();
