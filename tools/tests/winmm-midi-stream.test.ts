@@ -290,12 +290,4 @@ describe("midiStream handles", () => {
         expect(midi.streamProperty(h, PROP, 0x80000001)).toBe(11);
         expect(midi.streamPosition(h, MMT, 8)).toBe(11);
     });
-
-    test("an open stream refuses a savestate instead of dropping its queue", () => {
-        const midi = new WinmmMidiOut({ callFunction: () => undefined });
-        const h = open(midi);
-        expect(() => midi.captureState()).toThrow(/MIDI stream is open/);
-        midi.streamClose(h);
-        expect(() => midi.captureState()).not.toThrow();
-    });
 });

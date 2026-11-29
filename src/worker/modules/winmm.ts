@@ -4,6 +4,7 @@ import { type HleDispatcher, ThunkImplementation } from "../core/thunking/thunk-
 import { captureWinmmJoystick, registerWinmmJoystickExports, resetWinmmJoystick, restoreWinmmJoystick, type JoyCapture, type JoystickState } from "./winmm-joystick";
 import { registerWinmmCapsExports } from "./winmm-caps";
 import { MIDI_FIRST_HANDLE, MIDI_HANDLE_FIELDS, MIDI_OUT_FIELDS, registerWinmmMidiOutExports, WinmmMidiOut, type MidiOutState } from "./winmm-midi";
+import type { MidiStreamState } from "./winmm-midi-stream";
 import { MIDI_OUTPUT_FIELDS, type MidiOutputData } from "./winmm-midi-synth";
 import type { MidiChannelState, MidiRouterData } from "../core/audio/midi-router";
 import { SYNTH_STATE_KEYS } from "../core/audio/directmusic/synth";
@@ -598,7 +599,11 @@ export const WINMM_SCHEMA = {
     blobs: ['waveOut.tail', 'playSound.pcm', 'mci.devices.videoFile'],
     midiOut: MIDI_OUT_FIELDS,
     midiOutState: stateKeys<MidiOutState>({ nextHandle: true, handles: true, output: true }),
-    midiHandle: MIDI_HANDLE_FIELDS,
+    midiHandle: { ...MIDI_HANDLE_FIELDS, stream: 'save' },
+    midiStream: stateKeys<MidiStreamState>({
+        tempo: true, timeDiv: true, playing: true, queue: true, offset: true,
+        positionMs: true, eventMs: true, ticks: true, starved: true,
+    }),
     midiOutput: MIDI_OUTPUT_FIELDS,
     midiOutputState: stateKeys<MidiOutputData>({ buffer: true, sink: true, pumpTimer: true, pumpAgeMs: true, router: true }),
     midiRouter: stateKeys<MidiRouterData>({ channels: true, queue: true, volume: true, bank: true, synth: true }),
@@ -1763,11 +1768,12 @@ export class WinMM implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'winmm', version: 9, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            id: 'winmm', version: 10, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
             migrations: {
                 6: (v) => ({ ...(v as object), mci: null }) as SaveValue,
                 7: { schemaHash: 'eda6898cf0df14ee', migrate: v => v },
                 8: { schemaHash: '44f0b7c342c756dd', migrate: v => ({ ...(v as object), mmio: [] }) },
+                9: { schemaHash: '71c3b014c7120592', migrate: v => v },
             },
             capture: (ctx) => {
                 let state: WinMMState;

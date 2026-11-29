@@ -77,8 +77,8 @@ export class MidiSynthOutput {
         MidiSynthOutput.current = null;
     }
 
-    captureState(): MidiOutputData {
-        if (this.tickers.size > 0) throw new Error('winmm: a MIDI sequencer is playing through the synthesizer, which is not part of a v1 savestate');
+    captureState(capturedTickers = 0): MidiOutputData {
+        if (this.tickers.size !== capturedTickers) throw new Error('winmm: a MIDI sequencer is playing through the synthesizer, which is not part of a v1 savestate');
         const now = TimeService.getInstance().nowMs();
         return {
             buffer: this.buffer,

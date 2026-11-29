@@ -47,7 +47,7 @@ describe("saved participant schemas", () => {
 
     for (const [id, saved] of [
         ["d3d8", baseline], ["d3d9", baseline], ["d3d9", extended], ["quartz", extended], ["avifil32", extended], ["ddraw", previous],
-        ["dsound", previous], ["winmm", previous], ["imagehlp", baseline],
+        ["dsound", previous], ["winmm", previous], ["winmm", extended], ["imagehlp", baseline],
         ["msvfw32", baseline], ["mss32", previous],
     ] as const) {
         test(`${id} restores its saved state`, async () => {
