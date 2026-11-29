@@ -61,13 +61,14 @@ export function reportWwtActivity(isPlaying) {
         void prepare();
     });
     let previous = [0, 0, 0, 0];
+    const limits = [1_000_000, 1_000_000, 4 * 1024 ** 3, 3_600_000];
     window.addEventListener('bs-wwt-package', ({ detail }) => {
         const { peHits, demandHits, downloadBytes, downloadMs } = detail;
         const values = [peHits, demandHits, downloadBytes, Math.round(downloadMs)];
         const delta = values.map((value, i) => value >= previous[i] ? value - previous[i] : value);
         previous = values;
         if (!delta.some(Boolean)) return;
-        metrics = ['paket_genutzt', ...delta.map((value, i) => value + (metrics?.[i + 1] ?? 0))];
+        metrics = ['paket_genutzt', ...delta.map((value, i) => Math.min(limits[i], value + (metrics?.[i + 1] ?? 0)))];
         dirty = true;
         void prepare();
     });

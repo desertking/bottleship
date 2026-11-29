@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-MODULE = "import { reportWwtActivity } from '/spieltests/_shared/play-hot-v1.mjs?v=1';\n"
+MODULE = "/spieltests/_shared/play-hot-v1.mjs?v=1"
 TELEMETRY = re.compile(r'(export function createTelemetry\(\s*\w+\s*,\s*(\w+)\s*\)\s*\{)')
 PLAYER_IMPORT = re.compile(r"(['\"]\./play-telemetry-v1\.mjs)(?:\?[^'\"]*)?(['\"])")
 PAGE_IMPORT = re.compile(r"(\bplayer\.mjs)(?:\?[^\s'\"<>]*)?(?=['\"])")
@@ -21,10 +21,11 @@ def prepare(folder):
         raise ValueError(f'{folder.name}: Telemetrie-Import fehlt')
     telemetry = telemetry_path.read_text()
     if MODULE not in telemetry:
-        telemetry, calls = TELEMETRY.subn(r'\1\n reportWwtActivity(\2);', telemetry)
+        def add_reporter(match):
+            return (match[1] + f"\n import('{MODULE}').then(m=>m.reportWwtActivity({match[2]})).catch(()=>{{}});")
+        telemetry, calls = TELEMETRY.subn(add_reporter, telemetry)
         if calls != 1:
             raise ValueError(f'{folder.name}: Telemetrie-Einstieg fehlt')
-        telemetry = MODULE + telemetry
     deployment = json.loads(deployment_path.read_text())
     deployment['wwtHot'] = True
     updates = {player_path: player, telemetry_path: telemetry,
