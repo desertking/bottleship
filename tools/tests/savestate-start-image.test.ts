@@ -110,6 +110,17 @@ describe('start image', () => {
         expect(v.pending).toEqual([]);
     });
 
+    it('skips an image with different local settings without importing its files', async () => {
+        const { key, served } = await serve();
+        const v = await visitor(served);
+        v.io.verifySlot = () => 'the game registry differs from the start image (own settings)';
+        expect(await stageStartImage(v.io, key, 'ov')).toEqual({
+            kind: 'skipped', reason: 'the game registry differs from the start image (own settings)',
+        });
+        expect(v.fetched).toEqual([`${key}.json`, `${key}.bss`]);
+        expect(v.pending).toEqual([]);
+    });
+
     it('refuses a manifest for another key and a chunk of the wrong size', async () => {
         const { key, served } = await serve();
         const other = await visitor(served);
