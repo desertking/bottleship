@@ -21,6 +21,7 @@ const ARITHMETIC_FLAGS = 0x8d5;
 const SYSTEM_FLAGS = 0x00247300;
 const EFLAGS_DIRECTION = 0x400;
 const SLICE_MS = 5;
+const SYNC_LEAF_TIMEOUT_MS = 50;
 const DEFAULT_SLICE_BUDGET = 500_003;
 const FPU_STACK_EMPTY = 816;
 const FPU_STACK_TOP = 1032;
@@ -169,6 +170,15 @@ export class WwtCpu {
     private sliceDeadline = 0;
     private yieldRequested = false;
     private running = false;
+    private syncLeaf?: {
+        cpu: number;
+        abortLo: number;
+        abortHi: number;
+        trampoline?: number;
+        deadline: number;
+        remainingPolls: number;
+        failure: number;
+    };
     private faultCount = 0;
     private readonly recentPorts = new Uint32Array(8 * 6);
     private portCursor = 0;
@@ -259,6 +269,12 @@ export class WwtCpu {
         const translateMiss = machine.onMiss;
         if (translateMiss) {
             machine.onMiss = (cpu, address) => {
+                const leaf = this.syncLeaf;
+                if (leaf?.cpu === cpu && address >= leaf.abortLo && address < leaf.abortHi && address !== leaf.trampoline) {
+                    leaf.failure = 3;
+                    this.setCpuWord(cpu, this.machine.abi.cpu.EIP, this.machine.yieldAddress);
+                    return 1;
+                }
                 this.recentMisses[this.missCursor++ % this.recentMisses.length] = address;
                 this.profileRecorder?.miss(address);
                 return translateMiss(cpu, address);
@@ -505,6 +521,43 @@ export class WwtCpu {
     stop(): void { this.requestYield(); }
 
     flushPeProfile(): Promise<void> | undefined { return this.profileRecorder?.flush(); }
+
+    supportsNativeHandler(handler: number): boolean {
+        return !!this.machine.natives.hle_out32_config && this.wwtHypercall.supportsHandler(handler);
+    }
+
+    get syncGuestLeafSentinel(): number | undefined {
+        return this.machine.wallClock && this.wwtHypercall.suspendDispatch ? this.machine.stopAddress : undefined;
+    }
+
+    /** Run a synchronous library leaf on a separate native CPU state. The
+     * caller owns the guest ABI frame and restores the interrupted registers. */
+    runSyncGuestLeaf(maxPolls: number, abortLo: number, abortHi: number, trampoline?: number): number {
+        const entry = this.instruction_pointer[0] >>> 0;
+        if (this.syncGuestLeafSentinel === undefined || this.syncLeaf || !maxPolls) return 1;
+        if (entry >= abortLo && entry < abortHi && entry !== trampoline) return 3;
+        const cpu = this.machine.newCpu();
+        const leaf = { cpu, abortLo, abortHi, trampoline, deadline: performance.now() + SYNC_LEAF_TIMEOUT_MS,
+            remainingPolls: maxPolls, failure: 1 };
+        const restoreDispatch = this.wwtHypercall.suspendDispatch!();
+        this.syncLeaf = leaf;
+        try {
+            this.applyHostState(cpu);
+            const A = this.machine.abi.cpu;
+            // Poll at every generated check while the scheduler's clock is
+            // paused or already past the interrupted outer slice's deadline.
+            this.setCpuWord(cpu, A.PREEMPT_AT, 0);
+            const result = this.machine.run(cpu, entry);
+            if (result !== this.machine.stopAddress) return leaf.failure;
+            this.reg32[0] = this.cpuWord(cpu, A.GPR);
+            this.reg32[4] = this.cpuWord(cpu, A.GPR + 16);
+            return 0;
+        } finally {
+            this.syncLeaf = undefined;
+            restoreDispatch();
+            this.machine.freeCpu(cpu);
+        }
+    }
 
     main_loop(): number {
         if (this.running || this.in_hlt[0] || this.cycleBudget[0] === 0) return 0;
@@ -779,6 +832,8 @@ export class WwtCpu {
         EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS;
 
     private preempt(cpu: number, eip: number): boolean {
+        const leaf = this.syncLeaf;
+        if (leaf?.cpu === cpu) return --leaf.remainingPolls <= 0 || performance.now() >= leaf.deadline;
         const A = this.machine.abi.cpu;
         if (this.machine.wallClock) {
             if (!this.yieldAtDeadline(cpu, eip, true)) return false;
@@ -875,6 +930,11 @@ export class WwtCpu {
         // Misses between a slice resuming and its first HLE call are mostly the outer frames
         // of an unwound stack re-entering at their return addresses.
         const F = this.machine.abi.fault;
+        const leaf = this.syncLeaf;
+        if (leaf?.cpu === cpu) {
+            leaf.failure = (eip >= leaf.abortLo && eip < leaf.abortHi) || code === F.PORT_OUT32 ? 3 : 2;
+            return this.machine.yieldAddress;
+        }
         const directDeclined = code === F.PORT_OUT32 && (info | 0) < 0;
         if (code === F.PORT_OUT32) code = F.PRIVILEGED_INSTRUCTION;
         const portable = directDeclined ? false
