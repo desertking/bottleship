@@ -575,7 +575,7 @@ export class WwtCpu {
             if (deadline === undefined) return 1;
             this.wallDeadline = deadline;
             this.sliceStart = deadline - Math.ceil(duration);
-            this.sliceCapped = duration < WWT_WALL_QUANTUM_MS;
+            this.sliceCapped = duration < SLICE_MS;
         } else {
             this.sliceDeadline = performance.now() + SLICE_MS;
         }
@@ -859,7 +859,8 @@ export class WwtCpu {
         if (this.yieldRequested || this.cycleBudget[0] === 0 || !clock || !this.sliceCapped || !this.onTimerDeadline
             || !this.inbandTimers) return true;
         const now = clock.now();
-        const end = this.sliceStart + WWT_WALL_QUANTUM_MS;
+        // Timer polling may extend a shortened slice only up to the host loop budget.
+        const end = this.sliceStart + SLICE_MS;
         if (now >= end) return true;
         if (publish) this.publishGuestState(cpu, eip);
         const ip = this.instruction_pointer[0], sp = this.reg32[4], fs = this.segment_offsets[4];
