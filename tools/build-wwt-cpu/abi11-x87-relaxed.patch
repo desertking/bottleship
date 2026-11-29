@@ -1,5 +1,5 @@
 diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
-index ba2a8a5..a17de76 100644
+index ba2a8a5..bb29819 100644
 --- a/crates/wwt-wasm/src/lib.rs
 +++ b/crates/wwt-wasm/src/lib.rs
 @@ -27,6 +27,7 @@ const FLAG_X64: u32 = 4;
@@ -39,7 +39,7 @@ index 47cf70a..0c23fb1 100644
              max_blocks: 4000,
              mode: Mode::X86,
 diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
-index 9f88e63..7affe3d 100644
+index 9f88e63..8387395 100644
 --- a/crates/wwt/src/lift/fpu.rs
 +++ b/crates/wwt/src/lift/fpu.rs
 @@ -234,9 +234,35 @@ impl<'a> Lifter<'a> {
@@ -79,7 +79,7 @@ index 9f88e63..7affe3d 100644
              OpKind::Memory if i.memory_size() == MemorySize::Float80 => {
                  let (addr, sp) = self.ea(i);
                  let lo = self.emit(
-@@ -248,17 +274,41 @@ impl<'a> Lifter<'a> {
+@@ -248,17 +274,85 @@ impl<'a> Lifter<'a> {
                  );
                  let addr = self.addr_add(addr, 8);
                  let hi = self.load(addr, 2, sp);
@@ -104,6 +104,45 @@ index 9f88e63..7affe3d 100644
          }
      }
  
++    // Match v86's relaxed PC=24 rounding, including values outside the
++    // binary32 exponent range. Other precision settings use binary64.
++    fn relaxed_precision(&mut self, value: V) -> V {
++        let bits = self.un(UnOp::I64ReinterpretF64, value);
++        let magnitude_mask = self.c64(0x7fff_ffff_ffff_ffff);
++        let magnitude = self.bin(BinOp::I64And, bits, magnitude_mask);
++        let exponent_mask = self.c64(0x7ff0_0000_0000_0000);
++        let exponent = self.bin(BinOp::I64And, magnitude, exponent_mask);
++        let zero = self.c64(0);
++        let normal = self.bin(BinOp::I64Ne, exponent, zero);
++        let finite = self.bin(BinOp::I64Ne, exponent, exponent_mask);
++
++        let leading = self.un(UnOp::I64Clz, magnitude);
++        let subnormal_base = self.c64(64 - 24);
++        let subnormal_shift = self.bin(BinOp::I64Sub, subnormal_base, leading);
++        let normal_shift = self.c64(53 - 24);
++        let shift = self.select(normal, normal_shift, subnormal_shift);
++
++        let pc = self.bini(BinOp::I32And, FPU_CW, 0x0300);
++        let pc_is_24 = self.is_zero(pc);
++        let can_round = self.bin(BinOp::I64GtS, shift, zero);
++        let round = self.bin(BinOp::I32And, can_round, finite);
++        let round = self.bin(BinOp::I32And, round, pc_is_24);
++
++        let one = self.c64(1);
++        let halfway_shift = self.bin(BinOp::I64Sub, shift, one);
++        let halfway = self.bin(BinOp::I64Shl, one, halfway_shift);
++        let halfway_minus_one = self.bin(BinOp::I64Sub, halfway, one);
++        let shifted = self.bin(BinOp::I64ShrU, magnitude, shift);
++        let odd = self.bin(BinOp::I64And, shifted, one);
++        let bias = self.bin(BinOp::I64Add, halfway_minus_one, odd);
++        let biased = self.bin(BinOp::I64Add, bits, bias);
++        let mask = self.c64(u64::MAX);
++        let mask = self.bin(BinOp::I64Shl, mask, shift);
++        let rounded = self.bin(BinOp::I64And, biased, mask);
++        let result = self.select(round, rounded, bits);
++        self.un(UnOp::F64ReinterpretI64, result)
++    }
++
      fn ext_op(&mut self, op: X87, a: Ext, b: Ext, option: u32) -> Ext {
 +        if self.cfg.relaxed_x87 {
 +            let a = a.binary64.expect("relaxed x87 operand").value;
@@ -118,12 +157,17 @@ index 9f88e63..7affe3d 100644
 +                X87::Atan => self.emit(Ty::F64, Op::Math { op: MathOp::Atan2, a, b }),
 +                _ => unreachable!("unexpected relaxed x87 opcode"),
 +            };
++            let value = if matches!(op, X87::Add | X87::Sub | X87::Mul | X87::Div | X87::Sqrt) {
++                self.relaxed_precision(value)
++            } else {
++                value
++            };
 +            return self.relaxed_value(value);
 +        }
          let opcode = op as u32 | option << 8;
          let cw = self.copy(FPU_CW);
          let args = vec![CPU, cw, a.lo, a.hi, b.lo, b.hi, FPU_SW];
-@@ -272,6 +322,24 @@ impl<'a> Lifter<'a> {
+@@ -272,6 +366,24 @@ impl<'a> Lifter<'a> {
      }
  
      fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool) -> V {
@@ -148,7 +192,7 @@ index 9f88e63..7affe3d 100644
          let op = if quiet {
              X87::QuietCompare
          } else {
-@@ -615,6 +683,43 @@ impl<'a> Lifter<'a> {
+@@ -615,6 +727,58 @@ impl<'a> Lifter<'a> {
      fn fstore_mem(&mut self, i: &Instruction, ext: Ext) -> bool {
          let (a, space) = self.ea(i);
          let mem = |l: &Self, size| l.mem(size, space);
@@ -178,11 +222,26 @@ index 9f88e63..7affe3d 100644
 +                    let below = self.fbin(BinOp::F64Lt, rounded, max);
 +                    let valid = self.bin(BinOp::I32And, above, below);
 +                    let invalid = self.bini(BinOp::I32Xor, valid, 1);
-+                    self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
 +                    let value = self.un(UnOp::I64TruncSatF64S, rounded);
 +                    let indefinite = self.c64(1u64 << (size * 8 - 1));
 +                    let value = self.select(valid, value, indefinite);
-+                    if size == 8 { value } else { self.un(UnOp::I32WrapI64, value) }
++                    if size == 8 {
++                        let shadow = self.i64_shadow(0);
++                        let mask = self.i64_valid_mask();
++                        let bit = self.phys_bit(0);
++                        let tagged = self.bin(BinOp::I32And, mask, bit);
++                        let tagged = self.bini(BinOp::I32Ne, tagged, 0);
++                        let back = self.un(UnOp::F64ConvertI64S, shadow);
++                        let same = self.fbin(BinOp::F64Eq, back, v);
++                        let use_shadow = self.bin(BinOp::I32And, tagged, same);
++                        let keep_invalid = self.bini(BinOp::I32Xor, use_shadow, 1);
++                        let invalid = self.bin(BinOp::I32And, invalid, keep_invalid);
++                        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
++                        self.select(use_shadow, shadow, value)
++                    } else {
++                        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
++                        self.un(UnOp::I32WrapI64, value)
++                    }
 +                }
 +                _ => return false,
 +            };
@@ -192,7 +251,7 @@ index 9f88e63..7affe3d 100644
          match i.memory_size() {
              MemorySize::Float32 | MemorySize::Float64 => {
                  let size = i.memory_size().size() as u32;
-@@ -714,7 +819,7 @@ impl<'a> Lifter<'a> {
+@@ -714,7 +878,7 @@ impl<'a> Lifter<'a> {
                      None => bail!(),
                  };
                  self.fpush_top();
@@ -201,18 +260,43 @@ index 9f88e63..7affe3d 100644
              }
              M::Fild => {
                  if i.memory_size() == MemorySize::Int64 {
-@@ -727,6 +832,10 @@ impl<'a> Lifter<'a> {
-                         },
+@@ -728,20 +892,26 @@ impl<'a> Lifter<'a> {
                      );
                      let v = self.un(UnOp::F64ConvertI64S, exact);
-+                    if self.cfg.relaxed_x87 {
-+                        self.fpush(v);
-+                        return true;
-+                    }
                      self.fpush_top();
-                     self.set_st_mirror(0, v);
+-                    self.set_st_mirror(0, v);
++                    if self.cfg.relaxed_x87 {
++                        self.set_st(0, v);
++                    } else {
++                        self.set_st_mirror(0, v);
++                    }
                      // x87 loads a signed qword exactly. Retain its bits for an
-@@ -783,11 +892,11 @@ impl<'a> Lifter<'a> {
+                     // integer store reached before any intervening computation.
+                     self.fpu_int64[0] = Some(exact);
+                     self.set_i64_shadow(0, exact);
+                     self.set_i64_valid(0, true);
+-                    let null = self.c32(0);
+-                    let raw = Ext {
+-                        lo: exact,
+-                        hi: null,
+-                        binary64: None,
+-                    };
+-                    let ext = self.ext_op(X87::FromInt, raw, raw, 0);
+-                    self.save_ext(0, ext);
++                    if !self.cfg.relaxed_x87 {
++                        let null = self.c32(0);
++                        let raw = Ext {
++                            lo: exact,
++                            hi: null,
++                            binary64: None,
++                        };
++                        let ext = self.ext_op(X87::FromInt, raw, raw, 0);
++                        self.save_ext(0, ext);
++                    }
+                 } else {
+                     let v = match self.fload_mem(i) {
+                         Some(v) => v,
+@@ -783,11 +953,11 @@ impl<'a> Lifter<'a> {
                  self.set_i64_valid(0, true);
              }
              M::Fst | M::Fstp | M::Fstpnce | M::Fist | M::Fistp | M::Fisttp => {
@@ -226,21 +310,31 @@ index 9f88e63..7affe3d 100644
                          if d != 0 || m != M::Fst {
                              // fst st(i) marks the target valid.
                              self.tag_update(d, true);
-@@ -812,6 +921,13 @@ impl<'a> Lifter<'a> {
-                 };
-                 let a = self.st(0);
-                 let b = self.st(j);
+@@ -829,12 +999,17 @@ impl<'a> Lifter<'a> {
+                 let rest = self.bin(BinOp::I32And, mask, keep);
+                 let rest = self.bin(BinOp::I32Or, rest, na);
+                 let rest = self.bin(BinOp::I32Or, rest, nb);
+-                let ea = self.ext_st(0);
+-                let eb = self.ext_st(j);
+-                self.set_st_mirror(0, b);
+-                self.set_st_mirror(j, a);
+-                self.save_ext(0, eb);
+-                self.save_ext(j, ea);
 +                if self.cfg.relaxed_x87 {
 +                    self.set_st(0, b);
 +                    self.set_st(j, a);
-+                    let z = self.c32(0);
-+                    self.set_cc(z, C1);
-+                    return true;
++                } else {
++                    let ea = self.ext_st(0);
++                    let eb = self.ext_st(j);
++                    self.set_st_mirror(0, b);
++                    self.set_st_mirror(j, a);
++                    self.save_ext(0, eb);
++                    self.save_ext(j, ea);
 +                }
-                 let xa = self.i64_shadow(0);
-                 let xb = self.i64_shadow(j);
-                 let mask = self.i64_valid_mask();
-@@ -872,9 +988,9 @@ impl<'a> Lifter<'a> {
+                 self.set_i64_shadow(0, xb);
+                 self.set_i64_shadow(j, xa);
+                 self.store_native(rest, 1, cpu::FPU_I64_VALID);
+@@ -872,9 +1047,9 @@ impl<'a> Lifter<'a> {
                      }
                      sti(i.op0_register())
                  };
@@ -252,7 +346,7 @@ index 9f88e63..7affe3d 100644
                  } else {
                      match self.ext_src(i, i.op_count() - 1) {
                          Some(v) => v,
-@@ -890,7 +1006,7 @@ impl<'a> Lifter<'a> {
+@@ -890,7 +1065,7 @@ impl<'a> Lifter<'a> {
                      _ => (X87::Div, b, a),
                  };
                  let ext = self.ext_op(op, a, b, 0);
@@ -261,7 +355,7 @@ index 9f88e63..7affe3d 100644
                  if matches!(
                      m,
                      M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
-@@ -901,8 +1017,14 @@ impl<'a> Lifter<'a> {
+@@ -901,8 +1076,14 @@ impl<'a> Lifter<'a> {
                  self.set_cc(z, C1);
              }
              M::Fchs | M::Fabs | M::Fsqrt | M::Frndint => {
@@ -277,7 +371,7 @@ index 9f88e63..7affe3d 100644
                      M::Fchs => {
                          ext.hi = self.bini(BinOp::I32Xor, ext.hi, 0x8000);
                          if let Some(input) = &mut ext.binary64 {
-@@ -918,14 +1040,14 @@ impl<'a> Lifter<'a> {
+@@ -918,14 +1099,14 @@ impl<'a> Lifter<'a> {
                      M::Fsqrt => ext = self.ext_op(X87::Sqrt, ext, ext, 0),
                      _ => ext = self.ext_op(X87::Round, ext, ext, 0),
                  }
@@ -295,7 +389,7 @@ index 9f88e63..7affe3d 100644
                  } else {
                      match self.ext_src(i, i.op_count() - 1) {
                          Some(b) => b,
-@@ -939,26 +1061,27 @@ impl<'a> Lifter<'a> {
+@@ -939,26 +1120,27 @@ impl<'a> Lifter<'a> {
                  }
              }
              M::Fcompp | M::Fucompp => {
@@ -332,7 +426,7 @@ index 9f88e63..7affe3d 100644
                  let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip));
                  let bits = self.bini(BinOp::I32ShrU, bits, 8);
                  self.set_flags_explicit(bits);
-@@ -987,11 +1110,16 @@ impl<'a> Lifter<'a> {
+@@ -987,11 +1169,16 @@ impl<'a> Lifter<'a> {
                      _ => Cc::NP,
                  };
                  let c = self.cond(cc);
@@ -354,7 +448,7 @@ index 9f88e63..7affe3d 100644
              }
              M::Fxam => {
                  let v = self.st(0);
-@@ -1082,10 +1210,10 @@ impl<'a> Lifter<'a> {
+@@ -1082,10 +1269,10 @@ impl<'a> Lifter<'a> {
                  let zero = self.f64c(0.0);
                  match m {
                      M::Fpatan => {
@@ -368,7 +462,7 @@ index 9f88e63..7affe3d 100644
                          self.fpop();
                      }
                      M::Fyl2x | M::Fyl2xp1 => {
-@@ -1250,7 +1378,12 @@ impl<'a> Lifter<'a> {
+@@ -1250,7 +1437,12 @@ impl<'a> Lifter<'a> {
                      let lo = self.emit(Ty::I64, Op::Load { addr: p, mem: mm });
                      let p = at(self, 36 + r * 10);
                      let hi = self.load(p, 2, sp);
