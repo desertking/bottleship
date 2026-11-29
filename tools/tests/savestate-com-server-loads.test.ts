@@ -194,12 +194,14 @@ test("a held module the restoring session may not load fails the restore by name
     expect(isHleModuleLoaded(DLL)).toBe(false);
 });
 
-test("the module-images restore marks a bound HLE module loaded without running its attach hook", () => {
+test("the module-images restore replaces the bound set without running attach hooks", () => {
     expect(isHleModuleLoaded(DLL)).toBe(false);
     const state: ModuleImagesState = {
         images: [], nextDllBase: 0, freeDllRanges: [], implicitTls: [], hleBound: [...boundHleModules(), DLL],
         inlineStubs: { heap: null, crt: null, caseFold: null, locale: null, mbwc: null, mbwcDeclined: false, math: null },
     };
+    markHleModuleLoaded("mpr", false);
+    expect(isHleModuleLoaded("mpr")).toBe(true);
     const savedTls = system.implicitTlsEntries;
     try {
         restoreModuleImages(state, new Map(), { getByBase: () => undefined, restoreLayout: () => undefined } as never, { restoreInlineStubs: () => undefined } as never);
@@ -207,7 +209,8 @@ test("the module-images restore marks a bound HLE module loaded without running 
         system.implicitTlsEntries = savedTls;
     }
     expect(isHleModuleLoaded(DLL)).toBe(true);
-    expect(boundHleModules()).toContain(DLL);
+    expect(boundHleModules()).toEqual([...state.hleBound].sort());
+    expect(isHleModuleLoaded("mpr")).toBe(false);
     expect(attached).toBe(0);
 
     resetHleModuleImages();

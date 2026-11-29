@@ -1,7 +1,7 @@
 import { System, type ImplicitTlsEntry } from '../../core/system';
 import type { LoadedPEModule, ModuleRegistry } from '../../core/module-registry';
 import type { InlineStubState, PELoader } from '../../core/pe-loader';
-import { boundHleModules, markHleModuleLoaded } from '../../core/hle-module-images';
+import { boundHleModules, restoreBoundHleModules } from '../../core/hle-module-images';
 import { pickDefined, stateKeys, type CaptureContext, type FieldPolicy, type Participant } from '../participant';
 import { sha256HexSync } from '../sha256';
 import type { SaveValue } from '../value-codec';
@@ -121,7 +121,7 @@ export function restoreModuleImages(state: ModuleImagesState, files: ReadonlyMap
     loader.restoreInlineStubs(state.inlineStubs);
     registry.restoreLayout(state.nextDllBase, state.freeDllRanges);
     System.getInstance().implicitTlsEntries = state.implicitTls.map(e => ({ ...e }));
-    for (const name of state.hleBound) markHleModuleLoaded(name, false);
+    restoreBoundHleModules(state.hleBound);
 }
 
 export function moduleImagesHooks(host: () => { registry: ModuleRegistry; loader: ImageLoader; childExecutable?: string }): Required<Pick<Participant, 'capture' | 'verify' | 'restore'>> {

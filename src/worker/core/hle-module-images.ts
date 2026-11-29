@@ -142,6 +142,11 @@ export function boundHleModules(): string[] {
     return [...loadedNames].sort();
 }
 
+/** RAM has been replaced by the snapshot, so use its set of import-pinned images. */
+export function restoreBoundHleModules(names: readonly string[]): void {
+    loadedNames = new Set(names.filter(name => slotByName.has(name)));
+}
+
 /** Has this process loaded the module, or does it only have an image? See loadedNames. */
 export function isHleModuleLoaded(dllName: string): boolean {
     const raw = normalizeDllBaseName(dllName);
