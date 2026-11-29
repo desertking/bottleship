@@ -22,7 +22,7 @@ import { EmulatorConfig } from '../emulator-config-manager';
 import { runDetector } from './lib-detector';
 import { libRegistry } from './lib-registry';
 import { applyPatch, PatchContext } from './lib-patcher';
-import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices } from './native-leaves';
+import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices, DELPHI_TRUNC, NATIVE_LEAVES, applyGuardedDelphiTrunc } from './native-leaves';
 import {
     LiveShadowView,
     ScratchShadowView,
@@ -181,10 +181,36 @@ class LibHleManager {
     ): SyncCallResult {
         const handle = this.resolvePatch(libId, functionName, moduleName);
         if (!handle || handle.trampolineAddress === undefined) return { ok: false, reason: 'no-export' };
+        const env = this.syncEnv(noAbortRange, handle.trampolineAddress);
+        if (!env) return { ok: false, reason: 'no-export' };
+        return callGuestFunctionSync(env, handle.trampolineAddress, callArgs, convention);
+    }
+
+    callGuestSync(target: number, args: number[], convention: 'stdcall' | 'cdecl' = 'stdcall'): SyncCallResult {
         const env = this.syncEnv();
         if (!env) return { ok: false, reason: 'no-export' };
-        const effEnv = noAbortRange ? { ...env, abortLo: 0, abortHi: 0 } : env;
-        return callGuestFunctionSync(effEnv, handle.trampolineAddress, callArgs, convention);
+        return callGuestFunctionSync(env, target, args, convention);
+    }
+
+    lateScan(libId: string): boolean {
+        if (!this.init) return false;
+        if (this.matches.get(libId)?.size) return true;
+        const desc = libRegistry.get(libId);
+        if (!desc) return false;
+        const cfg = EmulatorConfig.getInstance().hleLibs;
+        if (!cfg.enable) return false;
+        const exe = System.getInstance().process?.moduleRegistry?.getExecutableModule();
+        if (!exe || !exe.sections?.length) return false;
+        const pseudo = { ...exe, sections: exe.sections.map(s => ({ ...s, name: '.text' })) } as LoadedPEModule;
+        const match = runDetector(desc, pseudo);
+        if (!match || match.confidence < desc.minConfidence || match.functionMatches.length === 0) return false;
+        if (!this.matches.has(desc.id)) this.matches.set(desc.id, new Map());
+        this.matches.get(desc.id)!.set(exe.name, match);
+        Logger.log(LogCategory.SYSTEM, `[HLE-lib] late scan: '${desc.id}' in ${exe.name} — ` +
+            match.functionMatches.map(f => `${f.name}=0x${f.address.toString(16)}`).join(' '));
+        if (cfg.logOnly) return true;
+        this.applyMatch(match);
+        return true;
     }
 
     /** Entry point from pe-loader. Safe to call before initialize — will no-op. */
@@ -217,7 +243,7 @@ class LibHleManager {
         for (const desc of descriptors) {
             // Per-library opt-out.
             const libCfg = (cfg as any)[desc.id] as { enable?: boolean } | undefined;
-            if (libCfg && libCfg.enable === false) continue;
+            if (libCfg?.enable === false || desc.enabled?.() === false) continue;
 
             const threshold = cfg.minConfidence ?? desc.minConfidence;
             const match = runDetector(desc, module);
@@ -258,14 +284,19 @@ class LibHleManager {
         if ((globalThis as { __noNativeLeaves?: boolean }).__noNativeLeaves === true) return;
         const image = this.init?.getMemory();
         if (!image) return;
+        const delphi = this.init?.getCpu?.()?.syncGuestLeafSentinel !== undefined
+            && (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion === true;
+        const leaves = delphi ? [...NATIVE_LEAVES, DELPHI_TRUNC] : NATIVE_LEAVES;
         if (logOnly) {
-            for (const s of findNativeLeaves(image, module)) {
+            for (const s of findNativeLeaves(image, module, leaves)) {
                 Logger.log(LogCategory.SYSTEM, `[HLE-lib] logOnly=true — native leaf ${s.crt} ${s.name} @ 0x${s.address.toString(16)} NOT replaced`);
             }
             return;
         }
+        const allocator = System.getInstance().process?.thunkMemoryManager?.stubAllocator;
         this.nativeLeafSites.push(...applyNativeLeaves(image, module));
-        this.nativeLeafSites.push(...applyNativeSplices(image, module, System.getInstance().process?.thunkMemoryManager?.stubAllocator));
+        if (delphi) this.nativeLeafSites.push(...applyGuardedDelphiTrunc(image, module, allocator));
+        this.nativeLeafSites.push(...applyNativeSplices(image, module, allocator));
     }
 
     getNativeLeafSites(): NativeLeafSite[] {
@@ -277,6 +308,7 @@ class LibHleManager {
         let patched = false;
         const { descriptor, module, functionMatches } = match;
 
+        const cpu = this.init.getCpu?.();
         const patchCtx: PatchContext = {
             dispatcher: this.init.dispatcher,
             thunkGenerator: this.init.thunkGenerator,
@@ -294,6 +326,11 @@ class LibHleManager {
             let handler = descriptor.handlers[fm.name];
             let runtime: ShadowHookRuntime | null = null;
             const needsTrampoline = decl.shadow?.validateInGame === true;
+            if (cpu?.machine && needsTrampoline && (decl.shadow?.allowGuestImports || cpu.syncGuestLeafSentinel === undefined)) {
+                Logger.log(LogCategory.SYSTEM,
+                    `[HLE-lib] ${descriptor.id}:${fm.name} requires unavailable WWT original-call support`);
+                continue;
+            }
             if (decl.shadow) {
                 if (needsTrampoline && decl.prologueLen === undefined) {
                     Logger.error(LogCategory.SYSTEM,
@@ -634,10 +671,9 @@ class LibHleManager {
                 `re-entering would loop; returning 0`);
             return 0;
         }
-        const env = this.syncEnv();
+        const env = this.syncEnv(decl.shadow?.allowGuestImports);
         if (env) {
-            const effEnv = decl.shadow?.allowGuestImports ? { ...env, abortLo: 0, abortHi: 0 } : env;
-            const res = callGuestFunctionSync(effEnv, targetAddress, args.slice(0, decl.argCount), decl.callingConvention);
+            const res = callGuestFunctionSync(env, targetAddress, args.slice(0, decl.argCount), decl.callingConvention);
             if (res.ok) return { value: res.eax >>> 0 };
             Logger.error(LogCategory.SYSTEM,
                 `[HLE-lib] ${libId}:${fnName} (${moduleName}): could not run the restored original ` +
@@ -652,34 +688,36 @@ class LibHleManager {
 
     /** Run the hook's ORIGINAL function via its trampoline, synchronously. */
     private runOriginalSync(decl: HookedFunction, handle: PatchHandle, callArgs: number[]): SyncCallResult {
-        const env = this.syncEnv();
-        if (!env) return { ok: false, reason: 'no-export' };
-        const effEnv = decl.shadow?.allowGuestImports ? { ...env, abortLo: 0, abortHi: 0 } : env;
-        return callGuestFunctionSync(effEnv, handle.trampolineAddress!, callArgs, decl.callingConvention);
+        const env = this.syncEnv(decl.shadow?.allowGuestImports, handle.trampolineAddress);
+        if (!env || handle.trampolineAddress === undefined) return { ok: false, reason: 'no-export' };
+        return callGuestFunctionSync(env, handle.trampolineAddress, callArgs, decl.callingConvention);
     }
 
     /** Assemble the sync-call environment (lazy sentinel, live wasm export). */
-    private syncEnv(): SyncCallEnv | null {
+    private syncEnv(allowImports = false, trampoline?: number): SyncCallEnv | null {
         if (!this.init) return null;
-        const cpu = this.init.getCpu();
+        const cpu = this.init.getCpu?.();
         const mem = this.init.getMemory();
         if (!cpu || !mem) return null;
-        if (this.sentinelAddress === 0) {
+        const leafSentinel = cpu.syncGuestLeafSentinel;
+        const ex = preemptionManager.getWasmExports?.();
+        if (cpu.machine !== undefined && (allowImports || leafSentinel === undefined)) return null;
+        if (leafSentinel === undefined && this.sentinelAddress === 0) {
             this.sentinelAddress = this.init.thunkGenerator.allocateRawCodeArea(16);
             writeSentinelBytes(mem, this.sentinelAddress);
         }
-        const ex = preemptionManager.getWasmExports?.();
         const scheduler = System.getInstance().scheduler;
         return {
             cpu,
             mem,
-            runGuestUntil: ex?.run_guest_until,
-            sentinelAddress: this.sentinelAddress,
+            runGuestUntil: leafSentinel === undefined ? ex?.run_guest_until
+                : (_sentinel, _target, maxPolls, lo, hi) => cpu.runSyncGuestLeaf(maxPolls, lo, hi, trampoline),
+            sentinelAddress: leafSentinel ?? this.sentinelAddress,
             // Whole thunk/callback/spin bucket: EIP re-entering it mid-run
             // means the callee tried to call a WinAPI import (the trampoline
-            // itself is exempted by address inside run_guest_until).
-            abortLo: MEM_THUNK_CODE_BASE,
-            abortHi: MEM_ROM_BASE,
+            // itself is the only permitted entry in that region for WWT).
+            abortLo: allowImports ? 0 : MEM_THUNK_CODE_BASE,
+            abortHi: allowImports ? 0 : MEM_ROM_BASE,
             pin: () => scheduler.pinCurrentThread(),
             unpin: () => scheduler.unpinCurrentThread(),
         };

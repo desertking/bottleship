@@ -303,6 +303,8 @@ export interface LibDescriptor {
     displayName: string;
     /** Minimum score for detection to "lock in" on a match. */
     minConfidence: number;
+    /** Optional backend or worker flag gate checked before scanning PE bytes. */
+    enabled?(): boolean;
     /** Signatures searched in the module's sections; each contributes weight on match. */
     signatures: Record<string, Signature>;
     /** Functions to hook; name → declaration. */
