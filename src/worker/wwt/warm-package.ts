@@ -104,7 +104,9 @@ class PackageReader {
     }
 }
 
-async function openFile(url: URL, signal: AbortSignal, spec: WarmFile): Promise<PackageReader> {
+async function openFile(url: URL, signal: AbortSignal, spec: WarmFile,
+    measure: (response: Response, start: number) => ReadableStream<Uint8Array<ArrayBuffer>>): Promise<PackageReader> {
+    const start = performance.now();
     const response = await fetch(url, { signal, redirect: "error", mode: "same-origin" });
     if (!response.ok || !response.body) throw new Error(`WWT package HTTP ${response.status}`);
     const length = response.headers.get("content-length");
@@ -113,7 +115,8 @@ async function openFile(url: URL, signal: AbortSignal, spec: WarmFile): Promise<
         await response.body.cancel();
         throw new Error("Unexpected WWT package size");
     }
-    const body = spec.gzipSize ? response.body.pipeThrough(new DecompressionStream("gzip")) : response.body;
+    const stream = measure(response, start);
+    const body = spec.gzipSize ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
     return new PackageReader(body.getReader());
 }
 
@@ -132,6 +135,8 @@ export interface WarmPackageStats {
     demandHits: number;
     demandPrepared: number;
     demandBytes: number;
+    downloadBytes: number;
+    downloadMs: number;
     errors: number;
     manifestLoaded: boolean;
     demandPending: boolean;
@@ -143,12 +148,12 @@ export class WwtWarmPackage {
     private manifest?: WarmManifest;
     private root?: URL;
     readonly stats: WarmPackageStats = {
-        peHits: 0, demandHits: 0, demandPrepared: 0, demandBytes: 0, errors: 0,
+        peHits: 0, demandHits: 0, demandPrepared: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
         manifestLoaded: false, demandPending: false,
     };
     readonly ready: Promise<void> = Promise.resolve();
 
-    constructor(root: string | undefined, compilerHash: string) {
+    constructor(root: string | undefined, compilerHash: string, private readonly measureDownloads = false) {
         if (!root) return;
         let base: URL;
         try { base = new URL(root, globalThis.location.href); } catch { return; }
@@ -158,12 +163,29 @@ export class WwtWarmPackage {
         this.ready = this.loadManifest(this.root, compilerHash);
     }
 
+    private readonly measure = (response: Response, start: number): ReadableStream<Uint8Array<ArrayBuffer>> => {
+        if (!this.measureDownloads) return response.body!;
+        // Encoded package assets (.bin) already contain their own gzip payload.
+        // Count body bytes before that decompression, including partial downloads.
+        let elapsed = 0;
+        return response.body!.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+            transform: (chunk, controller) => {
+                const duration = performance.now() - start;
+                this.stats.downloadBytes += chunk.byteLength;
+                this.stats.downloadMs += duration - elapsed;
+                elapsed = duration;
+                controller.enqueue(chunk);
+            },
+        }));
+    };
+
     private async loadManifest(root: URL, compilerHash: string): Promise<void> {
         try {
             const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(2000)]);
+            const start = performance.now();
             const response = await fetch(new URL("index.json", root), { signal, redirect: "error", mode: "same-origin", cache: "no-cache" });
             if (!response.ok || !response.body) return;
-            const reader = response.body.getReader();
+            const reader = this.measure(response, start).getReader();
             try {
                 let json = "", length = 0;
                 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -201,7 +223,7 @@ export class WwtWarmPackage {
         try {
             const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(15000)]);
             const extension = spec.gzipSize ? "-gzip.bin" : ".wasm";
-            const reader = await openFile(new URL(key + "-" + spec.sha256 + extension, this.root), signal, spec);
+            const reader = await openFile(new URL(key + "-" + spec.sha256 + extension, this.root), signal, spec, this.measure);
             try {
                 const bytes = await reader.exact(spec.size);
                 if (!(await reader.end()) || await sha256Hex(bytes) !== spec.sha256) {
@@ -222,7 +244,7 @@ export class WwtWarmPackage {
         try {
             const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(180000)]);
             const extension = spec.gzipSize ? "-gzip.bin" : ".bin";
-            reader = await openFile(new URL("demand-" + spec.sha256 + extension, root), signal, spec);
+            reader = await openFile(new URL("demand-" + spec.sha256 + extension, root), signal, spec, this.measure);
             let remaining = spec.size;
             let records = 0;
             while (remaining) {

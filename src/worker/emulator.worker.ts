@@ -414,6 +414,8 @@ let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
 let pendingBundle: BundleLoadPayload | null = null;
 /** @transient(host launch token replaced whenever a different load starts) */
 let peAotLaunchId = 0;
+/** @transient(Periodic deployment telemetry, reset at the next bundle load.) */
+let wwtWarmActivityTimer: ReturnType<typeof setInterval> | undefined;
 /** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
 let peAotAttempt = 0;
 let preparedPendingBundle: { payload: BundleLoadPayload; bundle: import("./runtime/filesystem/wgb-loader").WgbBundle } | null = null;
@@ -1707,6 +1709,7 @@ async function importInstallerBundle(source: BuildSource) {
 
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
+  clearInterval(wwtWarmActivityTimer);
   stopChildProcesses();
   aotBootController?.abort();
   aotBootController = undefined;
@@ -2055,9 +2058,18 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const warmUrl = payload.wwtWarm ?? (deployment.wwtWarm && gameBase
       ? new URL(deployment.wwtWarm, gameBase).href : undefined);
     const active = system.process?.v86;
+    const recording = (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording;
+    const hotEnabled = deployment.wwtHot === true && !recording;
     const warm = active instanceof WwtEmulator
-      ? active.cpu.prepareWarmPackage(warmUrl, (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording)
+      ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled)
       : undefined;
+    if (active instanceof WwtEmulator && hotEnabled) {
+      const publishWarmActivity = () => {
+        const { blocks, stats } = active.cpu.drainWarmActivity();
+        if (blocks?.length || stats) self.postMessage({ type: "wwt_warm_activity", blocks, stats });
+      };
+      wwtWarmActivityTimer = setInterval(publishWarmActivity, 2000);
+    }
     const gameId = resolveGameId(bundle.manifest);
     Logger.log(LogCategory.SYSTEM, `WGB: gameId="${gameId}" container="${gameIdToContainerDir(gameId)}"`);
     // Host overlay/title: surface the manifest display name as soon as we know it

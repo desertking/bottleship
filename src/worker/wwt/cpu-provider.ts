@@ -50,13 +50,14 @@ export interface WwtMachine {
     setParkExit?(address: number, publish: (cpu: number, pc: number) => void): () => void;
     dispose?(): void;
     codeEnd?: (address: number) => number;
+    hotBlocks?: import("./hot-blocks").WwtHotBlocks;
     invalidateTranslationPages?(first: number, end: number): boolean;
     canExecute?: (address: number) => boolean;
     onMiss?: (cpu: number, address: number) => number;
     onFault?: (cpu: number, code: number, eip: number, info: number) => number | undefined;
     onPreempt?: (cpu: number, eip: number) => boolean;
     onMmio?: (cpu: number, address: number, size: number, write: boolean) => number;
-    prepareWarmPackage?(url?: string, recording?: unknown): Promise<void>;
+    prepareWarmPackage?(url?: string, recording?: unknown, measure?: boolean): Promise<void>;
     warmProfile?(digest: string): readonly number[];
     warmStats?(): WarmPackageStats | undefined;
     closeWarmRecording?(): number | undefined;
