@@ -205,9 +205,9 @@ test("WWT Delphi Trunc preserves the original CPU and stack results", async () =
     const original = code + 0x1000;
     const fast = original + 0x40;
     const setup = original + 0x80;
-    const { DELPHI_TRUNC } = await import("../../src/worker/core/hle-lib/native-leaves");
+    const { assembleGuardedDelphiTrunc, DELPHI_TRUNC } = await import("../../src/worker/core/hle-lib/native-leaves");
     mem.set(DELPHI_TRUNC.body, original);
-    mem.set(DELPHI_TRUNC.replacement, fast);
+    mem.set(assembleGuardedDelphiTrunc(fast, original), fast);
     mem.set([0xdb, 0xe3, 0xd9, 0x28, 0xdb, 0x68, 8, 0xc3], setup); // fninit; fldcw; fld m80; ret
     machine.onFault = (_cpu, kind, eip) => { throw new Error(`Guest fault ${kind} at ${eip.toString(16)}`); };
     const cpu = machine.newCpu();
@@ -243,6 +243,9 @@ test("WWT Delphi Trunc preserves the original CPU and stack results", async () =
                 expect(run(fast, cw, exponent, significand)).toEqual(run(original, cw, exponent, significand));
             }
         }
+        // Exact input with the invalid and precision exceptions unmasked.
+        expect(run(fast, 0x035e, 0x3fff, 0x8000_0000_0000_0000n))
+            .toEqual(run(original, 0x035e, 0x3fff, 0x8000_0000_0000_0000n));
     } finally {
         machine.freeCpu(cpu);
         machine.dispose();

@@ -67,6 +67,7 @@ export interface NativeLeafSite {
     name: string;
     crt: string;
     address: number;
+    branchTarget?: number;
 }
 
 const IMAGE_SCN_CNT_CODE = 0x20;
@@ -107,6 +108,42 @@ export function applyNativeLeaves(
         replaced.push(site);
         Logger.log(LogCategory.SYSTEM,
             `[HLE-lib] native leaf ${site.crt} ${site.name} @ ${site.module}+0x${(site.address - module.baseAddress).toString(16)} replaced`);
+    }
+    return replaced;
+}
+
+/** Rejoin the original immediately before it changes the control word if
+ * any x87 exception is unmasked. The ordinary masked case uses FISTTP. */
+export function assembleGuardedDelphiTrunc(at: number, original: number): Uint8Array {
+    const setup = 11;
+    const fast = DELPHI_TRUNC.replacement;
+    const code = new Uint8Array(fast.length + 11);
+    code.set(fast.subarray(0, setup));
+    // cmp byte [esp],7Fh; jne slow. Other reserved-bit patterns also use slow.
+    code.set([0x80, 0x3c, 0x24, 0x7f, 0x75, fast.length - setup], setup);
+    code.set(fast.subarray(setup), setup + 6);
+    code[code.length - 5] = 0xe9;
+    new DataView(code.buffer).setInt32(code.length - 4, original + setup - (at + code.length), true);
+    return code;
+}
+
+export function applyGuardedDelphiTrunc(
+    mem: Uint8Array, module: LoadedPEModule, allocator?: StubAllocator,
+): NativeLeafSite[] {
+    if (!allocator) return [];
+    const replaced: NativeLeafSite[] = [];
+    for (const { address, name, crt, module: moduleName } of findNativeLeaves(mem, module, [DELPHI_TRUNC])) {
+        let at: number;
+        try {
+            at = allocator.alloc(DELPHI_TRUNC.replacement.length + 11, 'THUNK_CODE', 'rx');
+        } catch {
+            continue;
+        }
+        if (!at || !writeGuestCode(mem, assembleGuardedDelphiTrunc(at, address), at)) continue;
+        const jump = Uint8Array.of(0xe9, 0, 0, 0, 0);
+        new DataView(jump.buffer).setInt32(1, at - address - jump.length, true);
+        if (!writeGuestCode(mem, jump, address)) continue;
+        replaced.push({ address, name, crt, module: moduleName, branchTarget: at });
     }
     return replaced;
 }

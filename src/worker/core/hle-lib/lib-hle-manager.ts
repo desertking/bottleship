@@ -22,7 +22,7 @@ import { EmulatorConfig } from '../emulator-config-manager';
 import { runDetector } from './lib-detector';
 import { libRegistry } from './lib-registry';
 import { applyPatch, PatchContext } from './lib-patcher';
-import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices, DELPHI_TRUNC, NATIVE_LEAVES } from './native-leaves';
+import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices, DELPHI_TRUNC, NATIVE_LEAVES, applyGuardedDelphiTrunc } from './native-leaves';
 import {
     LiveShadowView,
     ScratchShadowView,
@@ -284,7 +284,7 @@ class LibHleManager {
         if ((globalThis as { __noNativeLeaves?: boolean }).__noNativeLeaves === true) return;
         const image = this.init?.getMemory();
         if (!image) return;
-        const delphi = this.init?.getCpu()?.syncGuestLeafSentinel !== undefined
+        const delphi = this.init?.getCpu?.()?.syncGuestLeafSentinel !== undefined
             && (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion === true;
         const leaves = delphi ? [...NATIVE_LEAVES, DELPHI_TRUNC] : NATIVE_LEAVES;
         if (logOnly) {
@@ -293,8 +293,10 @@ class LibHleManager {
             }
             return;
         }
-        this.nativeLeafSites.push(...applyNativeLeaves(image, module, leaves));
-        this.nativeLeafSites.push(...applyNativeSplices(image, module, System.getInstance().process?.thunkMemoryManager?.stubAllocator));
+        const allocator = System.getInstance().process?.thunkMemoryManager?.stubAllocator;
+        this.nativeLeafSites.push(...applyNativeLeaves(image, module));
+        if (delphi) this.nativeLeafSites.push(...applyGuardedDelphiTrunc(image, module, allocator));
+        this.nativeLeafSites.push(...applyNativeSplices(image, module, allocator));
     }
 
     getNativeLeafSites(): NativeLeafSite[] {
@@ -306,7 +308,7 @@ class LibHleManager {
         let patched = false;
         const { descriptor, module, functionMatches } = match;
 
-        const cpu = this.init.getCpu();
+        const cpu = this.init.getCpu?.();
         const patchCtx: PatchContext = {
             dispatcher: this.init.dispatcher,
             thunkGenerator: this.init.thunkGenerator,
@@ -694,7 +696,7 @@ class LibHleManager {
     /** Assemble the sync-call environment (lazy sentinel, live wasm export). */
     private syncEnv(allowImports = false, trampoline?: number): SyncCallEnv | null {
         if (!this.init) return null;
-        const cpu = this.init.getCpu();
+        const cpu = this.init.getCpu?.();
         const mem = this.init.getMemory();
         if (!cpu || !mem) return null;
         const leafSentinel = cpu.syncGuestLeafSentinel;
