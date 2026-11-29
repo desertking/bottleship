@@ -14,6 +14,7 @@ const NATIVE_RESERVE = 256 << 20;
 const MAX_INSTRUCTION_BYTES = 15;
 const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
+const STAGED_DEMAND_WINDOW = 512;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
@@ -585,6 +586,9 @@ export class BottleShipMachine implements WwtMachine {
         }
         const preparedSlot = this.installPreparedDemand(address, end);
         if (preparedSlot) return preparedSlot;
+        // Cold misses after a staged handoff run synchronously on the game worker.
+        // Keep prepared regions intact and bound the input for unprepared code.
+        if (this.guestOffset) end = Math.min(end, address + STAGED_DEMAND_WINDOW);
         let known: number[] = [];
         for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
             const entries = this.entriesByPage.get(page);
@@ -628,7 +632,8 @@ export class BottleShipMachine implements WwtMachine {
                 known = known.filter(pc => pc < end);
                 continue;
             }
-            this.installCompiledModule(compiled, address.toString(16), undefined, undefined, this.wallClock !== undefined, address);
+            this.installCompiledModule(compiled, address.toString(16), undefined, undefined,
+                this.wallClock !== undefined || this.guestOffset !== 0, address);
             this.warmRecorder?.demand(address, code, known, flags, this.regionOpt, built - start, wasm);
             break;
         }
