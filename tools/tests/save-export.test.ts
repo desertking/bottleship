@@ -142,3 +142,12 @@ for (const flow of flows) {
         await expect(flow.export(id)).rejects.toThrow("overlay/saves/slot1.sav");
     });
 }
+
+test("a standalone ZIP reader can decode non-ASCII save paths", () => {
+    const name = "overlay/Spielstände/Größe.sav";
+    const bytes = buildZip(new Map([[name, new Uint8Array([42])]]));
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const centralOffset = view.getUint32(bytes.length - 22 + 16, true);
+    expect(view.getUint16(6, true) & 0x0800).toBe(0x0800);
+    expect(view.getUint16(centralOffset + 8, true) & 0x0800).toBe(0x0800);
+});
