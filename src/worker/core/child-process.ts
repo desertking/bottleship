@@ -116,6 +116,7 @@ export interface ChildBoot extends ChildProcessRequest {
         gameBase: string | null;
         startImage: boolean;
         dispatchFrame: boolean;
+        coldStart?: boolean;
     };
     namedObjects?: NamedObjectSpec[];
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
@@ -451,6 +452,7 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                 }
                 else if (message.type === 'child_io') void serve(message.request);
                 else if (message.type === 'child_registry') applyChildRegistry?.(message.mutation, registryId);
+                else if (message.type === 'start_image_failed') self.postMessage(message);
                 else if (message.type === 'child_session' && publishSession) {
                     // An already-exiting child can itself be the VFS broker for a live
                     // descendant. Forward its port without starting either image again.

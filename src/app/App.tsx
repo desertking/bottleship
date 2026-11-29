@@ -199,6 +199,16 @@ const REEXEC_KEY = "bs_pending_reexec";
  *  Separate from REEXEC_KEY on purpose: that one also replaces the manifest's boot args,
  *  and an empty args string is not the same as "boot this bundle normally". */
 const PENDING_BUNDLE_KEY = "bs_pending_bundle";
+const START_IMAGE_RETRY_KEY = "bs_pending_cold_start";
+
+type BundleOptions = {
+  preload?: boolean;
+  args?: string;
+  wwtWarm?: string;
+  io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy;
+  skipStartImage?: boolean;
+};
+type BundleLaunch = { path: string; options: BundleOptions };
 /** Chrome refuses requestPointerLock for ~1.25 s after a user-initiated exit; retries
  *  inside that window are silently rejected, so gate them rather than burn the gesture. */
 const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
@@ -213,6 +223,8 @@ const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
 const POINTER_LOCK_RELEASE_SUSTAIN_MS = 500;
 /** Bundle URL a pending re-exec must re-open once window.loadApp exists (dev/harness boots). */
 let reExecBundleUrl: string | null = null;
+let lastBundleLaunch: BundleLaunch | null = null;
+let coldStartOnce = false;
 let globalWorker: Worker | null = null;
 const STALL_HINT_ENABLED = typeof window === "undefined" || new URLSearchParams(window.location.search).get("stallHint") !== "0";
 const NATIVE_CURSOR_ENABLED = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("nativeCursor") === "1";
@@ -1535,6 +1547,7 @@ export default function App() {
     };
 
     // 3. Setup Worker Message Handling
+    let checkingStartImage = false;
     worker.onmessage = (event: MessageEvent) => {
       if (event.data?.type === "room_comms_update") {
         roomComms.receive(event.data.update);
@@ -1558,6 +1571,7 @@ export default function App() {
         return;
       }
       if (event.data?.type === 'child_session_reset') {
+        if (event.data.freshLaunch) checkingStartImage = false;
         childSurface.clear();
         if (event.data.freshLaunch) setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
         if (event.data.resumeParent) {
@@ -1644,7 +1658,33 @@ export default function App() {
         setLoadingProgress(null);
         setIsLoadingApp(false);
       }
+      if (event.data?.type === "start_image_check" || event.data?.type === "start_image_ok") {
+        checkingStartImage = event.data.type === "start_image_check";
+        return;
+      }
+      if (event.data?.type === "start_image_failed") {
+        checkingStartImage = false;
+        const { gameId, reason, retry } = event.data;
+        const replayInApp = window.dispatchEvent(new CustomEvent("bs-start-image-failed", {
+          cancelable: retry === true,
+          detail: { game: gameId, kern: __BUILD_SHA__, reason, retry: retry === true },
+        }));
+        if (retry) {
+          try {
+            const launch = replayInApp ? lastBundleLaunch : null;
+            sessionStorage.setItem(START_IMAGE_RETRY_KEY, JSON.stringify({ url: location.href, launch }));
+            location.reload();
+            return;
+          } catch {
+            setErrorMessage(String(reason));
+            setLoadingProgress(null);
+            setIsLoadingApp(false);
+          }
+        }
+        return;
+      }
       if (event.data?.type === "process_exit") {
+        if (checkingStartImage && event.data.crashed) return;
         // The guest process called ExitProcess (or crashed → SEH → ExitProcess).
         // The emulator has torn down all threads; reflect a clean exit instead of
         // leaving the last (now stale) frame on screen.
@@ -1653,12 +1693,6 @@ export default function App() {
           crashed: !!event.data.crashed,
           fault: event.data.fault ?? undefined,
         };
-        const startImageFailed = info.crashed && /^\[STARTIMAGE\]/.test(String(info.fault?.reason ?? ""));
-        if (startImageFailed && (globalThis as { __startImage?: boolean }).__startImage !== false) {
-          let first = false;
-          try { first = sessionStorage.getItem("bs-startimage-reload") !== "1"; sessionStorage.setItem("bs-startimage-reload", "1"); } catch { first = false; }
-          if (first) { location.reload(); return; }
-        }
         exitInfoRef.current = info;
         setExitInfo(info);
         // The worker is gone but the worklet keeps rendering whatever ring/legacy
@@ -2601,7 +2635,7 @@ export default function App() {
 
     // opts.preload: download the whole bundle to OPFS before starting instead of
     // streaming it on demand (catalog entry `preload`) — see the worker's URL path.
-    (window as any).loadApp = async (path: string, opts?: { preload?: boolean; args?: string; wwtWarm?: string; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }) => {
+    (window as any).loadApp = async (path: string, opts?: BundleOptions) => {
       console.log(`BottleShip: Loading App from ${path}`);
       rotateLogFile(bundleLogName(path));
       ensurePersistentStorageRequested();
@@ -2628,7 +2662,10 @@ export default function App() {
       if (lower.endsWith(".wgb")) {
         setLoadingProgress({ phase: "loading", percent: 0, label: "" });
         const wwtWarm = opts?.wwtWarm ? new URL(opts.wwtWarm, document.baseURI).href : undefined;
-        globalWorker.postMessage({ type: "load_bundle", url: path, preload: opts?.preload === true, io: opts?.io, args: opts?.args, wwtWarm });
+        const options = { ...opts, wwtWarm, skipStartImage: opts?.skipStartImage || coldStartOnce };
+        coldStartOnce = false;
+        lastBundleLaunch = { path, options };
+        globalWorker.postMessage({ type: "load_bundle", url: path, ...options });
         return;
       }
       try {
@@ -2655,7 +2692,22 @@ export default function App() {
     // lands on a page that boots no game by itself, so replay the URL now that loadApp
     // exists. The worker already holds the launcher's command line (set_boot_args above);
     // a registered `?game=<id>` boot needs nothing here — its normal path picks the args up.
-    if (reExecBundleUrl) {
+    let retryLaunch: BundleLaunch | null = null;
+    try {
+      const raw = sessionStorage.getItem(START_IMAGE_RETRY_KEY);
+      if (raw) {
+        const retry = JSON.parse(raw) as { url: string; launch: BundleLaunch | null };
+        if (retry.url === location.href) {
+          sessionStorage.removeItem(START_IMAGE_RETRY_KEY);
+          coldStartOnce = true;
+          retryLaunch = retry.launch;
+        }
+      }
+    } catch { /* storage is unavailable */ }
+    if (retryLaunch) {
+      autoLoadDoneRef.current = true;
+      void (window as any).loadApp(retryLaunch.path, { ...retryLaunch.options, skipStartImage: true });
+    } else if (reExecBundleUrl) {
       const url = reExecBundleUrl;
       reExecBundleUrl = null;
       void (window as any).loadApp(url);

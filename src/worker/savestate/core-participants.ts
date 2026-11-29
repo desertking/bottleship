@@ -11,7 +11,7 @@ import { hypercallDataManager, type HypercallState } from '../core/cpu/hypercall
 import { ThreadState, WaitReason, type KernelEventObject, type KernelMutexObject, type KernelSemaphoreObject, type KernelThreadObject } from '../core/scheduler/types';
 import { THREAD_FIELDS, type SchedulerState } from '../core/scheduler/scheduler';
 import type { ResourceProviderState } from '../core/resources/system-resource-provider';
-import type { MemoryManagerState } from '../core/process';
+import type { MemoryManagerState, Process } from '../core/process';
 import type { ThunkGeneratorState, ThunkStub } from '../core/thunking/thunk-generator';
 import { captureKernel32Memory, restoreKernel32Memory, type Kernel32MemoryState } from '../modules/kernel32/memory';
 import { pickSaved, savestateParticipants, schemaHash, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
@@ -176,6 +176,35 @@ interface SavedResources extends ResourceProviderState {
 }
 
 const schema = (v: unknown) => v as SaveValue;
+
+interface SavedChildInvocation {
+  cwd: string;
+  executable: string;
+  args: string;
+  commandLine: string | null;
+  environment: [string, string][];
+}
+
+export function registerChildWorkingDirectory(process: Process): void {
+    const system = System.getInstance();
+    savestateParticipants.add({
+      id: 'child-working-directory', version: 2, order: 59,
+      schema: stateKeys<SavedChildInvocation>({ cwd: true, executable: true, args: true, commandLine: true, environment: true }),
+      capture: () => ({
+        cwd: system.fileSystem.currentDir, executable: system.executablePath,
+        args: system.executableArgs, commandLine: system.executableCommandLine,
+        environment: [...process.environment],
+      }),
+      restore: value => {
+        const state = value as unknown as SavedChildInvocation;
+        system.fileSystem.currentDir = state.cwd;
+        system.executablePath = state.executable;
+        system.executableArgs = state.args;
+        system.executableCommandLine = state.commandLine;
+        process.environment = new Map(state.environment);
+      },
+    });
+}
 
 export function registerCoreParticipants(childExecutable?: string): void {
     for (const [module, reason] of Object.entries(STATELESS_MODULES)) savestateParticipants.stateless(module, reason);

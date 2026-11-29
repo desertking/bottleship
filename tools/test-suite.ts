@@ -23,6 +23,7 @@ const legacyOnly = [
     "tools/tests/tls-set-value-hypercall.test.ts",
 ];
 const mixed = [
+    "tools/tests/savestate-golden.test.ts",
     "tools/tests/dll-thread-notify.test.ts",
     "tools/tests/jit-exec-density.test.ts",
     "tools/tests/jit-publications.test.ts",

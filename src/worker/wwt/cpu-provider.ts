@@ -3,6 +3,7 @@ import type { PeAotStatus } from "./pe-aot-progress";
 import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
+import type { WarmPackageStats } from "./warm-package";
 
 export const WWT_ABI11_SHA256 = "04b24a846c47570c8a0b4debcb72da2cfb443fc1699e821e526d30f8b9b2db46";
 
@@ -56,7 +57,7 @@ export interface WwtMachine {
     onMmio?: (cpu: number, address: number, size: number, write: boolean) => number;
     prepareWarmPackage?(url?: string, recording?: unknown): Promise<void>;
     warmProfile?(digest: string): readonly number[];
-    warmStats?(): { peHits: number; demandHits: number; demandPrepared: number; demandBytes: number; errors: number } | undefined;
+    warmStats?(): WarmPackageStats | undefined;
     closeWarmRecording?(): number | undefined;
     init(): Promise<void>;
     enableMmio(): boolean;

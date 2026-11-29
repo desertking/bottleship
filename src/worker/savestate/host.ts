@@ -265,7 +265,7 @@ export type PendingLoadOutcome =
     | { kind: 'none' }
     | { kind: 'needs-fresh-worker'; slot: string }
     | { kind: 'expired'; slot: string }
-    | { kind: 'restored'; name: string; ms: number; overlayChanged: boolean };
+    | { kind: 'restored'; name: string; ms: number; overlayChanged: boolean; participants: number };
 
 export interface PendingLoadInput {
     participants?: ParticipantRegistry;
@@ -308,10 +308,14 @@ async function runPendingLoadLocked(input: PendingLoadInput): Promise<PendingLoa
     if (!check.ok) throw new Error(`savestate ${name} does not fit this boot: ${check.reasons.join('; ')}`);
     if (check.overlayChanged) Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${name}: the game's files changed since it was taken`);
     await restoreSession(input.target, check.state, store.chunkStore, input.participants);
-    restoreBootExceptionHandler(input.target.guestMemory());
-    // The host view is derived, not saved: the restored windows and mode give it again.
-    System.getInstance().refreshHostView();
-    return { kind: 'restored', name, ms: Math.round(performance.now() - t0), overlayChanged: check.overlayChanged };
+    try {
+        restoreBootExceptionHandler(input.target.guestMemory());
+        // The host view is derived from the restored windows and display mode.
+        System.getInstance().refreshHostView();
+    } catch (e) {
+        throw new RestoreFailed(e instanceof Error ? e.message : String(e));
+    }
+    return { kind: 'restored', name, ms: Math.round(performance.now() - t0), overlayChanged: check.overlayChanged, participants: Object.keys(check.state.header.key.participants).length };
 }
 
 export type LastLoad = PendingLoadOutcome | { kind: 'refused'; error: string } | { kind: 'failed'; error: string };
@@ -435,6 +439,7 @@ async function fetchStartImageFile(gameId: string, file: string, limit: number):
     if (r.status === 404) return null;
     if (!r.ok || r.redirected || /text\/html/i.test(r.headers.get('content-type') ?? '')) {
         await r.body?.cancel().catch(() => undefined);
+        if (r.status >= 400) throw new Error(`start image file ${file}: HTTP ${r.status}`);
         return null;
     }
     const bytes = new Uint8Array(await r.arrayBuffer());
@@ -445,12 +450,13 @@ async function fetchStartImageFile(gameId: string, file: string, limit: number):
 export async function stageStartImageAtEntry(freshWorker: boolean): Promise<StartImageOutcome> {
     stagedStartImage = null;
     if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
-    const identity = requireBoot();
-    const game = gameDir();
-    const overlay = await overlayDigest();
-    const bootTarget = target(overlay);
-    const keys = await startImageKeys(bootTarget.compatibilityKey(), identity.legacyLayouts);
+    let keys: string[] = [];
     try {
+        const identity = requireBoot();
+        const game = gameDir();
+        const overlay = await overlayDigest();
+        const bootTarget = target(overlay);
+        keys = await startImageKeys(bootTarget.compatibilityKey(), identity.legacyLayouts);
         startImageOutcome = await withGameLock(game, async () => {
             const dir = await opfsStorage.gameDir(game);
             const pending = await dir.read(PENDING);
@@ -479,7 +485,7 @@ export async function stageStartImageAtEntry(freshWorker: boolean): Promise<Star
         });
         if (startImageOutcome.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
     } catch (e) {
-        startImageOutcome = { kind: 'none', reason: e instanceof Error ? e.message : String(e) };
+        startImageOutcome = { kind: 'failed', reason: e instanceof Error ? e.message : String(e) };
     }
     if (startImageOutcome.kind === 'staged') stagedStartImage = startImageOutcome.key;
     Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${keys.join(', ')}: ${JSON.stringify(startImageOutcome)}`);
@@ -496,22 +502,27 @@ function currentBuildSha(): string {
 
 export const START_IMAGE_CHECK_MS = 6000;
 
-export async function checkStartImageAfterLoad(presents: () => number | null, crashed: () => boolean, wait: (ms: number) => Promise<void>): Promise<boolean> {
+export async function checkStartImageAfterLoad(
+    presents: () => number | null, crashed: () => boolean, wait: (ms: number) => Promise<void>,
+    stillCurrent: () => boolean,
+): Promise<string | null> {
     const key = stagedAfterLoad;
     stagedAfterLoad = null;
-    if (!key) return true;
+    if (!key) return null;
+    const game = gameDir();
     const before = presents();
     await wait(START_IMAGE_CHECK_MS);
+    if (!stillCurrent()) return null;
     const after = presents();
     const reason = crashed() ? 'the guest faulted right after the load'
         : before !== null && after !== null && after <= before ? `no frame was presented within ${START_IMAGE_CHECK_MS} ms after the load` : null;
     if (!reason) {
         Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key} passed the check after the load (${(after ?? 0) - (before ?? 0)} presents)`);
-        return true;
+        return null;
     }
-    await markStartImageFailed(await opfsStorage.gameDir(gameDir()), key, reason, currentBuildSha()).catch(() => undefined);
-    if (startImageOutcome?.kind === 'staged') startImageOutcome = { kind: 'skipped', reason };
-    return false;
+    await opfsStorage.gameDir(game).then(dir => markStartImageFailed(dir, key, reason, currentBuildSha())).catch(() => undefined);
+    if (stillCurrent()) startImageOutcome = { kind: 'failed', reason };
+    return reason;
 }
 
 /** @transient(start image that was restored in this worker and still awaits its check) */
@@ -596,17 +607,17 @@ export async function restorePendingAtEntry(freshWorker: boolean): Promise<Pendi
         return outcome;
     } catch (e) {
         const error = e instanceof Error ? e.message : String(e);
+        if (stagedStartImage) {
+            const key = stagedStartImage;
+            stagedStartImage = null;
+            await opfsStorage.gameDir(gameDir()).then(dir => markStartImageFailed(dir, key, error, currentBuildSha())).catch(() => undefined);
+        }
         if (e instanceof RestoreFailed) {
             lastLoadOutcome = { kind: 'failed', error };
             boot = null;
             bootError = `the load failed after it started writing, so this session cannot be saved: ${error}`;
         } else {
             lastLoadOutcome = { kind: 'refused', error };
-        }
-        if (stagedStartImage) {
-            const key = stagedStartImage;
-            stagedStartImage = null;
-            await markStartImageFailed(await opfsStorage.gameDir(gameDir()), key, error, currentBuildSha()).catch(() => undefined);
         }
         throw e;
     }

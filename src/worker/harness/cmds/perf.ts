@@ -1425,6 +1425,16 @@ export function registerPerfCommands(svc: HarnessService): void {
      *
      * Flow: frameReport({reset:true, budgetMs:33.34}) -> play/tickFrames -> frameReport().
      */
+    svc.register("startImageProgress", () => {
+        const render = sys().services?.render;
+        const presenter = render?.getActive();
+        return {
+            instructions: readInsnCounter(),
+            presents: render?.getGuestPresentSerial(),
+            rendererFrames: presenter?.getCounters().frames,
+            renderer: render?.getLastPresenterKind(),
+        };
+    });
     svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
     svc.register("wwtWarmFinish", async () => await cpu()?.closeWarmRecording?.() ?? null);
 

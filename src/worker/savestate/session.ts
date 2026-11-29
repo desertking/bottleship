@@ -157,6 +157,15 @@ export async function restoreSession(
     target: SavestateTarget, state: Savestate, store: ChunkStore, participants: ParticipantRegistry = savestateParticipants,
 ): Promise<void> {
     validateRamManifest(state.header.ram, target.guestMemory().length);
+    const ids = new Set(participants.all().map(p => p.id as string));
+    for (const id of Object.keys(state.header.key.participants)) {
+        if (!ids.has(id) || !state.sections.has(id)) throw new Error(`savestate: unreadable participant ${id}`);
+    }
+    for (const id of state.sections.keys()) {
+        if (id !== OBJECTS && id !== BLOBS && !ids.has(id)) {
+            throw new Error(`savestate: unexpected section ${id}`);
+        }
+    }
     const missing = await missingChunks(state.header.ram, store);
     if (missing.length > 0) throw new Error(`savestate: ${missing.length} RAM chunk(s) are missing, e.g. ${missing[0]}`);
     const list = savedBlobs(state);

@@ -127,12 +127,25 @@ function demandContext(input: DemandInput, known: string): string {
     return `${input.length}/${input.flags}/${input.opt}/${known}`;
 }
 
+export interface WarmPackageStats {
+    peHits: number;
+    demandHits: number;
+    demandPrepared: number;
+    demandBytes: number;
+    errors: number;
+    manifestLoaded: boolean;
+    demandPending: boolean;
+}
+
 export class WwtWarmPackage {
     private readonly controller = new AbortController();
     private readonly demand = new Map<number, DemandEntries>();
     private manifest?: WarmManifest;
     private root?: URL;
-    readonly stats = { peHits: 0, demandHits: 0, demandPrepared: 0, demandBytes: 0, errors: 0 };
+    readonly stats: WarmPackageStats = {
+        peHits: 0, demandHits: 0, demandPrepared: 0, demandBytes: 0, errors: 0,
+        manifestLoaded: false, demandPending: false,
+    };
     readonly ready: Promise<void> = Promise.resolve();
 
     constructor(root: string | undefined, compilerHash: string) {
@@ -165,7 +178,11 @@ export class WwtWarmPackage {
                 if (!validateManifest(manifest, compilerHash)) throw new Error("Invalid WWT warm manifest");
                 if (this.controller.signal.aborted) return;
                 this.manifest = manifest;
-                if (manifest.demand) void this.loadDemand(root, manifest.demand);
+                this.stats.manifestLoaded = true;
+                if (manifest.demand) {
+                    this.stats.demandPending = true;
+                    void this.loadDemand(root, manifest.demand).finally(() => { this.stats.demandPending = false; });
+                }
             } finally {
                 await reader.cancel().catch(() => {});
             }

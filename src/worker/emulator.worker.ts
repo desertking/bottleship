@@ -8,8 +8,7 @@ import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
-import { registerCoreParticipants } from "./savestate/core-participants";
-import { savestateParticipants, stateKeys } from "./savestate/participant";
+import { registerChildWorkingDirectory, registerCoreParticipants } from "./savestate/core-participants";
 import { childLaunchValue, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
 import { sha256Hex } from "./savestate/chunk-store";
 import { Process } from "./core/process";
@@ -76,8 +75,9 @@ setChildBootContext(() => {
     namedObjects: namedObjects.snapshot(),
     ...(identity && { savestate: {
       gameId: identity.gameId, contentHash: identity.contentHash, configHash: identity.configHash,
-      gameBase: gameBaseUrl(), startImage: flags.__startImage === true,
+      gameBase: gameBaseUrl(), startImage: flags.__startImage === true && !lastBundlePayload?.skipStartImage,
       dispatchFrame: flags.__savestateDispatchFrame === true,
+      coldStart: lastBundlePayload?.skipStartImage === true,
     } }),
   };
 });
@@ -406,7 +406,7 @@ const resetHleReady = (): void => {
 };
 
 type BundleLoadPayload = {
-  data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy; launchId?: number; wwtWarm?: string;
+  data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy; launchId?: number; wwtWarm?: string; skipStartImage?: boolean;
 };
 let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
 let pendingBundle: BundleLoadPayload | null = null;
@@ -1545,42 +1545,21 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   }
 };
 
-interface SavedChildInvocation {
-  cwd: string;
-  executable: string;
-  args: string;
-  commandLine: string | null;
-  environment: [string, string][];
-}
-
 async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const inherited = boot.savestate;
   const identity = boot.processIdentity;
-  if (!inherited || !identity || boot.inheritedHandles?.length || boot.startSuspended) return;
+  if (!inherited || inherited.coldStart || !identity || boot.inheritedHandles?.length || boot.startSuspended) return;
 
   const system = System.getInstance();
   const process = system.process!;
   const flags = globalThis as Record<string, unknown>;
   if (inherited.gameBase) flags.__bsGameBase = inherited.gameBase;
+  let fromImage = false;
+  const reportFailure = (reason: string, retry: boolean) =>
+    postToParent({ type: "start_image_failed", gameId: inherited.gameId, reason, retry });
   try {
     registerCoreParticipants(boot.imagePath);
-    savestateParticipants.add({
-      id: 'child-working-directory', version: 2, order: 59,
-      schema: stateKeys<SavedChildInvocation>({ cwd: true, executable: true, args: true, commandLine: true, environment: true }),
-      capture: () => ({
-        cwd: system.fileSystem.currentDir, executable: system.executablePath,
-        args: system.executableArgs, commandLine: system.executableCommandLine,
-        environment: [...process.environment],
-      }),
-      restore: value => {
-        const state = value as unknown as SavedChildInvocation;
-        system.fileSystem.currentDir = state.cwd;
-        system.executablePath = state.executable;
-        system.executableArgs = state.args;
-        system.executableCommandLine = state.commandLine;
-        process.environment = new Map(state.environment);
-      },
-    });
+    registerChildWorkingDirectory(process);
     const temporaryDirectory = temporaryChildDirectory(boot.imagePath);
     const invocation = (value: string | undefined) => value === undefined ? undefined : childLaunchValue(value, temporaryDirectory);
     await noteBootIdentity({
@@ -1604,19 +1583,26 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         modules: [...process.modules.keys()],
       },
     });
-    flags.__bsStartImage = await stageStartImageAtEntry(true);
+    const image = await stageStartImageAtEntry(true);
+    flags.__bsStartImage = image;
+    fromImage = image.kind === "staged";
+    if (image.kind === "failed") reportFailure(image.reason, false);
     const outcome = await restorePendingAtEntry(true);
     flags.__bsSavestateRestored = outcome;
     if (outcome.kind !== 'restored') return;
     if (process.v86 instanceof WwtEmulator) await process.loader.replayWwtPeImages(process.v86.cpu, boot.bytes);
     resumeRestoredServices();
     postToParent({ type: 'child_start_image_restored' });
+    const generation = process.resetGeneration;
     void checkStartImageAfterLoad(() => null, () => system.crashReported,
-      ms => new Promise(resolve => setTimeout(resolve, ms))).then(ok => {
-        if (!ok) system.reportGuestCrash({ reason: '[STARTIMAGE] the restored child process stopped', eip: 0, threadId: null });
+      ms => new Promise(resolve => setTimeout(resolve, ms)),
+      () => system.process === process && process.resetGeneration === generation).then(reason => {
+        if (reason) system.reportGuestCrash({ reason: '[STARTIMAGE] the restored child process stopped', eip: 0, threadId: null });
       });
   } catch (error) {
-    if (error instanceof RestoreFailed || (flags.__bsSavestateRestored as { kind?: string })?.kind === 'restored') throw error;
+    const retry = error instanceof RestoreFailed || (flags.__bsSavestateRestored as { kind?: string })?.kind === 'restored';
+    if (fromImage) reportFailure(error instanceof Error ? error.message : String(error), retry);
+    if (retry) throw error;
     Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] Child entry: ${String(error)}`);
   }
 }
@@ -2470,7 +2456,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     system.inputManager.setMovementKeysGate(movementGate
       ? () => movementGate(system.process?.getCurrentMemory())
       : null);
-    const startupWwt = savestatesEnabled() && (globalThis as { __startImage?: boolean }).__startImage === true &&
+    const startupWwt = !payload.skipStartImage && savestatesEnabled() && (globalThis as { __startImage?: boolean }).__startImage === true &&
       system.process?.v86 instanceof WwtEmulator ? system.process.v86.cpu : undefined;
     startupWwt?.deferStartupPeAot();
     if (await loadPeData(bundle.entrypointBytes, true, peAotLaunchId, !startupWwt) === "failed") {
@@ -2486,6 +2472,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       let savestateStep = "participants";
       let loadFailed: string | null = null;
       let restored = false;
+      let fromImage = false;
+      let imageFailure: string | null = null;
+      const reportImageFailure = (reason: string, retry: boolean) =>
+        self.postMessage({ type: "start_image_failed", gameId, reason, retry });
       try {
         registerCoreParticipants();
         savestateStep = "layout";
@@ -2504,9 +2494,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           legacyMprImports: system.process?.loader.legacyMprImports,
         });
         savestateStep = "start image";
-        (globalThis as Record<string, unknown>).__bsStartImage = await stageStartImageAtEntry(bootsInThisWorker === 1);
+        const image = await stageStartImageAtEntry(bootsInThisWorker === 1 && !payload.skipStartImage);
+        (globalThis as Record<string, unknown>).__bsStartImage = image;
+        fromImage = image.kind === "staged";
+        if (image.kind === "failed") reportImageFailure(image.reason, false);
         savestateStep = "restore";
-        const outcome = await restorePendingAtEntry(bootsInThisWorker === 1);
+        const outcome = payload.skipStartImage ? { kind: "none" } : await restorePendingAtEntry(bootsInThisWorker === 1);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;
         if (outcome.kind === "restored") {
           restored = true;
@@ -2515,16 +2508,37 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           if (process?.v86 instanceof WwtEmulator) {
             await process.loader.replayWwtPeImages(process.v86.cpu, bundle.entrypointBytes);
           }
-          const presents = () => { let n = 0, any = false; for (const d of d3d8Devices.values()) { any = true; n += d.getCounters().presents ?? 0; } return any ? n : null; };
-          void checkStartImageAfterLoad(presents, () => system.crashReported, (ms) => new Promise((r) => setTimeout(r, ms))).then((ok) => {
-            if (!ok) system.reportGuestCrash({ reason: "[STARTIMAGE] the start image did not run after loading; the next start boots normally", eip: 0, threadId: null });
-          });
+          if (fromImage) {
+            self.postMessage({ type: "start_image_check" });
+            const presents = () => {
+              let n = 0, active = false;
+              for (const device of d3d8Devices.values()) {
+                active = true;
+                n += device.getCounters().presents ?? 0;
+              }
+              return active ? n : null;
+            };
+            const process = system.process, generation = process?.resetGeneration;
+            const stillCurrent = () => system.process === process && process?.resetGeneration === generation;
+            void checkStartImageAfterLoad(presents, () => system.crashReported, ms =>
+              new Promise(resolve => setTimeout(resolve, ms)), stillCurrent).then(reason => {
+              if (!stillCurrent()) return;
+              if (reason) {
+                pauseEmulator();
+                reportImageFailure(reason, true);
+              } else self.postMessage({ type: "start_image_ok" });
+            });
+          }
         }
       } catch (e) {
         const message = e instanceof Error ? (e.stack ?? e.message) : String(e);
         Logger.error(LogCategory.SYSTEM, `[SAVESTATE] ${savestateStep} at entry failed: ${message}`);
         (globalThis as Record<string, unknown>).__bsSavestateRestored = { error: String(e) };
-        if (e instanceof RestoreFailed) loadFailed = e.message;
+        if (fromImage) {
+          imageFailure = e instanceof Error ? e.message : String(e);
+          // A refusal before the write boundary can continue with the already booted PE.
+          if (e instanceof RestoreFailed || restored) loadFailed = imageFailure;
+        } else if (e instanceof RestoreFailed) loadFailed = e.message;
         else if (savestateStep !== "restore") noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
         await startupWwt?.finishStartupPeAot(!restored && loadFailed === null);
@@ -2534,12 +2548,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           if (startupWwt) framePacer.start();
         }
       }
+      if (imageFailure !== null) reportImageFailure(imageFailure, loadFailed !== null);
       if (loadFailed !== null) {
         aotController?.abort();
         aotPageSeed.reset();
         startAotSeed?.(false);
-        const fromImage = ((globalThis as Record<string, unknown>).__bsStartImage as { kind?: string } | undefined)?.kind === "staged";
-        system.reportGuestCrash({ reason: `${fromImage ? "[STARTIMAGE] " : ""}Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
+        if (!fromImage) system.reportGuestCrash({ reason: `Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
         return;
       }
     }
@@ -4376,7 +4390,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     bootArgsOverride = typeof message.args === "string" ? message.args : null;
     loadBundle({ data: message.data, url: message.url, blob: message.blob, blobs: message.blobs,
       preload: message.preload, io: message.io, launchId: message.launchId,
-      wwtWarm: typeof message.wwtWarm === "string" ? message.wwtWarm : undefined });
+      wwtWarm: typeof message.wwtWarm === "string" ? message.wwtWarm : undefined,
+      skipStartImage: message.skipStartImage === true });
   }
 
   // --- WGB wizard build service (Stage 1) — additive, separate from the boot path above. -----

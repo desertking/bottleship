@@ -34,6 +34,7 @@ export interface StartImageFile { path: string; kind: 'file' | 'dir'; size: numb
 export type StartImageOutcome =
     | { kind: 'off' }
     | { kind: 'none'; reason: string }
+    | { kind: 'failed'; reason: string }
     | { kind: 'skipped'; reason: string }
     | { kind: 'staged'; key: string; downloaded: number; reused: number; bytes: number; ms: number };
 
@@ -126,8 +127,7 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     }
     const raw = await io.fetchBytes(`${key}.json`, MAX_MANIFEST_BYTES);
     if (!raw) return { kind: 'none', reason: 'no start image for this boot' };
-    let m: StartImageManifest;
-    try { m = parseManifest(raw, key); } catch (e) { return { kind: 'none', reason: String((e as Error).message ?? e) }; }
+    const m = parseManifest(raw, key);
     const carriesFiles = Array.isArray(m.files);
     if (carriesFiles) {
         const misfit = io.overlayFits ? await io.overlayFits(m.files!) : 'this boot cannot compare its game files';
