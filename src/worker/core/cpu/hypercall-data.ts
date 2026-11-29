@@ -648,6 +648,7 @@ export class HypercallDataManager {
         // The shared memory may have grown, but its previous contents are still live.
         this.wasmMemory = this.cpu.wasm_memory.buffer;
         this.view = new DataView(this.wasmMemory!);
+        TimeService.getInstance().useWallTime(true);
         this.resetInsnBaseline();
     }
 
@@ -1387,7 +1388,7 @@ export class HypercallDataManager {
         if (machine?.wallClock) {
             TimeService.getInstance().useWallTime();
             machine.refreshWallTimers = () => this.refreshTimeAfterThunk(this.cpu);
-        } else {
+        } else if (!machine?.guestOffset) {
             TimeService.getInstance().enableVirtualTime();
         }
 
