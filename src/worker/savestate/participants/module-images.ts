@@ -75,10 +75,17 @@ export async function verifyModuleImages(state: ModuleImagesState, registry: Mod
             const relatedPaths = childAlias(have.path, image.path);
             const samePath = have.path === image.path || relatedPaths;
             if (relatedPaths && !have.isExecutable && have.path !== image.path) {
-                const activeBytes = await loader.readImageFile(have.path);
-                const savedBytes = await loader.readImageFile(image.path);
-                if (!activeBytes || !savedBytes || activeBytes.length !== savedBytes.length ||
-                    sha256HexSync(activeBytes) !== sha256HexSync(savedBytes)) {
+                let activeHash = have.contentHash;
+                let savedHash = image.contentHash;
+                if (activeHash === undefined) {
+                    const bytes = await loader.readImageFile(have.path);
+                    activeHash = bytes?.length ? sha256HexSync(bytes) : undefined;
+                }
+                if (savedHash === undefined) {
+                    const bytes = await loader.readImageFile(image.path);
+                    savedHash = bytes?.length ? sha256HexSync(bytes) : undefined;
+                }
+                if (activeHash === undefined || activeHash !== savedHash) {
                     throw new Error(`module images: child dependency ${image.path} differs from ${have.path}`);
                 }
             }
@@ -87,7 +94,9 @@ export async function verifyModuleImages(state: ModuleImagesState, registry: Mod
             }
             continue;
         }
-        if (!image.contentHash) throw new Error(`module images: ${image.path} is loaded at start in the snapshot, not in this session`);
+        if (!image.contentHash || (temporaryChildDirectory(image.path) && !image.blob)) {
+            throw new Error(`module images: ${image.path} is loaded at start in the snapshot, not in this session`);
+        }
         const end = image.baseAddress + image.size;
         const blocker = here.find(m => m.name === image.name || (m.baseAddress < end && image.baseAddress < m.baseAddress + m.size));
         if (blocker) throw new Error(`module images: the base ${hex(image.baseAddress)} of ${image.path} is taken by ${blocker.path} at ${hex(blocker.baseAddress)}`);

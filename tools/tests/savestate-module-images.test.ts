@@ -728,3 +728,28 @@ test("A freshly extracted child executable matches across temp directories", asy
     expect(host.registry.getByName("stdrt.exe")?.path).toBe(oldPath);
     expect(host.registry.getByName("mmfs2.dll")?.path).toBe(previousDll);
 });
+
+test("A temporary child boot DLL restores after its original extraction is removed", async () => {
+    const root = (id: string) => `C:\\TEMP\\${id}.tmp\\`;
+    const good = image({ tag: 7 });
+    flag.__savestates = true;
+
+    async function child(id: string, dependency: Uint8Array) {
+        const s = session(FILES());
+        const exePath = root(id) + "stdrt.exe";
+        s.write(root(id) + "mmfs2.dll", dependency);
+        const dll = await s.loader.loadDll("mmfs2.dll", false, 0, [root(id)]);
+        expect(dll?.path.toLowerCase()).toBe((root(id) + "mmfs2.dll").toLowerCase());
+        s.registry.register({ ...dll!, path: exePath, name: "stdrt.exe", baseAddress: 0x400000, isExecutable: true });
+        bootDone(s);
+        return { ...s, exePath };
+    }
+
+    const source = await child("mrt01", good);
+    const { state, blobs } = capture(source);
+    const loadBlob = (hash: string) => blobs.get(hash)!;
+    const restored = await child("mrt02", good);
+    await expect(verifyModuleImages(state, restored.registry, restored.loader, loadBlob, restored.exePath)).resolves.toEqual(new Map());
+    const changed = await child("mrt03", image({ tag: 9 }));
+    await expect(verifyModuleImages(state, changed.registry, changed.loader, loadBlob, changed.exePath)).rejects.toThrow("child dependency");
+});

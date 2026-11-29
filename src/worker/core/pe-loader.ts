@@ -17,6 +17,7 @@ import { libHleManager } from './hle-lib/lib-hle-manager';
 import { hookRegistry } from './hooks';
 import { runNativeModulePatchers } from '../modules/native-patchers';
 import { savestatesEnabled } from '../savestate/participant';
+import { temporaryChildDirectory } from '../savestate/child-image-path';
 import { sha256HexSync } from '../savestate/sha256';
 import { findDllRule, normalizeDllPathToken } from './dll-rules';
 import { isUnderSystemDirectory } from './hle-system-catalog';
@@ -1072,6 +1073,9 @@ export class PELoader {
                     module.contentHash = sha256HexSync(peData);
                     if (handle.source !== 'rom') module.imageBytes = peData.slice();
                 }
+            } else if (savestatesEnabled() && temporaryChildDirectory(dllPath)) {
+                // A launcher can remove this DLL before another boot extracts it under a new name.
+                module.contentHash = sha256HexSync(peData);
             }
 
             Logger.warn(LogCategory.SYSTEM,
