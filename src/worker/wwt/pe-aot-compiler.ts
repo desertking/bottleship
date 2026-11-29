@@ -3,6 +3,7 @@ import type { PeAotWork } from "./pe-aot-progress";
 export interface PeAotCompileRequest {
     module: WebAssembly.Module;
     cacheId: string;
+    relaxedX87: boolean;
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
     guestLimit: number;

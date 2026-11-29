@@ -11,7 +11,7 @@ const scope = self as unknown as {
 
 scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
     try {
-        const { module, cacheId, file, profile, guestLimit } = event.data;
+        const { module, cacheId, relaxedX87, file, profile, guestLimit } = event.data;
         const startedAt = performance.timeOrigin + performance.now();
         let pending: PeAotWork | undefined;
         let lastUpdate = -Infinity;
@@ -30,7 +30,7 @@ scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
             pending = { stage, completed, total: total || undefined };
             lastStage = stage;
             if (changed || performance.now() - lastUpdate >= 125) publish();
-        });
+        }, relaxedX87);
         scope.postMessage({ type: "compiling", startedAt });
         const wasm = compiler.translatePe(file, profile, guestLimit, false, false);
         publish();

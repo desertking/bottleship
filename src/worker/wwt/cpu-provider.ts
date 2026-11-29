@@ -4,7 +4,7 @@ import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "eaf1aa950b679f02f7dfa127da5f51d0db45eaa3d28c47d0b72f77a2567d5b3d";
+export const WWT_ABI11_SHA256 = "cba105733744ea07b079bf60da29610dd65c1d107a9246f57c2e816e230ba1c2";
 
 export interface WwtAbi {
     version: number;
@@ -81,9 +81,10 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
     if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated === false) {
         throw new Error("WWT needs cross-origin isolation (COOP and COEP) for shared WebAssembly memory");
     }
+    const relaxedX87 = fast && (globalThis as { __x87Strict?: boolean }).__x87Strict !== true;
     const compiler = await WwtCompiler.load(prefix + (fast ? "wwt_abi11.wasm" : "wwt_wasm.wasm"),
-        fast || mode === true, inlinePageWalk);
-    if (fast && compiler.cacheId !== WWT_ABI11_SHA256) {
+        fast || mode === true, inlinePageWalk, relaxedX87);
+    if (fast && compiler.sourceDigest !== WWT_ABI11_SHA256) {
         throw new Error("Unexpected SHA-256 for the pinned WWT ABI11 provider");
     }
     if (fast ? compiler.abi.version !== 11 : compiler.abi.version !== 12) {

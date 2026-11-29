@@ -7,6 +7,7 @@ const FLAG_INLINE_PAGE_WALK = 1 << 8;
 const FLAG_LINKED_PE = 1 << 9;
 const FLAG_SMC_DEOPT = 1 << 10;
 const FLAG_MEM_TRAPS = 1 << 4;
+const FLAG_RELAXED_X87 = 1 << 11;
 
 type X87Import = (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => bigint;
 
@@ -81,41 +82,50 @@ export class WwtTranslationStackOverflow extends Error {}
 export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
+    readonly cacheId: string;
     private wasm: TranslatorExports;
     private x87Functions?: WebAssembly.Table;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
-        private readonly inlinePageWalk: boolean, readonly cacheId: string, private readonly peProgress?: PeProgressSink) {
+        private readonly inlinePageWalk: boolean, readonly sourceDigest: string, readonly relaxedX87: boolean,
+        private readonly peProgress?: PeProgressSink, strictCacheId?: string) {
         this.wasm = this.instantiate();
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
+        this.cacheId = this.abi.version === 11 && !relaxedX87 ? strictCacheId ?? sourceDigest : sourceDigest;
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
     }
 
-    static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink): WwtCompiler {
-        const compiler = new WwtCompiler(module, false, false, cacheId, peProgress);
+    static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink,
+        relaxedX87 = false): WwtCompiler {
+        const compiler = new WwtCompiler(module, false, false, cacheId, relaxedX87, peProgress);
         if (compiler.abi.version !== 11) throw new Error("Expected WWT ABI 11 compiler");
         return compiler;
     }
 
-    static async load(url: string, flatRam = false, inlinePageWalk = false): Promise<WwtCompiler> {
+    static async load(url: string, flatRam = false, inlinePageWalk = false, relaxedX87 = false): Promise<WwtCompiler> {
         const response = await fetch(url);
         if (!response.ok) throw new Error(`WWT CPU compiler: HTTP ${response.status} at ${url}`);
-        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk);
+        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk, relaxedX87);
     }
 
-    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false): Promise<WwtCompiler> {
+    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false, relaxedX87 = false): Promise<WwtCompiler> {
         const [module, digest] = await Promise.all([
             WebAssembly.compile(bytes), crypto.subtle.digest("SHA-256", bytes),
         ]);
-        const cacheId = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join("");
-        return new WwtCompiler(module, flatRam, inlinePageWalk, cacheId);
+        const hex = (bytes: ArrayBuffer) =>
+            Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+        const sourceDigest = hex(digest);
+        // The package builder uses the raw provider digest for the deployment default.
+        const strictCacheId = relaxedX87 ? undefined : hex(await crypto.subtle.digest(
+            "SHA-256", new TextEncoder().encode("x87-strict:" + sourceDigest)));
+        return new WwtCompiler(module, flatRam, inlinePageWalk, sourceDigest, relaxedX87, undefined, strictCacheId);
     }
 
     flags(guestLimit: number, guestMmio = false): number {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
-            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+            return fixedLimit | (this.relaxedX87 ? FLAG_RELAXED_X87 : 0) | (this.memTraps ? FLAG_MEM_TRAPS : 0)
                 | (this.abi.fault.SMC_CHECK !== undefined ? FLAG_SMC_DEOPT : 0);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)

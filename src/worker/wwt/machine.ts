@@ -636,6 +636,7 @@ export class BottleShipMachine implements WwtMachine {
                 const wasm = await compileAbi11Pe({
                     module: this.compiler.module,
                     cacheId: this.compiler.cacheId,
+                    relaxedX87: this.compiler.relaxedX87,
                     file,
                     profile,
                     guestLimit: this.guestLimit,
