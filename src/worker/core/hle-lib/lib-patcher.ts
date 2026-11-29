@@ -125,6 +125,8 @@ export function validatePrologueBytes(bytes: Uint8Array): string | null {
         if (b === 0x8B && (b1 === 0x45 || b1 === 0x4D || b1 === 0x55 || b1 === 0x5D || b1 === 0x75 || b1 === 0x7D)) {
             i += 3; continue;
         }
+        // mov [ebp+disp8], r32 (locals in the matched Delphi helper)
+        if (b === 0x89 && b1 !== undefined && (b1 & 0xc7) === 0x45) { i += 3; continue; }
         // mov r32, [esp+disp8] (frameless argument loads: modrm /r=100 SIB 24)
         if (b === 0x8B && b1 !== undefined && (b1 & 0xC7) === 0x44 && bytes[i + 2] === 0x24) {
             i += 4; continue;

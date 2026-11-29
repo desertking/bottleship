@@ -2,6 +2,7 @@ import { isValidUserAddress } from '../../../memory/address-guard';
 import { writeGuestCode } from '../../../memory/guest-code';
 import { Mem } from '../../../memory/mem-accessor';
 import { System } from '../../../system';
+import { recordHleHit } from '../../lib-hle-manager';
 import type { ThunkImplementation } from '../../../thunking/thunk-dispatcher';
 import type { EntryFilterInfo, HookedFunction, LibDescriptor, ResolverModuleView } from '../../types';
 
@@ -119,13 +120,15 @@ export function lookupName(
     return -1;
 }
 
-const handler: ThunkImplementation = (_ctx, _mem, [count, flags, entries, query]) => {
+const handler = (name: string): ThunkImplementation => (_ctx, _mem, [count, flags, entries, query]) => {
     let mem: Uint8Array | null;
     try { mem = Mem.getView(); } catch { return DECLINE; }
     if (!mem) return DECLINE;
     const view = mem;
-    return lookupName(view, count! >>> 0, flags! >>> 0, entries! >>> 0, query! >>> 0,
+    const result = lookupName(view, count! >>> 0, flags! >>> 0, entries! >>> 0, query! >>> 0,
         (at, size) => isValidUserAddress(view, at, size, 'r'));
+    if (result !== DECLINE) recordHleHit('gm8-name-lookup', name);
+    return result;
 };
 
 const names = Array.from({ length: 9 }, (_, index) => 'FindName' + index);
@@ -144,6 +147,6 @@ export const gm8NameLookupDescriptor: LibDescriptor = {
         code: { kind: 'bytes', section: 'CODE', pattern: FIND, mask: findMask, weight: 1 },
     },
     functions,
-    handlers: Object.fromEntries(names.map(name => [name, handler])),
+    handlers: Object.fromEntries(names.map(name => [name, handler(name)])),
     resolveAdditionalFunctions: resolve,
 };
