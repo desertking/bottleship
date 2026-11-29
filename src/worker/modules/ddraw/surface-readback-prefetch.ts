@@ -82,7 +82,7 @@ export const prefetchCounters = {
 const candidates = new Set<DirectDrawSurfaceState>();
 /** Epoch of the last read-Lock, per candidate. */
 // @transient(host readback prefetch)
-const lastReadLockEpoch = new WeakMap<DirectDrawSurfaceState, number>();
+const lastReadbackEpoch = new WeakMap<DirectDrawSurfaceState, number>();
 // @transient(host readback prefetch)
 const inflight = new WeakMap<DirectDrawSurfaceState, InflightPrefetch>();
 
@@ -91,11 +91,10 @@ registerSurfaceTeardownHook((state) => {
     inflight.delete(state);
 });
 
-/** Guest read-Locked this surface — keep it on the prefetch list. */
-export function noteReadLockCandidate(state: DirectDrawSurfaceState): void {
+export function noteReadbackCandidate(state: DirectDrawSurfaceState): void {
     if (!isRenderSurface(state) || !state.surfacePtr || !state.gpuTexture) return;
     candidates.add(state);
-    lastReadLockEpoch.set(state, epoch);
+    lastReadbackEpoch.set(state, epoch);
 }
 
 /**
@@ -172,7 +171,7 @@ export function pumpReadbackPrefetch(
             continue;
         }
 
-        if (epoch - (lastReadLockEpoch.get(state) ?? epoch) > DECAY_FRAMES) {
+        if (epoch - (lastReadbackEpoch.get(state) ?? epoch) > DECAY_FRAMES) {
             candidates.delete(state);
             prefetchCounters.decayed++;
             continue;

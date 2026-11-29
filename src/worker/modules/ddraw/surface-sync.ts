@@ -1173,7 +1173,8 @@ export class SurfaceSyncManager {
             const readbackPtr = state.surfacePtr;
             const ledgerToken = ddrawGpuWrites.checkpoint();
             const guestMemoryStillThisVersion = (): boolean =>
-                state.version === readbackVersion && state.surfacePtr === readbackPtr;
+                state.version === readbackVersion && state.surfacePtr === readbackPtr &&
+                (!opts?.fromPrefetch || !surfaceHasActiveWriteLease(state));
 
             // The Lock's rect, or the whole surface. A PARTIAL download must never record
             // cpuSyncedVersion: the memo claims every byte of this version is in guest

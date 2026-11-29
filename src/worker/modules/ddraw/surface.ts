@@ -64,7 +64,7 @@ import { allocateComObject, checkComGuard } from "../../core/com/com-memory";
 
 import { convertRGBAToSurface, uploadToGPUTexture, convertSurfaceToRGBA } from "./gpu-texture-utils";
 import { setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, exposeSpriteStorage, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
-import { noteReadLockCandidate } from "./surface-readback-prefetch";
+import { noteReadbackCandidate } from "./surface-readback-prefetch";
 import { lockCostProfiler, LP, LC, type LockClass } from "./lock-cost-profiler";
 import { decideLockSync, lockMustNotBlock, noteReadLockServedStale } from "./lock-flags";
 import { recordSurfaceOp, surfaceOpsArmed } from "./surface-op-log";
@@ -845,7 +845,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
         }
 
         if (sync.read && isRenderSurface(state)) {
-            noteReadLockCandidate(state);
+            noteReadbackCandidate(state);
         }
 
         // Helper: completes Lock after optional readback
@@ -1033,7 +1033,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
         }
 
         if (sync.read && isRenderSurface(state)) {
-            noteReadLockCandidate(state);
+            noteReadbackCandidate(state);
         }
 
         // Helper: completes Lock after optional readback
@@ -1292,7 +1292,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
         const snapshotSkippedReadback = needsReadback && !needsAsyncReadback && !isReadOnly && !isDiscard;
 
         if (sync.read && isRT) {
-            noteReadLockCandidate(state);
+            noteReadbackCandidate(state);
         }
         lockCostProfiler.add(LP.decide, lcDecide, lcClass);
 

@@ -73,6 +73,7 @@ import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { markGpuSyncedFromCpu } from "./surface-sync";
 import { onFrameEnd as frameCaptureOnFrameEnd } from "./frame-capture";
 import { recordSurfaceOp } from "./surface-op-log";
+import { noteReadbackCandidate } from "./surface-readback-prefetch";
 import { clearDepthForZSurface, fillZSurfaceMemory, isZBufferSurface } from "./depth-fill";
 import { collectFlipChain, findFlipBlockingLease, flipStorageCompatible, rotateFlipChain } from "./flip-chain";
 
@@ -1189,6 +1190,11 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 }
 
                 if (needSrcReadback || needDstReadback) {
+                    if (needSrcReadback && thisPtr === context.surfaces.primary &&
+                        noRop && !useColorKey && !isStretch && !isPartial &&
+                        rectCoversSurface(effSrcRect, srcState)) {
+                        noteReadbackCandidate(srcState);
+                    }
                     const ss: any = srcState, ds: any = dstState;
                     Logger.log(LogCategory.DDRAW,
                         `READBACK-DIAG Blt-readback srcRB=${needSrcReadback} dstRB=${needDstReadback} ` +
