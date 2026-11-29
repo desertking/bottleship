@@ -1,0 +1,78 @@
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index ab79efc..8d4131f 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -57,6 +57,7 @@ pub(super) struct RelaxedStack {
+     mirror: [Option<(V, V, V)>; 8],
+     shadow: [Option<(V, V)>; 8],
+     valid: Option<V>,
++    conditions: Vec<(u32, V)>,
+ }
+ 
+ fn sti(r: Register) -> u32 {
+@@ -72,6 +73,7 @@ impl<'a> Lifter<'a> {
+         if !self.cfg.relaxed_x87 {
+             return;
+         }
++        self.materialize_x87_conditions();
+         let pending = std::mem::take(&mut self.relaxed_stack);
+         if let Some(top) = pending.top {
+             // Keep the original TOP and relative slot map in this block.
+@@ -597,8 +599,32 @@ impl<'a> Lifter<'a> {
+         self.fpu_move_top(1);
+     }
+ 
+-    /// Clears C1 (most instructions do) and sets the given condition bits.
++    fn materialize_x87_conditions(&mut self) {
++        let conditions = std::mem::take(&mut self.relaxed_stack.conditions);
++        if conditions.is_empty() {
++            return;
++        }
++        let mask = conditions.iter().fold(0, |mask, (bits, _)| mask | bits);
++        let mut status = self.bini(BinOp::I32And, FPU_SW, !mask & 0xffff);
++        for (mask, value) in conditions {
++            let value = self.bini(BinOp::I32And, value, mask);
++            status = self.bin(BinOp::I32Or, status, value);
++        }
++        self.emit_to(FPU_SW, Op::Copy(status));
++    }
++
++    /// Update only the named C bits. The integer flag pass already handles
++    /// EFLAGS consumers such as branches after FCOMI.
+     fn set_cc(&mut self, bits: V, mask: u32) {
++        if self.cfg.relaxed_x87 {
++            let conditions = &mut self.relaxed_stack.conditions;
++            conditions.retain_mut(|(remaining, _)| {
++                *remaining &= !mask;
++                *remaining != 0
++            });
++            conditions.push((mask, bits));
++            return;
++        }
+         let k = self.bini(BinOp::I32And, FPU_SW, !mask & 0xffff);
+         self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, k, bits));
+     }
+@@ -916,6 +942,7 @@ impl<'a> Lifter<'a> {
+             // The 8087/287 mode controls execute as fnop on the 387 and later.
+             M::Wait | M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
+             M::Fninit => {
++                self.relaxed_stack.conditions.clear();
+                 self.emit_to(FPU_CW, Op::Const(0x37f));
+                 self.emit_to(FPU_SW, Op::Const(0));
+                 self.emit_to(FPU_TOP, Op::Const(0));
+@@ -937,6 +964,7 @@ impl<'a> Lifter<'a> {
+                 self.store(a, v, 2, sp);
+             }
+             M::Fnstsw => {
++                self.materialize_x87_conditions();
+                 let top = self.bini(BinOp::I32Shl, self.fpu_read_top(), 11);
+                 let sw = self.bini(BinOp::I32And, FPU_SW, !0x3800 & 0xffff);
+                 let v = self.bin(BinOp::I32Or, sw, top);
+@@ -1436,6 +1464,7 @@ impl<'a> Lifter<'a> {
+     fn lift_fpu_env(&mut self, i: &Instruction) {
+         use Mnemonic as M;
+         let (a, sp) = self.ea(i);
++        self.materialize_x87_conditions();
+         let store = matches!(i.mnemonic(), M::Fnstenv | M::Fnsave);
+         let at = |l: &mut Self, off: u32| l.addr_add(a, off);
+         if store {
