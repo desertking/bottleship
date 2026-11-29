@@ -47,7 +47,9 @@ def main():
         crate.write_text(crate.read_text().split("[dev-dependencies]")[0], encoding="utf-8")
         patches = ["bottleship.patch", "protected-x87-int64.patch", "protected-maskmov.patch", "protected-x87-extended.patch", "protected-instruction-coverage.patch"]
         if args.shared_handoff:
-            patches.append("protected-shared-guest.patch")
+            # Keep the strict arithmetic and paging contract while adopting the
+            # ABI 11 x87 operand fast paths in the staged provider.
+            patches.extend(["protected-shared-guest.patch", "protected-x87-staged-inline.patch"])
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(ROOT / patch)], cwd=workspace, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", workspace / "target")).resolve()
