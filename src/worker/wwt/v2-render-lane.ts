@@ -1,5 +1,6 @@
 import { BottleShipMachine } from "./machine";
 import { WwtCompiler } from "./translator";
+import { sameV2Bytes } from "./v2-render-memory";
 
 export const V2_ENTRY = 0x809f08;
 export const V2_IMAGE_START = 0x7d7000;
@@ -41,7 +42,7 @@ export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean,
     };
     let codeReady = false;
     return {
-        run(task: V2RenderTask) {
+        run(task: V2RenderTask, output?: Uint8Array<SharedArrayBuffer>) {
             const [image] = task.slices;
             if (image.address !== V2_IMAGE_START || image.bytes.length !== V2_IMAGE_END - V2_IMAGE_START
                 || task.state.length !== abi.SIZE || task.slices.length !== 3 || task.returnPc === sentinel) {
@@ -58,8 +59,7 @@ export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean,
                 // the handoff before using any code that the guest changed between calls.
                 for (let offset = 0; offset < code.length; offset += 0x1000) {
                     const page = V2_IMAGE_START + offset;
-                    const source = code.subarray(offset, offset + 0x1000);
-                    if (source.some((byte, i) => byte !== ram[page + i])) {
+                    if (!sameV2Bytes(code, offset, ram, page, 0x1000)) {
                         machine.invalidateTranslationPages(page >>> 12, (page >>> 12) + 1);
                     }
                 }
@@ -80,14 +80,22 @@ export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean,
             const stop = machine.run(cpu, V2_ENTRY);
             const cpuMs = performance.now() - from;
             data.setUint32(esp, task.returnPc, true);
-            if (stop !== machine.stopAddress || code.some((byte, index) => byte !== ram[V2_IMAGE_START + index])) {
+            if (stop !== machine.stopAddress || !sameV2Bytes(code, 0, ram, V2_IMAGE_START, code.length)) {
                 throw new Error("V2 failed to return with unchanged executable bytes");
+            }
+            if (output) {
+                output.set(ram.subarray(cpu, cpu + abi.SIZE));
+                for (const { address, bytes } of task.slices) {
+                    output.set(ram.subarray(address, address + bytes.length), bytes.byteOffset);
+                }
             }
             return {
                 cpuMs,
-                state: ram.slice(cpu, cpu + abi.SIZE),
-                slices: task.slices.map(slice => ({
-                    address: slice.address, bytes: ram.slice(slice.address, slice.address + slice.bytes.length),
+                state: output?.subarray(0, abi.SIZE) ?? ram.slice(cpu, cpu + abi.SIZE),
+                slices: task.slices.map(({ address, bytes }) => ({
+                    address,
+                    bytes: output?.subarray(bytes.byteOffset, bytes.byteOffset + bytes.length)
+                        ?? ram.slice(address, address + bytes.length),
                 })),
             };
         },

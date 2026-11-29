@@ -21,11 +21,7 @@ worker.onmessage = async ({ data }) => {
         if (Atomics.load(queue, 0) !== data.sequence || Atomics.load(queue, 1) === data.sequence) {
             throw new Error("Unexpected V2 worker request");
         }
-        const result = lane.run(data.task);
-        output.set(result.state);
-        for (const [index, slice] of result.slices.entries()) {
-            output.set(slice.bytes, data.task.slices[index].bytes.byteOffset);
-        }
+        const result = lane.run(data.task, output);
         Atomics.store(queue, 1, data.sequence);
         worker.postMessage({ sequence: data.sequence, cpuMs: result.cpuMs });
     } catch (error) {

@@ -1,6 +1,7 @@
 import type { WwtCpu } from "./cpu";
 import type { BottleShipMachine } from "./machine";
 import { V2_ENTRY, V2_IMAGE_START, V2_IMAGE_END, V2_STACK_BYTES, V2_MAX_FRAMES, type V2RenderTask } from "./v2-render-lane";
+import { sameV2Bytes } from "./v2-render-memory";
 
 type Result = { cpuMs: number; state: Uint8Array; slices: V2RenderTask["slices"] };
 type Pending = {
@@ -53,7 +54,8 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
     let pending: Pending | undefined;
     let disabled = false;
     const stats = { entries: 0, offloaded: 0, committed: 0, fallback: 0, conflicts: 0, misses: 0,
-        cpuMs: 0, serviceMs: 0, overlappedPresents: 0, maxLateMs: 0, frames: 0, lastError: "" };
+        cpuMs: 0, serviceMs: 0, snapshotMs: 0, validationMs: 0, renderToCommitMs: 0, commitMisses: 0,
+        overlappedPresents: 0, maxLateMs: 0, frames: 0, lastError: "" };
     function finish(result?: Result, error?: string) {
         if (!pending || pending.ended !== undefined) return;
         clearTimeout(pending.timer);
@@ -100,14 +102,17 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
                 stats.fallback++;
                 return 0;
             }
+            const validationStarted = performance.now();
             for (const [index, original] of task.slices.entries()) {
                 const after = result.slices[index];
                 if (after.address !== original.address || after.bytes.length !== original.bytes.length
-                    || original.bytes.some((byte, index) => byte !== ram[original.address + index])) {
+                    || !sameV2Bytes(original.bytes, 0, ram, original.address, original.bytes.length)) {
+                    stats.validationMs += performance.now() - validationStarted;
                     stats.conflicts++;
                     return 0;
                 }
             }
+            stats.validationMs += performance.now() - validationStarted;
             const end = new DataView(result.state.buffer, result.state.byteOffset, result.state.byteLength);
             if (end.getUint32(abi.GPR + 16, true) !== esp + 20) {
                 stats.fallback++;
@@ -123,6 +128,9 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
             data.setUint32(native + abi.EIP, task.returnPc, true);
             stats.committed++;
             stats.cpuMs += result.cpuMs;
+            const renderToCommit = performance.now() - submitted;
+            stats.renderToCommitMs += renderToCommit;
+            if (renderToCommit > expectedMs) stats.commitMisses++;
             return task.returnPc;
         }
 
@@ -142,6 +150,7 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
             || (!pcmInImage && overlaps(pcm, pcmSize, V2_IMAGE_START, V2_IMAGE_END - V2_IMAGE_START))
             || overlaps(stackStart, stackSize, V2_IMAGE_START, V2_IMAGE_END - V2_IMAGE_START)
             || overlaps(stackStart, stackSize, pcm, pcmSize)) return 0;
+        const snapshotStarted = performance.now();
         const state = new Uint8Array(input, 0, abi.SIZE);
         state.set(ram.subarray(native, native + abi.SIZE));
         let offset = abi.SIZE;
@@ -153,6 +162,7 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
                 return { address, bytes };
             });
         const task: V2RenderTask = { state, slices, returnPc, tick: data.getUint32(machine.tickAddr, true) };
+        stats.snapshotMs += performance.now() - snapshotStarted;
         cpu.publishGuestState(native, V2_ENTRY);
         const wake = park();
         if (!wake) return 0;
