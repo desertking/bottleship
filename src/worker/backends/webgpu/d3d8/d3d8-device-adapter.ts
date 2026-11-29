@@ -752,8 +752,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             : createTextureSurface(desc.width, desc.height, desc.format);
         const storage = this.storageAddress(guestPtr);
         if (storage) surface.surfacePtr = storage;
-        this.surfaces.set(surfaceId >>> 0, surface);
+        this.bindSurface(surfaceId, surface);
         return surface;
+    }
+
+    /** Bind the original storage when reconstructing a surface from a savestate. */
+    bindSurface(surfaceId: number, surface: DirectDrawSurfaceState): void {
+        this.surfaces.set(surfaceId >>> 0, surface);
     }
 
     /** A surface wrapper over storage another id names (a texture, BACK_BUFFER_ID). */

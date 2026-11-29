@@ -226,6 +226,18 @@ export async function restoreD3D8State(s: D3D8State, makeRenderer: typeof device
         if (i.role !== undefined) info.role = i.role as D3D8SurfaceInfo['role'];
         if (i.pool !== undefined) info.pool = i.pool;
         surfaceInfo.set(i.ptr, info);
+
+        // The module tables survive old saves, but adapter lookups use their
+        // own map keyed by the same COM pointers. Rebuild it from those tables.
+        const device = resourceToDevice.get(i.ptr) ?? resourceToDevice.get(i.texturePtr);
+        if (!device) continue;
+        if (info.role === 'backbuffer') {
+            device.registerSurfaceAlias(i.ptr, D3D8DeviceAdapter.BACK_BUFFER_ID);
+        } else if (info.level === 0 && device.texSurfaces.get(info.texturePtr) === info.surface) {
+            device.registerSurfaceAlias(i.ptr, info.texturePtr);
+        } else {
+            device.bindSurface(i.ptr, info.surface);
+        }
     }
     for (const [k, v] of s.textureD3DFormat) textureD3DFormat.set(k, v);
     for (const [k, v] of s.textureMeta) textureMeta.set(k, { ...v });

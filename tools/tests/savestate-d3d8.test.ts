@@ -60,6 +60,27 @@ describe('d3d8 savestate participant', () => {
         expect(second).toEqual(first);
     });
 
+    it('resolves saved render-target aliases, the back buffer and mip levels by COM pointer', async () => {
+        scene();
+        const original = devices.get(0x8000)!;
+        const target = original.registerTexture(0x7300, { width: 512, height: 256, format: 21, renderTarget: true }, 0);
+        original.registerSurfaceAlias(0x7400, 0x7300);
+        surfaceInfo.set(0x7400, { texturePtr: 0x7300, level: 0, surface: target, d3dFormat: 21 });
+        original.registerSurfaceAlias(0x7500, D3D8DeviceAdapter.BACK_BUFFER_ID);
+        surfaceInfo.set(0x7500, { texturePtr: 0, level: 0, surface: original.renderTarget, d3dFormat: 22, role: 'backbuffer' });
+        for (const ptr of [0x7300, 0x7400, 0x7500]) resourceToDevice.set(ptr, original);
+
+        const snapshot = captureD3D8State();
+        resetD3D8SharedState();
+        await restoreD3D8State(snapshot, async () => ({ renderer: renderer(), backend: undefined as never }));
+        const dev = devices.get(0x8000)!;
+        expect(dev.surfaceById(0x7200)).toBe(surfaceInfo.get(0x7200)!.surface);
+        dev.setRenderTargetOverride(0x7400);
+        expect(dev.activeRenderTarget).toBe(dev.texSurfaces.get(0x7300)!);
+        dev.setRenderTargetOverride(0x7500);
+        expect(dev.activeRenderTarget).toBe(dev.renderTarget);
+    });
+
     it('refuses inside BeginScene', () => {
         scene();
         d3d8SceneState().set(0x8000, true);
