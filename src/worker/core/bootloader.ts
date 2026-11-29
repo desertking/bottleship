@@ -1,6 +1,7 @@
 // bootloader.ts
 
 import { DllInitEntry } from './pe-loader';
+import { writeGuestCode } from './memory/guest-code';
 
 export const GDT_ADDRESS = 0x7e00;
 const IDT_ADDRESS = GDT_ADDRESS + 32;
@@ -19,6 +20,17 @@ export const TRAP_MARKER = {
     of: 0xdead0104,   // vector 4, INTO
     br: 0xdead0105,   // vector 5, BOUND
 } as const;
+
+/**
+ * Old snapshots restore the boot code along with RAM. Their divide handler did not
+ * save registers or push the dummy error code now expected by the dispatcher.
+ */
+export function restoreBootExceptionHandler(memory: Uint8Array): void {
+    const divideHandler = PF_HANDLER_START + 3 * BOOT_HANDLER_SIZE;
+    const previous = [0xb8, 0, 0, 0xad, 0xde, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xcf];
+    if (!previous.every((byte, i) => memory[divideHandler + i] === byte)) return;
+    writeGuestCode(memory, createRecoverableFaultHandler(0xdead0000, true), divideHandler);
+}
 
 /** Vector each trap marker came from, for the dispatcher's NT-status mapping. */
 export const TRAP_MARKER_VECTOR: Record<number, number> = {
