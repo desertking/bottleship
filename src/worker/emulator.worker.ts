@@ -2953,7 +2953,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           void Promise.all([import("./wwt/staged-start"), import("../experimental/wwt-handoff")]).then(async ([tool, handoff]) => {
             minStagedCoverage = tool.MIN_STAGED_COVERAGE;
             migrateRegisters = handoff.handoffV86ToWwt;
-            stage = new tool.StagedWwtStart(source, relaxedX87);
+            stage = new tool.StagedWwtStart(source, () => process.getCurrentMemory(), relaxedX87);
             stagedStatus.relaxedX87 = relaxedX87;
             stageResult = await stage.createCpu(source.wm.exports.get_hypercall_page_ptr(), source.wm.exports);
             stagedStatus.state = "ready";

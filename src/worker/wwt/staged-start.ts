@@ -1,4 +1,3 @@
-import { toPlainGuestMemory } from "../core/memory/guest-memory";
 import type { V86HandoffSource } from "../../experimental/wwt-handoff";
 import { WwtCpu } from "./cpu";
 import { BottleShipMachine, type PreparedDemand } from "./machine";
@@ -40,7 +39,11 @@ export class StagedWwtStart {
     private readonly worker = new Worker(new URL("./staged-compile.worker.ts", import.meta.url), { type: "module" });
     private readonly compilerUrl = new URL(`${import.meta.env.BASE_URL}wwt-provider/wwt_staged.wasm`, self.location.href).href;
 
-    constructor(private readonly source: V86HandoffSource, readonly relaxedX87 = false) {
+    constructor(
+        private readonly source: V86HandoffSource,
+        private readonly getGuestMemory: () => Uint8Array,
+        readonly relaxedX87 = false,
+    ) {
         this.worker.onmessage = ({ data }: MessageEvent<PreparedDemand & { address: number }>) => {
             this.compilerBusy = false;
             this.nextCompileAt = performance.now() + COMPILE_INTERVAL_MS;
@@ -104,7 +107,7 @@ export class StagedWwtStart {
         const entry = this.hot.find(({ address }) => !this.pendingCode.has(address) && !this.failed.has(address));
         if (!entry) return refreshed;
         const { address, end } = entry;
-        const ram = toPlainGuestMemory(this.source.mem8);
+        const ram = this.getGuestMemory();
         const bytes = ram.slice(address, Math.min(end, address + PAGE));
         if (!bytes.length) return refreshed;
         this.compilerBusy = true;
@@ -114,7 +117,7 @@ export class StagedWwtStart {
     }
 
     coverage(): { coverage: number; sampledEntries: number; sampledHits: number } {
-        const ram = toPlainGuestMemory(this.source.mem8);
+        const ram = this.getGuestMemory();
         let covered = 0;
         let sampledHits = 0;
         for (const { address, hits, end } of this.hot) {
@@ -135,7 +138,7 @@ export class StagedWwtStart {
     }> {
         if (typeof this.census.entry_eip_census_slots !== "function") throw new Error("v86 dispatch census is unavailable");
         const compiler = await WwtCompiler.load(this.compilerUrl, false, false, this.relaxedX87);
-        const ram = toPlainGuestMemory(this.source.mem8);
+        const ram = this.getGuestMemory();
         const machine = new BottleShipMachine(compiler, ram.length, 4096, 0, {
             memory: this.source.wasm_memory, offset: ram.byteOffset,
         });
