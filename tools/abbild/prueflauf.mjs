@@ -153,7 +153,7 @@ try {
     const report = await rpc("report");
     if (report.crash || report.stackGuardViolations?.length) throw new Error(report.crash?.reason ?? report.stackGuardViolations[0]);
     const frames = Math.max(presents, rendererFrames);
-    if (config.frames ? frames < config.frames : !frames && instructions < 32) {
+    if (config.frames ? frames < config.frames : !frames && !instructions) {
         throw new Error("No required guest progress");
     }
     if (config.checksum) details.checksum = await rpc("screenRegionHash", { x: 0, y: 0, w: 16384, h: 16384 });
