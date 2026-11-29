@@ -22,6 +22,54 @@ export const SHADOW_INDEX_FILE = "overlay-shadow.json";
 /** Container-root files that belong to the persistent (exportable) layer, besides overlay/**. */
 export const PERSISTENT_ROOT_FILES: readonly string[] = ["registry.json", "meta.json", SHADOW_INDEX_FILE];
 
+async function readPersistentFile(handle: FileSystemFileHandle, path: string): Promise<Uint8Array> {
+    try {
+        const file = await handle.getFile();
+        return new Uint8Array(await file.arrayBuffer());
+    } catch (cause) {
+        throw new Error(`Cannot read ${path}. Close the running game and retry the export.`, { cause });
+    }
+}
+
+async function collectOverlayFiles(
+    directory: FileSystemDirectoryHandle,
+    prefix: string,
+    files: Map<string, Uint8Array>,
+): Promise<void> {
+    for await (const [name, handle] of directory.entries()) {
+        const path = `${prefix}/${name}`;
+        if (handle.kind === "file") {
+            files.set(path, await readPersistentFile(handle as FileSystemFileHandle, path));
+        } else {
+            await collectOverlayFiles(handle as FileSystemDirectoryHandle, path, files);
+        }
+    }
+}
+
+/** Collect a complete persistent layer before constructing the export ZIP. */
+export async function collectPersistentFiles(container: FileSystemDirectoryHandle): Promise<Map<string, Uint8Array>> {
+    const files = new Map<string, Uint8Array>();
+    for (const name of PERSISTENT_ROOT_FILES) {
+        let handle: FileSystemFileHandle;
+        try {
+            handle = await container.getFileHandle(name);
+        } catch (error) {
+            if ((error as DOMException).name === "NotFoundError") continue;
+            throw error;
+        }
+        files.set(name, await readPersistentFile(handle, name));
+    }
+    let overlay: FileSystemDirectoryHandle;
+    try {
+        overlay = await container.getDirectoryHandle("overlay");
+    } catch (error) {
+        if ((error as DOMException).name === "NotFoundError") return files;
+        throw error;
+    }
+    await collectOverlayFiles(overlay, "overlay", files);
+    return files;
+}
+
 /** Open (optionally create) the `bottleship/` OPFS root. Returns null if OPFS is unavailable. */
 export async function getBottleshipRoot(create: boolean): Promise<FileSystemDirectoryHandle | null> {
     try {

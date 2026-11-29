@@ -11,22 +11,9 @@
  */
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
 import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
-import { getContainerDir, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./container-store";
+import { collectPersistentFiles, getContainerDir, SHADOW_INDEX_FILE } from "./container-store";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
-
-/** Recursively collect every file under a directory handle into `out` keyed by posix relpath. */
-async function collectDir(dir: FileSystemDirectoryHandle, prefix: string, out: Map<string, Uint8Array>): Promise<void> {
-    for await (const [name, handle] of (dir as any).entries()) {
-        const rel = prefix ? `${prefix}/${name}` : name;
-        if (handle.kind === "file") {
-            const file = await (handle as FileSystemFileHandle).getFile();
-            out.set(rel, new Uint8Array(await file.arrayBuffer()));
-        } else {
-            await collectDir(handle as FileSystemDirectoryHandle, rel, out);
-        }
-    }
-}
 
 /**
  * Export a game's persistent layer as a store-only ZIP (overlay/** + registry.json + meta.json + CoW tombstones).
@@ -36,19 +23,7 @@ export async function exportContainer(gameId: string): Promise<Uint8Array | null
     const container = await getContainerDir(gameId, false);
     if (!container) return null;
 
-    const files = new Map<string, Uint8Array>();
-    for (const name of PERSISTENT_ROOT_FILES) {
-        try {
-            const fh = await container.getFileHandle(name);
-            const f = await fh.getFile();
-            files.set(name, new Uint8Array(await f.arrayBuffer()));
-        } catch { /* absent — skip */ }
-    }
-    try {
-        const overlay = await container.getDirectoryHandle("overlay");
-        await collectDir(overlay, "overlay", files);
-    } catch { /* no overlay yet */ }
-
+    const files = await collectPersistentFiles(container);
     if (files.size === 0) return null;
     Logger.log(LogCategory.SYSTEM, `save-export: "${gameId}" → ${files.size} files`);
     return buildZip(files);

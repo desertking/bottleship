@@ -115,6 +115,8 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
                         return;
                       }
                       downloadBlob(asBlobPart(bytes), `${g.containerDir}-saves.zip`, "application/zip");
+                    } catch (err) {
+                      alert(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
                     } finally {
                       setBusy(false);
                     }

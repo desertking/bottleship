@@ -129,3 +129,16 @@ for (const flow of flows) {
         expect(await (await (await container.getFileHandle(SHADOW_INDEX_FILE)).getFile()).text()).toBe('{"stale":true}');
     });
 }
+
+for (const flow of flows) {
+    test(`${flow.name} rejects an export when a nested save cannot be read`, async () => {
+        const id = "test:locked-export";
+        await seed(id);
+        const container = (await getContainerDir(id, false))!;
+        const overlay = await container.getDirectoryHandle("overlay");
+        const saves = await overlay.getDirectoryHandle("saves");
+        const slot = await saves.getFileHandle("slot1.sav");
+        slot.getFile = async () => { throw new DOMException("file is locked", "NoModificationAllowedError"); };
+        await expect(flow.export(id)).rejects.toThrow("overlay/saves/slot1.sav");
+    });
+}
