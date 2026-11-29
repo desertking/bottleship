@@ -38,6 +38,12 @@ test("a skipped Bink clip completes for callers using either HBINK or BinkGetSum
         await module.exports["_BinkGoto@12"]({} as never, mem, [512, 1, 0]);
         await module.exports["_BinkNextFrame@4"]({} as never, mem, [512]);
         expect(u32(524)).toBe(1);
+        const fresh = new BinkW32();
+        fresh.initialize({ memory: { alloc: () => 512 } } as never);
+        fresh.restoreSavestate(structuredClone(module.captureSavestate()));
+        await fresh.exports["_BinkGetSummary@8"]({} as never, mem, [512, 1104]);
+        expect([u32(1104), u32(1108), u32(1104 + 0x20)]).toEqual([640, 480, 1]);
+        expect(fresh.exports["_BinkWait@4"]({} as never, mem, [512])).toBe(0);
         clip = null;
         expect(await module.exports["_BinkOpen@8"]({} as never, mem, [32, 0])).toBe(0);
     } finally {

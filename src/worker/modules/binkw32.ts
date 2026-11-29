@@ -470,8 +470,10 @@ interface BinkBufferSession {
     destY: number;
 }
 
+type FinishedBinkSession = Omit<BinkSession, 'audioSab' | 'audioCtrl' | 'explicitDdrawSurface' | 'framePlanes'>;
+
 export const BINKW32_FIELDS = {
-    name: 'transient', exports: 'host', process: 'host', sessions: 'transient', lastSurfaceBpp: 'save', layout: 'derive',
+    name: 'transient', exports: 'host', process: 'host', sessions: 'save', lastSurfaceBpp: 'save', layout: 'save',
     buildResolution: 'derive', binkBuffers: 'transient', ddPrimary: 'save', pendingIoSize: 'save', apiCallLog: 'transient',
 } as const satisfies Record<string, FieldPolicy>;
 
@@ -479,11 +481,13 @@ export interface BinkW32State {
     lastSurfaceBpp: number;
     ddPrimary: number;
     pendingIoSize: number;
+    finishedSessions: FinishedBinkSession[];
+    layout: BinkStructLayout | null;
 }
 
 export const BINKW32_SCHEMA = {
     module: BINKW32_FIELDS,
-    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true }),
+    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true, finishedSessions: true, layout: true }),
 };
 
 export class BinkW32 implements IModule {
@@ -1225,16 +1229,34 @@ export class BinkW32 implements IModule {
     }
 
     captureSavestate(): BinkW32State {
-        if (this.sessions.size > 0) throw new Error(`binkw32: ${this.sessions.size} open Bink file(s) are not part of a v1 savestate`);
+        const finishedSessions: FinishedBinkSession[] = [];
+        let unsupported = 0;
+        for (const session of this.sessions.values()) {
+            const { audioSab, audioCtrl, explicitDdrawSurface, framePlanes, ...finished } = session;
+            if (finished.engineHandle !== -1 || !finished.eof || audioSab || audioCtrl || explicitDdrawSurface || framePlanes) {
+                unsupported++;
+                continue;
+            }
+            finishedSessions.push(finished);
+        }
+        if (unsupported) throw new Error(`binkw32: ${unsupported} open Bink file(s) cannot be saved`);
         if (this.binkBuffers.size > 0) throw new Error(`binkw32: ${this.binkBuffers.size} open BinkBuffer(s) are not part of a v1 savestate`);
-        return { lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize };
+        return {
+            lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize,
+            finishedSessions, layout: finishedSessions.length ? this.layout : null,
+        };
     }
 
     restoreSavestate(s: BinkW32State): void {
         this.sessions.clear();
+        for (const session of s.finishedSessions) {
+            this.sessions.set(session.guestPtr, {
+                ...session, audioCtrl: null, explicitDdrawSurface: null, framePlanes: null,
+            });
+        }
         this.binkBuffers.clear();
         this.apiCallLog.clear();
-        this.layout = BINK_LAYOUT_DEFAULT;
+        this.layout = s.layout ?? BINK_LAYOUT_DEFAULT;
         this.buildResolution = null;
         this.lastSurfaceBpp = s.lastSurfaceBpp;
         this.ddPrimary = s.ddPrimary;
@@ -1243,7 +1265,13 @@ export class BinkW32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'binkw32', version: 1, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
+            id: 'binkw32', version: 2, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
+            migrations: {
+                1: {
+                    schemaHash: 'c59f0330c1e29a8c',
+                    migrate: saved => ({ ...(saved as Record<string, SaveValue>), finishedSessions: [], layout: null }),
+                },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
