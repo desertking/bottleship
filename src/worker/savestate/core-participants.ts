@@ -330,7 +330,7 @@ export function registerCoreParticipants(childExecutable?: string): void {
             verify: (s) => { engine.cpu.validateRegisterSnapshot(s); },
             restore: (s) => {
                 engine.cpu.restoreRegisters(s);
-                restoreBootExceptionHandler(process().getCurrentMemory());
+                restoreBootExceptionHandler(engine.mem8);
             },
         });
     } else {
