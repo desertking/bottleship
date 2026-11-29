@@ -14,8 +14,10 @@ import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
 import { exports as time } from "../../src/worker/modules/kernel32/time/time";
-import type { VfsEntry } from "../../src/worker/runtime/filesystem/vfs";
-import { VFS_FILETIME, VFS_FILE_TIME_UNIX_SECONDS } from "../../src/worker/runtime/filesystem/file-time";
+import { VirtualFileSystem, type VfsEntry } from "../../src/worker/runtime/filesystem/vfs";
+import { fileTimeOf, unixTimeOf, VFS_FILETIME, VFS_FILE_TIME_UNIX_SECONDS } from "../../src/worker/runtime/filesystem/file-time";
+
+import { findFakeByName, installFakeOpfs } from "./fixtures/fake-opfs";
 
 const PATH = 0x100;
 const FIND_DATA = 0x400;
@@ -134,4 +136,41 @@ describe("kernel32 file times", () => {
         time["FileTimeToLocalFileTime"]!(null as any, mem, [FT_OUT, FT_OUT + 8]);
         expect(view.getBigUint64(FT_OUT + 8, true)).toBe((BigInt(SHIPPED) + 11644473600n) * 10_000_000n);
     });
+});
+
+test("OPFS save writes and reopened entries have UTC file times", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    try {
+        const root = installFakeOpfs();
+        const gameId = "app:save-time-fixture";
+        const createVfs = async () => {
+            const vfs = new VirtualFileSystem();
+            await vfs.initOverlay(gameId);
+            return vfs;
+        };
+        const path = "C:\\Saves\\Slot.sav";
+        const first = await createVfs();
+        await first.createDirectory("C:\\Saves");
+        const start = Date.now();
+        expect(await first.replaceFile(path, new Uint8Array([1, 2, 3]))).toBe(true);
+        const live = first.statEntry(path)!;
+        expect(live.modifiedUtcMs).toBeGreaterThanOrEqual(start);
+        expect(fileTimeOf(live)).not.toBe(VFS_FILETIME);
+        await first.flushAll();
+
+        const persisted = findFakeByName(root, "Slot.sav")!;
+        const committed = 1_725_640_123_456;
+        persisted.lastModified = committed;
+        const reopened = await createVfs();
+        await reopened.ensureOverlayIndex();
+        const byName = reopened.statEntry(path.toUpperCase())!;
+        const listed = reopened.listDirectory("C:\\Saves")[0]!;
+        const fileTime = (BigInt(committed) + 11_644_473_600_000n) * 10_000n;
+        expect(unixTimeOf(byName)).toBe(Math.floor(committed / 1000));
+        expect(fileTimeOf(byName)).toBe(fileTime);
+        expect(fileTimeOf(listed)).toBe(fileTime);
+    } finally {
+        if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
 });
