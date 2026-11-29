@@ -243,7 +243,7 @@ class LibHleManager {
         for (const desc of descriptors) {
             // Per-library opt-out.
             const libCfg = (cfg as any)[desc.id] as { enable?: boolean } | undefined;
-            if (libCfg && libCfg.enable === false) continue;
+            if (libCfg?.enable === false || desc.enabled?.() === false) continue;
 
             const threshold = cfg.minConfidence ?? desc.minConfidence;
             const match = runDetector(desc, module);

@@ -24,9 +24,6 @@ const findMask = Array.from(FIND, (_, index) =>
     OPERANDS.some(offset => index >= offset && index < offset + 4) ? '?' : 'x').join('');
 
 function resolve({ module }: ResolverModuleView) {
-    const app = System.getInstance().process?.v86;
-    if (!(app?.cpu ?? app?.v86?.cpu)?.machine ||
-        (globalThis as { __gm8NameLookupHle?: boolean }).__gm8NameLookupHle !== true) return [];
     const results: {name: string; address: number}[] = [];
     for (const section of module.sections ?? []) {
         if ((section.characteristics & 0x20000000) === 0) continue;
@@ -142,6 +139,11 @@ export const gm8NameLookupDescriptor: LibDescriptor = {
     id: 'gm8-name-lookup',
     displayName: 'GM8 Delphi string table lookup',
     minConfidence: 1,
+    enabled() {
+        const app = System.getInstance().process?.v86;
+        return !!(app?.cpu ?? app?.v86?.cpu)?.machine &&
+            (globalThis as { __gm8NameLookupHle?: boolean }).__gm8NameLookupHle === true;
+    },
     signatures: {
         text: { kind: 'bytes', section: '.text', pattern: FIND, mask: findMask, weight: 1 },
         code: { kind: 'bytes', section: 'CODE', pattern: FIND, mask: findMask, weight: 1 },

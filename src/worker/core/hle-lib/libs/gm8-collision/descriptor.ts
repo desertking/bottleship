@@ -24,9 +24,6 @@ const FINISH = 0x4df;
 const DECLINE = -1;
 
 function resolve({ module, signatureHits }: ResolverModuleView) {
-    const app = System.getInstance().process?.v86;
-    if (!(app?.cpu ?? app?.v86?.cpu)?.machine ||
-        (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle !== true) return [];
     for (const hit of signatureHits) {
         const end = Mem.readBytes(hit.address + FINISH, EPILOGUE.length);
         if (!end || !EPILOGUE.every((byte, offset) => end[offset] === byte)) continue;
@@ -120,6 +117,11 @@ export const gm8CollisionDescriptor: LibDescriptor = {
     id: 'gm8-collision',
     displayName: 'GM8 unscaled precision collision',
     minConfidence: 1,
+    enabled() {
+        const app = System.getInstance().process?.v86;
+        return !!(app?.cpu ?? app?.v86?.cpu)?.machine &&
+            (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle === true;
+    },
     signatures: {
         text: { kind: 'bytes', section: '.text', pattern: UNSCALED_BODY, mask, weight: 1 },
         code: { kind: 'bytes', section: 'CODE', pattern: UNSCALED_BODY, mask, weight: 1 },
