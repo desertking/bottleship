@@ -54,7 +54,7 @@ export const gm8CollisionDescriptor: LibDescriptor = {
     minConfidence: 1,
     enabled() {
         const app = System.getInstance().process?.v86;
-        return !!(app?.cpu ?? app?.v86?.cpu)?.supportsNativeHandler?.(HANDLER_WWT_GM8_UNSCALED_COLLISION) &&
+        return !!(app?.cpu ?? app?.v86?.cpu)?.supportsIntegerHandler?.(HANDLER_WWT_GM8_UNSCALED_COLLISION) &&
             (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle === true;
     },
     signatures: {

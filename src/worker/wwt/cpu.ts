@@ -522,8 +522,10 @@ export class WwtCpu {
 
     flushPeProfile(): Promise<void> | undefined { return this.profileRecorder?.flush(); }
 
-    supportsNativeHandler(handler: number): boolean {
-        return !!this.machine.natives.hle_out32_config && this.wwtHypercall.supportsHandler(handler);
+    /** The integer-port bridge also receives OUTs from ABI 11 compilers
+     * that do not expose an instruction counter to the direct Wasm import. */
+    supportsIntegerHandler(handler: number): boolean {
+        return this.wwtHypercall.supportsHandler(handler);
     }
 
     get syncGuestLeafSentinel(): number | undefined {

@@ -85,7 +85,7 @@ export const gm8NameLookupDescriptor: LibDescriptor = {
     minConfidence: 1,
     enabled() {
         const app = System.getInstance().process?.v86;
-        return !!(app?.cpu ?? app?.v86?.cpu)?.supportsNativeHandler?.(HANDLER_WWT_GM8_NAME_LOOKUP) &&
+        return !!(app?.cpu ?? app?.v86?.cpu)?.supportsIntegerHandler?.(HANDLER_WWT_GM8_NAME_LOOKUP) &&
             (globalThis as { __gm8NameLookupHle?: boolean }).__gm8NameLookupHle === true;
     },
     signatures: {
