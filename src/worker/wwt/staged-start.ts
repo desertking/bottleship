@@ -24,10 +24,12 @@ export class StagedWwtStart {
         };
     }
 
-    sample(address: number, end: number): void {
+    sample(address: number, codeEnd: () => number | undefined): void {
         const now = performance.now();
         if (this.compilerBusy || now < this.nextSampleAt ||
-            this.sampled.size >= MAX_PREPARED || this.sampled.has(address) || end <= address) return;
+            this.sampled.size >= MAX_PREPARED || this.sampled.has(address)) return;
+        const end = codeEnd();
+        if (end === undefined || end <= address) return;
         const ram = toPlainGuestMemory(this.source.mem8);
         const bytes = ram.slice(address, Math.min(end, (address & ~4095) + 4096));
         if (bytes.length === 0) return;

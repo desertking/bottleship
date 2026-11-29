@@ -260,7 +260,7 @@ import { debugSession } from "./core/debug/debug-session";
 import { harnessService } from "./harness/service";
 import { HARNESS_RPC, HARNESS_CANCEL } from "./harness/rpc";
 import "./harness/commands"; // side-effect: register all harness commands
-import { appliedWorkerFlags, noteAppliedWorkerFlag } from "./harness/cmds/dbg";
+import { noteAppliedWorkerFlag } from "./harness/cmds/dbg";
 // onmessage handler families (static imports — worker bundled with inlineDynamicImports).
 import { handleAudioBridgeMessage } from "./worker-handlers/audio-bridge";
 import { handleLoggingMessage } from "./worker-handlers/logging";
@@ -3740,10 +3740,16 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           if (stage && stageResult && !firstWwtSlice) {
             stagedStatus.prepared = stage.pendingCode.size;
             const pc = readEip(cpu);
-            const region = process.addressSpace.getRegion(pc);
-            if (region?.perms.includes("x") && !region.perms.includes("w")) {
-              stage.sample(pc, region.base + region.size);
-            }
+            stage.sample(pc, () => {
+              const image = process.moduleRegistry.getModuleContainingAddress(pc);
+              if (!image) return;
+              const rva = pc - image.baseAddress;
+              for (const section of image.sections ?? []) {
+                if ((section.characteristics & 0xa0000000) !== 0x20000000) continue;
+                const end = Math.min(image.size, section.virtualAddress + Math.max(section.virtualSize, section.rawSize));
+                if (rva >= section.virtualAddress && rva < end) return image.baseAddress + end;
+              }
+            });
             if (firstStagedPresent && performance.now() - firstStagedPresent >= 1500) switchAtBoundary(pc);
           } else if (firstWwtSlice && stageResult) {
             stagedStatus.afterPresents = system.services.render.getGuestPresentSerial() - firstWwtSlice.presents;
@@ -3798,6 +3804,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           v86Inner.tick_hooks_before = v86Inner.tick_hooks_after = undefined;
           v86 = process.v86 = next;
           cpu = target;
+          if (process.pageTableManager?.isPagingEnabled()) process.pageTableManager.adoptRestoredPaging(target);
           process.dispatcher.bindEmulator(next);
           preemptionManager.initialize(target);
           hypercallDataManager.bindSharedCpu(target, target.wwtHypercall.supportsHandler);
