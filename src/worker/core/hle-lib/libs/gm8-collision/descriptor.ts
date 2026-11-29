@@ -1,8 +1,7 @@
-import { isValidUserAddress } from '../../../memory/address-guard';
 import { writeGuestCode } from '../../../memory/guest-code';
 import { Mem } from '../../../memory/mem-accessor';
 import { System } from '../../../system';
-import { recordHleHit } from '../../lib-hle-manager';
+import { HANDLER_WWT_GM8_UNSCALED_COLLISION } from '../../../../wwt/hypercall';
 import type { EntryFilterInfo, LibDescriptor, ResolverModuleView } from '../../types';
 
 const hex = (text: string) => Uint8Array.from(text.match(/../g)!, value => parseInt(value, 16));
@@ -49,77 +48,13 @@ function emitFilter(info: EntryFilterInfo): number | null {
     return writeGuestCode(info.mem, Uint8Array.from(code), at) ? at : null;
 }
 
-/**
- * Scan GM8's byte masks by column. The real x87 comparisons above the scan
- * and the guest epilogue still run, including for the original scale paths.
- * Bounds outside the signed-coordinate/ordinary RAM envelope decline.
- */
-export function unscaledOverlap(
-    mem: Uint8Array, frame: number, first: number, left: number,
-    readable: (address: number, size: number) => boolean,
-): number {
-    if (!readable(frame - 0x3c, 0x98)) return DECLINE;
-    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const int = (offset: number) => view.getInt32(frame + offset, true);
-    const float = (offset: number) => view.getFloat64(frame + offset, true);
-    if ([0x48, 0x18, 0x40, 0x10].some(offset => float(offset) !== 1) ||
-        float(0x38) !== 0 || float(0x08) !== 0) return DECLINE;
-    const top = int(-0x10), bottom = int(-0x14), columns = int(-0x3c);
-    const rows = bottom - top + 1;
-    if (columns <= 0 || rows <= 0 || columns > 4096 || rows > 4096 ||
-        columns * rows < 32 || columns * rows > (1 << 20)) return DECLINE;
-
-    const maskAt = (address: number, x: number, y: number, ox: number, oy: number) => {
-        if (!readable(address, 16)) return null;
-        const width = view.getInt32(address + 4, true);
-        const height = view.getInt32(address + 8, true);
-        const data = view.getUint32(address + 12, true);
-        // The runner's coordinate arithmetic wraps in signed 32 bits. Use the
-        // original for ranges that could wrap inside either traversal.
-        const translatedX = (((left - x) | 0) + ox) | 0;
-        const translatedY = (((top - y) | 0) + oy) | 0;
-        if (translatedX + columns - 1 > 0x7fffffff || translatedY + rows - 1 > 0x7fffffff ||
-            width < 0 || height < 0 || width > 0x10000 || height > 0x10000) return null;
-        return { x: translatedX, y: translatedY, width, height, data };
-    };
-    const a = maskAt(first, int(-4), int(0x58), int(0x54), int(0x50));
-    const b = maskAt(int(0x34) >>> 0, int(0x2c), int(0x28), int(0x24), int(0x20));
-    if (!a || !b) return DECLINE;
-    const startY = Math.max(0, -a.y, -b.y);
-    const endY = Math.min(rows, a.height - a.y, b.height - b.y);
-    const length = endY - startY;
-    if (length <= 0) return DECLINE;
-    // Visit all columns that the guest could read. This preserves fallback
-    // when mask A is readable at a coordinate for which mask B is out of range.
-    const firstX = Math.max(0, -a.x);
-    const endX = Math.min(columns, a.width - a.x);
-    const aStartY = Math.max(0, -a.y);
-    const aEndY = Math.min(rows, a.height - a.y);
-    for (let x = firstX; x < endX; x++) {
-        const aEntry = a.data + 4 * (a.x + x);
-        if (!readable(aEntry, 4)) return DECLINE;
-        const aColumn = view.getUint32(aEntry, true);
-        if (!readable(aColumn + a.y + aStartY, aEndY - aStartY)) return DECLINE;
-        if (b.x + x < 0 || b.x + x >= b.width) continue;
-        const bEntry = b.data + 4 * (b.x + x);
-        if (!readable(bEntry, 4)) return DECLINE;
-        const pa = aColumn + a.y + startY;
-        const pb = view.getUint32(bEntry, true) + b.y + startY;
-        if (!readable(pb, length)) return DECLINE;
-        for (let y = 0; y < length; y++) {
-            if (mem[pa + y] !== 0 && mem[pb + y] !== 0) return 1;
-        }
-    }
-    return 0;
-}
-
 export const gm8CollisionDescriptor: LibDescriptor = {
     id: 'gm8-collision',
     displayName: 'GM8 unscaled precision collision',
     minConfidence: 1,
     enabled() {
         const app = System.getInstance().process?.v86;
-        return !!(app?.cpu ?? app?.v86?.cpu)?.machine &&
+        return !!(app?.cpu ?? app?.v86?.cpu)?.supportsNativeHandler?.(HANDLER_WWT_GM8_UNSCALED_COLLISION) &&
             (globalThis as { __gm8CollisionHle?: boolean }).__gm8CollisionHle === true;
     },
     signatures: {
@@ -131,19 +66,9 @@ export const gm8CollisionDescriptor: LibDescriptor = {
             name: 'UnscaledMaskOverlap', externallyResolved: true, required: false,
             entryProbe: { kind: 'prologue', pattern: new Uint8Array(0), mask: '' },
             callingConvention: 'stdcall', argCount: 3, prologueLen: 6, entryFilter: emitFilter,
+            hypercallHandlerId: HANDLER_WWT_GM8_UNSCALED_COLLISION,
         },
     },
-    handlers: {
-        UnscaledMaskOverlap(_ctx, _mem, [frame, first, left]) {
-            let mem: Uint8Array | null;
-            try { mem = Mem.getView(); } catch { return DECLINE; }
-            if (!mem) return DECLINE;
-            const view = mem;
-            const result = unscaledOverlap(view, frame! >>> 0, first! >>> 0, left! | 0,
-                (at, size) => isValidUserAddress(view, at, size, 'r'));
-            if (result !== DECLINE) recordHleHit('gm8-collision', 'UnscaledMaskOverlap');
-            return result;
-        },
-    },
+    handlers: { UnscaledMaskOverlap: () => DECLINE },
     resolveAdditionalFunctions: resolve,
 };

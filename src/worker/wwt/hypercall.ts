@@ -15,6 +15,7 @@ interface HypercallExports extends WebAssembly.Exports {
 }
 
 export const HANDLER_WWT_GM8_NAME_LOOKUP = 135;
+export const HANDLER_WWT_GM8_UNSCALED_COLLISION = 136;
 
 export interface WwtHypercall {
     readonly pageAddress: number;
