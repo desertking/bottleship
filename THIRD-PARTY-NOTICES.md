@@ -55,6 +55,14 @@ build are in [tools/build-wwt-cpu](tools/build-wwt-cpu/README.md).
   release pinned in `tools/build-ffmpeg-decoder/build.sh`, plus the build script
   and `decoder_api.c` in this repository.
 
+### V2 synthesizer (`public/v2synth.wasm`, source `tools/build-v2synth/v2synth.c`)
+- C port of the farbrausch ViruZ II synthesizer as linked into .kkrieger
+  (`werkkzeug3_kkrieger/_viruz2a.asm` in <https://github.com/farbrausch/fr_public>),
+  used as HLE for the guest's synthesizer.
+- **License:** BSD-2-Clause, Copyright (c) 2002-2012 Dierk Ohlerich, Fabian Giesen,
+  Thomas Mahlke, Christoph Muetze, Tammo Hinrichs, Bastian Zuehlke. Full text in
+  `licenses/NOTICE.txt` and `tools/build-v2synth/LICENSE-farbrausch.txt`.
+
 ### stb_vorbis (`packages/formats/src/audio/vorbis-wasm.generated.ts`)
 - Ogg Vorbis decoder by Sean Barrett, compiled to WebAssembly together with
   `vorbis_api.c` by `tools/build-vorbis-decoder/build.sh` (source pinned by
