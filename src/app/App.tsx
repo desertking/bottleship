@@ -1549,6 +1549,12 @@ export default function App() {
     // 3. Setup Worker Message Handling
     let checkingStartImage = false;
     worker.onmessage = (event: MessageEvent) => {
+      if (event.data?.type === "wwt_warm_activity") {
+        const { blocks, stats } = event.data;
+        if (blocks?.length) window.dispatchEvent(new CustomEvent("bs-wwt-hot-blocks", { detail: blocks }));
+        if (stats) window.dispatchEvent(new CustomEvent("bs-wwt-package", { detail: stats }));
+        return;
+      }
       if (event.data?.type === "room_comms_update") {
         roomComms.receive(event.data.update);
         return;

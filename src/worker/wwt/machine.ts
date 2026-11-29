@@ -91,11 +91,12 @@ export class BottleShipMachine implements WwtMachine {
     private peAotWrites = Promise.resolve();
     private warmPackage?: WwtWarmPackage;
     private warmRecorder?: WwtWarmRecorder;
+    hotBlocks?: import("./hot-blocks").WwtHotBlocks;
 
-    async prepareWarmPackage(url?: string, recording?: unknown): Promise<void> {
+    async prepareWarmPackage(url?: string, recording?: unknown, measure?: boolean): Promise<void> {
         this.warmPackage?.close();
         this.warmRecorder?.close();
-        this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId) : undefined;
+        this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId, measure) : undefined;
         this.warmRecorder = await WwtWarmRecorder.open(recording, this.compiler.cacheId);
         await this.warmPackage?.ready;
     }
@@ -534,7 +535,7 @@ export class BottleShipMachine implements WwtMachine {
             }
         }
         const start = performance.now();
-        const flags = this.warmPackage || this.warmRecorder
+        const flags = this.warmPackage || this.warmRecorder || this.hotBlocks
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
         let wasm: Uint8Array<ArrayBuffer> | undefined;
         let compiled: WebAssembly.Module;
@@ -569,6 +570,7 @@ export class BottleShipMachine implements WwtMachine {
                 continue;
             }
             this.installCompiledModule(compiled, address.toString(16), undefined, undefined, this.wallClock !== undefined, address);
+            this.hotBlocks?.note(address, code.length, flags, this.regionOpt, known);
             this.warmRecorder?.demand(address, code, known, flags, this.regionOpt, built - start, wasm);
             break;
         }

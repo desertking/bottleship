@@ -9,6 +9,7 @@ import { PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
+import { WwtHotBlocks } from "./hot-blocks";
 import { sha256Hex } from "../savestate/chunk-store";
 import { installWwtHypercall, type WwtHypercall } from "./hypercall";
 import { WwtMmio } from "./mmio";
@@ -351,6 +352,7 @@ export class WwtCpu {
 
     reset(): void {
         this.peAotGeneration++;
+        this.machine.hotBlocks?.clearImages();
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
         this.bytes.fill(0, this.cpuStateBase, this.cpuStateBase + PAGE);
@@ -505,8 +507,14 @@ export class WwtCpu {
         return { ...this.machine.translationStats, contract: { ...this.contract }, untranslatable: [...this.untranslatable], peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
     }
 
-    prepareWarmPackage(url?: string, recording?: unknown) {
-        if (this.machine.wallClock) return this.machine.prepareWarmPackage?.(url, recording);
+    prepareWarmPackage(url?: string, recording?: unknown, hot = false) {
+        if (!this.machine.wallClock) return;
+        this.machine.hotBlocks = hot ? new WwtHotBlocks() : undefined;
+        return this.machine.prepareWarmPackage?.(url, recording, hot);
+    }
+
+    drainWarmActivity() {
+        return { blocks: this.machine.hotBlocks?.drain(), stats: this.machine.warmStats?.() };
     }
 
     async closeWarmRecording() {
@@ -609,6 +617,7 @@ export class WwtCpu {
     do_many_cycles(): void { this.main_loop(); }
 
     clearPeCodeRanges(): void {
+        this.machine.hotBlocks?.clearImages();
         this.moduleRanges.length = 0;
         this.codeWriteOverrides.clear();
     }
@@ -635,7 +644,10 @@ export class WwtCpu {
         const defaultFast = fast && options.__wwtPeAot === undefined;
         const hasOpfs = typeof globalThis.navigator?.storage?.getDirectory === "function";
         const selector = options.__wwtPeAot ?? (fast ? true : hasOpfs ? "auto" : undefined);
-        if (selector !== true && selector !== "learn" && selector !== "auto" && (!Array.isArray(selector) || !selector.includes(name.toLowerCase()))) return;
+        const aotEnabled = selector === true || selector === "learn" || selector === "auto"
+            || (Array.isArray(selector) && selector.includes(name.toLowerCase()));
+        const hot = this.machine.hotBlocks;
+        if (!aotEnabled && !hot) return;
         if (base < 0 || size <= 0 || base + size > this.mem8.length) return;
         const ranges = this.moduleRanges.filter(range => range.start >= base && range.end <= base + size);
         if (ranges.length === 0) return;
@@ -644,6 +656,9 @@ export class WwtCpu {
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         try {
             const digest = await sha256Hex(file);
+            if (this.peAotGeneration !== generation) return;
+            hot?.addImage(file, digest, base, size);
+            if (!aotEnabled) return;
             const executable = (pc: number) => ranges.some(range => range.start <= pc && pc < range.end);
             const saved = selector === "learn" ? [] : await peProfileEntries(digest, base, size, this.machine.warmProfile?.(digest));
             // Keep the canonical RVA order and leave obsolete, non-executable entries
