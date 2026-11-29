@@ -6,6 +6,7 @@
  */
 
 import { BaseComObject, type ComBaseState } from "../../core/com/base-com-object";
+import type { Quartz } from "./index";
 import { CaptureRefusal, objectCodecs } from "../../savestate/object-codecs";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { allocateComObject } from "../../core/com/com-memory";
@@ -45,7 +46,6 @@ interface FilterGraphState {
     video: [number, number, number, number];
     audio: {
         bytes: string | null;
-        id: number;
         mime: string;
         sampleRate: number;
         duration: number;
@@ -71,8 +71,6 @@ setTimerHandler(TimerKind.QUARTZ_VIDEO, (handle, _arg, wheelId) => {
 });
 
 export class FilterGraphObject extends BaseComObject {
-    private static nextAudioId = 0x51000000;
-
     state: FilterState = FilterState.STOPPED;
 
     // Video engine session
@@ -150,7 +148,7 @@ export class FilterGraphObject extends BaseComObject {
                     state: graph.state,
                     video: [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount],
                     audio: {
-                        bytes: graph.audioBytes && blob(graph.audioBytes.slice()), id: graph.audioId, mime: graph.audioMimeType,
+                        bytes: graph.audioBytes && blob(graph.audioBytes.slice()), mime: graph.audioMimeType,
                         sampleRate: graph.audioSampleRate, duration: graph.audioDuration, position: graph.audioCurrentPosition,
                         stop: graph.audioStopTime, preroll: graph.audioPrerollTime, rate: graph.audioRate,
                         volume: graph.audioVolume, balance: graph.audioBalance,
@@ -168,8 +166,6 @@ export class FilterGraphObject extends BaseComObject {
                 [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount] = saved.video;
                 const audio = saved.audio;
                 graph.audioBytes = audio.bytes === null ? null : io.blob(audio.bytes).slice();
-                graph.audioId = audio.id;
-                FilterGraphObject.nextAudioId = Math.max(FilterGraphObject.nextAudioId, audio.id + 1);
                 graph.audioMimeType = audio.mime;
                 graph.audioSampleRate = audio.sampleRate;
                 graph.audioDuration = audio.duration;
@@ -355,7 +351,7 @@ export class FilterGraphObject extends BaseComObject {
 
     prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {
         this.stopAudio(true);
-        this.audioId = FilterGraphObject.nextAudioId++;
+        this.audioId = 0;
         this.audioBytes = bytes;
         this.audioMimeType = mimeType;
         this.audioSampleRate = sampleRate > 0 ? sampleRate : 44100;
@@ -696,9 +692,18 @@ export class FilterGraphObject extends BaseComObject {
     }
 
     private startAudioPlayback(): void {
-        if (!this.audioBytes || !this.audioId) {
+        if (!this.audioBytes) {
             this.markCompleted();
             return;
+        }
+
+        if (!this.audioId) {
+            const quartz = System.getInstance().process?.getModule("quartz") as Quartz | undefined;
+            if (!quartz) {
+                this.markCompleted();
+                return;
+            }
+            this.audioId = quartz.allocateAudioId();
         }
 
         if (this.audioHostActive) {

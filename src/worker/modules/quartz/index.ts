@@ -97,6 +97,11 @@ export class Quartz implements IModule {
     exports: Record<string, ThunkImplementation> = {};
     vtables: Record<string, VTableInfo> = {};
     private process!: Process;
+    private nextAudioId = 0x51000000;
+
+    allocateAudioId(): number {
+        return this.nextAudioId++;
+    }
 
     registerSavestate(): () => void {
         FilterGraphObject.registerSavestateCodec();
