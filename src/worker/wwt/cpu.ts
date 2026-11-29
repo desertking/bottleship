@@ -255,7 +255,7 @@ export class WwtCpu {
             wasm_table: machine.table,
             exports: {
                 memory: this.wasm_memory,
-                ...(machine.wallClock && machine.setParkExit ? {
+                ...(machine.setParkExit ? {
                     set_wwt_park_exit: (address: number) =>
                         machine.setParkExit!(address, (cpu, eip) => this.publishGuestState(cpu, eip)),
                 } : {}),

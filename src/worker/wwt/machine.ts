@@ -420,7 +420,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     setParkExit(address: number, publish: (cpu: number, pc: number) => void): () => void {
-        if (!this.wallClock || !Number.isInteger(address) || address <= 0 || address + 1 >= this.guestLimit) {
+        if (!Number.isInteger(address) || address <= 0 || address + 1 >= this.guestLimit) {
             throw new RangeError("Invalid WWT scheduler park address");
         }
         if (this.parkExit) this.invalidateParkEntry(this.parkExit.address);

@@ -97,3 +97,36 @@ test("protected WWT resumes an identity-paged guest and rejects aliased pages", 
     await expect(runHandoffProbe(makeV86, code => prepareWwt(code), true, paged)).rejects.toThrow("paging requires the protected provider");
     await expect(runHandoffProbe(makeV86, prepareProtected, true, { ...paged, aliasDataPage: true })).rejects.toThrow("identity page map");
 }, 30_000);
+
+test.skipIf(!sharedAssets)("protected WWT yields at the scheduler park without spending the instruction budget", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(`${sharedAssets}/wwt_wasm.wasm`).arrayBuffer());
+    const offset = 0x10000;
+    const initial = (offset + ramSize) / 0x10000;
+    const memory = new WebAssembly.Memory({ initial, maximum: 65536, shared: true });
+    const machine = new BottleShipMachine(compiler, ramSize, 0x1000, 0, { memory, offset });
+    try {
+        await machine.init();
+        const cpu = new WwtCpu(machine, ramSize, {
+            pageAddress: 0, d3d9ArenaExports: {}, supportsHandler: () => false,
+            dispatch: () => false, dispatchInteger: () => null,
+        }, machine.nativeAlloc(4096, 4096));
+        const park = 0x100000;
+        cpu.mem8.set([0xeb, 0xfe], park);
+        cpu.instruction_pointer[0] = park;
+        const budget = new Uint32Array(memory.buffer, cpu.wm.exports.get_cycle_budget_ptr(), 1);
+        budget[0] = 50_000;
+        const release = cpu.wm.exports.set_wwt_park_exit!(park);
+        cpu.main_loop();
+        expect(cpu.instruction_counter[0]).toBe(0);
+        expect(cpu.instruction_pointer[0]).toBe(park);
+
+        // If the bytes at the scheduler address change, execute the replacement.
+        cpu.mem8.set([0x40, 0xeb, 0xfe], park); // inc eax; jmp $
+        cpu.main_loop();
+        expect(cpu.reg32[0]).toBe(1);
+        expect(cpu.instruction_pointer[0]).toBe(park + 1);
+        release();
+    } finally {
+        machine.dispose();
+    }
+});
