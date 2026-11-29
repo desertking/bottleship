@@ -13,7 +13,7 @@ import einspielen as pack
 import hot
 import requests
 
-SPOOL = '.wwt-player-hot/'
+SPOOL = pack.ROOT + '_messung/.wwt-player-hot/'
 REPORT = re.compile(r'[0-9]{10}-[a-f0-9]{24}\.json')
 MEMORY = {64, 128, 256, 512, 768, 1024, 1536, 2048}
 MAX_REPORT = 49152

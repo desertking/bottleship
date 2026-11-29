@@ -105,7 +105,7 @@ class PackageReader {
 }
 
 async function openFile(url: URL, signal: AbortSignal, spec: WarmFile,
-    measure: (response: Response, start: number) => ReadableStream<Uint8Array>): Promise<PackageReader> {
+    measure: (response: Response, start: number) => ReadableStream<Uint8Array<ArrayBuffer>>): Promise<PackageReader> {
     const start = performance.now();
     const response = await fetch(url, { signal, redirect: "error", mode: "same-origin" });
     if (!response.ok || !response.body) throw new Error(`WWT package HTTP ${response.status}`);
@@ -163,12 +163,12 @@ export class WwtWarmPackage {
         this.ready = this.loadManifest(this.root, compilerHash);
     }
 
-    private readonly measure = (response: Response, start: number): ReadableStream<Uint8Array> => {
+    private readonly measure = (response: Response, start: number): ReadableStream<Uint8Array<ArrayBuffer>> => {
         if (!this.measureDownloads) return response.body!;
         // Encoded package assets (.bin) already contain their own gzip payload.
         // Count body bytes before that decompression, including partial downloads.
         let elapsed = 0;
-        return response.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        return response.body!.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
             transform: (chunk, controller) => {
                 const duration = performance.now() - start;
                 this.stats.downloadBytes += chunk.byteLength;

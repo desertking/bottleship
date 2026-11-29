@@ -39,9 +39,9 @@ function valid_metrics($metrics): bool {
         && uint_between($metrics[3], 0, 4 * 1024 ** 3) && uint_between($metrics[4], 0, 3600000);
 }
 
-// Hot reports use one spool in the account, outside all document roots.
+// PHP and SFTP share the web volume. Apache must deny every request into the spool.
 umask(0077);
-$spool = dirname(__DIR__, 3) . '/.wwt-player-hot';
+$spool = __DIR__ . '/.wwt-player-hot';
 $hosts = [
     'www.spiele-umsonst.de' => true,
     'www.izzygames.com' => true,
@@ -51,6 +51,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') finish(405);
 $host = $_SERVER['HTTP_HOST'] ?? '';
 if (!isset($hosts[$host]) || ($_SERVER['HTTP_ORIGIN'] ?? '') !== 'https://' . $host
     || ($_SERVER['HTTP_SEC_FETCH_SITE'] ?? 'same-origin') !== 'same-origin') finish(403);
+if (@file_get_contents($spool . '/.htaccess') !== "Require all denied\n") finish(503);
 
 $folder = $_GET['f'] ?? null;
 if (!is_string($folder) || !preg_match('/\A[a-z0-9]{1,80}(?:-(de|es))?-bs-[0-9]{8}\z/', $folder)) finish(404);
