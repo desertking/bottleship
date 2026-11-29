@@ -2344,6 +2344,14 @@ export class ThunkDispatcher {
         this.wbufTail = 0;
     }
 
+    bindEmulator(v86: unknown): void {
+        this.v86 = v86;
+        this._callbackManager?.bindEmulator(v86);
+        this.cachedWasmBuffer = null;
+        this.setupPortHook();
+        this.updateMemoryCache();
+    }
+
     private setupPortHook(): void {
         const cpu = this.v86.cpu || (this.v86.v86 && this.v86.v86.cpu);
         if (!cpu) {
@@ -2351,7 +2359,7 @@ export class ThunkDispatcher {
             return;
         }
 
-        // Cache CPU reference (never changes after init)
+        // Cache the active CPU reference.
         this.cachedCpu = cpu;
         // Cache typed-array references — avoids repeated property lookup on every thunk.
         // Note: cpu.reg32 / cpu.instruction_pointer / cpu.flags are Proxy objects

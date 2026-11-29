@@ -69,7 +69,7 @@ setChildBootContext(() => {
   return {
     jitMode: hostJitMode,
     jitReason: execHealth.getPolicyReason(),
-    cpuBackend,
+    cpuBackend: (globalThis as { __wwtStagedStart?: boolean }).__wwtStagedStart === true ? "v86" : cpuBackend,
     wwtMode: activeWwtMode,
     config: EmulatorConfig.getInstance().snapshotForChild(),
     registry: System.getInstance().registry.serialize(),
@@ -177,7 +177,7 @@ import { A3d } from "./modules/a3d";
 import { Avifil32 } from "./modules/avifil32";
 import { Rpcrt4 } from "./modules/rpcrt4";
 import { Msvfw32 } from "./modules/msvfw32";
-import { createBootloader, createGDT } from "./core/bootloader";
+import { createBootloader, createGDT, isPageFaultHandlerEip } from "./core/bootloader";
 import { extractAppIcon } from "./modules/kernel32/icon-extractor";
 import {
   EMU_MEMORY_SIZE,
@@ -1481,7 +1481,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     const { PageTableManager } = await import('./core/memory/page-table-manager');
     const ptm = new PageTableManager(
         () => system.process!.v86.mem8 || system.process!.v86.v86?.cpu?.mem8,
-        () => cpu.wm?.exports
+        () => (system.process?.v86?.cpu ?? system.process?.v86?.v86?.cpu)?.wm?.exports
     );
     const { VER_PLATFORM_WIN32_WINDOWS } = await import('./core/emulator-config-manager');
     const win9x = EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS;
@@ -2739,7 +2739,7 @@ async function applyEarlyDeploymentFlags(): Promise<void> {
   }
 }
 
-const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
+const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number, staged: boolean) => {
   const { V86 } = await import("v86");
   // Streaming instantiation of the core module so V8's implicit wasm code cache can engage
   // across cold starts (it is keyed by URL and only fires for the *Streaming entry points —
@@ -2753,6 +2753,7 @@ const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
     }
     wasmPath = labWasmPath;
   }
+  if (staged) wasmPath = import.meta.env.BASE_URL + "v86-staged.wasm";
   const wasmLoader = createStreamingWasmLoader(wasmPath);
   // Engine identity is what was actually INSTANTIATED, never what was asked for: a lab
   // override that arrives after this point loads nothing and an A/B would compare a binary
@@ -2868,7 +2869,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         threadId: System.getInstance().scheduler.getCurrentThreadId(),
       }));
     };
-    const v86 = await (wwtOnly || wwt ? createWwtRuntime() : createV86Runtime(canvas, ramSize));
+    const staged = !wwtOnly && !wwt && import.meta.env.VITE_WWT_EXPERIMENT === "1" &&
+      hostJitMode !== "off" && (globalThis as { __wwtStagedStart?: boolean }).__wwtStagedStart === true;
+    let v86 = await (wwtOnly || wwt ? createWwtRuntime() : createV86Runtime(canvas, ramSize, staged));
     if (previousWwt) {
       previousWwt.dispose();
       if (heartbeatInterval !== null) clearInterval(heartbeatInterval);
@@ -2899,6 +2902,33 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         apiRegistry
       );
       process.canvas = canvas;
+      let firstStagedPresent = 0;
+      let stage: import("./wwt/staged-start").StagedWwtStart | undefined;
+      let stageResult: Awaited<ReturnType<NonNullable<typeof stage>["createCpu"]>> | undefined;
+      let migrateRegisters: typeof import("../experimental/wwt-handoff").handoffV86ToWwt;
+      const stagedStatus = {
+        state: "preparing", prepared: 0, error: "", eip: 0, threads: 0,
+        switchMs: 0, afterPresents: 0, afterInsns: 0, demandHits: 0, firstWwtPresentMs: 0,
+        wait: "", switchedAt: 0, sourceWasm: "",
+      };
+      if (staged) {
+        const flags = globalThis as typeof globalThis & {
+          __wwtStagedStatus?: typeof stagedStatus; __v86EngineLoad?: { sha256?: string };
+        };
+        flags.__wwtStagedStatus = stagedStatus;
+        const source = v86.v86.cpu;
+        void Promise.all([import("./wwt/staged-start"), import("../experimental/wwt-handoff")]).then(async ([tool, handoff]) => {
+          migrateRegisters = handoff.handoffV86ToWwt;
+          stage = new tool.StagedWwtStart(source);
+          stageResult = await stage.createCpu(source.wm.exports.get_hypercall_page_ptr(), source.wm.exports);
+          stagedStatus.state = "ready";
+        }).catch(error => {
+          stage?.dispose();
+          stage = undefined;
+          stagedStatus.state = "error";
+          stagedStatus.error = String(error);
+        });
+      }
 
       // Initialize System singleton
       const system = System.getInstance();
@@ -3006,6 +3036,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
       system.services.render.onFirstPresent(() => {
         bootMark("first-present");
+        if (staged) firstStagedPresent = performance.now();
         setBootOverlayActive(false);
         (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.markFirstFrame();
         (globalThis as { __wgbBlockCache?: { setProfilePhase(phase: string): void } }).__wgbBlockCache?.setProfilePhase("gameplay");
@@ -3442,14 +3473,14 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           }
           const jitExports = cpu.wm.exports;
           execHealth.attach({
-            readInsns: () => readRetiredInsns(cpu),
+            readInsns: () => readRetiredInsns(v86.cpu ?? v86.v86?.cpu),
             readInTickMs: () => workerTime.inTickTotalMs,
             readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
             // Existing counters, read once per sample: HLE density and present rate are the
             // two symptoms the slow hint needs besides low busy MIPS (issue #354).
             readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
             readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
-            getJitConfig: typeof jitExports.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
+            getJitConfig: typeof jitExports.get_jit_config === "function" ? (i: number) => v86 instanceof WwtEmulator ? 0 : jitExports.get_jit_config(i) : undefined,
           });
           hypercallDataManager.initialize(cpu, preemptionManager.getHypercallPageBase());
           // Report the effective FPU mode this bundle booted with (manifest fpuStrict OR a
@@ -3568,7 +3599,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
       // Both engines drive the same input and scheduler at instruction boundaries.
       if (hypercallDataManager.isInitialized() || wwt) {
-        const cpu = v86?.cpu || v86?.v86?.cpu;
+        let cpu = v86?.cpu || v86?.v86?.cpu;
         const v86Inner = v86?.v86 || v86;
 
         // v86's do_tick() runs these hooks and ONLY then calls next_tick() to reschedule
@@ -3612,7 +3643,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         // The tick bracket sits OUTSIDE guardTickHook so a throwing hook body still
         // closes the interval — an unbalanced bracket would silently move a whole tick
         // into the "idle" residual, which is exactly the number being measured.
-        v86Inner["tick_hooks_before"] = () => { workerTime.noteTickEnter(); guardTickHook("before", () => {
+        const beforeTick = () => { workerTime.noteTickEnter(); guardTickHook("before", () => {
           // If the current guest thread is WAITING (async thunk parked at
           // spinLoopAddress), don't grant a full quantum — v86 would honestly
           // JIT-execute JMP $ for ~5 ms before tick_hooks_after can yield.
@@ -3667,7 +3698,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         }); };
         let heapSlabAllocated = false;
         let ticksSinceStart = 0;
-        v86Inner["tick_hooks_after"] = (t?: number) => { guardTickHook("after", () => {
+        const afterTick = (t?: number) => { guardTickHook("after", () => {
           // v86 passes main_loop()'s return: the delay next_tick() will arm its yield
           // with. A long one is the loop going to sleep on purpose, which the freeze
           // diagnostics below cannot otherwise distinguish from a lost callback.
@@ -3704,7 +3735,87 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
               allocateHeapSlab();
             }
           }
+          if (stage && stageResult && !firstWwtSlice) {
+            stagedStatus.prepared = stage.pendingCode.size;
+            const pc = readEip(cpu);
+            const region = process.addressSpace.getRegion(pc);
+            if (region?.perms.includes("x") && !region.perms.includes("w")) {
+              stage.sample(pc, region.base + region.size);
+            }
+            if (firstStagedPresent && performance.now() - firstStagedPresent >= 1500) switchAtBoundary(pc);
+          } else if (firstWwtSlice && stageResult) {
+            stagedStatus.afterPresents = system.services.render.getGuestPresentSerial() - firstWwtSlice.presents;
+            stagedStatus.afterInsns = (readRetiredInsns(cpu) - firstWwtSlice.insns) >>> 0;
+            stagedStatus.demandHits = stageResult.machine.stagedDemandHits;
+            if (stagedStatus.afterPresents > 0 && !stagedStatus.firstWwtPresentMs) {
+              stagedStatus.firstWwtPresentMs = performance.now() - stagedStatus.switchedAt;
+            }
+          }
         }); execHealth.maybeSample(workerTime.noteTickExit(typeof t === "number" ? t : 0)); };
+        let firstWwtSlice: { presents: number; insns: number } | undefined;
+
+        const switchAtBoundary = (pc: number): void => {
+          if (!stage || !stageResult || !v86Inner.running || v86Inner.stopping || isPaused || system.isExiting) return;
+          if (!system.scheduler.hasRunningThread(pc) || isPageFaultHandlerEip(pc) ||
+              process.dispatcher.hasPendingAsyncRestores() || process.dispatcher.asyncParks().length !== 0 ||
+              process.dispatcher.writeBufferPendingBytes() !== 0 ||
+              !process.dispatcher.callbackManager.canAcceptDeferredCallback()) {
+            stagedStatus.wait = "Win32 boundary";
+            return;
+          }
+          if (process.pageTableManager?.hasExternalDataPages()) {
+            stagedStatus.wait = "external data mappings";
+            return;
+          }
+          const { cpu: target, machine } = stageResult;
+          const started = performance.now();
+          try {
+            migrateRegisters(cpu, target);
+            machine.seedPreparedDemand(stage.pendingCode);
+            target.setCodePermissionReader(address => process.addressSpace.getRegion(address)?.perms.includes("w") ?? true);
+            process.loader.restoreWwtExecutableRanges(target);
+          } catch (error) {
+            stagedStatus.state = "error";
+            stagedStatus.error = String(error);
+            stage.dispose();
+            target.dispose();
+            stage = undefined;
+            stageResult = undefined;
+            return;
+          }
+
+          const next = new WwtEmulator(target, error => system.reportGuestCrash({
+            reason: `Staged WWT execution failed: ${String(error)}`,
+            eip: readEip(target),
+            threadId: system.scheduler.getCurrentThreadId(),
+          }));
+          next.tick_hooks_before = beforeTick;
+          next.tick_hooks_after = afterTick;
+          firstWwtSlice = { presents: system.services.render.getGuestPresentSerial(), insns: readRetiredInsns(cpu) };
+          v86Inner.stop();
+          v86Inner.tick_hooks_before = v86Inner.tick_hooks_after = undefined;
+          v86 = process.v86 = next;
+          cpu = target;
+          process.dispatcher.bindEmulator(next);
+          preemptionManager.initialize(target);
+          hypercallDataManager.bindSharedCpu(target, target.wwtHypercall.supportsHandler);
+          system.scheduler.rearmCpuParkExit();
+          cpuBackend = "wwt";
+          activeWwtMode = "protected";
+          noteAppliedWorkerFlag("__wwtStagedStart");
+          stagedStatus.state = "wwt";
+          stagedStatus.eip = pc;
+          stagedStatus.threads = system.scheduler.getThreadCount();
+          stagedStatus.wait = "";
+          stagedStatus.switchedAt = performance.now();
+          stagedStatus.switchMs = stagedStatus.switchedAt - started;
+          stagedStatus.sourceWasm = (globalThis as { __v86EngineLoad?: { sha256?: string } }).__v86EngineLoad?.sha256 ?? "";
+          stage.dispose();
+          stage = undefined;
+          next.run();
+        };
+        v86Inner.tick_hooks_before = beforeTick;
+        v86Inner.tick_hooks_after = afterTick;
 
         // Replace yield-Worker with same-thread MessageChannel to eliminate cross-Worker
         // postMessage overhead (~14% CPU for Re-Volt at 1000 ticks/sec).

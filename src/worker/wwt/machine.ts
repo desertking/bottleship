@@ -21,6 +21,12 @@ const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
 const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
 
+export interface PreparedDemand {
+    address: number;
+    bytes: Uint8Array;
+    module: WebAssembly.Module;
+}
+
 interface LinkedPeModule {
     sourcePages: Uint32Array;
     entries: Uint32Array;
@@ -535,6 +541,31 @@ export class BottleShipMachine implements WwtMachine {
         return end;
     }
 
+    private preparedDemand?: Map<number, PreparedDemand>;
+    stagedDemandHits = 0;
+
+    seedPreparedDemand(entries: ReadonlyMap<number, PreparedDemand>): void {
+        this.preparedDemand = new Map(entries);
+    }
+
+    private installPreparedDemand(address: number, end: number): number {
+        const prepared = this.preparedDemand?.get(address);
+        if (!prepared) return 0;
+        this.preparedDemand!.delete(address);
+        const limit = address + prepared.bytes.length;
+        if (limit > end || this.guestMmio || !prepared.bytes.every((byte, i) => this.guestBytes[address + i] === byte)) {
+            return 0;
+        }
+        try {
+            this.installCompiledModule(prepared.module, "staged", pc =>
+                pc >= address && pc < limit && (this.canExecute?.(pc) ?? true), undefined, true, address);
+            this.stagedDemandHits++;
+            return this.lookup(address);
+        } catch {
+            return 0;
+        }
+    }
+
     private translateAt(cpu: number, address: number): number {
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
@@ -552,6 +583,8 @@ export class BottleShipMachine implements WwtMachine {
             if (this.wallClock) end = Math.min(end, (address & -PAGE) + PAGE + MAX_INSTRUCTION_BYTES - 1);
             end = this.zeroRunEnd(address, end);
         }
+        const preparedSlot = this.installPreparedDemand(address, end);
+        if (preparedSlot) return preparedSlot;
         let known: number[] = [];
         for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
             const entries = this.entriesByPage.get(page);

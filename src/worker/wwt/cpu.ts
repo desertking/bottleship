@@ -662,7 +662,7 @@ export class WwtCpu {
         const hasOpfs = typeof globalThis.navigator?.storage?.getDirectory === "function";
         const selector = options.__wwtPeAot ?? (fast ? true : hasOpfs ? "auto" : undefined);
         if (selector !== true && selector !== "learn" && selector !== "auto" && (!Array.isArray(selector) || !selector.includes(name.toLowerCase()))) return;
-        if (base < 0 || size <= 0 || base + size > this.mem8.length) return;
+        if (this.machine.guestOffset || base < 0 || size <= 0 || base + size > this.mem8.length) return;
         const ranges = this.moduleRanges.filter(range => range.start >= base && range.end <= base + size);
         if (ranges.length === 0) return;
         const reportFailure = (error: unknown) => console.warn(`[WWT AOT] ${name}: ${String(error)}`);
@@ -943,7 +943,7 @@ export class WwtCpu {
         const pop = this.inlineReturn ? this.returnPop(next) : -1;
         const esp = this.words[regs + 4] >>> 0;
         if (pop >= 0 && esp + 4 <= this.mem8.length) {
-            next = this.data.getUint32(esp, true);
+            next = this.guestData.getUint32(esp, true);
             this.words[regs + 4] = esp + 4 + pop;
             this.instruction_counter[0] = counter = (counter + 1) >>> 0;
             this.contract.inlineReturns++;
@@ -1013,7 +1013,7 @@ export class WwtCpu {
                 ? this.returnPop(after) : -1;
             const esp = this.reg32[4] >>> 0;
             if (pop >= 0 && esp + 4 <= this.mem8.length) {
-                this.instruction_pointer[0] = this.data.getUint32(esp, true);
+                this.instruction_pointer[0] = this.guestData.getUint32(esp, true);
                 this.reg32[4] = esp + 4 + pop;
                 this.retireEmulatedInstruction(cpu);
                 this.contract.inlineReturns++;
