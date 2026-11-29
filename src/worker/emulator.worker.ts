@@ -65,11 +65,13 @@ const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
 execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => statsOverlay.setExecHealth(snapshot));
 setChildBootContext(() => {
   const identity = savestatesEnabled() && !childBoot ? currentBootIdentity() : null;
-  const flags = globalThis as { __startImage?: boolean; __savestateDispatchFrame?: boolean };
+  const flags = globalThis as { __startImage?: boolean; __savestateDispatchFrame?: boolean; __wwtStagedStart?: boolean };
+  const stagedWwt = !wwtOnly && import.meta.env.VITE_WWT_EXPERIMENT === "1" && flags.__wwtStagedStart === true;
   return {
     jitMode: hostJitMode,
     jitReason: execHealth.getPolicyReason(),
-    cpuBackend: (globalThis as { __wwtStagedStart?: boolean }).__wwtStagedStart === true ? "v86" : cpuBackend,
+    cpuBackend: stagedWwt ? "v86" : cpuBackend,
+    stagedWwt,
     wwtMode: activeWwtMode,
     config: EmulatorConfig.getInstance().snapshotForChild(),
     registry: System.getInstance().registry.serialize(),
@@ -3802,7 +3804,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           system.scheduler.rearmCpuParkExit();
           cpuBackend = "wwt";
           activeWwtMode = "protected";
-          noteAppliedWorkerFlag("__wwtStagedStart");
           stagedStatus.state = "wwt";
           stagedStatus.eip = pc;
           stagedStatus.threads = system.scheduler.getThreadCount();
@@ -4106,7 +4107,13 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     if (childBoot || System.getInstance().process) return;
     childBoot = event.data as ChildBoot;
     const boot = childBoot;
-    if (boot.savestate) {
+    if (boot.stagedWwt && !wwtOnly && import.meta.env.VITE_WWT_EXPERIMENT === "1") {
+      const flags = globalThis as Record<string, unknown>;
+      flags.__wwtStagedStart = true;
+      flags.__aotNoAutoLoad = true;
+      flags.__startImage = false;
+    }
+    if (boot.savestate && !boot.stagedWwt) {
       const flags = globalThis as Record<string, unknown>;
       flags.__savestates = true;
       flags.__startImage = boot.savestate.startImage;

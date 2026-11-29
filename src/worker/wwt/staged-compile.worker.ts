@@ -1,5 +1,6 @@
 import { WwtCompiler } from "./translator";
 
+/** @transient(single staged-translation worker, terminated with the startup controller) */
 let compiler: Promise<WwtCompiler> | undefined;
 
 self.onmessage = async ({ data }: MessageEvent<{
