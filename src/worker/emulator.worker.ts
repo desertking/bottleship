@@ -3766,8 +3766,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           if (!stage || !stageResult || !v86Inner.running || v86Inner.stopping || isPaused || system.isExiting) return;
           if (!system.scheduler.hasRunningThread(pc) || isPageFaultHandlerEip(pc) ||
               process.dispatcher.hasPendingAsyncRestores() || process.dispatcher.asyncParks().length !== 0 ||
-              process.dispatcher.writeBufferPendingBytes() !== 0 ||
-              !process.dispatcher.callbackManager.canAcceptDeferredCallback()) {
+              process.dispatcher.writeBufferPendingBytes() !== 0 || process.dispatcher.getSehDispatchDepth() !== 0 ||
+              memWriteTrap.isArmed() || !process.dispatcher.callbackManager.canAcceptDeferredCallback()) {
             stagedStatus.wait = "Win32 boundary";
             return;
           }
