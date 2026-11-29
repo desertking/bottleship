@@ -1,4 +1,5 @@
 import { System } from '../core/system';
+import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { restoreBootExceptionHandler } from '../core/bootloader';
 import { WwtEmulator } from '../wwt/emulator';
 import { Logger, LogCategory } from '../core/logger';
@@ -68,6 +69,7 @@ function withoutBlockIndex(manifest: unknown): unknown {
 
 export async function noteBootIdentity(input: {
     gameId: string; manifest: unknown; entries: BundleEntryKey[]; config: Record<string, unknown>; layout: BootLayout;
+    legacyMprImports?: ReadonlyMap<number, readonly string[]>;
     child?: true;
 }): Promise<BootIdentity> {
     const entries = input.entries.filter(e => !isPackingOnlyEntry(e.name)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -77,7 +79,7 @@ export async function noteBootIdentity(input: {
     let thunks = layout.thunks;
     let modules = layout.modules;
     const beforeUpstreamSync = new Set([
-        'kernel32:readdirectorychangesw',
+        'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',
         'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
         'ddraw:completecreatesysmemsurface', 'ddraw:d3dparseunknowncommand',
         'msvcrt:_ltow', 'msvcrt:_ltow_s', 'msvcrt:wcscpy_s', 'msvcrt:wcscat_s',
@@ -92,12 +94,17 @@ export async function noteBootIdentity(input: {
     const earlier: Array<[number, string]> = [];
     let added = 0;
     for (const [id, name] of thunks) {
-        const key = name.toLowerCase();
-        if (key.startsWith('mpr:') || beforeUpstreamSync.has(key)) added++;
+        const [dll, fn] = name.toLowerCase().split(':', 2);
+        const alias = resolveThunkedDllAlias(dll!);
+        const key = `${alias}:${fn}`;
+        if (alias === 'mpr' || beforeUpstreamSync.has(key)) added++;
         else earlier.push([id - added, name]);
+        for (const legacy of input.legacyMprImports?.get(id) ?? []) {
+            earlier.push([id - --added, legacy]);
+        }
     }
     const earlierModules = modules.filter(name => name.toLowerCase().replace(/\.dll$/, '') !== 'mpr');
-    if (added || earlierModules.length !== modules.length) {
+    if (added || input.legacyMprImports?.size || earlierModules.length !== modules.length) {
         thunks = earlier;
         modules = earlierModules;
         legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules }))));

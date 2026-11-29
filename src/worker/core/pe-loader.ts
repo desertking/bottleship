@@ -1,3 +1,4 @@
+import { REFERENCE_ARG_COUNTS } from "../reference-argcounts.generated";
 // pe-loader.ts
 // Portably parses Win32 PE files and loads them into emulator memory
 
@@ -84,6 +85,11 @@ export interface InlineStubState {
 }
 
 export class PELoader {
+    // @transient(recomputed when the executable is loaded)
+    readonly legacyMprImports = new Map<number, string[]>();
+    // @transient(recomputed when the executable is loaded)
+    private readonly seenLegacyMprImports = new Set<string>();
+
     /**
      * The name an import binds under: its declared name, else the canonical export name
      * our descriptors publish for that ordinal, else the `ord_N` placeholder. Every lookup
@@ -380,6 +386,8 @@ export class PELoader {
     /** Clear per-process caches (heap inline stubs, etc.) tied to specific guest
      *  memory addresses. Called from Process.reset() before thunk memory is regenerated. */
     resetCaches(): void {
+        this.legacyMprImports.clear();
+        this.seenLegacyMprImports.clear();
         this.heapInlineStubs = null;
         this.crtInlineStubs = null;
         this.caseFoldInlineStubs = null;
@@ -1694,6 +1702,22 @@ export class PELoader {
 
             // Log ALL DLLs and their functions
             const importedNames = functions.map(f => this.resolveImportName(dllName, f));
+            // Before MPR had a synthetic image, its known imports acquired thunks
+            // here, in PE order. Preserve that order when looking up old snapshots.
+            if (dllName === "mpr" && isThunked) {
+                const names: string[] = [];
+                for (const name of importedNames) {
+                    const key = name.toLowerCase();
+                    if (!Object.hasOwn(REFERENCE_ARG_COUNTS.mpr!, key) || this.seenLegacyMprImports.has(key)) continue;
+                    this.seenLegacyMprImports.add(key);
+                    names.push(`mpr:${name}`);
+                }
+                const after = this.thunkGenerator.getAllStubs().at(-1)?.functionId;
+                if (names.length && after !== undefined) {
+                    this.legacyMprImports.set(after, [...(this.legacyMprImports.get(after) ?? []), ...names]);
+                }
+            }
+
             const thunkedStatus = isThunked ? "THUNKED" : "NOT THUNKED";
             Logger.log(LogCategory.SYSTEM, `[PE] DLL: ${dllNameRaw} (${thunkedStatus}) - ${functions.length} functions`);
 

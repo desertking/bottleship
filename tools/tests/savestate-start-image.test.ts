@@ -118,6 +118,20 @@ describe('binding policy', () => {
         expect(await startImageKey(wwt, 'schema')).not.toBe(await startImageKey({ ...wwt, configHash: 'other' }, 'schema'));
     });
 
+    it('preserves the old import-order MPR thunk and removes added CRT and kernel aliases', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['kernel32', 'kernelbase'];
+        const original = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'kernel32:CloseHandle'], [11, 'mpr:WNetGetConnectionA'], [12, 'kernel32:Sleep'],
+        ], modules } });
+        const current = await noteBootIdentity({ ...input, layout: { thunks: [
+            [10, 'mpr:WNetGetConnectionA'], [11, 'mpr:WNetGetConnectionW'],
+            [12, 'kernelbase:ReadDirectoryChangesW'], [13, 'msvcr90:_ltow'],
+            [14, 'kernel32:CloseHandle'], [15, 'kernel32:Sleep'],
+        ], modules }, legacyMprImports: new Map([[14, ['mpr:WNetGetConnectionA']]]) });
+        expect(current.legacyLayouts).toContain(original.bootLayout);
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];

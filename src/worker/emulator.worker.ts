@@ -1597,6 +1597,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
       },
       entries: [],
       config: EmulatorConfig.getInstance().snapshotForChild(),
+      legacyMprImports: process.loader.legacyMprImports,
       layout: {
         thunks: process.thunkGenerator.getAllStubs().map((st: { functionId: number; dllName: string; functionName: string }) => [st.functionId, `${st.dllName}:${st.functionName}`]),
         modules: [...process.modules.keys()],
@@ -2499,6 +2500,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         await noteBootIdentity({
           gameId, manifest: bundle.manifest, entries,
           config: EmulatorConfig.getInstance().snapshotForChild(), layout,
+          legacyMprImports: system.process?.loader.legacyMprImports,
         });
         savestateStep = "start image";
         (globalThis as Record<string, unknown>).__bsStartImage = await stageStartImageAtEntry(bootsInThisWorker === 1);
