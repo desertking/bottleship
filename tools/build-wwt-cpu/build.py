@@ -50,7 +50,7 @@ def main():
             # Keep the strict arithmetic and paging contract while adopting the
             # ABI 11 x87 operand fast paths in the staged provider.
             patches.extend(["protected-shared-guest.patch", "protected-x87-staged-inline.patch",
-                            "protected-staged-helpers.patch"])
+                            "protected-staged-helpers.patch", "protected-staged-relaxed-x87.patch"])
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(ROOT / patch)], cwd=workspace, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", workspace / "target")).resolve()

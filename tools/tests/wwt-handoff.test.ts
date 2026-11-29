@@ -56,8 +56,9 @@ test("unpaged v86 guest resumes in ABI-11 WWT with live RAM, flags, x87 and XMM"
 
 test.skipIf(!sharedAssets)("protected WWT continues in v86's shared RAM at a nonzero offset", async () => {
     const makeV86 = await makeProbeV86(`${sharedAssets}/v86.wasm`);
-    const translator = await WwtCompiler.fromBytes(await Bun.file(`${sharedAssets}/wwt_wasm.wasm`).arrayBuffer());
-    for (const changeCode of [false, true]) {
+    const bytes = await Bun.file(`${sharedAssets}/wwt_wasm.wasm`).arrayBuffer();
+    for (const [relaxedX87, changeCode] of [[false, false], [false, true], [true, false], [true, true]]) {
+        const translator = await WwtCompiler.fromBytes(bytes, false, false, relaxedX87);
         const result = await runHandoffProbe(makeV86, async (code, source) => {
             const machine = new BottleShipMachine(translator, ramSize, 0x1000, 0,
                 { memory: source.wasm_memory, offset: source.mem8.byteOffset });

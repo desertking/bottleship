@@ -2912,18 +2912,21 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       const stagedStatus = {
         state: "preparing", prepared: 0, coverage: 0, sampledEntries: 0, sampledHits: 0, error: "", eip: 0, threads: 0,
         switchMs: 0, afterPresents: 0, afterInsns: 0, demandHits: 0, firstWwtPresentMs: 0,
-        wait: "", switchedAt: 0, sourceWasm: "",
+        wait: "", switchedAt: 0, sourceWasm: "", relaxedX87: false,
       };
       if (staged) {
         const flags = globalThis as typeof globalThis & {
-          __wwtStagedStatus?: typeof stagedStatus; __v86EngineLoad?: { sha256?: string };
+          __wwtStagedStatus?: typeof stagedStatus; __v86EngineLoad?: { sha256?: string }; __wwtStagedRelaxedX87?: boolean;
         };
         flags.__wwtStagedStatus = stagedStatus;
         const source = v86.v86.cpu;
         void Promise.all([import("./wwt/staged-start"), import("../experimental/wwt-handoff")]).then(async ([tool, handoff]) => {
           minStagedCoverage = tool.MIN_STAGED_COVERAGE;
           migrateRegisters = handoff.handoffV86ToWwt;
-          stage = new tool.StagedWwtStart(source);
+          const relaxedX87 = flags.__wwtStagedRelaxedX87 === true && !EmulatorConfig.getInstance().fpuStrict
+            && preemptionManager.isRelaxedFpuEnabled();
+          stage = new tool.StagedWwtStart(source, relaxedX87);
+          stagedStatus.relaxedX87 = relaxedX87;
           stageResult = await stage.createCpu(source.wm.exports.get_hypercall_page_ptr(), source.wm.exports);
           stagedStatus.state = "ready";
         }).catch(error => {
@@ -3781,6 +3784,10 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
               process.dispatcher.writeBufferPendingBytes() !== 0 || process.dispatcher.getSehDispatchDepth() !== 0 ||
               memWriteTrap.isArmed() || !process.dispatcher.callbackManager.canAcceptDeferredCallback()) {
             stagedStatus.wait = "Win32 boundary";
+            return;
+          }
+          if (stage.relaxedX87 && cpu.wm.exports.get_relaxed_fpu?.() !== 1) {
+            stagedStatus.wait = "strict x87 enabled";
             return;
           }
           if (process.pageTableManager?.hasExternalDataPages()) {

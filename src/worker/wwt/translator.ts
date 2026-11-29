@@ -6,6 +6,7 @@ const FLAG_PAGE_LOCAL_PE = 1 << 7;
 const FLAG_INLINE_PAGE_WALK = 1 << 8;
 const FLAG_LINKED_PE = 1 << 9;
 const FLAG_SMC_DEOPT = 1 << 10;
+const FLAG_STAGED_RELAXED_X87 = 1 << 12;
 const FLAG_GUEST_OFFSET = 1 << 13;
 const FLAG_SHARED_STAGED_HELPERS = 1 << 14;
 const FLAG_MEM_TRAPS = 1 << 4;
@@ -180,6 +181,7 @@ export class WwtCompiler {
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
             const flags = this.flags(guestLimit, guestMmio) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
+                | (relocatedRam && this.relaxedX87 ? FLAG_STAGED_RELAXED_X87 : 0)
                 | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
