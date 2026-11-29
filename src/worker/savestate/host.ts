@@ -74,6 +74,33 @@ export async function noteBootIdentity(input: {
     const layout = input.layout;
     const legacyLayouts: string[] = [];
     let thunks = layout.thunks;
+    let modules = layout.modules;
+    const beforeUpstreamSync = new Set([
+        'kernel32:readdirectorychangesw',
+        'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
+        'ddraw:completecreatesysmemsurface', 'ddraw:d3dparseunknowncommand',
+        'msvcrt:_ltow', 'msvcrt:_ltow_s', 'msvcrt:wcscpy_s', 'msvcrt:wcscat_s',
+        'msvcrt:wcsncpy_s', 'msvcrt:wcsncat_s', 'msvcrt:_wfullpath', 'msvcrt:_wmakepath_s',
+        'msvcrt:_wsplitpath_s', 'msvcrt:swprintf_s', 'msvcrt:_snwprintf_s',
+        'mss32:_ail_register_eob_callback@8',
+        'mss32:_ail_quick_load_mem@8', 'mss32:_ail_quick_play@8', 'mss32:_ail_quick_status@4',
+        'mss32:_ail_quick_set_volume@12', 'mss32:_ail_quick_halt@4', 'mss32:_ail_quick_unload@4',
+        'mss32:ail_quick_load_mem', 'mss32:ail_quick_play', 'mss32:ail_quick_status',
+        'mss32:ail_quick_set_volume', 'mss32:ail_quick_halt', 'mss32:ail_quick_unload',
+    ]);
+    const earlier: Array<[number, string]> = [];
+    let added = 0;
+    for (const [id, name] of thunks) {
+        const key = name.toLowerCase();
+        if (key.startsWith('mpr:') || beforeUpstreamSync.has(key)) added++;
+        else earlier.push([id - added, name]);
+    }
+    const earlierModules = modules.filter(name => name.toLowerCase().replace(/\.dll$/, '') !== 'mpr');
+    if (added || earlierModules.length !== modules.length) {
+        thunks = earlier;
+        modules = earlierModules;
+        legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules }))));
+    }
     for (const exports of [
         ['kernel32:addvectoredexceptionhandler', 'kernel32:removevectoredexceptionhandler',
             'kernelbase:addvectoredexceptionhandler', 'kernelbase:removevectoredexceptionhandler',
@@ -89,7 +116,7 @@ export async function noteBootIdentity(input: {
         }
         if (removed === 0) continue;
         thunks = prior;
-        legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules: layout.modules }))));
+        legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules }))));
     }
     boot = {
         gameId: input.gameId,
