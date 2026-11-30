@@ -834,7 +834,7 @@ export class BottleShipMachine implements WwtMachine {
                 this.canLinkUpstreamImage(bounds) && verifyCurrent();
             if (!current()) return;
             this.latePeCompiler ??= WwtCompiler.load(new URL(
-                `${import.meta.env.BASE_URL}wwt-provider/wwt_abi11_pe.wasm`, self.location.href).href, true, false, true);
+                `${import.meta.env.BASE_URL}wwt-provider/wwt_abi11_pe.wasm`, self.location.href).href, true, false, this.compiler.relaxedX87);
             const compiler = await this.latePeCompiler;
             if (compiler.abi.version !== this.abi.version ||
                 compiler.sourceDigest !== "3cb956ad3eed5e773324f622bf98e36a50c999500950be874f20d23751567cea") {
@@ -848,7 +848,9 @@ export class BottleShipMachine implements WwtMachine {
             };
             const retained = existing && readEntries(existing);
             const key = `${modeKey}/late-bound/${compiler.sourceDigest}/${targets.join(",")}`;
-            const cached = await readPeAot(file, key);
+            const packagedKey = await peAotKey(file, key);
+            const portable = await this.warmPackage?.pe(packagedKey);
+            const cached = portable ?? await readPeAot(file, key, packagedKey);
             const matches = (entries: Set<number>) => targets.every(pc => entries.has(pc)) &&
                 !retained?.some(pc => !entries.has(pc));
             let module = cached && await WebAssembly.compile(cached.bytes).catch(() => null);
@@ -871,6 +873,7 @@ export class BottleShipMachine implements WwtMachine {
                 this.installCompiledModule(module, name, executable, bounds);
                 for (const owner of old) this.unlinkPeModule(owner);
                 binding.stats.aotEntries = entries.size;
+                if (portable && !wasm) this.warmPackage!.stats.peHits++;
             }
             if (wasm) await writePeAot(file, key, wasm, profile);
         };

@@ -77,6 +77,7 @@ class WwtIo {
 
 interface WwtCpuOptions {
     providerBase?: string;
+    warmCompiler?: "4b9e181e";
     memorySize: number;
     directHypercall?: boolean;
     mode?: WwtMode;
@@ -98,7 +99,7 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
     }
     // BottleShip implements host thunks in its own PE address space. Passing the
     // real RAM limit lets the compiler specialize bounds and lookup-table addresses.
-    const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam);
+    const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam, options.warmCompiler);
     try {
         const cpuStateBase = machine.nativeAlloc(PAGE, PAGE);
         const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase);

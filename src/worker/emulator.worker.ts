@@ -2906,6 +2906,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       const cpu = await createWwtCpu({
         memorySize: ramSize,
         mode: wwtMode,
+        warmCompiler: (await peekDeploymentConfig())?.wwtWarmCompiler,
         beginPeAot: module => {
           const launchId = peAotLaunchId;
           const attempt = ++peAotAttempt;
