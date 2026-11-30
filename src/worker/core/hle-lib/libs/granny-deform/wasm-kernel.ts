@@ -1,6 +1,6 @@
 /**
  * The skinning kernels as a WASM SIMD module running directly on guest memory
- * (tools/build-granny-kernel/lib.rs). The module imports the v86 memory, so nothing is
+ * (tools/build-granny-kernel/lib.rs). The module imports the guest memory, so nothing is
  * copied; it has no data, globals or stack of its own. Results are bit-identical to
  * kernel.ts / sse-kernel.ts, which stay the fallback whenever the module is absent, the
  * memory identity changed, or a call falls outside what the module handles.
@@ -16,7 +16,7 @@ import {
     decodeSseArgs, deformKernelSse, SSE_DST_STRIDE, SSE_FRAME_INDICES, SSE_FRAME_MATRICES, SSE_SRC_STRIDE,
 } from './sse-kernel';
 
-export const GRANNY_KERNEL_URL = '/granny-kernel.wasm';
+const assetBase = import.meta.env?.BASE_URL ?? '/';
 
 const INDEX_TABLE_BYTES = 4 * 256;
 
@@ -67,7 +67,9 @@ export function loadDeformAccel(memory: WebAssembly.Memory | null | undefined, r
     current = null;
     loading = memory;
     (async () => {
-        const response = await request(GRANNY_KERNEL_URL);
+        const shared = typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer;
+        const asset = shared ? 'granny-kernel-shared.wasm' : 'granny-kernel.wasm';
+        const response = await request(assetBase + asset);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const accel = instantiateDeformAccel(await response.arrayBuffer(), memory);
         if (loading === memory) { current = accel; failure = null; }

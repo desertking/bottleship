@@ -6,18 +6,13 @@ import {
 } from '../../src/worker/core/hle-lib/libs/granny-deform/kernel';
 import { deformKernelSse } from '../../src/worker/core/hle-lib/libs/granny-deform/sse-kernel';
 import {
-    deformSseAccel, deformX87Accel, instantiateDeformAccel,
+    deformAccelFor, deformSseAccel, deformX87Accel, instantiateDeformAccel, loadDeformAccel, resetDeformAccel,
 } from '../../src/worker/core/hle-lib/libs/granny-deform/wasm-kernel';
 
 const GUEST_BASE = 0x20000;
 const GUEST_LEN = 0x60000;
 const SCALE = 0x100, IDX = 0x400, FRAME = 0x900, MATS = 0x1000, SRC = 0x4000, DST = 0x30000;
 const BONES = 24;
-
-const wasmBytes = readFileSync(new URL('../../public/granny-kernel.wasm', import.meta.url));
-const memory = new WebAssembly.Memory({ initial: (GUEST_BASE + GUEST_LEN) / 65536 + 1 });
-const accel = instantiateDeformAccel(wasmBytes, memory);
-const guest = new Uint8Array(memory.buffer, GUEST_BASE, GUEST_LEN);
 
 function rng(seed: number): () => number {
     let s = seed >>> 0;
@@ -65,7 +60,27 @@ function sameBits(a: Uint8Array, b: Uint8Array, nanLoose: boolean): number {
     return -1;
 }
 
-describe('granny wasm kernel', () => {
+describe.each([false, true])('granny wasm kernel (shared: %s)', (shared) => {
+    const filename = shared ? 'granny-kernel-shared.wasm' : 'granny-kernel.wasm';
+    const wasmBytes = readFileSync(new URL('../../public/' + filename, import.meta.url));
+    const pages = (GUEST_BASE + GUEST_LEN) / 65536 + 1;
+    const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared });
+    const accel = instantiateDeformAccel(wasmBytes, memory);
+    const guest = new Uint8Array(memory.buffer, GUEST_BASE, GUEST_LEN);
+
+    it('loads the asset that matches the guest memory', async () => {
+        try {
+            loadDeformAccel(memory, (async (url: string) => {
+                expect(url).toBe('/' + filename);
+                return new Response(new Uint8Array(wasmBytes));
+            }) as typeof fetch);
+            await Bun.sleep(0);
+            expect(deformAccelFor(guest)?.memory).toBe(memory);
+        } finally {
+            resetDeformAccel();
+        }
+    });
+
     it('imports the caller memory and owns nothing else', () => {
         const module = new WebAssembly.Module(wasmBytes);
         expect(WebAssembly.Module.imports(module)).toEqual([{ module: 'env', name: 'memory', kind: 'memory' }]);
