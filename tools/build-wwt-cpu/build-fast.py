@@ -29,6 +29,7 @@ def main():
     parser.add_argument("archive", type=Path, help=f"GitHub source archive at {REVISION}")
     parser.add_argument("output", type=Path, help="directory to write wwt_abi11.wasm")
     parser.add_argument("--late-bound-pe", action="store_true")
+    parser.add_argument("--combined-split", action="store_true")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="use an existing cargo-vendor directory")
     args = parser.parse_args()
@@ -74,6 +75,8 @@ def main():
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:
             subprocess.run(["git", "apply", str(ROOT / "abi11-pe-late-bound.patch")], cwd=workspace, check=True)
+        if args.combined_split and not args.late_bound_pe:
+            subprocess.run(["git", "apply", str(ROOT / "abi11-a2-combined-split.patch")], cwd=workspace, check=True)
         x87_command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", *build_options]
         link_x87(x87_command, workspace, env, fast=True)
 
