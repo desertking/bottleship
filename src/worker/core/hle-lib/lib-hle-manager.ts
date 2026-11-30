@@ -11,6 +11,7 @@
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
 import { hypercallDataManager } from '../cpu/hypercall-data';
+import { readEip } from '../cpu/cpu-views';
 
 // Side-effect: auto-registers every libs/<id> descriptor (Vite glob barrel) —
 // the manager owning this guarantees descriptors exist before any detection.
@@ -445,7 +446,7 @@ class LibHleManager {
         const restoredBytes = init?.getMemory();
         if (!init || !cpu?.machine || !restoredBytes) return;
         const scheduler = System.getInstance().scheduler;
-        const activeIp = cpu.instruction_pointer[0] >>> 0;
+        const activeIp = readEip(cpu);
         for (const modules of this.matches.values()) {
             for (const match of modules.values()) {
                 const functionMatches = match.functionMatches.filter(fn => {
