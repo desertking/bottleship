@@ -1,7 +1,7 @@
 import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow } from "./translator";
 import { notePeAotLookup, peAotKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
-import { compileAbi11Pe } from "./pe-aot-compiler";
+import { compileAbi11Pe, PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
 import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
 import type { PhysxBinding } from "./physx";
@@ -104,6 +104,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = { jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0 };
+    private readonly peCompiler = new PeAotCompiler();
     private peAotWrites = Promise.resolve();
     private latePeCompiler?: Promise<WwtCompiler>;
     private latePeReady = false;
@@ -770,17 +771,15 @@ export class BottleShipMachine implements WwtMachine {
                 (bytes, range) => bytes + range.end - range.start, 0) ?? 0;
             const budgetMs = executableBytes >= LARGE_PE_EXECUTABLE_BYTES
                 ? LARGE_PE_COMPILE_BUDGET_MS : BACKGROUND_PE_COMPILE_BUDGET_MS;
-            this.peAotWrites = this.peAotWrites.then(async () => {
-                const wasm = await compileAbi11Pe({
-                    module: this.compiler.module,
-                    cacheId: this.compiler.cacheId,
-                    relaxedX87: this.compiler.relaxedX87,
-                    file,
-                    profile,
-                    guestLimit: this.guestLimit,
-                }, undefined, undefined, budgetMs);
-                await save(wasm, profile);
-            }).catch(error => {
+            const cacheKey = key ?? await peAotKey(file, modeKey);
+            this.peAotWrites = this.peAotWrites.then(() => this.peCompiler.refresh({
+                module: this.compiler.module,
+                cacheId: this.compiler.cacheId,
+                relaxedX87: this.compiler.relaxedX87,
+                file,
+                profile,
+                guestLimit: this.guestLimit,
+            }, cacheKey, wasm => save(wasm, profile), budgetMs)).catch(error => {
                 console.warn(`[WWT AOT] ${name} (background): ${String(error)}`);
             });
         }

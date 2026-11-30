@@ -20,6 +20,7 @@ import { profiler } from "../../core/profiler";
 import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
 import type { DDrawContext } from "../../modules/ddraw/context";
 import { ddrawTransferSamples, startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
+import { DDrawWorkerCapture, ddrawWorkerCaptures } from "../../modules/ddraw/worker-capture";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
@@ -231,7 +232,10 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     }
     const notes: string[] = [];
     const sched = diffNumbers(base.sched, now.sched);
-    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0) {
+    const presents = now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null;
+    // A game with one runnable thread never switches; only a window that also presented
+    // nothing is frozen.
+    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0 && !presents) {
         notes.push("scheduler made 0 REAL context switches over the window while ticking — the freeze signature (a pinned callback or an empty run queue).");
     }
     // 32-bit wrapping counter: a naive subtraction reads as 0 or negative. One wrap is
@@ -240,7 +244,7 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     return {
         available: true as const,
         windowMs: now.atMs - base.atMs,
-        presents: now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null,
+        presents,
         sched,
         fastmem: {
             writesEnabled: now.fastmem?.writesEnabled ?? null,
@@ -1111,18 +1115,48 @@ export function registerPerfCommands(svc: HarnessService): void {
         guestPresentSerial: sys().services.render.getGuestPresentSerial(),
     }));
 
+    svc.register("ddrawRenderWorkerStats", () => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        return context ? ddrawWorkerCaptures.get(context)?.stats() ?? null : null;
+    });
+
+    /** Exercise worker-owned DirectDraw storage without changing the guest device. */
+    svc.register("ddrawRenderPacketProbe", async () => {
+        const process = proc();
+        if (!process) throw new HarnessError("Load a guest before the DirectDraw packet probe", HarnessErrorCode.NO_PROCESS);
+        const context = (process.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context) throw new HarnessError("Guest has no DirectDraw context", HarnessErrorCode.BAD_ARGS);
+        const { probeDDrawRenderPacket } = await import("../../modules/ddraw/render-packet-probe");
+        return probeDDrawRenderPacket(context);
+    });
+
     /** Measure DDraw's contiguous geometry spans over a guest-present window. */
-    svc.register("ddrawTransferCensus", (args) => {
+    svc.register("ddrawTransferCensus", async (args) => {
         const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
         if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
-        const present = sys().services.render.getGuestPresentSerial();
+        let present = sys().services.render.getGuestPresentSerial();
         const action = args[0];
-        if (action === "arm") ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true));
+        let worker: Awaited<ReturnType<DDrawWorkerCapture["finish"]>> | undefined;
+        if (action === "arm") {
+            if (ddrawWorkerCaptures.has(context)) throw new HarnessError("Stop the active worker capture first", HarnessErrorCode.BAD_ARGS);
+            const live = args[2] === "live";
+            const capture = live || args[2] === true ? await DDrawWorkerCapture.start(context, live) : undefined;
+            if (capture) {
+                ddrawWorkerCaptures.set(context, capture);
+                present = sys().services.render.getGuestPresentSerial();
+            }
+            ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true || !!capture));
+        }
         const sample = ddrawTransferSamples.get(context);
         if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
-        if (action === "stop") ddrawTransferSamples.delete(context);
+        if (action === "stop") {
+            ddrawTransferSamples.delete(context);
+            const capture = ddrawWorkerCaptures.get(context);
+            ddrawWorkerCaptures.delete(context);
+            if (capture) worker = await capture.finish(args[1] === true);
+        }
         const { startPresent, ...geometry } = sample;
-        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent };
+        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent, worker };
     });
 
     /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made

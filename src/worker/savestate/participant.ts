@@ -30,7 +30,7 @@ export interface RestoreContext {
 export type FieldPolicy = 'save' | 'derive' | 'host' | 'transient';
 
 interface ParticipantMigration {
-    readonly schemaHash: string;
+    readonly schemaHash: string | readonly string[];
     migrate(state: SaveValue): SaveValue;
 }
 
@@ -115,11 +115,15 @@ export class ParticipantRegistry {
         };
     }
 
+    private acceptsMigrationHash(migration: ParticipantMigration, hash: string): boolean {
+        return typeof migration.schemaHash === "string" ? migration.schemaHash === hash : migration.schemaHash.includes(hash);
+    }
+
     canMigrate(id: string, from: number, to: number, savedHash?: string): boolean {
         const p = this.list.find(x => x.id === id);
         if (!p || p.version !== to || from >= to) return false;
         const first = p.migrations?.[from];
-        if (savedHash !== undefined && first && typeof first !== "function" && first.schemaHash !== savedHash) return false;
+        if (savedHash !== undefined && first && typeof first !== "function" && !this.acceptsMigrationHash(first, savedHash)) return false;
         for (let v = from; v < to; v++) if (!p.migrations?.[v]) return false;
         return true;
     }
@@ -158,7 +162,7 @@ export class ParticipantRegistry {
     migrationFor(id: string, saved: ParticipantSchema): ParticipantMigration | undefined {
         const p = this.list.find(p => p.id === id);
         const migration = p && saved.version < p.version ? p.migrations?.[saved.version] : undefined;
-        return typeof migration === 'object' && migration.schemaHash === saved.schemaHash ? migration : undefined;
+        return typeof migration === 'object' && this.acceptsMigrationHash(migration, saved.schemaHash) ? migration : undefined;
     }
 
     schemas(): Record<string, ParticipantSchema> {

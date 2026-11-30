@@ -45,6 +45,7 @@ import {
 } from "../../../modules/ddraw/surface-sync";
 import { guestMemoryBytes, type GuestBytes } from "../../../core/memory/guest-bytes";
 import type { DDrawGeometryPacket } from "../../../modules/ddraw/d3d/transfer-census";
+import { ddrawPacketObservers } from "../../../modules/ddraw/packet-observer";
 import { pumpReadbackPrefetch, prefetchAfterFlip } from "../../../modules/ddraw/surface-readback-prefetch";
 import type { LockRect } from "../../../modules/ddraw/lock-flags";
 // Side-effect import: registers the surface-side device-loss observer. Loaded here because
@@ -166,6 +167,7 @@ import { RHW_PRETRANSFORMED, RHW_DEPTH_CLAMP } from "./types";
 import { RingBufferManager } from "./ring-buffer-manager";
 import { BindGroupManager, FFP_CLIP_PLANES_BYTES } from "./bind-group-manager";
 import { DepthManager } from "./depth-manager";
+import { getDepthTransfer } from "./depth-transfer";
 import { MipGenerator, mipLevelCountFor } from "./mip-generator";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { ShaderGenerator } from "./shader-generator";
@@ -764,6 +766,62 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.msaaColorManager.removeForSurface(surfacePtr);
     }
 
+    hasDepthAttachment(target: DirectDrawSurfaceState): boolean {
+        return this.depthManager.hasDepthForTarget(target);
+    }
+
+    /** A uniform attachment transfers as a clear value at any sample count; contents need one sample. */
+    private packetDepthReadable(target: DirectDrawSurfaceState, source: GPUTexture | number | undefined): boolean {
+        return typeof source === "number" || (source !== undefined &&
+            target.width * target.height * 4 + 4 <= this.device.limits.maxStorageBufferBindingSize);
+    }
+
+    canCapturePacketDepth(target: DirectDrawSurfaceState): boolean {
+        return !this.deviceLost && this.packetDepthReadable(target, this.depthManager.depthForTransfer(target));
+    }
+
+    canCapturePacketStencil(target: DirectDrawSurfaceState): boolean {
+        return !this.deviceLost && this.depthManager.stencilForTransfer(target) !== undefined;
+    }
+
+    capturePacketDepth(target: DirectDrawSurfaceState): number | Promise<Float32Array<ArrayBuffer>> | undefined {
+        if (this.deviceLost) return;
+        this.flush();
+        const source = this.depthManager.depthForTransfer(target);
+        if (!this.packetDepthReadable(target, source)) return;
+        return typeof source === "object" ? getDepthTransfer(this.device).read(source) : source;
+    }
+
+    restorePacketDepth(target: DirectDrawSurfaceState, values: Float32Array): void {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 || values.length !== target.width * target.height) {
+            throw new Error("DirectDraw depth transfer does not match the render target");
+        }
+        this.flush();
+        this.syncMsaaSampleCount();
+        this.depthManager.ensureDepthForTarget(target);
+        const attachment = this.depthManager.createDepthStencilAttachmentForTarget(target, "clear");
+        if (!attachment) throw new Error("DirectDraw depth transfer has no attachment");
+        getDepthTransfer(this.device).restore(attachment, this.depthManager.getDepthFormat(), target.width, values);
+    }
+
+    capturePacketStencil(target: DirectDrawSurfaceState): number | Promise<Uint8Array<ArrayBuffer>> | undefined {
+        if (this.deviceLost) return;
+        this.flush();
+        const source = this.depthManager.stencilForTransfer(target);
+        return typeof source === "object" ? getDepthTransfer(this.device).readStencil(source) : source;
+    }
+
+    restorePacketStencil(target: DirectDrawSurfaceState, values: Uint8Array): void {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 || values.length !== target.width * target.height) {
+            throw new Error("DirectDraw stencil transfer does not match the render target");
+        }
+        this.flush();
+        this.syncMsaaSampleCount();
+        const texture = this.depthManager.acquireStencilForRestore(target);
+        if (!texture) throw new Error("DirectDraw stencil transfer has no attachment");
+        getDepthTransfer(this.device).restoreStencil(texture, values);
+    }
+
     /** Depth format shared by FFP and programmable D3D8 draws for this target. */
     getDepthFormat(target?: DirectDrawSurfaceState): GPUTextureFormat {
         return this.depthManager.getDepthFormat(target);
@@ -1358,6 +1416,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             if (rects.length === 0) return;
         }
         const hasRects = rects && rects.length > 0;
+        ddrawPacketObservers.get(this)?.clear(target, flags, color, depth, viewport, rects, stencil);
         if (this.opLogArmed > 0) this.opLog(`CLEAR flags=${flags} rects=${rects?.length ?? 0} passOpen=${!!this.currentRenderPass} pendingBatch=${this.currentBatch ? (this.currentBatch.draws?.length ?? 0) : 0}`);
         // D3D semantics: Clear is constrained to the current viewport (∩ rects). A
         // partial viewport (e.g. cutscene letterbox bars cleared to black) must NOT
@@ -2195,6 +2254,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 }
             );
             this.queue.submit([encoder.finish()]);
+            ddrawPacketObservers.get(this)?.copy(src, dst);
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `copySurfaceGpuToGpu: Failed: ${e}`);
         }
@@ -2258,6 +2318,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         const packedKey = packBlitColorKey(srcState.format, colorKey);
 
+        ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect, colorKey);
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
         this.noteRecordedTexture(dstState.gpuTexture);
@@ -2374,6 +2435,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.syncSurfaceFromMemory(dstState);
         }
 
+        ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect);
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
         this.noteRecordedTexture(dstState.gpuTexture);
@@ -3355,7 +3417,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 safeViewport.width,
                 safeViewport.height,
                 stride,
-                null,
+                vertexBlend ?? null,
                 safeViewport.x,
                 safeViewport.y
             );
@@ -4029,7 +4091,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
     // ===== Private Helpers =====
 
-    private ensureSurfaceGPUResources(state: DirectDrawSurfaceState): void {
+    private ensureSurfaceGPUResources(state: DirectDrawSurfaceState, mipCount?: number): void {
         if (state.gpuTextureView) return;
 
         const device = this.backend.getDevice();
@@ -4085,6 +4147,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         if (mipEligible && state.mipSublevels && state.mipSublevels.length > 0) {
             mipLevels = Math.min(mipLevels, 1 + state.mipSublevels.length);
         }
+        mipLevels = mipCount ?? mipLevels;
 
         // NOTE: Texture usage includes COPY_DST for TextureConverter.convertToTexture() which uses
         // copyBufferToTexture (not storage texture binding), so STORAGE_BINDING is not needed.
@@ -4404,7 +4467,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             && tex.sampledContentVersion !== surfaceContentVersion(tex);
     }
 
-    private prepareStageTexture(stage: number, tex: DirectDrawSurfaceState): void {
+    private prepareStageTexture(stage: number, tex: DirectDrawSurfaceState): boolean {
         const justCreated = !tex.gpuTextureView;
         this.ensureSurfaceGPUResources(tex);
         // If GPU texture was just created, force dirty to guarantee initial upload
@@ -4478,6 +4541,19 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         tex.sampledEncoderEpoch = this.encoderEpoch;
         tex.sampledContentVersion = surfaceContentVersion(tex);
         this.noteRecordedTexture(tex.gpuTexture);
+        return syncDecision.needed;
+    }
+
+    preparePacketTexture(state: DirectDrawSurfaceState): { refreshed: boolean; cpuHash?: number } | null {
+        if (this.deviceLost) return null;
+        const refreshed = this.prepareStageTexture(0, state);
+        return state.gpuTexture ? { refreshed, cpuHash: this.cpuContentHashes.get(state.surfacePtr >>> 0) } : null;
+    }
+
+    preparePacketMipChain(state: DirectDrawSurfaceState, count: number): GPUTexture | null {
+        if (this.deviceLost) return null;
+        this.ensureSurfaceGPUResources(state, count);
+        return state.gpuTexture ?? null;
     }
 
     /** Bit-cast a DWORD render state to its float value (POINTSIZE/SCALE are stored as floats). */

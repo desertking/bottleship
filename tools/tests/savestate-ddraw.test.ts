@@ -1,5 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
+import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
+import { encodeSavestate, type CompatibilityKey } from "../../src/worker/savestate/container";
+import { ParticipantRegistry, savestateParticipants } from "../../src/worker/savestate/participant";
+import { RAM_CHUNK_SIZE } from "../../src/worker/savestate/ram";
+import { checkSavestate, restoreSession, type SavestateTarget } from "../../src/worker/savestate/session";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import {
     BITMAP_TEXTURE_FIELDS, Direct3DDevice3Object, Direct3DDevice7Object, Direct3DMaterial3Object, Direct3DTexture2Object, Direct3DViewport3Object, DirectDrawSurfaceObject, RENDER_SURFACE_FIELDS, SURFACE_FIELDS, awaitsTextureAfterRestore,
@@ -9,6 +14,7 @@ import { DirectDrawClipperObject, DirectDrawObject, DirectDrawPaletteObject } fr
 import { captureTearOffs, restoreTearOffs } from "../../src/worker/modules/ddraw/com-tearoff";
 import {
     DDRAW_CONTEXT_FIELDS, DDRAW_SCHEMA, captureDDrawState, liveSurfaceStates, readBackGpuLatest, registerDDrawCodecs,
+    registerDDrawParticipant,
     restoreDDrawState, resumeRestoredDDrawPrimary, type DDrawHost, type DDrawState,
 } from "../../src/worker/modules/ddraw/savestate";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
@@ -352,6 +358,58 @@ describe("ddraw participant", () => {
         const h = fresh();
         restoreDDrawState(h, structuredClone(first));
         expect(bytes(captureDDrawState(h))).toBe(bytes(first));
+    });
+
+    test("the session loader migrates a DirectDraw v1 section across builds", async () => {
+        const legacyState = {
+            display: { width: 320, height: 200, bpp: 8, refresh: 70 },
+            desktopMode: { width: 1024, height: 768, bpp: 32, refresh: 60 },
+            cooperative: { hwnd: 0x20001, flags: 0x11, exclusive: true },
+            gdiSurfaceVisible: false,
+            surfaces: { primary: 0x8000, backBuffer: 0x8100 },
+            ddraw7ObjectAddr: 0x9000,
+            usedVidMem: 1234,
+            nextTextureHandle: 5,
+            suppressPresent: true,
+            gammaRamp: null,
+            deferredSurfacePtrFrees: [0x100],
+            bitmapSurfaces: [[0x30001, 0x8200]],
+        } satisfies Omit<DDrawState, "textureHandles" | "matrices">;
+        const memory = new Uint8Array(RAM_CHUNK_SIZE);
+        const legacyKey: CompatibilityKey = {
+            buildSha: "test-build", contentHash: "content", configHash: "config", bootLayout: "layout",
+            participants: { ddraw: { version: 1, schemaHash: "844462508bc4ae1e" } },
+        };
+        const container = encodeSavestate({
+            header: {
+                key: legacyKey, gameId: "game", overlay: "", createdAt: 0,
+                ram: { length: memory.length, chunkSize: RAM_CHUNK_SIZE, chunks: [] },
+            },
+            sections: new Map([["ddraw", legacyState]]),
+        });
+
+        const destination = fresh();
+        const participants = new ParticipantRegistry();
+        const add = spyOn(savestateParticipants, "add").mockImplementation(p => participants.add(p));
+        try {
+            registerDDrawParticipant(destination);
+        } finally {
+            add.mockRestore();
+        }
+        const key = { ...legacyKey, participants: participants.schemas() };
+        const target: SavestateTarget = {
+            guestMemory: () => memory,
+            compatibilityKey: () => key,
+            overlayState: () => "",
+            gameId: () => "game",
+            touchedModules: () => ["ddraw"],
+        };
+        const otherBuild = { ...target, compatibilityKey: () => ({ ...key, buildSha: "other-build" }) };
+        const check = checkSavestate(otherBuild, container, participants);
+        expect(check.reasons).toEqual([]);
+        expect(check.ok).toBe(true);
+        await restoreSession(otherBuild, check.state, new MemoryChunkStore(), participants);
+        expect(captureDDrawState(destination)).toEqual({ ...legacyState, textureHandles: [], matrices: [] });
     });
 
     test("the context field table covers DDrawContext and names exactly the saved state", () => {

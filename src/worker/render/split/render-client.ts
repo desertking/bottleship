@@ -8,7 +8,7 @@
  * the handler table sent alongside.
  */
 
-import type { RemoteTwinScreen, SplitDevice, SplitProfile, SplitPresentedRgba, SplitRemote, SplitScreenLayer } from "./types";
+import type { RemoteTwinScreen, SplitDevice, SplitProfile, SplitRemote, SplitScreenLayer } from "./types";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { System } from "../../core/system";
 import type { SplitReplayStats } from "./replay";
@@ -30,6 +30,7 @@ export interface SplitRenderClientOwner {
     kind: string;
     label: string;
     logCategory: LogCategory;
+    packetOnly?: boolean;
 }
 
 /** Every primitive `__flag` on the worker's globalThis: the render worker's own switches must
@@ -167,7 +168,7 @@ export class SplitRenderClient implements SplitRemote {
             Logger.error(this.log, `[split] render worker error: ${this.lastError}`);
             this.settleReady(false);
         };
-        this.worker.postMessage({ type: "init", flags: snapshotFlags(), kinds: [owner.kind] });
+        this.worker.postMessage({ type: "init", flags: snapshotFlags(), kinds: owner.packetOnly ? [] : [owner.kind] });
     }
 
     /** True once the worker reported a live GPU device; false on an init failure or timeout. */
@@ -205,12 +206,16 @@ export class SplitRenderClient implements SplitRemote {
                 const png = await this.request("capture", { slot }) as Uint8Array | null;
                 return png && png.length ? new Blob([png.slice()], { type: "image/png" }) : null;
             },
-            readSavestateBackbuffer: async () => {
-                const reply = await this.request("savestateBackbuffer", { slot }) as { backbuffer: SplitPresentedRgba | null };
-                return reply.backbuffer;
-            },
             readPresentedRgba: async () =>
                 await this.request("presentedRgba", { slot }) as { rgba: Uint8Array; width: number; height: number } | null,
+            readSavestateBackbuffer: async () => {
+                const reply = await this.request("savestateBackbuffer", { slot }) as {
+                    backbuffer?: { rgba: Uint8Array; width: number; height: number } | null;
+                    error?: string;
+                } | null;
+                if (reply?.backbuffer === undefined) throw new Error(reply?.error ?? "the render twin did not respond");
+                return reply.backbuffer;
+            },
         };
     }
 
@@ -284,11 +289,16 @@ export class SplitRenderClient implements SplitRemote {
     }
 
     /** Ask the render worker something; answered in stream order, after everything shipped. */
-    request(kind: string, payload: Record<string, unknown> = {}): Promise<unknown> {
+    request(kind: string, payload: Record<string, unknown> = {}, transfer: Transferable[] = []): Promise<unknown> {
         const id = this.nextRequest++;
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             this.pending.set(id, resolve);
-            this.worker.postMessage({ type: "request", id, kind, ...payload });
+            try {
+                this.worker.postMessage({ type: "request", id, kind, ...payload }, transfer);
+            } catch (error) {
+                this.pending.delete(id);
+                reject(error);
+            }
         });
     }
 
@@ -323,6 +333,12 @@ export class SplitRenderClient implements SplitRemote {
     private notePresentsInFlight(): void {
         const frames = this.presents.inFlight();
         if (frames > this.counters.maxPresentsInFlight) this.counters.maxPresentsInFlight = frames;
+    }
+
+    /** Submit an API packet in the same order as twin calls. */
+    packet(api: string, slot: number, command: unknown, transfer: Transferable[] = []): Promise<unknown> {
+        this.syncPresentTarget();
+        return this.request("packet", { api, slot, command }, transfer);
     }
 
     private applyGpu([status, generation]: [RemoteGpuStatus, number]): void {
@@ -379,6 +395,11 @@ export class SplitRenderClient implements SplitRemote {
                 if (this.retireWaiters.length) for (const wake of this.retireWaiters.splice(0)) wake();
                 return;
             case "reply": {
+                if (msg.gpuErrors) {
+                    for (const [kind, site, message, count] of msg.gpuErrors) {
+                        recordGpuError(kind as GpuErrorKind, `renderWorker:${site}`, message, count);
+                    }
+                }
                 const resolve = this.pending.get(msg.id!);
                 this.pending.delete(msg.id!);
                 resolve?.(msg.value);

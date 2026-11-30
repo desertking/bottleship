@@ -4,6 +4,9 @@ const ABI_VERSION = 1;
 const ENABLED_OFFSET = 8;
 const PAGE_SIZE = 0x14000;
 const STACK_SIZE = 0x10000;
+/** Real time after which a clock read republishes the guest clock; bounds how far a polled
+ *  QPC/GetTickCount can lag the host (performance.now() itself resolves to ~5 us). */
+const CLOCK_REPUBLISH_MS = 0.05;
 
 interface HypercallExports extends WebAssembly.Exports {
     __stack_pointer: WebAssembly.Global;
@@ -64,16 +67,15 @@ export async function installWwtHypercall(
     const storeMap = machine.storeMap;
     const page = new Uint8Array(machine.memory.buffer, pageAddress, PAGE_SIZE);
     const enabled = new Uint32Array(machine.memory.buffer, pageAddress + ENABLED_OFFSET, 1);
-    const clock = machine.wallClock;
-    let publishedTimerTick = -1;
+    let publishedAtMs = -Infinity;
     const dispatch = (id: number) => {
-        if (clock && id > 0 && id < 0x10000) {
+        if (machine.refreshWallTimers && id > 0 && id < 0x10000) {
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
             if (handler >= 1 && handler <= 3) {
-                const tick = clock.now();
-                if (tick !== publishedTimerTick) {
-                    machine.refreshWallTimers?.();
-                    publishedTimerTick = tick;
+                const now = performance.now();
+                if (now - publishedAtMs >= CLOCK_REPUBLISH_MS) {
+                    machine.refreshWallTimers();
+                    publishedAtMs = now;
                 }
             }
         }

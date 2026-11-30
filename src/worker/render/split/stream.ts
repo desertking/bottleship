@@ -142,6 +142,13 @@ class SplitStream {
                 await this.replayer.settled();
                 return { data: twin.copyTextureShadow(texPtr), answer: this.replayer.lastAsyncAnswer.get(method) };
             };
+            if (twin.readSavestateBackbuffer) {
+                front.splitReadSavestateBackbuffer = async () => {
+                    this.flush();
+                    await this.replayer.settled();
+                    return twin.readSavestateBackbuffer!();
+                };
+            }
         } else if (this.remote) {
             const remote = this.remote;
             const screen = remote.createTwin(slot, profile, front);
@@ -152,6 +159,10 @@ class SplitStream {
             front.splitFetchTexture = (texPtr, method) => {
                 this.flush();
                 return remote.fetchTexture(slot, texPtr, method);
+            };
+            front.splitReadSavestateBackbuffer = () => {
+                this.flush();
+                return screen.readSavestateBackbuffer();
             };
             profile.attachRemote?.(front, {
                 screen,

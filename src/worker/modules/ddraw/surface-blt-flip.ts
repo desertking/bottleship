@@ -76,6 +76,8 @@ import { recordSurfaceOp } from "./surface-op-log";
 import { noteReadbackCandidate } from "./surface-readback-prefetch";
 import { clearDepthForZSurface, fillZSurfaceMemory, isZBufferSurface } from "./depth-fill";
 import { collectFlipChain, findFlipBlockingLease, flipStorageCompatible, rotateFlipChain } from "./flip-chain";
+import { ddrawWorkerCaptures } from "./worker-capture";
+import { ddrawPacketObservers } from "./packet-observer";
 
 // Module-level rect pool to reduce allocations in hot paths
 // @transient(host allocation pool)
@@ -386,7 +388,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
     // NOTE: Changed back to async for FramePacer integration.
     // FramePacer pauses virtual time when presenter is busy, preventing waste.
     // PERF: Sync-by-default — only returns Promise when GPU readback, deferred upload, or frame pacing needed.
-    exports["IDirectDrawSurface7_Flip"] = (ctx, mem, args): number | Promise<number> => {
+    exports["IDirectDrawSurface7_Flip"] = function flip(ctx, mem, args): number | Promise<number> {
         const thisPtr = args[0];
         const lpDDSurfaceTargetOverride = args[1];
         const presentInterval = flipPresentInterval(args[2] >>> 0);
@@ -397,6 +399,14 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         const obj = surfaceAt(context.resourceProvider, thisPtr);
         if (!obj) return E_FAIL;
         const state = obj.getState();
+        const worker = ddrawWorkerCaptures.get(context);
+        const workerFence = worker?.flushForInterop(state,
+            surfaceAt(context.resourceProvider, lpDDSurfaceTargetOverride || state.attachedSurfaceAddr ||
+                context.surfaces.backBuffer)?.getState());
+        if (workerFence) {
+            profiler.end('Flip:lookup');
+            return workerFence.then(() => flip(ctx, context.process.getCurrentMemory(), args), () => E_FAIL);
+        }
 
         const system = System.getInstance();
         const gdiContext = system.gdiContext;
@@ -1051,6 +1061,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 setAuthorityGpu(dstState);
             } else {
                 profiler.start("Blt:gpuPath:copy");
+                ddrawPacketObservers.get(context.executor!)?.blit(srcState, dstState, effSrcRect, effDstRect);
                 context.executor!.copySurfaceBlt(srcState, dstState, effSrcRect, effDstRect, w, h);
                 profiler.end("Blt:gpuPath:copy");
                 setAuthorityGpu(dstState);
@@ -1227,7 +1238,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
     };
 
     // PERF: Sync-by-default — only returns Promise when GPU readback or present is needed.
-    exports["IDirectDrawSurface7_BltFast"] = (ctx, mem, args): number | Promise<number> => {
+    exports["IDirectDrawSurface7_BltFast"] = function bltFast(ctx, mem, args): number | Promise<number> {
         const thisPtr = args[0];
         const dwX = args[1];
         const dwY = args[2];
@@ -1245,6 +1256,8 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         const srcState = srcObj.getState();
         const srcRect = lpSrcRect ? readRect(mem, lpSrcRect) : buildFullRect(srcState);
         if (!srcRect) return DD_OK;
+        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(srcState, dstState);
+        if (workerFence) return workerFence.then(() => bltFast(ctx, context.process.getCurrentMemory(), args), () => E_FAIL);
 
         const dstRect = {
             left: dwX,
@@ -1378,10 +1391,15 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         return doBltFast();
     };
 
-    exports["IDirectDrawSurface7_Blt"] = (_ctx, mem, args): number | Promise<number> => {
+    const bltWithInterop = (_ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, args: number[]): number | Promise<number> => {
         const state = surfaceAt(context.resourceProvider, args[0])?.getState();
         if (!state) return E_FAIL;
         const rect = args[1] ? readRect(mem, args[1]) : buildFullRect(state);
+        const source = args[2] ? surfaceAt(context.resourceProvider, args[2])?.getState() : undefined;
+        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(state, source);
+        if (workerFence) {
+            return workerFence.then(() => bltWithInterop(_ctx, context.process.getCurrentMemory(), args), () => E_FAIL);
+        }
         const result = rect ? blt(mem, args, state, rect) : DD_OK;
         if ((state.caps & DDSCAPS_PRIMARYSURFACE) === 0) return result;
 
@@ -1392,5 +1410,6 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         };
         return typeof result === "number" ? note(result) : result.then(note);
     };
+    exports["IDirectDrawSurface7_Blt"] = bltWithInterop;
     return exports;
 }

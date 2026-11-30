@@ -47,6 +47,8 @@ export interface DDrawState {
     bitmapSurfaces: Array<[number, number]>;
 }
 
+import { ddrawWorkerCaptures } from "./worker-capture";
+
 export interface DDrawHost {
     context(): DDrawContext;
     bitmapSurfaces(): Map<number, number>;
@@ -72,9 +74,13 @@ export function liveSurfaceStates(objects: Iterable<unknown>): DirectDrawSurface
 }
 
 export async function readBackGpuLatest(host: DDrawHost): Promise<number> {
-    const executor = host.context().executor;
+    const context = host.context();
+    const executor = context.executor;
+    const worker = ddrawWorkerCaptures.get(context);
     let read = 0;
     for (const st of host.surfaceStates()) {
+        const pending = worker?.flushForInterop(st);
+        if (pending) await pending;
         if (!gpuHoldsLatest(st) || !executor) continue;
         await executor.syncSurfaceToMemory(st);
         read++;
@@ -255,10 +261,14 @@ export function registerDDrawParticipant(host: DDrawHost): void {
     registerDDrawCodecs();
     savestateParticipants.add({
         id: 'ddraw', version: 4, order: 60, migrations: {
+            1: { schemaHash: '844462508bc4ae1e', migrate: (v) => v },
             2: (v) => v,
             3: {
                 schemaHash: 'faa3a264620f20d2',
-                migrate: (v) => ({ ...(v as object), textureHandles: [], matrices: [] }),
+                migrate: (v) => {
+                    const saved = v as unknown as Partial<DDrawState>;
+                    return { textureHandles: [], matrices: [], ...(saved as object) };
+                },
             },
         }, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
         prepare: async () => { await readBackGpuLatest(host); },

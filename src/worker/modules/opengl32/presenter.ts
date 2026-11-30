@@ -7,11 +7,13 @@ import { statsOverlay } from "../../core/stats-overlay";
 import { captureGLFrameIfArmed } from "./frame-capture";
 import { guestDrawableSize } from "./drawable";
 import { beginGLWorkPresent, finishGLWorkPresent, failGLWorkPresent } from "./work-digest";
+import { PresentPipeline } from "../../render/split/present-pipeline";
 
 export class OpenGLPresenter implements RenderActive {
     readonly suppressGdiOverlay = true;
     private ctx: OpenGLContext;
     private prevPresentTime = 0;
+    private readonly pipeline = new PresentPipeline();
 
     constructor(ctx: OpenGLContext) {
         this.ctx = ctx;
@@ -27,15 +29,29 @@ export class OpenGLPresenter implements RenderActive {
         const submitted = executor.executeFrame({
             commands: ctx.commands,
             vertArena: ctx.vertArena.data,
+            usedVertices: ctx.vertArena.used,
             textures: ctx.textures,
         }, undefined, false);
+        if (submitted instanceof Promise) {
+            void submitted.catch((error) => Logger.warn(LogCategory.SYSTEM, `OpenGL readback flush: ${String(error)}`));
+        }
         if (submitted) {
             ctx.commands.reset();
             ctx.vertArena.reset();
         }
     }
 
-    present(): void {
+    present(): void | Promise<void> {
+        const previous = this.pipeline.previous();
+        return previous ? previous.then(() => this.presentNow()) : this.presentNow();
+    }
+
+    /** Resolves once every submitted frame reached the screen (or failed). */
+    presentsSettled(): Promise<void> {
+        return this.pipeline.previous() ?? Promise.resolve();
+    }
+
+    private presentNow(): void {
         const ctx = this.ctx;
         ctx.frameSnapshot.presents++;
         ctx.frameId++;
@@ -45,6 +61,7 @@ export class OpenGLPresenter implements RenderActive {
         const render = System.getInstance().services.render;
         render.setActive(this);
         const work = beginGLWorkPresent(ctx, render.getPresentSerial?.() ?? null);
+        let pending: Promise<boolean> | undefined;
 
         if (!ctx.executor) {
             Logger.warn(LogCategory.SYSTEM,
@@ -66,12 +83,14 @@ export class OpenGLPresenter implements RenderActive {
             captureGLFrameIfArmed(ctx, dw, dh);
             if (work) work.executorCalled = true;
             try {
-                ctx.executor.executeFrame({
+                const submitted = ctx.executor.executeFrame({
                     commands: ctx.commands,
                     vertArena: ctx.vertArena.data,
+                    usedVertices: ctx.vertArena.used,
                     textures: ctx.textures,
                 }, work);
-                if (work) work.returned = true;
+                if (submitted instanceof Promise) pending = submitted;
+                else if (work) work.returned = true;
             } catch (e) {
                 failGLWorkPresent(work, e);
                 throw e;
@@ -83,10 +102,11 @@ export class OpenGLPresenter implements RenderActive {
         ctx.commands.reset();
         ctx.vertArena.reset();
 
-        // Notify render service
-        const system = System.getInstance();
-        system.services.render.notifyPresent("opengl");
-        finishGLWorkPresent(work, render.getPresentSerial?.() ?? null);
+        if (pending) render.notifyGuestPresent();
+        else {
+            render.notifyPresent("opengl");
+            finishGLWorkPresent(work, render.getPresentSerial?.() ?? null);
+        }
 
         // Frame profiler & stats overlay
         frameProfiler.markFrame("opengl");
@@ -101,6 +121,15 @@ export class OpenGLPresenter implements RenderActive {
         ctx.frameSnapshot.clearCalls = 0;
         ctx.frameSnapshot.texUploads = 0;
         ctx.frameSnapshot.vertexCount = 0;
+
+        if (pending) this.pipeline.track(pending.then(submitted => {
+            if (work) work.returned = submitted;
+            if (submitted && render.getActive() === this) render.notifyCanvasPresent("opengl");
+            finishGLWorkPresent(work, render.getPresentSerial?.() ?? null);
+        }, error => {
+            failGLWorkPresent(work, error);
+            Logger.error(LogCategory.SYSTEM, `OpenGL remote present: ${String(error)}`);
+        }));
     }
 
     /** Re-blit the last GL frame to the canvas (see executor.repaintLastFrame). */

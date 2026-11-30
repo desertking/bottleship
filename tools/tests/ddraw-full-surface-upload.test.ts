@@ -31,6 +31,7 @@ describe("DirectDraw uploads to fresh GPU textures", () => {
                 surfaceSync: surfaceSyncManager,
                 device,
                 queue,
+                surfaceSync: surfaceSyncManager,
                 debugFlags: { textureConverterDebugMode: 0 },
                 lastStageViews: [],
                 lastStageSamplerKeys: new Int32Array(1),

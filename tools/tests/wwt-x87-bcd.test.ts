@@ -26,6 +26,10 @@ const cases: Array<[string, number[], (view: DataView) => void, number[]]> = [
         view => view.setBigInt64(src, -42n, true), bcd(-42n)],
     ["fbld m80; fbstp m80", [0xdf, 0x20, 0xdf, 0x32, 0xc3],
         view => bcd(-123456789012345n).forEach((b, k) => view.setUint8(src + k, b)), bcd(-123456789012345n)],
+    ["fbld m80; fbstp m80 with 18 digits", [0xdf, 0x20, 0xdf, 0x32, 0xc3],
+        view => bcd(999999999999999999n).forEach((b, k) => view.setUint8(src + k, b)), bcd(999999999999999999n)],
+    ["fbld m80; jmp; fbstp m80 with 18 digits", [0xdf, 0x20, 0xeb, 0x00, 0xdf, 0x32, 0xc3],
+        view => bcd(-999999999999999999n).forEach((b, k) => view.setUint8(src + k, b)), bcd(-999999999999999999n)],
     ["fild m64; fbstp m80 out of range stores the BCD indefinite", [0xdf, 0x28, 0xdf, 0x32, 0xc3],
         view => view.setBigInt64(src, 1000000000000000000n, true), [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff]],
 ];
