@@ -19,6 +19,7 @@ const STAGED_DEMAND_WINDOW = 512;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
+const LATE_PE_COMPILER_HASH = "3cb956ad3eed5e773324f622bf98e36a50c999500950be874f20d23751567cea";
 const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
 const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
@@ -743,6 +744,11 @@ export class BottleShipMachine implements WwtMachine {
         const background = !!this.wallClock && typeof Worker !== "undefined";
         const binding = this.physx;
         if (binding?.stats.active && binding.stats.mode === "scan" && background && fullImage && [...binding.entries.keys()].every(executable)) {
+            if (await this.installPackagedLatePe(binding, file, name, executable, verifyCurrent,
+                fullImage, modeKey, portableModule, cached?.bytes)) {
+                onStatus?.({ phase: "ready", source: "server" });
+                return;
+            }
             this.queueLateBoundPe(binding, file, name, executable, verifyCurrent, cached?.seeds ?? profile,
                 fullImage, modeKey, portableModule, cached?.bytes);
             if (!cached) {
@@ -818,6 +824,43 @@ export class BottleShipMachine implements WwtMachine {
         onStatus?.({ phase: "ready", source });
     }
 
+    private peEntries(module: WebAssembly.Module, name: string): Uint32Array {
+        const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
+        if (!section) throw new Error(`Missing PE entry map in ${name}`);
+        return new Uint32Array(section).subarray(1);
+    }
+
+    private async installPackagedLatePe(binding: PhysxBinding, file: Uint8Array<ArrayBuffer>, name: string,
+        executable: (address: number) => boolean, verifyCurrent: () => boolean, bounds: WwtPeImageBounds,
+        modeKey: string, baselineModule?: WebAssembly.Module, baselineBytes?: Uint8Array<ArrayBuffer>): Promise<boolean> {
+        const warm = this.warmPackage;
+        if (!warm) return false;
+        const targets = binding.aotEntries;
+        const key = await peAotKey(file, `${modeKey}/late-bound/${LATE_PE_COMPILER_HASH}/${targets.join(",")}`);
+        try {
+            const portable = await warm.pe(key, 20_000);
+            if (!portable) return false;
+            const module = await WebAssembly.compile(portable.bytes);
+            const entries = new Set(this.peEntries(module, name));
+            const baseline = baselineModule ?? (baselineBytes && await WebAssembly.compile(baselineBytes));
+            const old = [...(this.linkedPeBySource.get(targets[0] >>> 12) ?? [])];
+            if (!targets.every(pc => entries.has(pc)) || (baseline && this.peEntries(baseline, name).some(pc => !entries.has(pc))) ||
+                old.some(owner => owner.entries.some(pc => !entries.has(pc)))) {
+                throw new Error(`Packaged PE would drop an entry in ${name}`);
+            }
+            if (this.warmPackage !== warm || this.physx !== binding || !binding.stats.active || this.guestMmio ||
+                !this.canLinkUpstreamImage(bounds) || !verifyCurrent()) return false;
+            this.installCompiledModule(module, name, executable, bounds);
+            for (const owner of old) this.unlinkPeModule(owner);
+            binding.stats.aotEntries = entries.size;
+            warm.stats.peHits++;
+            return true;
+        } catch (error) {
+            console.warn(`[WWT AOT] ${name} (packaged PhysX): ${String(error)}`);
+            return false;
+        }
+    }
+
     private queueLateBoundPe(binding: PhysxBinding, file: Uint8Array<ArrayBuffer>, name: string,
         executable: (address: number) => boolean, verifyCurrent: () => boolean, profile: number[],
         bounds: WwtPeImageBounds, modeKey: string, baselineModule?: WebAssembly.Module,
@@ -837,24 +880,17 @@ export class BottleShipMachine implements WwtMachine {
                 `${import.meta.env.BASE_URL}wwt-provider/wwt_abi11_pe.wasm`, self.location.href).href, true, false, this.compiler.relaxedX87);
             const compiler = await this.latePeCompiler;
             if (compiler.abi.version !== this.abi.version ||
-                compiler.sourceDigest !== "3cb956ad3eed5e773324f622bf98e36a50c999500950be874f20d23751567cea") {
+                compiler.sourceDigest !== LATE_PE_COMPILER_HASH) {
                 throw new Error("Unexpected late-bound PE compiler");
             }
             const existing = baselineModule ?? (baselineBytes && await WebAssembly.compile(baselineBytes));
-            const readEntries = (module: WebAssembly.Module) => {
-                const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
-                if (!section) throw new Error(`Missing PE entry map in ${name}`);
-                return new Uint32Array(section).subarray(1);
-            };
-            const retained = existing && readEntries(existing);
+            const retained = existing && this.peEntries(existing, name);
             const key = `${modeKey}/late-bound/${compiler.sourceDigest}/${targets.join(",")}`;
-            const packagedKey = await peAotKey(file, key);
-            const portable = await this.warmPackage?.pe(packagedKey);
-            const cached = portable ?? await readPeAot(file, key, packagedKey);
+            const cached = await readPeAot(file, key);
             const matches = (entries: Set<number>) => targets.every(pc => entries.has(pc)) &&
                 !retained?.some(pc => !entries.has(pc));
             let module = cached && await WebAssembly.compile(cached.bytes).catch(() => null);
-            let entries = module && new Set(readEntries(module));
+            let entries = module && new Set(this.peEntries(module, name));
             let wasm: Uint8Array<ArrayBuffer> | undefined;
             if (!module || !entries || !matches(entries)) {
                 wasm = await compileAbi11Pe({
@@ -862,7 +898,7 @@ export class BottleShipMachine implements WwtMachine {
                     file, profile, guestLimit: this.guestLimit, lateBound: { targets, retained },
                 }, undefined, undefined, LARGE_PE_COMPILE_BUDGET_MS);
                 module = await WebAssembly.compile(wasm);
-                entries = new Set(readEntries(module));
+                entries = new Set(this.peEntries(module, name));
                 if (!matches(entries)) throw new Error(`Late-bound PE entry map is incomplete in ${name}`);
             }
             if (current()) {
@@ -873,7 +909,6 @@ export class BottleShipMachine implements WwtMachine {
                 this.installCompiledModule(module, name, executable, bounds);
                 for (const owner of old) this.unlinkPeModule(owner);
                 binding.stats.aotEntries = entries.size;
-                if (portable && !wasm) this.warmPackage!.stats.peHits++;
             }
             if (wasm) await writePeAot(file, key, wasm, profile);
         };

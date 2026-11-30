@@ -230,11 +230,11 @@ export class WwtWarmPackage {
         return this.manifest?.profile?.[digest] ?? [];
     }
 
-    async pe(key: string): Promise<PeAotCacheEntry | null> {
+    async pe(key: string, timeoutMs?: number): Promise<PeAotCacheEntry | null> {
         const spec = this.manifest?.pe[key];
         if (!spec || !this.root) return null;
         try {
-            const timeout = spec.size > MAX_MODULE ? 90_000 : 15_000;
+            const timeout = timeoutMs ?? (spec.size > MAX_MODULE ? 90_000 : 15_000);
             const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(timeout)]);
             const extension = spec.gzipSize ? "-gzip.bin" : ".wasm";
             const reader = await openFile(new URL(key + "-" + spec.sha256 + extension, this.root), signal, spec, this.measure);
