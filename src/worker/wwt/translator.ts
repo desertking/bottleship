@@ -169,13 +169,15 @@ export class WwtCompiler {
     }
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
-        guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false): Uint8Array<ArrayBuffer> {
+        guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false,
+        callEntries: number[] = []): Uint8Array<ArrayBuffer> {
         if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
             throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
         }
         const ex = this.wasm;
         const code = ex.wwt_alloc(memory.length);
-        const count = known.length + 1;
+        const entryCount = callEntries.length + 1;
+        const count = entryCount + known.length;
         const entries = ex.wwt_alloc(count * 8);
         try {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
@@ -183,16 +185,18 @@ export class WwtCompiler {
             const base = BigInt(address);
             args.setBigUint64(0, base, true);
             // The ABI uses u64 entries. Known x86 addresses only occupy the low word.
-            for (let index = 0; index < known.length; index++) {
+            const furtherEntries = callEntries.length ? [...callEntries, ...known] : known;
+            for (let index = 0; index < furtherEntries.length; index++) {
                 const offset = (index + 1) * 8;
-                args.setUint32(offset, known[index], true);
+                args.setUint32(offset, furtherEntries[index], true);
                 args.setUint32(offset + 4, 0, true);
             }
-            const flags = this.flags(guestLimit, guestMmio) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
+            const baseFlags = this.flags(guestLimit, guestMmio);
+            const flags = (callEntries.length ? baseFlags & ~FLAG_MEM_TRAPS : baseFlags) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
                 | (relocatedRam && this.relaxedX87 ? FLAG_STAGED_RELAXED_X87 : 0)
                 | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0);
-            const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, base, entries, 1,
-                entries + 8, known.length, optLevel, flags));
+            const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, base, entries, entryCount,
+                entries + entryCount * 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
             return output;
         } finally {

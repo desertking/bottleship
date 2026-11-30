@@ -5,7 +5,7 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import type { WarmPackageStats } from "./warm-package";
 
-export const WWT_ABI11_SHA256 = "c453251140198a2cbd91dbc24f57c1b9f4bdd70250cc3609828d81ade925ee15";
+export const WWT_ABI11_SHA256 = "68eff68e9b124d79b501f8ba669ba99c7fbc5d51d51b1845e6931ba297edb901";
 
 const WWT_R_PACKAGE_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
 
@@ -106,7 +106,7 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
         fast ? 0x40000 : debug.__wwtRegionWindow, fast ? 0 : debug.__wwtRegionOpt);
     try {
         await machine.init();
-        if (fast && (globalThis as { __wwtDemandPool?: boolean }).__wwtDemandPool === true) {
+        if (fast && (globalThis as { __wwtDemandPool?: boolean }).__wwtDemandPool !== false) {
             machine.enableDemandPool();
         }
         await machine.wallClock?.init();

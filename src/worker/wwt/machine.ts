@@ -107,6 +107,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
+        bundledCallRegions: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
     };
@@ -724,6 +725,37 @@ export class BottleShipMachine implements WwtMachine {
                     break;
                 } catch {
                     this.warmPackage!.stats.errors++;
+                }
+            }
+            if (tryWarm && this.wallClock && !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
+                const page = address >>> 12;
+                const regionEnd = Math.min(end, (page + 1) * PAGE);
+                const owners = this.demandBySource.get(page);
+                if (owners && !this.isWritableCodePage(page)) {
+                    const callEntries: number[] = [];
+                    const regionKnown = known.filter(pc => pc < regionEnd);
+                    for (const pc of regionKnown) {
+                        if ([...owners].some(owner => owner.entries.some((entry, index) =>
+                            entry === pc && owner.firstSlot + index === this.lookup(pc)))) callEntries.push(pc);
+                        if (callEntries.length === 4) break;
+                    }
+                    if (callEntries.length) {
+                        const bundled = new Set(callEntries);
+                        try {
+                            wasm = this.compiler.translate(code.subarray(0, regionEnd - address),
+                                address, regionKnown.filter(pc => !bundled.has(pc)), this.guestLimit,
+                                false, 1, false, false, callEntries);
+                            built = performance.now();
+                            const module = new WebAssembly.Module(wasm);
+                            this.installCompiledModule(module, address.toString(16),
+                                pc => pc >= address && pc < regionEnd && (this.canExecute?.(pc) ?? true),
+                                undefined, true, address);
+                            this.translationStats.bundledCallRegions++;
+                            break;
+                        } catch {
+                            wasm = undefined;
+                        }
+                    }
                 }
             }
             const foregroundEnd = foreground ? address + FOREGROUND_DEMAND_WINDOW : end;
