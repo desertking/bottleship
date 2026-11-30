@@ -38,7 +38,9 @@ export interface WwtMachine {
     guestOffset?: number;
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
-    readonly translationStats?: Readonly<{ compiled: number; compilerMs: number; installMs: number; wasmBytes: number }>;
+    readonly translationStats?: Readonly<{ compiled: number; compilerMs: number; installMs: number; wasmBytes: number;
+        demandPoolSubmitted?: number; demandPoolInstalled?: number; demandPoolEntries?: number; demandPoolFailed?: number;
+        demandPoolTranslateMs?: number; demandPoolCompileMs?: number; demandPoolInstallMs?: number }>;
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;
@@ -104,6 +106,9 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
         fast ? 0x40000 : debug.__wwtRegionWindow, fast ? 0 : debug.__wwtRegionOpt);
     try {
         await machine.init();
+        if (fast && (globalThis as { __wwtDemandPool?: boolean }).__wwtDemandPool === true) {
+            machine.enableDemandPool();
+        }
         await machine.wallClock?.init();
         return machine;
     } catch (error) {

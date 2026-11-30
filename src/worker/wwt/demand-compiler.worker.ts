@@ -1,0 +1,25 @@
+import type { DemandCompileJob, DemandCompileResult } from "./demand-compiler";
+import { WwtCompiler } from "./translator";
+
+// @transient(worker-local translator for the current emulation session)
+let compiler: WwtCompiler;
+
+self.onmessage = ({ data }: MessageEvent<DemandCompileJob | {
+    module: WebAssembly.Module; relaxedX87: boolean;
+}>) => {
+    if ("module" in data) {
+        compiler = WwtCompiler.fromAbi11Module(data.module, "", undefined, data.relaxedX87);
+        return;
+    }
+    const started = performance.now();
+    let result: DemandCompileResult;
+    try {
+        const wasm = compiler.translate(data.code, data.address, data.known, data.guestLimit, false, data.opt);
+        const translated = performance.now();
+        result = { module: new WebAssembly.Module(wasm), translateMs: translated - started,
+            compileMs: performance.now() - translated };
+    } catch {
+        result = {};
+    }
+    self.postMessage(result);
+};

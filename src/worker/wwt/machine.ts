@@ -5,6 +5,7 @@ import { compileAbi11Pe, PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
 import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
 import type { PhysxBinding } from "./physx";
+import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 
@@ -16,6 +17,7 @@ const MAX_INSTRUCTION_BYTES = 15;
 const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
+const FOREGROUND_DEMAND_WINDOW = 1024;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
@@ -103,7 +105,12 @@ export class BottleShipMachine implements WwtMachine {
     private aliasDepth = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
-    readonly translationStats = { jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0 };
+    readonly translationStats = {
+        jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
+        demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
+        demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
+    };
+    private demandCompiler?: WwtDemandCompiler;
     private readonly peCompiler = new PeAotCompiler();
     private peAotWrites = Promise.resolve();
     private latePeCompiler?: Promise<WwtCompiler>;
@@ -245,6 +252,7 @@ export class BottleShipMachine implements WwtMachine {
         this.warmPackage?.close();
         this.warmRecorder?.close();
         this.wallClock?.dispose();
+        this.demandCompiler?.dispose();
         this.refreshWallTimers = undefined;
         this.parkExit = undefined;
         this.traps?.clear();
@@ -621,6 +629,44 @@ export class BottleShipMachine implements WwtMachine {
         }
     }
 
+    enableDemandPool(): void {
+        if (this.wallClock && typeof Worker === "function") this.demandCompiler ??= new WwtDemandCompiler(this.compiler);
+    }
+
+    private installBackgroundDemand(address: number, code: Uint8Array, result: DemandCompileResult): void {
+        const stats = this.translationStats;
+        if (!result.module) {
+            stats.demandPoolFailed++;
+            return;
+        }
+        stats.demandPoolTranslateMs += result.translateMs;
+        stats.demandPoolCompileMs += result.compileMs;
+        const end = address + code.length;
+        if (end > (this.codeEnd?.(address) ?? this.guestLimit) ||
+            this.guestMmio || this.physx?.stats.active || !code.every((byte, i) => this.guestBytes[address + i] === byte)) {
+            return;
+        }
+        const started = performance.now();
+        try {
+            const [section] = WebAssembly.Module.customSections(result.module, this.abi.funcs_section);
+            if (!section) return;
+            const entries = new Uint32Array(section).subarray(1);
+            let missing = 0;
+            for (const pc of entries) {
+                if (pc < address || pc >= end || !(this.canExecute?.(pc) ?? true)) return;
+                if (!this.lookup(pc)) missing++;
+            }
+            if (!missing) return;
+            this.installCompiledModule(result.module, address.toString(16), undefined, undefined, true, address);
+            stats.demandPoolInstalled++;
+            stats.demandPoolEntries += missing;
+        } catch {
+            stats.demandPoolFailed++;
+        } finally {
+            stats.demandPoolInstallMs += performance.now() - started;
+        }
+    }
+
     private translateAt(cpu: number, address: number): number {
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
@@ -659,11 +705,16 @@ export class BottleShipMachine implements WwtMachine {
         const flags = this.warmPackage || this.warmRecorder || this.hotBlocks
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
         let wasm: Uint8Array<ArrayBuffer> | undefined;
+        const pool = this.demandCompiler;
+        const split = pool?.available && !this.warmRecorder && !this.guestMmio &&
+            !this.physx?.stats.active && end - address > FOREGROUND_DEMAND_WINDOW;
+        let foreground = split;
+        let tryWarm = true;
         let compiled: WebAssembly.Module;
         let built: number;
         for (;;) {
             const code = this.guestBytes.subarray(address, end);
-            const cached = this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt);
+            const cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt) : undefined;
             if (cached) {
                 try {
                     built = performance.now();
@@ -675,12 +726,21 @@ export class BottleShipMachine implements WwtMachine {
                     this.warmPackage!.stats.errors++;
                 }
             }
+            const foregroundEnd = foreground ? address + FOREGROUND_DEMAND_WINDOW : end;
+            const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
+            const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
             try {
-                wasm = this.compiler.translate(code, address, known, this.guestLimit, this.guestMmio, this.regionOpt,
+                wasm = this.compiler.translate(input, address, inputEntries, this.guestLimit, this.guestMmio, this.regionOpt,
                     this.guestOffset !== 0, this.stagedHelpers !== undefined);
                 built = performance.now();
                 compiled = new WebAssembly.Module(wasm);
             } catch (error) {
+                if (foreground) {
+                    foreground = false;
+                    tryWarm = false;
+                    wasm = undefined;
+                    continue;
+                }
                 if (!(error instanceof WwtTranslationStackOverflow) && !(error instanceof WebAssembly.CompileError)) throw error;
                 // Retry with less input if the CFG walk overflows or the browser
                 // rejects a large function body. Keep room for one instruction.
@@ -693,8 +753,14 @@ export class BottleShipMachine implements WwtMachine {
             }
             this.installCompiledModule(compiled, address.toString(16), undefined, undefined,
                 this.wallClock !== undefined || this.guestOffset !== 0, address);
-            this.hotBlocks?.note(address, code.length, flags, this.regionOpt, known);
-            this.warmRecorder?.demand(address, code, known, flags, this.regionOpt, built - start, wasm);
+            this.hotBlocks?.note(address, input.length, flags, this.regionOpt, inputEntries);
+            this.warmRecorder?.demand(address, input, inputEntries, flags, this.regionOpt, built - start, wasm);
+            if (foreground && pool?.hasIdleWorker) {
+                const snapshot = code.slice();
+                this.translationStats.demandPoolSubmitted++;
+                pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+                    result => this.installBackgroundDemand(address, snapshot, result));
+            }
             break;
         }
         // ABI 11 publishes CODE when an entry first installs an L2 for its page.
