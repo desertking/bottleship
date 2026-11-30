@@ -316,7 +316,8 @@ class LibHleManager {
         };
 
         for (const fm of functionMatches) {
-            const decl = descriptor.functions[fm.name];
+            const original = descriptor.functions[fm.name];
+            const decl = cpu?.machine && original.wwt ? { ...original, ...original.wwt } : original;
             const key = LibHleManager.patchKey(descriptor.id, module.name, fm.name);
 
             // Guarded Inner-Loop HLE: shadow-enabled hooks derive their handler

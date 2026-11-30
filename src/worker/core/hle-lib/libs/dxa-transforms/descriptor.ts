@@ -12,11 +12,13 @@
 import { Logger, LogCategory } from '../../../logger';
 import { Mem } from '../../../memory/mem-accessor';
 import { isValidAddress } from '../../../memory/address-guard';
+import { writeGuestCode } from '../../../memory/guest-code';
 import { sha256HexSync } from '../../../../savestate/sha256';
 import { getFpuControlWord } from '../../../fpu-helper';
 import { System } from '../../../system';
 import { devices } from '../../../../modules/d3d9/shared-state';
 import type {
+    EntryFilterInfo,
     HookedFunction,
     HookedFunctionMatch,
     LibDescriptor,
@@ -119,7 +121,9 @@ function resolveOne(view: ResolverModuleView, name: string): { entry: number; de
 }
 
 function resolveKernel(view: ResolverModuleView): HookedFunctionMatch[] {
-    if ((globalThis as { __dxaTransformsHook?: boolean }).__dxaTransformsHook === false) return [];
+    const flags = globalThis as { __dxaTransformsHook?: boolean; __wwtDxaTransforms?: boolean };
+    if (flags.__dxaTransformsHook === false) return [];
+    if (System.getInstance().process?.v86?.cpu?.machine && flags.__wwtDxaTransforms !== true) return [];
     const found = [STORE, RESTORE, MULTIPLY].map(name => ({ name, hit: resolveOne(view, name) }));
     const first = found[0]!.hit;
     if (!first || found.some(f => !f.hit || f.hit.device !== first.device || f.hit.renderer !== first.renderer)) return [];
@@ -282,6 +286,26 @@ const multiplyShadow: ShadowSpec = {
     },
 };
 
+// The cdecl originals overwrite EAX/ECX/EDX before using them. Copy their
+// args, call HLE, then tail-jump with the original return address and stack
+// intact if HLE declines. The original can then call D3D through normal dispatch.
+function emitWwtFilter(argCount: number, info: EntryFilterInfo): number | null {
+    const code: number[] = [];
+    for (let i = 0; i < argCount; i++) code.push(0xff, 0x74, 0x24, argCount * 4); // push [esp+n]
+    const callRel = code.length + 1;
+    code.push(0xe8, 0, 0, 0, 0);
+    code.push(0x83, 0xc4, argCount * 4, 0x85, 0xc0); // add esp,n; test eax,eax
+    const declineRel = code.length + 2;
+    code.push(0x0f, 0x85, 0, 0, 0, 0, 0xc3); // jnz original; ret
+    const at = info.allocCode(code.length);
+    if (at <= 0 || at + code.length > info.mem.length) return null;
+    const bytes = Uint8Array.from(code);
+    const view = new DataView(bytes.buffer);
+    view.setInt32(callRel, info.stubAddress - (at + callRel + 4), true);
+    view.setInt32(declineRel, info.trampolineAddress - (at + declineRel + 4), true);
+    return writeGuestCode(info.mem, bytes, at) ? at : null;
+}
+
 function hooked(name: string, argCount: number, shadow: ShadowSpec): HookedFunction {
     return {
         name,
@@ -292,6 +316,16 @@ function hooked(name: string, argCount: number, shadow: ShadowSpec): HookedFunct
         required: false,
         prologueLen: PROLOGUE_LEN,
         shadow,
+        wwt: {
+            entryFilter: info => emitWwtFilter(argCount, info),
+            shadow: {
+                ranges: shadow.ranges,
+                kernel(view, args, site) {
+                    if (!shadow.guard?.(args, view)) return 1;
+                    return shadow.kernel(view, args, site);
+                },
+            },
+        },
     };
 }
 
