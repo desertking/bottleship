@@ -7,6 +7,7 @@ export interface PeAotCompileRequest {
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
     guestLimit: number;
+    lateBound?: { targets: number[]; retained?: Uint32Array };
 }
 
 export interface PeAotCompileUpdate {

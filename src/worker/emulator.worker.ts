@@ -1,6 +1,7 @@
 import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig } from "../deployment-config";
 import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
+import { physxMode } from "./wwt/physx";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
@@ -1594,6 +1595,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
     const outcome = await restorePendingAtEntry(true);
     flags.__bsSavestateRestored = outcome;
     if (outcome.kind !== 'restored') return;
+    libHleManager.rebindWwtEntryFiltersAfterRestore();
     if (process.v86 instanceof WwtEmulator) await process.loader.replayWwtPeImages(process.v86.cpu, boot.bytes);
     resumeRestoredServices();
     postToParent({ type: 'child_start_image_restored' });
@@ -2059,7 +2061,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       ? new URL(deployment.wwtWarm, gameBase).href : undefined);
     const active = system.process?.v86;
     const recording = (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording;
-    const hotEnabled = deployment.wwtHot === true && !recording;
+    const hotEnabled = deployment.spielerpakete !== false && deployment.wwtHot === true && !recording;
     const warm = active instanceof WwtEmulator
       ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true)
       : undefined;
@@ -2470,11 +2472,25 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     system.inputManager.setMovementKeysGate(movementGate
       ? () => movementGate(system.process?.getCurrentMemory())
       : null);
+    const workerFlags = globalThis as { __wwtPhysx?: unknown; __wwtPhysxStats?: unknown };
+    const requestedPhysx = physxMode(workerFlags.__wwtPhysx ?? deployment.wwtPhysx);
+    workerFlags.__wwtPhysxStats = undefined;
+    const enablePhysx = async () => {
+      const process = system.process;
+      if (!requestedPhysx || !(process?.v86 instanceof WwtEmulator)) return;
+      const generation = process.resetGeneration;
+      await process.v86.cpu.enablePhysx(requestedPhysx, () =>
+        system.process === process && process.resetGeneration === generation ? process.moduleRegistry.getAllModules() : []
+      ).then(stats => { workerFlags.__wwtPhysxStats = stats; }).catch(error =>
+        Logger.warn(LogCategory.SYSTEM, `[WWT] PhysX: ${error}`));
+    };
     const startupWwt = !payload.skipStartImage && savestatesEnabled() && (globalThis as { __startImage?: boolean }).__startImage === true &&
       system.process?.v86 instanceof WwtEmulator ? system.process.v86.cpu : undefined;
-    startupWwt?.deferStartupPeAot();
+    const physxWwt = requestedPhysx === "scan" && system.process?.v86 instanceof WwtEmulator ? system.process.v86.cpu : undefined;
+    const deferPe = startupWwt ?? physxWwt;
+    deferPe?.deferStartupPeAot();
     if (await loadPeData(bundle.entrypointBytes, true, peAotLaunchId, !startupWwt) === "failed") {
-      await startupWwt?.finishStartupPeAot(false);
+      await deferPe?.finishStartupPeAot(false);
       aotController?.abort();
       aotPageSeed.reset();
       startAotSeed?.(false);
@@ -2517,8 +2533,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;
         if (outcome.kind === "restored") {
           restored = true;
-          await startupWwt?.finishStartupPeAot(false);
+          libHleManager.rebindWwtEntryFiltersAfterRestore();
+          await deferPe?.finishStartupPeAot(false);
           const process = system.process;
+          if (requestedPhysx === "scan") await enablePhysx();
           if (process?.v86 instanceof WwtEmulator) {
             await process.loader.replayWwtPeImages(process.v86.cpu, bundle.entrypointBytes);
           }
@@ -2555,8 +2573,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         } else if (e instanceof RestoreFailed) loadFailed = e.message;
         else if (savestateStep !== "restore") noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
-        await startupWwt?.finishStartupPeAot(!restored && loadFailed === null);
+        if (!restored && loadFailed === null && requestedPhysx === "scan") await enablePhysx();
+        await deferPe?.finishStartupPeAot(!restored && loadFailed === null);
         if (loadFailed === null) {
+          if (requestedPhysx && requestedPhysx !== "scan") await enablePhysx();
           if (!(aotState.ready && "loaded" in aotState.ready && aotState.ready.loaded > 0)) resumeRestoredServices();
           resumeEmulator();
           if (startupWwt) framePacer.start();
@@ -2570,6 +2590,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         if (!fromImage) system.reportGuestCrash({ reason: `Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
         return;
       }
+    }
+
+    if (requestedPhysx && !savestatesEnabled()) {
+      await enablePhysx();
+      await deferPe?.finishStartupPeAot(true);
     }
 
     const recordAotBoot = (loaded: Prepared, replayed: unknown, ms: number, late: boolean) => {
@@ -2883,6 +2908,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       const cpu = await createWwtCpu({
         memorySize: ramSize,
         mode: wwtMode,
+        warmCompiler: (await peekDeploymentConfig())?.wwtWarmCompiler,
         beginPeAot: module => {
           const launchId = peAotLaunchId;
           const attempt = ++peAotAttempt;

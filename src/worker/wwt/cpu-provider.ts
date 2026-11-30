@@ -5,7 +5,9 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import type { WarmPackageStats } from "./warm-package";
 
-export const WWT_ABI11_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
+export const WWT_ABI11_SHA256 = "c453251140198a2cbd91dbc24f57c1b9f4bdd70250cc3609828d81ade925ee15";
+
+const WWT_R_PACKAGE_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
 
 export interface WwtAbi {
     version: number;
@@ -78,7 +80,8 @@ export interface WwtMachine {
     run(cpu: number, eip: number): number;
 }
 
-export async function loadWwtProvider(base: string, guestLimit: number, mode: WwtMode | boolean = "fast"): Promise<WwtMachine> {
+export async function loadWwtProvider(base: string, guestLimit: number, mode: WwtMode | boolean = "fast",
+    warmCompiler?: "4b9e181e"): Promise<WwtMachine> {
     const prefix = base.endsWith("/") ? base : base + "/";
     const fast = mode === "fast";
     const inlinePageWalk = Boolean((globalThis as { __wwtInlinePageWalk?: boolean }).__wwtInlinePageWalk);
@@ -86,9 +89,11 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
         throw new Error("WWT needs cross-origin isolation (COOP and COEP) for shared WebAssembly memory");
     }
     const relaxedX87 = fast && (globalThis as { __x87Strict?: boolean }).__x87Strict !== true;
-    const compiler = await WwtCompiler.load(prefix + (fast ? "wwt_abi11.wasm" : "wwt_wasm.wasm"),
+    const useWarmCompiler = fast && warmCompiler === "4b9e181e";
+    const abi11File = useWarmCompiler ? "wwt_abi11_4b9e181e.wasm" : "wwt_abi11.wasm";
+    const compiler = await WwtCompiler.load(prefix + (fast ? abi11File : "wwt_wasm.wasm"),
         fast || mode === true, inlinePageWalk, relaxedX87);
-    if (fast && compiler.sourceDigest !== WWT_ABI11_SHA256) {
+    if (fast && compiler.sourceDigest !== (useWarmCompiler ? WWT_R_PACKAGE_SHA256 : WWT_ABI11_SHA256)) {
         throw new Error("Unexpected SHA-256 for the pinned WWT ABI11 provider");
     }
     if (fast ? compiler.abi.version !== 11 : compiler.abi.version !== 12) {

@@ -7,6 +7,7 @@ import type { PeAotCacheEntry } from "./pe-aot-cache";
 const HASH = /^[a-f0-9]{64}$/;
 const MAX_PACKAGE = 2 * 1024 * 1024 * 1024;
 const MAX_MODULE = 128 * 1024 * 1024;
+const MAX_PE_MODULE = 384 * 1024 * 1024;
 const MAX_HEADER = 256 * 1024;
 const MAX_MANIFEST = 4 * 1024 * 1024;
 const MAX_RECORDS = 262144;
@@ -66,7 +67,7 @@ function validateManifest(value: WarmManifest, compilerHash: string): boolean {
         || (value.demand !== undefined && !fileDescriptor(value.demand, MAX_PACKAGE))) return false;
     let bytes = value.demand?.size ?? 0;
     for (const [key, entry] of Object.entries(value.pe)) {
-        if (!hash(key) || !fileDescriptor(entry, MAX_MODULE) || !seeds(entry.seeds)) return false;
+        if (!hash(key) || !fileDescriptor(entry, MAX_PE_MODULE) || !seeds(entry.seeds)) return false;
         bytes += entry.size;
     }
     if (bytes > MAX_PACKAGE) return false;
@@ -229,11 +230,12 @@ export class WwtWarmPackage {
         return this.manifest?.profile?.[digest] ?? [];
     }
 
-    async pe(key: string): Promise<PeAotCacheEntry | null> {
+    async pe(key: string, timeoutMs?: number): Promise<PeAotCacheEntry | null> {
         const spec = this.manifest?.pe[key];
         if (!spec || !this.root) return null;
         try {
-            const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(15000)]);
+            const timeout = timeoutMs ?? (spec.size > MAX_MODULE ? 90_000 : 15_000);
+            const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(timeout)]);
             const extension = spec.gzipSize ? "-gzip.bin" : ".wasm";
             const reader = await openFile(new URL(key + "-" + spec.sha256 + extension, this.root), signal, spec, this.measure);
             try {

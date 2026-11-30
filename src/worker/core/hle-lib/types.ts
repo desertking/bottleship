@@ -154,6 +154,8 @@ export interface HookedFunction {
      * the whole patch is then aborted, loudly.
      */
     entryFilter?: (info: EntryFilterInfo) => number | null;
+    /** WWT variant for kernels whose original needs to run back on the guest's normal stack. */
+    wwt?: Required<Pick<HookedFunction, 'entryFilter' | 'shadow'>>;
 }
 
 /** Context handed to a HookedFunction.entryFilter codegen callback. */

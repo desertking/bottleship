@@ -11,6 +11,7 @@
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
 import { hypercallDataManager } from '../cpu/hypercall-data';
+import { readEip } from '../cpu/cpu-views';
 
 // Side-effect: auto-registers every libs/<id> descriptor (Vite glob barrel) —
 // the manager owning this guarantees descriptors exist before any detection.
@@ -316,7 +317,8 @@ class LibHleManager {
         };
 
         for (const fm of functionMatches) {
-            const decl = descriptor.functions[fm.name];
+            const original = descriptor.functions[fm.name];
+            const decl = cpu?.machine && original.wwt ? { ...original, ...original.wwt } : original;
             const key = LibHleManager.patchKey(descriptor.id, module.name, fm.name);
 
             // Guarded Inner-Loop HLE: shadow-enabled hooks derive their handler
@@ -435,6 +437,31 @@ class LibHleManager {
             Logger.warn(LogCategory.SYSTEM, `[HLE-lib] ${descriptor.id}.onActivated threw: ${e}`);
         }
         return patched;
+    }
+
+    /** Older WWT snapshots restore the original prologues and the older thunk layout. */
+    rebindWwtEntryFiltersAfterRestore(): void {
+        const init = this.init;
+        const cpu = init?.getCpu();
+        const restoredBytes = init?.getMemory();
+        if (!init || !cpu?.machine || !restoredBytes) return;
+        const scheduler = System.getInstance().scheduler;
+        const activeIp = readEip(cpu);
+        for (const modules of this.matches.values()) {
+            for (const match of modules.values()) {
+                const functionMatches = match.functionMatches.filter(fn => {
+                    const decl = match.descriptor.functions[fn.name];
+                    if (!decl.wwt) return false;
+                    const handle = this.resolvePatch(match.descriptor.id, fn.name, match.module.name);
+                    if (!handle) return false;
+                    const entry = handle.targetAddress;
+                    if (!handle.originalBytes.every((byte, i) => restoredBytes[entry + i] === byte)) return false;
+                    const insideJump = (ip: number) => ip > entry && ip < entry + 5;
+                    return !insideJump(activeIp) && !scheduler.hasSavedIpInRange(entry + 1, entry + 5);
+                });
+                if (functionMatches.length) this.applyMatch({ ...match, functionMatches });
+            }
+        }
     }
 
     private static virtualModuleId(libId: string, moduleName?: string): string {

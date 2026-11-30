@@ -28,9 +28,12 @@ export interface DeploymentConfig {
     /** Set false to disable background AOT page seeding for this deployment. */
     aotPageSeed?: boolean;
     wwtWarm?: string;
+    wwtWarmCompiler?: "4b9e181e";
     /** Keep bulk WWT demand artifacts off the first-frame network path. */
     wwtWarmDeferDemand?: boolean;
     wwtHot?: boolean;
+    spielerpakete?: boolean;
+    wwtPhysx?: "off" | "filter" | "bounds" | "shape" | "scan";
     wwtAot?: "off";
     /** Worker flags set before the game boots, as names (true) or a name→value map. */
     workerFlags?: string[] | Record<string, unknown>;

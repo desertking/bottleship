@@ -13519,13 +13519,20 @@ export class D3D9Device {
         return out;
     }
 
-    copyHardwareVertexShaderConstantsToGuest(start: number, vector4fCount: number, pData: number, view: DataView): boolean {
+    copyHardwareVertexShaderConstantsToGuest(
+        start: number, vector4fCount: number, pData: number, view: DataView, words?: Uint32Array,
+    ): boolean {
         if (this.softwareVertexProcessing) return false;
         const bits = this.vsConstantBits;
         const baseIdx = start * 4;
         const count = vector4fCount * 4;
         if (baseIdx > bits.length || count > bits.length - baseIdx) return false;
-        for (let i = 0; i < count; i++) view.setUint32(pData + i * 4, bits[baseIdx + i]!, true);
+        if (words && (pData & 3) === 0) {
+            const dst = pData >>> 2;
+            for (let i = 0; i < count; i++) words[dst + i] = bits[baseIdx + i]!;
+        } else {
+            for (let i = 0; i < count; i++) view.setUint32(pData + i * 4, bits[baseIdx + i]!, true);
+        }
         return true;
     }
 

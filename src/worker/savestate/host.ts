@@ -79,16 +79,20 @@ export async function noteBootIdentity(input: {
     const legacyLayouts: string[] = [];
     let thunks = layout.thunks;
     let modules = layout.modules;
+    const wwt = System.getInstance().process?.v86 instanceof WwtEmulator;
     const addLegacyLayout = async (current: BootLayout, includeCurrent = true): Promise<void> => {
         if (includeCurrent) legacyLayouts.push(await sha256Hex(text(safeJson(current))));
-        const withoutGm8: Array<[number, string]> = [];
-        let removed = 0;
-        for (const [id, name] of current.thunks) {
-            if (/^gm8-(?:collision|name-lookup)-hle@/i.test(name)) removed++;
-            else withoutGm8.push([id - removed, name]);
-        }
-        if (removed) {
-            legacyLayouts.push(await sha256Hex(text(safeJson({ thunks: withoutGm8, modules: current.modules }))));
+        // The layout-bound WWT images can predate the three transform HLE stubs.
+        const optionalFamilies = [/^gm8-(?:collision|name-lookup)-hle@/i];
+        if (wwt) optionalFamilies.push(/^dxa-transforms-hle@/i);
+        for (const family of optionalFamilies) {
+            const thunks: Array<[number, string]> = [];
+            let removed = 0;
+            for (const [id, name] of current.thunks) {
+                if (family.test(name)) removed++;
+                else thunks.push([id - removed, name]);
+            }
+            if (removed) legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules: current.modules }))));
         }
     };
     await addLegacyLayout(layout, false);

@@ -1,3 +1,5 @@
+import { bindPhysx, type PhysxMode, type PhysxModule } from "./physx";
+import { BottleShipMachine } from "./machine";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
@@ -75,6 +77,7 @@ class WwtIo {
 
 interface WwtCpuOptions {
     providerBase?: string;
+    warmCompiler?: "4b9e181e";
     memorySize: number;
     directHypercall?: boolean;
     mode?: WwtMode;
@@ -96,7 +99,7 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
     }
     // BottleShip implements host thunks in its own PE address space. Passing the
     // real RAM limit lets the compiler specialize bounds and lookup-table addresses.
-    const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam);
+    const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam, options.warmCompiler);
     try {
         const cpuStateBase = machine.nativeAlloc(PAGE, PAGE);
         const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase);
@@ -520,6 +523,14 @@ export class WwtCpu {
 
     getTranslationStats() {
         return { ...this.machine.translationStats, contract: { ...this.contract }, untranslatable: [...this.untranslatable], peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
+    }
+
+    async enablePhysx(mode: PhysxMode, modules: () => Iterable<PhysxModule>) {
+        if (!(this.machine instanceof BottleShipMachine)) return;
+        const binding = await bindPhysx(this.machine, mode, modules);
+        if (!binding) return;
+        this.machine.setPhysx(binding);
+        return binding.stats;
     }
 
     prepareWarmPackage(url?: string, recording?: unknown, hot = false, deferDemand = false) {

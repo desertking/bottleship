@@ -17,7 +17,7 @@ RUST_HOST = "x86_64-unknown-linux-gnu"
 RUST_COMMIT = "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4"
 WINE_PROVIDER_SHA256 = "95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42"
 CI_REGISTRY = "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
-PATCHES = [ROOT / name for name in ("abi11-osr-preempt.patch", "abi11-pe-progress.patch", "abi11-x87-int64.patch", "abi11-smc.patch", "abi11-maskmov.patch", "abi11-x87-extended.patch", "abi11-x87-lazy-fallback.patch", "abi11-x87-inline.patch", "abi11-x87-stack-values.patch", "abi11-x87-pc24.patch", "abi11-x87-pc24-midpoint.patch", "abi11-x87-binary64-operands.patch", "abi11-x87-f32-load-product.patch", "abi11-x87-pc64-exact.patch", "abi11-instruction-coverage.patch", "abi11-x87-relaxed.patch", "abi11-x87-relaxed-stack.patch", "abi11-x87-relaxed-status.patch", "abi11-x87-relaxed-rounding.patch")]
+PATCHES = [ROOT / name for name in ("abi11-osr-preempt.patch", "abi11-pe-progress.patch", "abi11-x87-int64.patch", "abi11-smc.patch", "abi11-maskmov.patch", "abi11-x87-extended.patch", "abi11-x87-lazy-fallback.patch", "abi11-x87-inline.patch", "abi11-x87-stack-values.patch", "abi11-x87-pc24.patch", "abi11-x87-pc24-midpoint.patch", "abi11-x87-binary64-operands.patch", "abi11-x87-f32-load-product.patch", "abi11-x87-pc64-exact.patch", "abi11-instruction-coverage.patch", "abi11-x87-relaxed.patch", "abi11-x87-relaxed-stack.patch", "abi11-x87-relaxed-status.patch", "abi11-x87-relaxed-rounding.patch", "abi11-a2-exit-chain.patch")]
 
 
 def sha256(file):
@@ -28,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help=f"GitHub source archive at {REVISION}")
     parser.add_argument("output", type=Path, help="directory to write wwt_abi11.wasm")
+    parser.add_argument("--late-bound-pe", action="store_true")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="use an existing cargo-vendor directory")
     args = parser.parse_args()
@@ -71,11 +72,13 @@ def main():
 
         for patch in PATCHES:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
+        if args.late_bound_pe:
+            subprocess.run(["git", "apply", str(ROOT / "abi11-pe-late-bound.patch")], cwd=workspace, check=True)
         x87_command = ["cargo", "rustc", "--locked", "-p", "wwt-wasm", *build_options]
         link_x87(x87_command, workspace, env, fast=True)
 
         args.output.mkdir(parents=True, exist_ok=True)
-        dest = args.output / "wwt_abi11.wasm"
+        dest = args.output / ("wwt_abi11_pe.wasm" if args.late_bound_pe else "wwt_abi11.wasm")
         shutil.copyfile(artifact, dest)
         print(f"BottleShip ABI11 SHA-256 {sha256(dest)}  {dest}", flush=True)
 
