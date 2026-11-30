@@ -438,6 +438,31 @@ class LibHleManager {
         return patched;
     }
 
+    /** Older WWT snapshots restore the original prologues and the older thunk layout. */
+    rebindWwtEntryFiltersAfterRestore(): void {
+        const init = this.init;
+        const cpu = init?.getCpu();
+        const mem = init?.getMemory();
+        if (!init || !cpu?.machine || !mem) return;
+        const scheduler = System.getInstance().scheduler;
+        const activeIp = cpu.instruction_pointer[0] >>> 0;
+        for (const modules of this.matches.values()) {
+            for (const match of modules.values()) {
+                const functionMatches = match.functionMatches.filter(fn => {
+                    const decl = match.descriptor.functions[fn.name];
+                    if (!decl.wwt) return false;
+                    const handle = this.resolvePatch(match.descriptor.id, fn.name, match.module.name);
+                    if (!handle) return false;
+                    const entry = handle.targetAddress;
+                    if (!handle.originalBytes.every((byte, i) => mem[entry + i] === byte)) return false;
+                    const insideJump = (ip: number) => ip > entry && ip < entry + 5;
+                    return !insideJump(activeIp) && !scheduler.hasSavedIpInRange(entry + 1, entry + 5);
+                });
+                if (functionMatches.length) this.applyMatch({ ...match, functionMatches });
+            }
+        }
+    }
+
     private static virtualModuleId(libId: string, moduleName?: string): string {
         return moduleName ? `${libId}-hle@${moduleName}` : `${libId}-hle`;
     }

@@ -1595,6 +1595,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
     const outcome = await restorePendingAtEntry(true);
     flags.__bsSavestateRestored = outcome;
     if (outcome.kind !== 'restored') return;
+    libHleManager.rebindWwtEntryFiltersAfterRestore();
     if (process.v86 instanceof WwtEmulator) await process.loader.replayWwtPeImages(process.v86.cpu, boot.bytes);
     resumeRestoredServices();
     postToParent({ type: 'child_start_image_restored' });
@@ -2532,6 +2533,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         (globalThis as Record<string, unknown>).__bsSavestateRestored = outcome;
         if (outcome.kind === "restored") {
           restored = true;
+          libHleManager.rebindWwtEntryFiltersAfterRestore();
           await deferPe?.finishStartupPeAot(false);
           const process = system.process;
           if (requestedPhysx === "scan") await enablePhysx();

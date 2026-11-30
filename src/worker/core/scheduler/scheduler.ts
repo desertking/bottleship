@@ -4333,6 +4333,14 @@ export class Scheduler {
         return null;
     }
 
+    hasSavedIpInRange(start: number, end: number): boolean {
+        for (const thread of this.threads.values()) {
+            const ip = thread.context?.eip;
+            if (ip !== undefined && ip >= start && ip < end) return true;
+        }
+        return false;
+    }
+
     getAllThreadInfo(): Array<{ id: number; priority: number }> {
         const result: Array<{ id: number; priority: number }> = [];
         for (const t of this.threads.values()) {

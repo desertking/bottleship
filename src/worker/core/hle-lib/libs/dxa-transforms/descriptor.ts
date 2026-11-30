@@ -123,7 +123,7 @@ function resolveOne(view: ResolverModuleView, name: string): { entry: number; de
 function resolveKernel(view: ResolverModuleView): HookedFunctionMatch[] {
     const flags = globalThis as { __dxaTransformsHook?: boolean; __wwtDxaTransforms?: boolean };
     if (flags.__dxaTransformsHook === false) return [];
-    if (System.getInstance().process?.v86?.cpu?.machine && flags.__wwtDxaTransforms !== true) return [];
+    if (System.getInstance().process?.v86?.cpu?.machine && flags.__wwtDxaTransforms === false) return [];
     const found = [STORE, RESTORE, MULTIPLY].map(name => ({ name, hit: resolveOne(view, name) }));
     const first = found[0]!.hit;
     if (!first || found.some(f => !f.hit || f.hit.device !== first.device || f.hit.renderer !== first.renderer)) return [];
@@ -163,8 +163,9 @@ function resolveCall(view: ShadowView): Call | null {
     if (!mem || deviceAddr === 0 || deviceAddr + 4 > mem.length || rendererAddr + 4 > mem.length) return null;
     const device = devices.lookup(view.readU32(deviceAddr));
     if (!device || device.getSoftwareVertexProcessing()) return null;
-    const mode = view.readU32(rendererAddr) + RENDERER_CAPS + CAPS_MODE;
-    if (mode + 4 > mem.length) return null;
+    const renderer = view.readU32(rendererAddr);
+    const mode = renderer + RENDERER_CAPS + CAPS_MODE;
+    if (!renderer || mode + 4 > mem.length) return null;
     call.device = device;
     call.shader = view.readU32(mode) > SHADER_MODE_ABOVE;
     call.mem = mem;
@@ -176,7 +177,7 @@ const inRange = (mem: Uint8Array, ptr: number, len: number): boolean => ptr !== 
 /** The calling thread's x87 precision-control field is 00 (single, as Direct3D leaves it). */
 function callerRoundsToSingle(): boolean {
     const cw = getFpuControlWord((System.getInstance() as { process?: { v86?: unknown } }).process?.v86);
-    return cw !== null && (cw & 0x300) === 0;
+    return cw !== null && (cw & 0xf00) === 0;
 }
 
 const storeBytes = new Uint8Array(STORE_SHADER_LEN);
