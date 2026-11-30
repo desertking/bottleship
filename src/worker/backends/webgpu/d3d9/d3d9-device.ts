@@ -4446,10 +4446,13 @@ export class D3D9Device {
         return 0;
     }
 
-    captureLockedTextureBytes(texPtr: number, level: number): Uint8Array | null {
+    captureLockedTextureBytes(texPtr: number, level: number, borrowLevel0 = false): Uint8Array | null {
         const index = this.textures.getIndex(texPtr);
         if (index === null) return null;
-        if (level === 0) return this.textures.lockedLevelBytes(index, this.memory);
+        if (level === 0) {
+            const bytes = this.textures.lockedLevelView(index, this.memory);
+            return borrowLevel0 ? bytes : bytes?.slice() ?? null;
+        }
         const lock = this.mipLevelLocks.get(`${texPtr}:${level}`);
         if (!lock) return null;
         const levelWidth = Math.max(1, this.textures.getWidth(index) >>> level);
@@ -4461,11 +4464,11 @@ export class D3D9Device {
     unlockTextureBytes(
         texPtr: number,
         level: number,
+        options: boolean | { readOnly?: boolean; noDirtyUpdate?: boolean } | undefined,
         bytes: Uint8Array | null,
-        options: boolean | { readOnly?: boolean; noDirtyUpdate?: boolean } = false,
     ): number {
-        const readOnly = typeof options === "boolean" ? options : options.readOnly === true;
-        const noDirtyUpdate = typeof options === "boolean" ? false : options.noDirtyUpdate === true;
+        const readOnly = typeof options === "boolean" ? options : options?.readOnly === true;
+        const noDirtyUpdate = typeof options === "boolean" ? false : options?.noDirtyUpdate === true;
         const index = this.textures.getIndex(texPtr);
         if (index === null) return 0;
         if (level !== 0) {

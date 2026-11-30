@@ -157,6 +157,44 @@ describe("d3d9 split: recording wrapper", () => {
         expect(d3d9SplitStats()!.encodeErrors).toEqual({});
     });
 
+    test("texture unlock streams the bytes as the tail and skips read-only capture", () => {
+        const records: Rec[] = [];
+        const guest = new Uint8Array(1024).fill(37);
+        const captures: Array<[number, number, boolean]> = [];
+        class TextureFront extends FakeDevice {
+            captureLockedTextureBytes(ptr: number, level: number, borrowLevel0: boolean): Uint8Array {
+                captures.push([ptr, level, borrowLevel0]);
+                return guest;
+            }
+            unlockTexture(_ptr: number, _level: number, _mem: Uint8Array, _options?: unknown): number {
+                return 0;
+            }
+        }
+        const front = new TextureFront();
+        const dispatcher = dispatcherOf(records);
+        const tails: Array<Uint8Array | null> = [];
+        attachD3D9Split(front as never, null, {
+            ...dispatcher,
+            enqueuePayloadById: (id, method, slot, h2, h3, src, off, len, tail = null) => {
+                tails.push(tail);
+                return dispatcher.enqueuePayloadById(id, method, slot, h2, h3, src, off, len, tail);
+            },
+        }, null);
+        front.unlockTexture(0x4000, 0, guest, { noDirtyUpdate: true });
+        front.unlockTexture(0x4000, 0, guest, { readOnly: true });
+        front.unlockTexture(0x4000, 1, guest, true);
+        expect(captures).toEqual([[0x4000, 0, true]]);
+        expect(tails[0]?.buffer).toBe(guest.buffer);
+        expect(tails[0]?.byteOffset).toBe(guest.byteOffset);
+        expect(tails[0]?.byteLength).toBe(guest.byteLength);
+        expect(tails.slice(1)).toEqual([null, null]);
+        expect(records.map((record) => record.args)).toEqual([
+            [0x4000, 0, { noDirtyUpdate: true }, guest],
+            [0x4000, 0, { readOnly: true }, null],
+            [0x4000, 1, true, null],
+        ]);
+    });
+
     test("a captured view detached during the front's call is counted, not recorded as empty", () => {
         const records: Rec[] = [];
         const order: string[] = [];

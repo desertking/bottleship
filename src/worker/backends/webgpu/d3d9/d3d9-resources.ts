@@ -1062,11 +1062,11 @@ export class TextureStore {
         this.commitUnlock(index, memory.subarray(guestBase, guestBase + this.levelBytes(index)), opts);
     }
 
-    /** Level-0 bytes the lock exposed, as the guest left them (the split front's capture). */
-    lockedLevelBytes(index: number, memory: Uint8Array): Uint8Array | null {
+    /** Borrow the live level-0 lock bytes for a synchronous consumer. */
+    lockedLevelView(index: number, memory: Uint8Array): Uint8Array | null {
         const guestBase = this.guestPtrs[index];
         if (guestBase < 0 || this.lockedPtrs[index] === -1) return null;
-        return memory.slice(guestBase, guestBase + this.levelBytes(index));
+        return memory.subarray(guestBase, guestBase + this.levelBytes(index));
     }
 
     /** Unlock with level-0 bytes captured elsewhere (the split render twin). */

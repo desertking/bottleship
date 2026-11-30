@@ -106,8 +106,14 @@ const TRANSFORMS: Record<string, Transform> = {
         ["unlockVertexBufferBytes", [vbPtr, front.captureLockedVertexBytes(vbPtr as number)]],
     unlockIndexBuffer: (front, [ibPtr]) =>
         ["unlockIndexBufferBytes", [ibPtr, front.captureLockedIndexBytes(ibPtr as number)]],
-    unlockTexture: (front, [texPtr, level, _mem, options]) =>
-        ["unlockTextureBytes", [texPtr, level, front.captureLockedTextureBytes(texPtr as number, level as number), options]],
+    unlockTexture: (front, [texPtr, level, _mem, options]) => {
+        const lockOptions = options as boolean | { readOnly?: boolean } | undefined;
+        const readOnly = typeof lockOptions === "boolean" ? lockOptions : lockOptions?.readOnly === true;
+        // Level 0 keeps its guest bytes through UnlockRect. The stream copies the final
+        // argument directly into its queue before returning. Other levels free the lock.
+        const bytes = readOnly ? null : front.captureLockedTextureBytes(texPtr as number, level as number, true);
+        return ["unlockTextureBytes", [texPtr, level, options, bytes]];
+    },
     unlockCubeFace: (front, [cubePtr, face, level]) =>
         ["unlockCubeFaceBytes", [cubePtr, face, level,
             front.captureLockedCubeFaceBytes(cubePtr as number, face as number, level as number)]],
