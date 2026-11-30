@@ -442,8 +442,8 @@ class LibHleManager {
     rebindWwtEntryFiltersAfterRestore(): void {
         const init = this.init;
         const cpu = init?.getCpu();
-        const mem = init?.getMemory();
-        if (!init || !cpu?.machine || !mem) return;
+        const restoredBytes = init?.getMemory();
+        if (!init || !cpu?.machine || !restoredBytes) return;
         const scheduler = System.getInstance().scheduler;
         const activeIp = cpu.instruction_pointer[0] >>> 0;
         for (const modules of this.matches.values()) {
@@ -454,7 +454,7 @@ class LibHleManager {
                     const handle = this.resolvePatch(match.descriptor.id, fn.name, match.module.name);
                     if (!handle) return false;
                     const entry = handle.targetAddress;
-                    if (!handle.originalBytes.every((byte, i) => mem[entry + i] === byte)) return false;
+                    if (!handle.originalBytes.every((byte, i) => restoredBytes[entry + i] === byte)) return false;
                     const insideJump = (ip: number) => ip > entry && ip < entry + 5;
                     return !insideJump(activeIp) && !scheduler.hasSavedIpInRange(entry + 1, entry + 5);
                 });
