@@ -32,7 +32,7 @@ export interface DeploymentConfig {
     wwtWarmDeferDemand?: boolean;
     wwtHot?: boolean;
     spielerpakete?: boolean;
-    wwtPhysx?: "off" | "filter" | "bounds" | "shape";
+    wwtPhysx?: "off" | "filter" | "bounds" | "shape" | "scan";
     wwtAot?: "off";
     /** Worker flags set before the game boots, as names (true) or a name→value map. */
     workerFlags?: string[] | Record<string, unknown>;

@@ -15,6 +15,17 @@ fn normal_or_zero(x: f32) -> bool {
     x.is_normal() || x == 0.0
 }
 
+pub(super) fn pop_shadow(cpu: u32, slot: u32, value: f32) {
+    let bit = 1u8 << slot;
+    unsafe {
+        write_unaligned(with_exposed_provenance_mut((cpu + 96 + 8 * slot) as usize), f64::from(value));
+        let tag = load::<u16>(cpu + 92) & !u16::from(bit);
+        write_unaligned(with_exposed_provenance_mut((cpu + 92) as usize), tag);
+        let int_valid = load::<u8>(cpu + 576) & !bit;
+        write_unaligned(with_exposed_provenance_mut((cpu + 576) as usize), int_valid);
+    }
+}
+
 fn xmm_scalar(cpu: u32, index: u32, value: f32) {
     let offset = cpu + 224 + index * 16;
     store(offset, value.to_bits());
@@ -115,14 +126,7 @@ pub extern "C" fn shape_bounds(cpu: u32, limit: u32, map: u32, sites: u32) -> u3
     store(sp - 8, sites.test_return);
     store(sp - 4, query_box);
 
-    let bit = 1u8 << slot;
-    unsafe {
-        write_unaligned(with_exposed_provenance_mut((cpu + 96 + 8 * slot) as usize), f64::from(half[2]));
-        let tag = load::<u16>(cpu + 92) & !u16::from(bit);
-        write_unaligned(with_exposed_provenance_mut((cpu + 92) as usize), tag);
-        let int_valid = load::<u8>(cpu + 576) & !bit;
-        write_unaligned(with_exposed_provenance_mut((cpu + 576) as usize), int_valid);
-    }
+    pop_shadow(cpu, slot, half[2]);
     xmm_scalar(cpu, 0, last);
     xmm_scalar(cpu, 1, negative[2]);
     let hit = u32::from(overlap);

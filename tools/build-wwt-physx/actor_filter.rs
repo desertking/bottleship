@@ -7,6 +7,8 @@ use core::ptr::{
 mod shape_transform;
 #[cfg(physx_shape_bounds)]
 mod shape_bounds;
+#[cfg(physx_shape_pair)]
+mod shape_pair;
 
 #[cfg(all(physx_shape_transform, physx_shape_bounds))]
 #[unsafe(no_mangle)]

@@ -1,3 +1,5 @@
+import scanUrl from "./shape_pair.wasm?url";
+import scanSignature from "./shape_pair.json";
 import filterUrl from "./actor_filter.wasm?url";
 import boundsUrl from "./shape_bounds.wasm?url";
 import fusedUrl from "./shape_transform_bounds.wasm?url";
@@ -6,7 +8,7 @@ import boundsSignature from "./shape_bounds.json";
 import transformSignature from "./shape_transform.json";
 import type { BottleShipMachine } from "../machine";
 
-export type PhysxMode = "filter" | "bounds" | "shape";
+export type PhysxMode = "filter" | "bounds" | "shape" | "scan";
 
 interface Signature {
     root: number;
@@ -28,11 +30,11 @@ export interface PhysxModule {
 }
 
 export function physxMode(value: unknown): PhysxMode | undefined {
-    if (value === "filter" || value === "bounds" || value === "shape") return value;
+    if (value === "filter" || value === "bounds" || value === "shape" || value === "scan") return value;
     return undefined;
 }
 
-function matchCode(bytes: Uint8Array, signature: Signature, root: number, section: Section, fixedLayout = false) {
+function matchCode(bytes: Uint8Array, signature: Pick<Signature, "root" | "blocks">, root: number, section: Section, fixedLayout = false) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const ids = new Map([[signature.root, root]]);
     const pages = new Set<number>();
@@ -82,7 +84,9 @@ type Kernel = (cpu: number, limit: number, storeMap: number, sites: number) => n
 
 export async function bindPhysx(machine: BottleShipMachine, mode: PhysxMode, modules: () => Iterable<PhysxModule>) {
     if (machine.abi.version !== 11 || !machine.compiler.relaxedX87 || !machine.wallClock || machine.guestOffset) return;
-    const url = mode === "shape" ? fusedUrl : mode === "bounds" ? boundsUrl : filterUrl;
+    const scan = mode === "scan";
+    const fuseShape = scan || mode === "shape";
+    const url = scan ? scanUrl : fuseShape ? fusedUrl : mode === "bounds" ? boundsUrl : filterUrl;
     const response = await fetch(url);
     if (!response.ok) throw new Error(`PhysX Wasm: HTTP ${response.status}`);
     const wasm = await WebAssembly.compile(await response.arrayBuffer());
@@ -95,6 +99,7 @@ export async function bindPhysx(machine: BottleShipMachine, mode: PhysxMode, mod
     });
 
     let split: number | undefined;
+    const outerEntry = 0xacae84;
     let shapeSites: number[] = [];
     if (mode !== "filter") {
         const shapeRoutine = actor.ids.get(0xae11b0);
@@ -104,7 +109,7 @@ export async function bindPhysx(machine: BottleShipMachine, mode: PhysxMode, mod
         bounds.pages.forEach(page => actor.pages.add(page));
         split = boundsSignature.root;
         shapeSites = boundsSignature.sites;
-        if (mode === "shape") {
+        if (fuseShape) {
             const transform = matchCode(bytes, transformSignature, shapeRoutine + 0x97, actor.section);
             if (!transform) return;
             const transformSites = transformSignature.sites.map((site, i) => {
@@ -118,6 +123,12 @@ export async function bindPhysx(machine: BottleShipMachine, mode: PhysxMode, mod
         }
     }
 
+    if (scan) {
+        if (actor.root !== actorSignature.root) return;
+        const pair = matchCode(bytes, scanSignature, scanSignature.root, actor.section, true);
+        if (!pair) return;
+        pair.pages.forEach(page => actor.pages.add(page));
+    }
     for (const page of actor.pages) {
         const pc = page * 4096;
         if (machine.canWriteCode?.(pc) !== false || machine.canExecute?.(pc) === false) return;
@@ -129,26 +140,39 @@ export async function bindPhysx(machine: BottleShipMachine, mode: PhysxMode, mod
         new Uint32Array(machine.memory.buffer, address, sites.length).set(sites);
         return (cpu: number) => fn(cpu, machine.guestLimit, machine.storeMap, address);
     };
-    const filter = bind(exports.actor_filter as Kernel, actorSites);
-    const stats = { mode, active: true, filterHits: 0, filterFallback: 0, shapeHits: 0, shapeFallback: 0 };
+    const filter = scan
+        ? bind(exports.actor_shape_scan as Kernel, [...actorSites, ...shapeSites, 1])
+        : bind(exports.actor_filter as Kernel, actorSites);
+    const stats = { mode, active: true, filterHits: 0, filterFallback: 0, shapeHits: 0, shapeFallback: 0, outerHits: 0, aotEntries: 0, aotError: undefined as string | undefined };
     const entries = new Map([[actor.root, (cpu: number) => {
-        if (!stats.active) return 0;
+        if (!stats.active || machine.hasGuestMmio) return 0;
         const next = filter(cpu);
         if (next) stats.filterHits++;
         else stats.filterFallback++;
         return next;
     }]]);
     if (split !== undefined) {
-        const shape = bind((mode === "shape" ? exports.shape_transform_bounds : exports.shape_bounds) as Kernel, shapeSites);
+        const shape = bind((fuseShape ? exports.shape_transform_bounds : exports.shape_bounds) as Kernel, shapeSites);
         entries.set(split, cpu => {
-            if (!stats.active) return 0;
+            if (!stats.active || machine.hasGuestMmio) return 0;
             const next = shape(cpu);
             if (next && next !== boundsSignature.root) stats.shapeHits++;
             else stats.shapeFallback++;
             return next;
         });
     }
-    return { pages: actor.pages, entries, split, stats };
+    const splits = split === undefined ? [] : [split];
+    if (scan) {
+        const outer = exports.actor_query_next as Kernel;
+        entries.set(outerEntry, cpu => {
+            if (!stats.active || machine.hasGuestMmio) return 0;
+            const next = outer(cpu, machine.guestLimit, machine.storeMap, 0);
+            if (next) stats.outerHits++;
+            return next;
+        });
+        splits.push(outerEntry);
+    }
+    return { pages: actor.pages, entries, aotEntries: [...entries.keys()], splits, stats };
 }
 
 export type PhysxBinding = NonNullable<Awaited<ReturnType<typeof bindPhysx>>>;

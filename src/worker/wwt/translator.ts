@@ -76,6 +76,8 @@ interface TranslatorExports {
     wwt_pe_aot_policy_version?(): number;
     wwt_translate_pe: TranslatePe;
     wwt_translate_pe_with_progress?: TranslatePe;
+    wwt_translate_pe_late_bound?(file: number, length: number, profile: number, profileCount: number,
+        targets: number, retained: number, optLevel: number, flags: number): number;
     wwt_translate(code: number, length: number, base: bigint, entries: number, entryCount: number,
         known: number, knownCount: number, optLevel: number, flags: number): number;
 }
@@ -201,23 +203,31 @@ export class WwtCompiler {
         }
     }
 
-    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true): Uint8Array<ArrayBuffer> {
+    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true,
+        lateBound?: { targets: number[]; retained: Uint32Array }): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         const policy = ex.wwt_pe_aot_policy_version?.() ?? 0;
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
             throw new Error("WWT compiler lacks the requested PE AOT policy");
         }
+        if (lateBound && (pageLocal || !ex.wwt_translate_pe_late_bound)) {
+            throw new Error("WWT compiler lacks late-bound PE translation");
+        }
+        const entries = lateBound ? [...lateBound.targets, ...profile, ...lateBound.retained] : profile;
         const input = ex.wwt_alloc(file.length);
-        const profileBytes = Math.max(profile.length, 1) * 8;
+        const profileBytes = Math.max(entries.length, 1) * 8;
         const seeds = ex.wwt_alloc(profileBytes);
         try {
             new Uint8Array(ex.memory.buffer, input, file.length).set(file);
             const view = new DataView(ex.memory.buffer, seeds, profileBytes);
-            profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
+            entries.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
             const flags = this.flags(guestLimit, guestMmio) |
                 (this.abi.version === 11 ? 0 : pageLocal ? FLAG_PAGE_LOCAL_PE : FLAG_LINKED_PE);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
-            const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags));
+            const wasm = this.invokeTranslation(() => lateBound
+                ? ex.wwt_translate_pe_late_bound!(input, file.length, seeds, entries.length,
+                    lateBound.targets.length, lateBound.retained.length, 1, flags)
+                : translate(input, file.length, seeds, entries.length, 1, flags));
             if (wasm.length === 0) throw new Error("WWT could not translate the linked PE");
             return wasm;
         } finally {
