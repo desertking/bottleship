@@ -58,5 +58,9 @@ export const gdiplusModule: ModuleDescriptor = {
         makeFunc("GdipGetFontUnit", 2),
         makeFunc("GdipGetFontHeight", 3),
         makeFunc("GdipGetFontHeightGivenDPI", 3),
+        makeFunc("GdipCreateFromHDC", 2),
+        makeFunc("GdipGetDpiX", 2),
+        makeFunc("GdipGetDpiY", 2),
+        makeFunc("GdipGetLogFontW", 3),
     ]
 };

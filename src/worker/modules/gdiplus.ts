@@ -51,6 +51,10 @@ const bundledLineMetrics = new Map([
 const knownBundledFamilies = new Set(bundledFontFamilies().map(name => name.toLowerCase()));
 const displayDpi = 96;
 
+function sizeInPixels(font: GpFont, dpi: number): number {
+    return font.size * [1, 1, 1, dpi / 72, dpi, dpi / 300, dpi / 25.4][font.unit];
+}
+
 // PixelFormat constants
 const PixelFormat32bppARGB = 0x0026200A;
 const PixelFormat32bppRGB  = 0x00022009;
@@ -289,13 +293,28 @@ export class GdiPlus implements IModule {
             const font = fontFor(handle);
             if (!font || !out || !Number.isFinite(dpi) || dpi <= 0) return InvalidParameter;
             // World, display, pixel, point, inch, document (1/300in), millimeter.
-            const pixelsPerUnit = [1, dpi / 75, 1, dpi / 72, dpi, dpi / 300, dpi / 25.4][font.unit];
-            const height = font.size * pixelsPerUnit * font.family.spacing / font.family.em;
+            const height = sizeInPixels(font, dpi) * font.family.spacing / font.family.em;
             return Mem.writeFloat32(out >>> 0, height) ? Ok : InvalidParameter;
         };
         this.exports.GdipGetFontHeight = (_ctx, _mem, [handle, _graphics, out]) => writeHeight(handle, displayDpi, out);
         this.exports.GdipGetFontHeightGivenDPI = (_ctx, _mem, [handle, dpi, out]) =>
             writeHeight(handle, readFloatArg(dpi), out);
+        this.exports.GdipGetLogFontW = (_ctx, _mem, [handle, graphics, out]) => {
+            const font = fontFor(handle);
+            if (!font || !this.gpGraphics.has(graphics >>> 0) || !out) return InvalidParameter;
+            const logFont = new Uint8Array(92);
+            const view = new DataView(logFont.buffer);
+            view.setInt32(0, -Math.round(sizeInPixels(font, displayDpi)), true);
+            view.setInt32(16, font.style & 1 ? 700 : 400, true);
+            logFont[20] = (font.style >>> 1) & 1;
+            logFont[21] = (font.style >>> 2) & 1;
+            logFont[22] = (font.style >>> 3) & 1;
+            logFont[23] = 1; // DEFAULT_CHARSET
+            for (let i = 0; i < Math.min(font.family.name.length, 31); i++) {
+                view.setUint16(28 + i * 2, font.family.name.charCodeAt(i), true);
+            }
+            return Mem.writeBytes(out >>> 0, logFont) ? Ok : InvalidParameter;
+        };
     }
 
     registerSavestate(): () => void {
@@ -322,6 +341,20 @@ export class GdiPlus implements IModule {
         this.process = process;
         const self = this;
         this.registerFontExports();
+        this.exports.GdipCreateFromHDC = (_ctx, _mem, [hdc, out]) => {
+            const canvas = System.getInstance().gdiContext.getCanvasForHDC(hdc >>> 0);
+            const ctx = canvas?.getContext("2d");
+            if (!canvas || !ctx || !out) return InvalidParameter;
+            const handle = this.allocHandle();
+            if (!Mem.writeUint32(out >>> 0, handle)) return InvalidParameter;
+            this.gpGraphics.set(handle, { handle, canvas, ctx, sourceImage: 0 });
+            return Ok;
+        };
+        const getDpi: ThunkImplementation = (_ctx, _mem, [handle, out]) =>
+            this.gpGraphics.has(handle >>> 0) && out && Mem.writeFloat32(out >>> 0, displayDpi)
+                ? Ok : InvalidParameter;
+        this.exports.GdipGetDpiX = getDpi;
+        this.exports.GdipGetDpiY = getDpi;
 
         // ---------------------------------------------------------------
         // GdiplusStartup / GdiplusShutdown
