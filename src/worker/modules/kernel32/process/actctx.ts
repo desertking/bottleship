@@ -15,6 +15,7 @@ import { APIRegistry } from '../../../core/api-registry';
 import { hleImageBase } from '../../../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
 import { findResourceInPE, getFirstResourceId } from '../resource';
+import { asBufferSource } from '../../../../dom-buffer';
 
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_SXS_SECTION_NOT_FOUND = 14100;
@@ -287,8 +288,8 @@ function readManifestFromModule(mem: Uint8Array, moduleBase: number, resourceId?
         const entry = findResourceInPE(mem, moduleBase, RT_MANIFEST, id);
         if (!entry) continue;
         const start = entry.moduleBase + entry.dataRVA;
-        const bytes = mem.slice(start, start + entry.size);
-        let text = new TextDecoder('utf-8').decode(bytes);
+        const bytes = mem.subarray(start, start + entry.size);
+        let text = new TextDecoder('utf-8').decode(asBufferSource(bytes));
         if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
         text = text.replace(/^\uFEFF/, '').trim();
         if (text.length > 0) return text;
@@ -768,7 +769,7 @@ export async function readExternalManifest(exeBase: number): Promise<string | un
     const size = fs.getFileSize(manifestPath);
     const bytes = size > 0 ? await fs.read(handle, size) : null;
     if (!bytes || bytes.length === 0) return undefined;
-    return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+    return new TextDecoder('utf-8').decode(asBufferSource(bytes)).replace(/^\uFEFF/, '');
 }
 
 export function createActCtxExports(): Record<string, ThunkImplementation> {
