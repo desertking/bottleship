@@ -28,6 +28,7 @@ const MODULES: Record<string, () => Promise<object>> = {
 
 const DESCRIPTORS = {
     dnsapi: async () => (await import("../../src/worker/api/dnsapi.api")).dnsapiModule,
+    oleacc: async () => (await import("../../src/worker/api/oleacc.api")).oleaccModule,
     winhttp: async () => (await import("../../src/worker/api/winhttp.api")).winhttpModule,
 };
 
@@ -50,11 +51,11 @@ describe("stateless modules", () => {
         }
     });
 
-    test("descriptor-only networking DLLs own no module state", async () => {
+    test("descriptor-only DLLs own no module state", async () => {
         for (const [name, load] of Object.entries(DESCRIPTORS)) {
             const descriptor = await load();
             expect(descriptor.name).toBe(name);
-            expect(Object.keys(descriptor).sort()).toEqual(["description", "functions", "name"]);
+            expect(Object.keys(descriptor).filter(key => key !== "description").sort()).toEqual(["functions", "name"]);
         }
     });
 

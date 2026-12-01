@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import { D3D8DeviceAdapter } from '../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter';
 import { D3D8_DEVICE_FIELDS, captureD3D8State, restoreD3D8State } from '../../src/worker/modules/d3d8/savestate';
 import {
@@ -6,7 +6,8 @@ import {
 } from '../../src/worker/modules/d3d8/shared-state';
 import { d3d8SceneState } from '../../src/worker/modules/d3d8/device-lifecycle';
 import { d3d8OpenBitmapLocks } from '../../src/worker/modules/d3d8/resources';
-import type { DirectDrawSurfaceState } from '../../src/worker/modules/ddraw/com-objects';
+import type { BitmapTextureSurface, DirectDrawSurfaceState } from '../../src/worker/modules/ddraw/com-objects';
+import { guestMemoryBytes } from '../../src/worker/core/memory/guest-bytes';
 
 const renderer = () => ({ setFfpFilterVocabulary() {}, setGuestRequestedMsaa() {} }) as never;
 
@@ -58,6 +59,31 @@ describe('d3d8 savestate participant', () => {
         const second = captureD3D8State();
         for (const st of first.surfaces) if (st.mode === 'GPU_ONLY') st.mode = 'CPU';
         expect(second).toEqual(first);
+    });
+
+    it('decodes split texture pixels from the restored guest storage', async () => {
+        resetD3D8SharedState();
+        const memory = new Uint8Array(0x4000);
+        const guestBytes = spyOn(guestMemoryBytes, 'view').mockReturnValue(memory);
+        try {
+            const front = new D3D8DeviceAdapter(renderer(), 4, 4, undefined, 'front');
+            const desc = { width: 4, height: 4, format: 21, renderTarget: false };
+            const texture = front.registerTexture(0x600, desc, 0x200) as BitmapTextureSurface;
+            memory.set([61, 43, 29, 255], 0x200);
+            front.noteTextureCpuWrite(0x600);
+            expect([...texture.rgbaScratch.slice(0, 4)]).not.toEqual([29, 43, 61, 255]);
+            devices.set(0x800, front);
+            const snapshot = captureD3D8State();
+
+            resetD3D8SharedState();
+            await restoreD3D8State(snapshot, async () => ({ renderer: renderer(), backend: undefined as never }));
+            const restored = devices.get(0x800)!.texSurfaces.get(0x600)! as BitmapTextureSurface;
+            expect([...restored.rgbaScratch.slice(0, 4)]).toEqual([29, 43, 61, 255]);
+            expect(restored.contentVersion).toBe(texture.contentVersion);
+        } finally {
+            guestBytes.mockRestore();
+            resetD3D8SharedState();
+        }
     });
 
     it('resolves saved render-target aliases, the back buffer and mip levels by COM pointer', async () => {
