@@ -1667,12 +1667,7 @@ export class VirtualFileSystem {
         const romSizeExact = this.romUncompressedSize(fullExact);
         const overlaySizeExact = this.overlay?.getSize(fullExact);
         if (overlaySizeExact !== undefined) {
-            // Shadowed (truncated/created-fresh) overlay size is authoritative — never report
-            // the larger ROM size (that would be a phantom EOF the game reads past the data).
-            if (romSizeExact > overlaySizeExact && !this.overlay!.isShadowed(fullExact)) {
-                return romSizeExact;
-            }
-            return overlaySizeExact;
+            return this.overlayFileSize(fullExact, overlaySizeExact, romSizeExact);
         }
         if (romSizeExact > 0) return romSizeExact;
 
@@ -1682,14 +1677,16 @@ export class VirtualFileSystem {
             const overlaySize = this.overlay?.getSize(full);
             const romSize = this.romUncompressedSize(full);
             if (overlaySize !== undefined) {
-                if (romSize > overlaySize && !this.overlay!.isShadowed(full)) {
-                    return romSize;
-                }
-                return overlaySize;
+                return this.overlayFileSize(full, overlaySize, romSize);
             }
             if (romSize > 0) return romSize;
         }
         return 0;
+    }
+
+    private overlayFileSize(path: string, storedSize: number, romSize = this.romUncompressedSize(path)): number {
+        // Partial writes keep the ROM tail. Truncation makes the overlay EOF authoritative.
+        return romSize > storedSize && !this.overlay!.isShadowed(path) ? romSize : storedSize;
     }
 
     private romUncompressedSize(fullPath: string): number {
@@ -1862,6 +1859,7 @@ export class VirtualFileSystem {
 
         if (this.overlay) {
             for (const entry of this.overlay.listDirectory(full)) {
+                if (entry.kind === "file") entry.size = this.overlayFileSize(entry.path, entry.size);
                 entries.set(entry.name.toLowerCase(), entry);
             }
         }
@@ -1902,7 +1900,7 @@ export class VirtualFileSystem {
                     path: ov.path,
                     name: basename(ov.path),
                     kind: ov.kind,
-                    size: ov.kind === "dir" ? 0 : ov.size,
+                    size: ov.kind === "dir" ? 0 : this.overlayFileSize(full, ov.size),
                     source: "overlay",
                     ...(ov.modifiedUtcMs !== undefined ? { modifiedUtcMs: ov.modifiedUtcMs } : {}),
                 };
