@@ -3,6 +3,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { parseVsdDeclaration } from "../../src/worker/backends/webgpu/d3d8/vsd-parser";
+import { readShaderTokens } from "../../src/worker/backends/webgpu/d3d8/d3d8-shader-registry";
 import { declToSyntheticFvf } from "../../src/worker/backends/webgpu/d3d8/decl-to-ffp";
 import { compileVertexShader, compilePixelShader, linkProgram } from "../../src/worker/backends/webgpu/d3d9/shader/index";
 import { Op, RegType } from "../../src/worker/backends/webgpu/d3d9/shader/sm-enums";
@@ -42,6 +43,32 @@ const TWO_STREAM_DECL = new Uint32Array([
     D3DVSD_REG(D3DVSDE_TEXCOORD0 + 1, D3DVSDT_FLOAT2),
     D3DVSD_END,
 ]);
+
+describe("D3D8 shader function extent", () => {
+    function guestMemory(tokens: number[]): Uint8Array {
+        const bytes = new Uint8Array(4 * (tokens.length + 1));
+        const view = new DataView(bytes.buffer);
+        tokens.forEach((value, i) => view.setUint32(4 + i * 4, value, true));
+        return bytes;
+    }
+
+    test("reads a shader beyond 256 tokens", () => {
+        const mov = [Op.MOV, 0x800f0000, 0x90e40000];
+        const program = [0xfffe0101, ...Array.from({ length: 90 }, () => mov).flat(), 0x0000ffff];
+        const tokens = readShaderTokens(4, guestMemory(program));
+        expect(Array.from(tokens)).toEqual(program);
+        expect(compileVertexShader(tokens).prog.instructions).toHaveLength(90);
+    });
+
+    test("skips apparent END tokens inside comments", () => {
+        const program = [0xfffe0101, 0x0002fffe, 0x0000ffff, 0xdeadffff, 0x0000ffff];
+        expect(Array.from(readShaderTokens(4, guestMemory([...program, 123])))).toEqual(program);
+    });
+
+    test("rejects an unterminated stream at the guest memory boundary", () => {
+        expect(readShaderTokens(4, guestMemory([0xfffe0101, 0x0001fffe, 0x0000ffff]))).toHaveLength(0);
+    });
+});
 
 describe("d3d8-vsd-macros", () => {
     test("match d3d8types.h encoding", () => {

@@ -10,6 +10,7 @@ import {
     CompiledPs,
     RawVertexElement,
 } from "../d3d9/shader";
+import { d3dShaderTokenCount } from "../d3d9/shader/bytecode-extent";
 import { parseVsdDeclaration } from "./vsd-parser";
 import { legacyZBias } from "../ddraw/depth-bias";
 import {
@@ -314,20 +315,18 @@ export class D3D8ShaderRegistry {
     }
 }
 
-/** A shader function's tokens through its END token (at most 256), copied out of guest memory. */
+/** Copy a complete shader function, including END, from guest memory. */
 export function readShaderTokens(bytecodePtr: number, mem: Uint8Array): Uint32Array {
-    if (!bytecodePtr) return new Uint32Array(0);
+    const start = bytecodePtr >>> 0;
+    if (!start) return new Uint32Array(0);
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const tokens = new Uint32Array(256);
-    let count = 0;
-    for (let i = 0; i < 256; i++) {
-        const addr = bytecodePtr + i * 4;
-        if (addr + 4 > mem.byteLength) break;
-        const token = view.getUint32(addr, true);
-        tokens[count++] = token;
-        if ((token & 0xffff) === 0xffff) break;
-    }
-    return tokens.subarray(0, count);
+    const limit = Math.floor((mem.byteLength - start) / 4);
+    const readToken = (index: number) => view.getUint32(start + index * 4, true);
+    const count = d3dShaderTokenCount(readToken, limit);
+    if (count === null) return new Uint32Array(0);
+    const tokens = new Uint32Array(count);
+    for (let i = 0; i < count; i++) tokens[i] = readToken(i);
+    return tokens;
 }
 
 /** Exported for unit tests — build pipeline cache key from D3D8 render state. */
