@@ -96,6 +96,22 @@ export async function noteBootIdentity(input: {
         }
     };
     await addLegacyLayout(layout, false);
+    // Existing snapshots carry their own thunk table. Recognize the layout
+    // before these static upstream exports were registered during boot.
+    const upstreamExports = new Set([
+        'gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex',
+        'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream',
+    ]);
+    const beforeNewExports: Array<[number, string]> = [];
+    let newExports = 0;
+    for (const [id, name] of thunks) {
+        if (upstreamExports.has(name.toLowerCase())) newExports++;
+        else beforeNewExports.push([id - newExports, name]);
+    }
+    if (newExports) {
+        thunks = beforeNewExports;
+        await addLegacyLayout({ thunks, modules });
+    }
     const beforeUpstreamSync = new Set([
         'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',
         'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
