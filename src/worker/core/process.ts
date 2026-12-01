@@ -170,6 +170,9 @@ export class MemoryManager {
         for (const [addr, size, bucket] of state.allocs) {
             this.allocs.setSize(addr, size);
             if (bucket !== null) this.allocs.setBucket(addr, bucket);
+            // Sparse RAM restore zeros omitted chunks. Live allocations can
+            // receive guest writes without another allocator handout.
+            markGuestPagesDirty(addr, size);
         }
         this.totalAllocated = state.totalAllocated;
         this.currentBytes = state.currentBytes;

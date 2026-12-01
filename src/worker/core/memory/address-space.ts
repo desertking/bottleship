@@ -151,6 +151,9 @@ export class AddressSpace {
         }
         this.invalidateRegionIndex();
         for (const r of this.regions) {
+            // Restored mappings can receive writes even if their snapshot
+            // bytes were all zero. Layout buckets only describe reservations.
+            if (r.owner !== "Layout") markGuestPagesDirty(r.base, r.size);
             if (isWriteMapFastRegion(r.kind, r.perms)) setWriteMapBase(r.base, r.size, true);
         }
     }
