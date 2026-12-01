@@ -103,15 +103,22 @@ export async function noteBootIdentity(input: {
         'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream',
     ]);
     const beforeNewExports: Array<[number, string]> = [];
+    const priorMprImports = new Map<number, readonly string[]>();
     let newExports = 0;
     for (const [id, name] of thunks) {
         if (upstreamExports.has(name.toLowerCase())) newExports++;
         else beforeNewExports.push([id - newExports, name]);
+        const imports = input.legacyMprImports?.get(id);
+        if (imports) {
+            const previousId = id - newExports;
+            priorMprImports.set(previousId, [...(priorMprImports.get(previousId) ?? []), ...imports]);
+        }
     }
     if (newExports) {
         thunks = beforeNewExports;
         await addLegacyLayout({ thunks, modules });
     }
+    const legacyMprImports = newExports ? priorMprImports : input.legacyMprImports;
     const beforeUpstreamSync = new Set([
         'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',
         'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
@@ -133,12 +140,12 @@ export async function noteBootIdentity(input: {
         const key = `${alias}:${fn}`;
         if (alias === 'mpr' || beforeUpstreamSync.has(key)) added++;
         else earlier.push([id - added, name]);
-        for (const legacy of input.legacyMprImports?.get(id) ?? []) {
+        for (const legacy of legacyMprImports?.get(id) ?? []) {
             earlier.push([id - --added, legacy]);
         }
     }
     const earlierModules = modules.filter(name => name.toLowerCase().replace(/\.dll$/, '') !== 'mpr');
-    if (added || input.legacyMprImports?.size || earlierModules.length !== modules.length) {
+    if (added || legacyMprImports?.size || earlierModules.length !== modules.length) {
         thunks = earlier;
         modules = earlierModules;
         await addLegacyLayout({ thunks, modules });
