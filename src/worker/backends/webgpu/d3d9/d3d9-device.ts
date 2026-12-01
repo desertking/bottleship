@@ -9467,6 +9467,8 @@ export class D3D9Device {
         }
         if (guestSide) {
             const renderSvc = System.getInstance().services.render;
+            // A restored split device from an older snapshot may have lost its presenter identity.
+            if (!renderSvc.getActive()) renderSvc.setActive(this.renderTwin ?? this);
             // A handed-off frame brings the canvas edge with it when it reaches the screen,
             // and an in-process twin that draws to the canvas brings it itself (above).
             if (this.splitFramesRemote || this.renderTwin) renderSvc.notifyGuestPresent();

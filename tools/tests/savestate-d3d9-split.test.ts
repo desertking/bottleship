@@ -46,9 +46,13 @@ describe("a split device", () => {
         const device = devices.get(r.devicePtr)!;
         expect(device.role).toBe("front");
         expect(device.renderTwin).not.toBeNull();
+        const render = System.getInstance().services.render;
+        expect(render.getActive()).toBe(device.renderTwin);
         expect(d3d9SplitAudit([device]).differences).toEqual([]);
         const first = await viaFreshWorker(r);
+        expect(first.saved.renderActive).toBe(r.devicePtr);
         const loaded = devices.get(r.devicePtr)!;
+        expect(System.getInstance().services.render.getActive()).toBe(loaded.renderTwin);
         expect(loaded).not.toBe(device);
         expect(loaded.role).toBe("front");
         expect(loaded.renderTwin).not.toBeNull();

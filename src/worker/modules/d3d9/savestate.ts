@@ -498,7 +498,10 @@ export function captureD3D9(io: Io): D3D9SavedState {
 
     const active = System.getInstance().services.render.getActive();
     let renderActive = 0;
-    for (const [ptr, device] of devices.entries()) if ((device as unknown) === active) renderActive = ptr;
+    for (const [ptr, device] of devices.entries()) {
+        // An in-process split presents through the twin, but only the front has a COM pointer.
+        if (device === active || (device.renderTwin && device.renderTwin === active)) renderActive = ptr;
+    }
     const hasDevices = savedDevices.length > 0;
     const cursors = hasDevices ? captureDeviceCursors() : null;
     if (cursors) cursors.cursors = cursors.cursors.filter(c => devices.has(c.devicePtr));
@@ -836,7 +839,7 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     if (state.cursors) restoreDeviceCursors(state.cursors);
     if (state.renderActive !== 0) {
         const active = devices.get(state.renderActive);
-        if (active) render.setActive(active as never);
+        if (active) render.setActive(active.renderTwin ?? active);
     } else if (state.devices.length > 0) {
         render.setActive(null);
     }
