@@ -189,6 +189,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("memset", 3),
         makeFunc("memcpy", 3),
         makeFunc("memmove", 3),
+        makeFunc("_swab", 3),
         makeFunc("strlen", 1),
         makeFunc("strcpy", 2),
         makeFunc("strncpy", 3),

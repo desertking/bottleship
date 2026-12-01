@@ -474,6 +474,8 @@ export class Msvcrt implements IModule {
         exports["memset"] = (ctx, mem, args) => this.memset(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memcpy"] = (ctx, mem, args) => this.memcpy(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memmove"] = (ctx, mem, args) => this.memmove(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+        exports["_swab"] = (_ctx, _mem, [src = 0, dest = 0, count = 0]) =>
+            this.swab(src, dest, count | 0);
 
         exports["strlen"] = (ctx, mem, args) => this.strlen(args[0] ?? 0);
         exports["strcpy"] = (ctx, mem, args) => this.strcpy(args[0] ?? 0, args[1] ?? 0);
@@ -2011,6 +2013,20 @@ export class Msvcrt implements IModule {
         // One native memmove — Mem.memmove is overlap-correct, so no staging copy.
         Mem.memmove(dest, src, size);
         return dest >>> 0;
+    }
+
+    private swab(src: number, dest: number, count: number): number {
+        if (!src || !dest || count < 0) {
+            this.setErrno(22);
+            return 0;
+        }
+        for (let offset = 0; offset + 1 < count; offset += 2) {
+            const pair = Mem.readUint16(src + offset);
+            if (pair === null || !Mem.writeUint16(dest + offset, (pair >>> 8) | ((pair & 0xff) << 8))) {
+                break;
+            }
+        }
+        return 0;
     }
 
     private strlen(ptr: number): number {
