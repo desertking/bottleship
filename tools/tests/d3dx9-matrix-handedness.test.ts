@@ -47,3 +47,43 @@ test("MatrixInverse inverts a translate-scale and reports the determinant", () =
     for (let i = 0; i < 16; i++) view.setFloat32(M + i * 4, 0, true);
     expect(math["D3DXMatrixInverse"]!({} as never, mem, [OUT, 0, M])).toBe(0);
 });
+
+test("X and Z rotation use the D3DX row-vector signs", () => {
+    expect(math["D3DXMatrixRotationX"]!({} as never, mem, [OUT, bits(Math.PI / 2)])).toBe(OUT);
+    expect(matrix()).toEqual([1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1]);
+    expect(math["D3DXMatrixRotationZ"]!({} as never, mem, [OUT, bits(Math.PI / 2)])).toBe(OUT);
+    expect(matrix()).toEqual([0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+});
+
+test("matrix scaling writes the signed scales into a complete affine matrix", () => {
+    expect(math["D3DXMatrixScaling"]!({} as never, mem, [OUT, bits(-2), bits(0.5), bits(0)])).toBe(OUT);
+    expect(matrix()).toEqual([-2, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+});
+
+test("plane normalization in place divides the distance by the normal length", () => {
+    vec(OUT, 3, 0, 4); view.setFloat32(OUT + 12, 10, true);
+    expect(math["D3DXPlaneNormalize"]!({} as never, mem, [OUT, OUT])).toBe(OUT);
+    expect(matrix().slice(0, 4)).toEqual([0.6, 0, 0.8, 2]);
+    vec(OUT, 0, 0, 0); view.setFloat32(OUT + 12, 10, true);
+    expect(math["D3DXPlaneNormalize"]!({} as never, mem, [OUT, OUT])).toBe(OUT);
+    expect(matrix().slice(0, 4)).toEqual([0, 0, 0, 0]);
+});
+
+test("quaternion rotation and normal transformation agree with D3DX row vectors", () => {
+    vec(EYE, 0, Math.SQRT1_2, 0); view.setFloat32(EYE + 12, Math.SQRT1_2, true);
+    expect(math["D3DXMatrixRotationQuaternion"]!({} as never, mem, [OUT, EYE])).toBe(OUT);
+    expect(matrix()).toEqual([0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1]);
+    vec(AT, 1, 0, 0);
+    vec(OUT + 48, 12, 4, 8);
+    expect(math["D3DXVec3TransformNormal"]!({} as never, mem, [AT, AT, OUT])).toBe(AT);
+    const normal = [0, 4, 8].map(off => Math.round(view.getFloat32(AT + off, true)) + 0);
+    expect(normal).toEqual([0, 0, -1]);
+});
+
+test("FVF vertex size includes a blended position and per-stage coordinate sizes", () => {
+    const size = (fvf: number) => math["D3DXGetFVFVertexSize"]!({} as never, mem, [fvf]);
+    expect(size(0)).toBe(0);
+    expect(size(0x10)).toBe(12);
+    expect(size(0x000e | 0x1000 | 0x10 | 0x40 | 0x200 | 0x10000 | 0xc0000)).toBe(64);
+    expect(size(0x4002)).toBe(16);
+});

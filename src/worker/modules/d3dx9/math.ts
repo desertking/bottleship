@@ -2,6 +2,7 @@
  * D3DX math helpers (matrices, vectors, planes).
  */
 
+import { fvfVertexSize } from '../../backends/webgpu/d3d9/shader/fvf-layout';
 import { Mem } from '../../core/memory/mem-accessor';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 
@@ -108,6 +109,31 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         return writeMatrix(pOut, m) ? pOut : 0;
     };
 
+    exports['D3DXMatrixScaling'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const m = new Float32Array([
+            f32FromBits(args[1]), 0, 0, 0,
+            0, f32FromBits(args[2]), 0, 0,
+            0, 0, f32FromBits(args[3]), 0,
+            0, 0, 0, 1,
+        ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixRotationX'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const angle = f32FromBits(args[1]);
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const m = new Float32Array([
+            1, 0, 0, 0,
+            0, c, s, 0,
+            0, -s, c, 0,
+            0, 0, 0, 1,
+        ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
     exports['D3DXMatrixRotationY'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
         const angle = u32AsFloat(args[1]);
@@ -117,6 +143,37 @@ export function createMathExports(): Record<string, ThunkImplementation> {
             c, 0, -s, 0,
             0, 1, 0, 0,
             s, 0, c, 0,
+            0, 0, 0, 1,
+        ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixRotationZ'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const angle = f32FromBits(args[1]);
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const m = new Float32Array([
+            c, s, 0, 0,
+            -s, c, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixRotationQuaternion'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const pQuat = args[1] >>> 0;
+        if (!pQuat) return 0;
+        const xyz = readVec3(pQuat);
+        const w = Mem.readFloat32(pQuat + 12);
+        if (!xyz || w === null) return 0;
+        const [x, y, z] = xyz;
+        const m = new Float32Array([
+            1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
+            2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
+            2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0,
             0, 0, 0, 1,
         ]);
         return writeMatrix(pOut, m) ? pOut : 0;
@@ -299,6 +356,33 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         const w = v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + m[15];
         if (w === 0) return 0;
         return writeVec3(pOut, x / w, y / w, z / w) ? pOut : 0;
+    };
+
+    exports['D3DXVec3TransformNormal'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const v = readVec3(args[1] >>> 0);
+        const m = readMatrix(args[2] >>> 0);
+        if (!v || !m) return 0;
+        const [x, y, z] = v;
+        return writeVec3(pOut, x * m[0] + y * m[4] + z * m[8],
+            x * m[1] + y * m[5] + z * m[9], x * m[2] + y * m[6] + z * m[10]) ? pOut : 0;
+    };
+
+    exports['D3DXGetFVFVertexSize'] = (_ctx, _mem, args) => fvfVertexSize(args[0] >>> 0);
+
+    exports['D3DXPlaneNormalize'] = (_ctx, _mem, args) => {
+        const out = args[0] >>> 0;
+        const plane = args[1] >>> 0;
+        if (!out || !plane) return 0;
+        const normal = readVec3(plane);
+        const d = Mem.readFloat32(plane + 12);
+        if (!normal || d === null) return 0;
+        const length = Math.hypot(...normal);
+        const [a, b, c] = normal;
+        const written = length === 0
+            ? writeVec3(out, 0, 0, 0) && Mem.writeFloat32(out + 12, 0)
+            : writeVec3(out, a / length, b / length, c / length) && Mem.writeFloat32(out + 12, d / length);
+        return written ? out : 0;
     };
 
     exports['D3DXPlaneIntersectLine'] = (_ctx, _mem, args) => {
