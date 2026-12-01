@@ -1103,23 +1103,9 @@ export const createDeviceExports = (
 
         state = normalizeTransformStateForD3D7(state);
 
-        // Get current matrix from object
-        let m: Float32Array | null = null;
-        if (state >= 256 && state <= 259) {
-            // D3DTS_WORLD (256) or WORLD0..WORLD3 (256..259)
-            // For now, we only support WORLD0 (256), treat others as WORLD0
-            m = obj.getWorldMatrix();
-        } else if (state === 2) {
-            // D3DTS_VIEW
-            m = obj.getViewMatrix();
-        } else if (state === 3) {
-            // D3DTS_PROJECTION
-            m = obj.getProjMatrix();
-        }
-
-        if (!m) {
-            m = identityMat4();
-        }
+        // Treat WORLD0 through WORLD3 as the single supported world matrix.
+        const matrixState = state >= 256 && state <= 259 ? 256 : state;
+        const m = obj.getTransform(matrixState) ?? identityMat4();
 
         writeMat4(mem, pMatrix, m);
 
@@ -1148,22 +1134,8 @@ export const createDeviceExports = (
         // Read multiplier matrix from memory
         const mul = readMat4(mem, pMatrix);
 
-        // Get current matrix (defaults to identity)
-        let cur: Float32Array | null = null;
-        if (state >= 256 && state <= 259) {
-            // D3DTS_WORLD (256) or WORLD0..WORLD3 (256..259)
-            cur = obj.getWorldMatrix();
-        } else if (state === 2) {
-            // D3DTS_VIEW
-            cur = obj.getViewMatrix();
-        } else if (state === 3) {
-            // D3DTS_PROJECTION
-            cur = obj.getProjMatrix();
-        }
-
-        if (!cur) {
-            cur = identityMat4();
-        }
+        const matrixState = state >= 256 && state <= 259 ? 256 : state;
+        const cur = obj.getTransform(matrixState) ?? identityMat4();
 
         // D3D row-vector convention (v' = v·M): the ARGUMENT is applied to the vertex
         // first, then the matrix already in the state — M = mul · cur, not cur · mul.

@@ -22,11 +22,13 @@ import {
 import {
     D3DFVF_XYZ,
     D3DFVF_XYZRHW,
+    D3DFVF_POSITION_MASK,
     D3DRENDERSTATE_ALPHABLENDENABLE,
     D3DRENDERSTATE_ALPHATESTENABLE,
     D3DRENDERSTATE_ZENABLE,
     D3DRENDERSTATE_ZWRITEENABLE,
     D3DPT_TRIANGLEFAN,
+    D3DTSS_TEXTURETRANSFORMFLAGS,
 } from "../constants";
 import {
     DrawHandler,
@@ -40,7 +42,7 @@ import { drawCostProfiler, DC } from "../../../backends/webgpu/ddraw/draw-cost-p
 import * as frameCapture from "../frame-capture";
 import { ddrawTransferSamples, sampleDDrawGeometry } from "./transfer-census";
 import { ddrawWorkerCaptures } from "../worker-capture";
-import { MAX_FFP_SAMPLED_STAGES } from "../../../backends/webgpu/ddraw/ffp-stages";
+import { MAX_FFP_SAMPLED_STAGES, MAX_FFP_TEX_MATRICES } from "../../../backends/webgpu/ddraw/ffp-stages";
 
 // Reusable per-draw stage-texture array (index = stage; stage 0 rides its own param).
 // D3D7 titles drive at most stages 0..2; the executor supports up to MAX_FFP_SAMPLED_STAGES.
@@ -194,9 +196,8 @@ function getOrCreateRegistrySurfaceState(entry: TextureHandleEntry): DirectDrawS
 export const createDrawHandler = (context: DDrawContext, textureManager: TextureManager): DrawHandler => {
     const resourceProvider = context.resourceProvider;
     const viewportScratch: MutableViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
-    // Reused per-draw texture-matrix list for the executor (index = stage). The D3D7
-    // path threads only stage 0 today; stages 1-2 stay null. Zero-alloc hot path.
-    const texMatricesScratch: (Float32Array | null)[] = [null, null, null];
+    // Reuse the list across draws. D3D7 matrices are stored on the device.
+    const texMatricesScratch: (Float32Array | null)[] = new Array(MAX_FFP_TEX_MATRICES).fill(null);
     // Cache ddraw module reference to avoid System.getInstance().process?.getModule() on every draw
     let cachedDDrawModule: any = null;
     let cachedDDrawModuleResolved = false;
@@ -368,13 +369,6 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
             }
         }
 
-        // --- Texture Matrix (Stage 0) ---
-        const texMatrix0 = (devObj instanceof Direct3DDevice3Object)
-            ? devObj.getTextureMatrix(0)
-            : null;
-        texMatricesScratch[0] = texMatrix0;
-        const texMatrices = texMatrix0 ? texMatricesScratch : null;
-
         // Fallback MVP if missing (prevents vertex explosion)
         if (isXYZ && !mvpMatrix) {
             mvpMatrix = getDefaultPerspectiveMVP(viewportScratch.width || 640, viewportScratch.height || 480);
@@ -383,6 +377,24 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         // --- Execution ---
         const renderStates = devObj ? devObj.getAllRenderStates() : EMPTY_RENDER_STATES;
         const texStates = devObj ? devObj.getAllTextureStageStates() : EMPTY_TEX_STATES;
+
+        let texMatrices: typeof texMatricesScratch | null = null;
+        if (devObj instanceof Direct3DDevice7Object && (vtype & D3DFVF_POSITION_MASK) !== D3DFVF_XYZRHW) {
+            for (let stage = 0; stage < texMatricesScratch.length; stage++) {
+                const flags = texStates[stage * 32 + D3DTSS_TEXTURETRANSFORMFLAGS] & 0x1ff;
+                const matrix = flags ? devObj.getTextureMatrix(stage) : null;
+                texMatricesScratch[stage] = matrix;
+                if (matrix) texMatrices = texMatricesScratch;
+            }
+        } else if (devObj instanceof Direct3DDevice3Object) {
+            // Preserve the implicit stage-0 transform on older interfaces.
+            texMatricesScratch.fill(null);
+            const matrix = devObj.getTextureMatrix(0);
+            if (matrix) {
+                texMatricesScratch[0] = matrix;
+                texMatrices = texMatricesScratch;
+            }
+        }
 
         // Cull mode handled by executor (reads renderStates[D3DRENDERSTATE_CULLMODE] directly)
 

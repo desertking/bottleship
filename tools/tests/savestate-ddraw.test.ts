@@ -17,6 +17,11 @@ import {
     registerDDrawParticipant,
     restoreDDrawState, resumeRestoredDDrawPrimary, type DDrawHost, type DDrawState,
 } from "../../src/worker/modules/ddraw/savestate";
+import { createDrawHandler } from "../../src/worker/modules/ddraw/d3d/draw-handler";
+import {
+    D3DFVF_XYZ, D3DFVF_XYZRHW, D3DPT_TRIANGLELIST, D3DTRANSFORMSTATE_TEXTURE0,
+    D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2,
+} from "../../src/worker/modules/ddraw/constants";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
 import { BaseComObject } from "../../src/worker/core/com/base-com-object";
 import { System } from "../../src/worker/core/system";
@@ -117,6 +122,65 @@ test("Immediate Mode devices preserve state blocks and COM identity", () => {
         } finally {
             SystemResourceProvider.getInstance().unregisterComObject(device.handle);
         }
+    }
+});
+
+test("Device7 draws with independent texture matrices after restoring a savestate", () => {
+    const device = new Direct3DDevice7Object(0x2100);
+    const stage0 = D3DTRANSFORMSTATE_TEXTURE0;
+    const stage1 = stage0 + 1;
+    const stage2 = stage0 + 2;
+    const identity = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+    const coarse = identity.slice();
+    coarse[0] = 1 / 256;
+    const detail = identity.slice();
+    detail[5] = 1 / 8;
+
+    try {
+        expect(device.getTransform(stage1)).toEqual(identity);
+        device.setTransform(stage0, coarse);
+        device.setTransform(stage1, detail);
+        device.setTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+        device.setTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+        device.setTransform(stage2, detail); // Disabled by its default stage flags.
+
+        device.beginStateBlock();
+        device.setTransform(stage1, coarse);
+        const block = device.endStateBlock();
+        expect(device.getTransform(stage1)).toEqual(detail);
+
+        const { first, again, restored } = graphRoundTrip(device);
+        expect(again).toBe(first);
+        expect(restored.getTransform(stage1)).toEqual(detail);
+        restored.applyStateBlock(block);
+        expect(restored.getTransform(stage1)).toEqual(coarse);
+        expect(restored.getTransform(stage2)).toEqual(detail);
+        restored.setTransform(stage1, detail);
+
+        const rt = renderSurface();
+        type Draw = NonNullable<DDrawContext["executor"]>;
+        const draws: (Float32Array | null)[][] = [];
+        const drawPrimitive: Draw["drawPrimitive"] = (...args) => { draws.push(args[12]?.slice() ?? []); };
+        const drawIndexedPrimitive: Draw["drawIndexedPrimitive"] = (...args) => { draws.push(args[14]?.slice() ?? []); };
+        const context = {
+            surfaces: { backBuffer: 0x4000 },
+            resourceProvider: { getComObjectByAddress: (addr: number) => addr === 0x4000 ? { getState: () => rt } : restored },
+            executor: { drawPrimitive, drawIndexedPrimitive },
+        } as unknown as DDrawContext;
+        withoutProcess(() => {
+            const h = createDrawHandler(context, {} as Parameters<typeof createDrawHandler>[1]);
+            const mem = new Uint8Array(256);
+            h.handleDrawPrimitive(0x5000, D3DPT_TRIANGLELIST, D3DFVF_XYZ, 4, 3, mem);
+            h.handleDrawPrimitive(0x5000, D3DPT_TRIANGLELIST, D3DFVF_XYZ, 4, 3, mem, true, 100, 3);
+            h.handleDrawPrimitive(0x5000, D3DPT_TRIANGLELIST, D3DFVF_XYZRHW, 4, 3, mem);
+        });
+        expect(draws).toEqual([[coarse, detail, null], [coarse, detail, null], []]);
+
+        const { textureMatrices: _, ...legacy } = Direct3DDevice7Object.captureObject(device, () => 0);
+        const old = Direct3DDevice7Object.restoreObject(legacy as ReturnType<typeof Direct3DDevice7Object.captureObject>, () => null);
+        expect(old.getTransform(stage1)).toEqual(identity);
+    } finally {
+        SystemResourceProvider.getInstance().unregisterComObject(device.handle);
     }
 });
 

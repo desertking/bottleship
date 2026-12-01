@@ -39,6 +39,8 @@ import {
     D3DRENDERSTATE_SPECULARMATERIALSOURCE,
     D3DRENDERSTATE_EMISSIVEMATERIALSOURCE,
     D3DRENDERSTATE_TEXTUREMAPBLEND,
+    D3DTRANSFORMSTATE_TEXTURE0,
+    D3DTRANSFORMSTATE_TEXTURE7,
 } from "./constants";
 import { FFPLightingSource, FFPLightingState } from "./d3d/ffp-lighting";
 import { D3DTSS_ADDRESS, D3DTSS_ADDRESSU, D3DTSS_ADDRESSV } from "./d3d/sampler-constants";
@@ -2027,6 +2029,9 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
     private cachedMVP: Float32Array = new Float32Array(16);
     private cachedMVPVersion: number = -1;
 
+    // Row-major matrices for D3DTRANSFORMSTATE_TEXTURE0 through TEXTURE7.
+    private textureMatrices = Array.from({ length: 8 }, () => new Float32Array(16));
+
     // Lighting system state
     private material: D3DMaterial7Data = createDefaultMaterial();
     /** SetMaterial was called at least once — the DX6 ProcessVertices D3DVOP_LIGHT gate. */
@@ -2079,6 +2084,7 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
             worldMatrix: o.worldMatrix,
             viewMatrix: o.viewMatrix,
             projMatrix: o.projMatrix,
+            textureMatrices: o.textureMatrices,
             material: o.material,
             materialSet: o.materialSet,
             nextStateBlockId: o.nextStateBlockId,
@@ -2107,6 +2113,8 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         o.worldMatrix = state.worldMatrix;
         o.viewMatrix = state.viewMatrix;
         o.projMatrix = state.projMatrix;
+        // Older saves have no texture matrices. The constructor supplies identity.
+        if (state.textureMatrices) o.textureMatrices = state.textureMatrices;
         o.material = state.material;
         o.materialSet = state.materialSet;
         o.nextStateBlockId = state.nextStateBlockId;
@@ -2166,6 +2174,11 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
             0, 0, 1, 0,
             0, 0, 0, 1
         ]);
+
+        for (const matrix of this.textureMatrices) {
+            matrix.fill(0);
+            matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1;
+        }
 
         // Reset viewport data (will be set by SetViewport)
         this.viewportData = null;
@@ -2326,6 +2339,16 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         // D3D3: D3DTRANSFORMSTATE_WORLD=1, VIEW=2, PROJECTION=3
         // D3D7: D3DTS_WORLD=256, VIEW=2, PROJECTION=3
         const rec = this.recordingStateBlock;
+        if (type >= D3DTRANSFORMSTATE_TEXTURE0 && type <= D3DTRANSFORMSTATE_TEXTURE7) {
+            const stage = type - D3DTRANSFORMSTATE_TEXTURE0;
+            if (rec) {
+                rec.transforms.texture ??= new Array(8).fill(null);
+                rec.transforms.texture[stage] = new Float32Array(matrix);
+            } else {
+                this.textureMatrices[stage].set(matrix);
+            }
+            return;
+        }
         if (rec) {
             if (type === 1 || type === 256) rec.transforms.world = new Float32Array(matrix);
             else if (type === 2) rec.transforms.view = new Float32Array(matrix);
@@ -2352,7 +2375,11 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         } else if (type === 3) { // D3DTS_PROJECTION
             return this.projMatrix;
         }
-        return null;
+        return this.getTextureMatrix(type - D3DTRANSFORMSTATE_TEXTURE0);
+    }
+
+    getTextureMatrix(stage: number): Float32Array | null {
+        return this.textureMatrices[stage] ?? null;
     }
 
     getWorldMatrix(): Float32Array {
@@ -2571,6 +2598,7 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
                 world: new Float32Array(this.worldMatrix),
                 view: new Float32Array(this.viewMatrix),
                 projection: new Float32Array(this.projMatrix),
+                texture: this.textureMatrices.map(matrix => matrix.slice()),
             },
             material: copyMaterial(this.material),
             lights: copyLights(this.lights),
@@ -2596,6 +2624,7 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         block.transforms.world = new Float32Array(this.worldMatrix);
         block.transforms.view = new Float32Array(this.viewMatrix);
         block.transforms.projection = new Float32Array(this.projMatrix);
+        block.transforms.texture = this.textureMatrices.map(matrix => matrix.slice());
         block.material = copyMaterial(this.material);
         block.lights = copyLights(this.lights);
         block.lightsEnabled = new Set(this.lightsEnabled);
@@ -2615,6 +2644,7 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         if (t.world) t.world.set(this.worldMatrix);
         if (t.view) t.view.set(this.viewMatrix);
         if (t.projection) t.projection.set(this.projMatrix);
+        t.texture?.forEach((matrix, stage) => matrix?.set(this.textureMatrices[stage]));
         if (block.material) block.material = copyMaterial(this.material);
         for (const index of block.lights.keys()) {
             const light = this.lights.get(index);
@@ -2648,6 +2678,9 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         if (block.transforms.world) this.setTransform(256, block.transforms.world);
         if (block.transforms.view) this.setTransform(2, block.transforms.view);
         if (block.transforms.projection) this.setTransform(3, block.transforms.projection);
+        block.transforms.texture?.forEach((matrix, stage) => {
+            if (matrix) this.setTransform(D3DTRANSFORMSTATE_TEXTURE0 + stage, matrix);
+        });
         if (block.material) {
             this.material = copyMaterial(block.material);
             this.materialSet = true;
