@@ -142,7 +142,7 @@ import { Msvcp60 } from "./modules/msvcp60";
 import { Crtdll } from "./modules/crtdll";
 import { Winspool } from "./modules/winspool";
 import { Dwmapi } from "./modules/dwmapi";
-import { Riched32 } from "./modules/riched32";
+import { Msftedit, Riched32 } from "./modules/riched32";
 import { Wtsapi32 } from "./modules/wtsapi32";
 import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
@@ -3176,6 +3176,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       const winspool = new Winspool();
       const dwmapi = new Dwmapi();
       const riched32 = new Riched32();
+      const msftedit = new Msftedit();
       const wtsapi32 = new Wtsapi32();
       const msacm32 = new Msacm32();
       const imm32 = new Imm32();
@@ -3261,6 +3262,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       winspool.initialize(process);
       dwmapi.initialize(process);
       riched32.initialize(process);
+      msftedit.initialize(process);
       wtsapi32.initialize(process);
       msacm32.initialize(process);
       imm32.initialize(process);
@@ -3343,6 +3345,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       process.registerModule(winspool.name, winspool);
       process.registerModule(dwmapi.name, dwmapi);
       process.registerModule(riched32.name, riched32);
+      process.registerModule(msftedit.name, msftedit);
       process.registerModule(wtsapi32.name, wtsapi32);
       process.registerModule(msacm32.name, msacm32);
       process.registerModule(imm32.name, imm32);

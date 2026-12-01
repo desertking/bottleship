@@ -64,3 +64,20 @@ export class Riched32 implements IModule {
         registerRichEditClasses();
     }
 }
+
+export class Msftedit implements IModule {
+    name = "msftedit";
+    exports: Record<string, ThunkImplementation> = {};
+
+    initialize(_process: Process): void {
+        this.reset();
+    }
+
+    reset(): void {
+        registerBuiltinClass("RICHEDIT50W", {
+            cbWndExtra: 256,
+            controlClass: "RichEdit",
+            hCursor: getSystemCursorHandle(IDC_IBEAM),
+        });
+    }
+}
