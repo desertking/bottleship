@@ -3,7 +3,7 @@ import { sha256Hex } from "../../src/worker/savestate/chunk-store";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { peAotKey } from "../../src/worker/wwt/pe-aot-cache";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
-import { WwtWarmPackage } from "../../src/worker/wwt/warm-package";
+import { WwtWarmPackage, WwtWarmRecorder } from "../../src/worker/wwt/warm-package";
 
 function frame(header: object, module: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
     const meta = new TextEncoder().encode(JSON.stringify(header));
@@ -15,6 +15,63 @@ function frame(header: object, module: Uint8Array<ArrayBuffer>): Uint8Array<Arra
     bytes.set(module, 8 + meta.length);
     return bytes;
 }
+
+test("the recorder batches records, exposes a complete upload, and drops a short write", async () => {
+    const data = new Uint8Array(2 * 1024 * 1024);
+    let size = 0;
+    let writes = 0;
+    let short = false;
+    let closed = false;
+    const handle = {
+        write(bytes: Uint8Array, { at }: { at: number }) {
+            writes++;
+            const count = bytes.length - Number(short);
+            data.set(bytes.subarray(0, count), at);
+            size = Math.max(size, at + count);
+            return count;
+        },
+        read(bytes: Uint8Array, { at }: { at: number }) {
+            const available = data.subarray(at, Math.min(size, at + bytes.length));
+            bytes.set(available);
+            return available.length;
+        },
+        truncate(length: number) { size = length; },
+        flush() {},
+        close() { closed = true; },
+    };
+    const storage = Object.getOwnPropertyDescriptor(navigator, "storage");
+    Object.defineProperty(navigator, "storage", {
+        configurable: true,
+        value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => handle }) }) },
+    });
+    const compiler = "a".repeat(64);
+    let recorder: WwtWarmRecorder | undefined;
+    try {
+        recorder = await WwtWarmRecorder.open("capture", compiler);
+        expect(recorder).toBeDefined();
+        const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+        const first = frame({ kind: "pe", key: compiler, seeds: [1] }, wasm);
+        const second = frame({ kind: "pe", key: compiler, seeds: [2] }, wasm);
+        recorder!.pe(compiler, [1], wasm);
+        recorder!.pe(compiler, [1], wasm);
+        recorder!.pe(compiler, [2], wasm);
+        expect(writes).toBe(1);
+        const upload = new Uint8Array(first.length + second.length);
+        expect(recorder!["file"].read(upload, { at: 74 })).toBe(upload.length);
+        expect(upload).toEqual(Uint8Array.from([...first, ...second]));
+        expect(writes).toBe(2);
+        const committed = size;
+        recorder!.pe(compiler, [3], wasm);
+        short = true;
+        expect(recorder!.close()).toBe(committed);
+        expect(size).toBe(committed);
+        expect(closed).toBe(true);
+    } finally {
+        recorder?.close();
+        if (storage) Object.defineProperty(navigator, "storage", storage);
+        else Reflect.deleteProperty(navigator, "storage");
+    }
+});
 
 test("a 2 GiB warm package prepares demand modules before the rest of the stream arrives", async () => {
     const maxPackage = 2 * 1024 * 1024 * 1024;

@@ -11,6 +11,7 @@ const MAX_PE_MODULE = 384 * 1024 * 1024;
 const MAX_HEADER = 256 * 1024;
 const MAX_MANIFEST = 4 * 1024 * 1024;
 const MAX_RECORDS = 262144;
+const RECORDING_BUFFER_BYTES = 1024 * 1024;
 const DEMAND_COMPILE_JOBS = 4;
 const DEMAND_COMPILE_BYTES = 8 * 1024 * 1024;
 const encoder = new TextEncoder();
@@ -345,13 +346,31 @@ export class WwtWarmPackage {
 
 export class WwtWarmRecorder {
     private at: number;
+    private committedAt: number;
+    private readonly buffer = new Uint8Array(RECORDING_BUFFER_BYTES);
+    private readonly sizes = new Uint8Array(8);
+    private readonly lengths = new DataView(this.sizes.buffer);
     private readonly seen = new Set<string>();
     private closed = false;
+    // The capture uploader reads records while the recorder is still open.
+    private readonly file = {
+        read: (bytes: Uint8Array, options?: { at?: number }) => {
+            if ((options?.at ?? 0) + bytes.length > this.committedAt) {
+                try {
+                    this.flushPending();
+                } catch (error) {
+                    this.close();
+                    throw error;
+                }
+            }
+            return this.handle.read(bytes, options);
+        },
+    };
 
-    private constructor(private readonly file: SyncAccessHandleLike, compilerHash: string) {
+    private constructor(private readonly handle: SyncAccessHandleLike, compilerHash: string) {
         const header = encoder.encode(`WWTWARM1 ${compilerHash}\n`);
-        this.at = file.write(header, { at: 0 });
-        if (this.at !== header.length) throw new Error("Short WWT recording header");
+        this.write(header, 0);
+        this.at = this.committedAt = header.length;
     }
 
     static async open(id: unknown, compilerHash: string): Promise<WwtWarmRecorder | undefined> {
@@ -373,23 +392,52 @@ export class WwtWarmRecorder {
         }
     }
 
+    private write(bytes: Uint8Array, at: number): void {
+        if (this.handle.write(bytes, { at }) !== bytes.length) throw new Error("Short WWT recording write");
+    }
+
+    private flushPending(): void {
+        if (this.at === this.committedAt) return;
+        try {
+            this.write(this.buffer.subarray(0, this.at - this.committedAt), this.committedAt);
+            this.committedAt = this.at;
+        } catch (error) {
+            this.discardUncommitted();
+            throw error;
+        }
+    }
+
+    private discardUncommitted(): void {
+        this.at = this.committedAt;
+        try { this.handle.truncate(this.at); } catch {}
+    }
+
     private append(key: string, header: RecordHeader, wasm: Uint8Array<ArrayBuffer>): void {
         if (this.closed || this.seen.has(key) || this.seen.size >= MAX_RECORDS || wasm.length > MAX_MODULE) return;
         const json = encoder.encode(JSON.stringify(header));
-        const sizes = new DataView(new ArrayBuffer(8));
-        sizes.setUint32(0, json.length, true);
-        sizes.setUint32(4, wasm.length, true);
-        if (json.length > MAX_HEADER || this.at + 8 + json.length + wasm.length > MAX_PACKAGE) return;
-        const start = this.at;
+        const bytes = this.sizes.length + json.length + wasm.length;
+        if (json.length > MAX_HEADER || this.at + bytes > MAX_PACKAGE) return;
+        this.lengths.setUint32(0, json.length, true);
+        this.lengths.setUint32(4, wasm.length, true);
         try {
-            for (const part of [new Uint8Array(sizes.buffer), json, wasm]) {
-                const written = this.file.write(part, { at: this.at });
-                if (written !== part.byteLength) throw new Error("Short WWT recording write");
-                this.at += written;
+            if (this.at - this.committedAt + bytes > this.buffer.length) this.flushPending();
+            if (bytes <= this.buffer.length) {
+                const offset = this.at - this.committedAt;
+                this.buffer.set(this.sizes, offset);
+                this.buffer.set(json, offset + this.sizes.length);
+                this.buffer.set(wasm, offset + this.sizes.length + json.length);
+                this.at += bytes;
+            } else {
+                // Large records already live in a single Wasm buffer. Avoid copying it.
+                this.write(this.sizes, this.at);
+                this.write(json, this.at + this.sizes.length);
+                this.write(wasm, this.at + this.sizes.length + json.length);
+                this.at += bytes;
+                this.committedAt = this.at;
             }
             this.seen.add(key);
         } catch {
-            try { this.file.truncate(start); this.at = start; } catch {}
+            this.discardUncommitted();
             this.close();
         }
     }
@@ -409,8 +457,9 @@ export class WwtWarmRecorder {
     close(): number {
         if (!this.closed) {
             this.closed = true;
-            try { this.file.flush(); } catch {}
-            try { this.file.close(); } catch {}
+            try { this.flushPending(); } catch {}
+            try { this.handle.flush(); } catch {}
+            try { this.handle.close(); } catch {}
         }
         return this.at;
     }
