@@ -737,7 +737,7 @@ export class BottleShipMachine implements WwtMachine {
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
         let wasm: Uint8Array<ArrayBuffer> | undefined;
         const pool = this.demandCompiler;
-        const split = pool?.available && !this.warmRecorder && !this.guestMmio &&
+        const split = pool?.available && !this.guestMmio &&
             !this.physx?.stats.active && end - address > FOREGROUND_DEMAND_WINDOW;
         let foreground = split;
         let tryWarm = true;
@@ -745,12 +745,20 @@ export class BottleShipMachine implements WwtMachine {
         let built: number;
         for (;;) {
             const code = this.guestBytes.subarray(address, end);
-            const cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt) : undefined;
+            const foregroundEnd = foreground ? address + FOREGROUND_DEMAND_WINDOW : end;
+            const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
+            const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
+            let cachedEnd = end;
+            let cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt) : undefined;
+            if (!cached && tryWarm && foreground) {
+                cached = this.warmPackage?.lookupDemand(address, input, inputEntries, flags, this.regionOpt);
+                cachedEnd = foregroundEnd;
+            }
             if (cached) {
                 try {
                     built = performance.now();
                     this.installCompiledModule(cached, address.toString(16),
-                        pc => pc >= address && pc < end && (this.canExecute?.(pc) ?? true), undefined, this.wallClock !== undefined, address);
+                        pc => pc >= address && pc < cachedEnd && (this.canExecute?.(pc) ?? true), undefined, this.wallClock !== undefined, address);
                     this.warmPackage!.stats.demandHits++;
                     break;
                 } catch {
@@ -788,9 +796,6 @@ export class BottleShipMachine implements WwtMachine {
                     }
                 }
             }
-            const foregroundEnd = foreground ? address + FOREGROUND_DEMAND_WINDOW : end;
-            const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
-            const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
             try {
                 ({ wasm, built, module: compiled } = this.compileDemand(input, address, inputEntries, this.regionOpt));
             } catch (error) {
