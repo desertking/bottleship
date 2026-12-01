@@ -106,7 +106,7 @@ export async function noteBootIdentity(input: {
     const priorMprImports = new Map<number, readonly string[]>();
     let newExports = 0;
     for (const [id, name] of thunks) {
-        if (upstreamExports.has(name.toLowerCase())) newExports++;
+        if (upstreamExports.delete(name.toLowerCase())) newExports++;
         else beforeNewExports.push([id - newExports, name]);
         const imports = input.legacyMprImports?.get(id);
         if (imports) {
