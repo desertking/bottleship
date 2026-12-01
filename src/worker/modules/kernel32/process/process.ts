@@ -1057,7 +1057,8 @@ const createVirtualProcess = (memory: Uint8Array, args: number[], isWide: boolea
     const system = System.getInstance();
     let imagePath: string, reExecArgs: string, lookupError = ERROR_FILE_NOT_FOUND;
     if (applicationName) {
-        imagePath = system.resolveImagePath(applicationName, currentDirectory || "");
+        // The child's working directory takes effect only after the parent has resolved the image.
+        imagePath = system.fileSystem.resolvePath(applicationName.trim().replace(/^"+|"+$/g, ""));
         reExecArgs = commandLine || "";
     } else {
         const resolved = resolveCommandLineImage(system, commandLine || "");
