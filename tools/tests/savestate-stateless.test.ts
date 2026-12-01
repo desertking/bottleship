@@ -10,6 +10,7 @@ const MODULES: Record<string, () => Promise<object>> = {
     shlwapi: async () => new (await import("../../src/worker/modules/shlwapi")).Shlwapi(),
     shfolder: async () => new (await import("../../src/worker/modules/shfolder")).Shfolder(),
     psapi: async () => new (await import("../../src/worker/modules/psapi")).Psapi(),
+    powrprof: async () => new (await import("../../src/worker/modules/powrprof")).Powrprof(),
     uxtheme: async () => new (await import("../../src/worker/modules/uxtheme")).Uxtheme(),
     dwmapi: async () => new (await import("../../src/worker/modules/dwmapi")).Dwmapi(),
     shcore: async () => new (await import("../../src/worker/modules/shcore")).Shcore(),

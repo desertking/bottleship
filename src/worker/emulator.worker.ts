@@ -154,6 +154,7 @@ import { Crypt32 } from "./modules/crypt32";
 import { BCrypt } from "./modules/bcrypt";
 import { Ws2_32 } from "./modules/ws2_32";
 import { Psapi } from "./modules/psapi";
+import { Powrprof } from "./modules/powrprof";
 import { Iphlpapi } from "./modules/iphlpapi";
 import { Tapi32 } from "./modules/tapi32";
 import { Setupapi } from "./modules/setupapi";
@@ -3192,6 +3193,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       const xinput1_3 = new XInput1_3();
       const netapi32 = new Netapi32();
       const psapi = new Psapi();
+      const powrprof = new Powrprof();
       const imagehlp = new ImageHlp();
       const ifc20 = new IFC20();
       const gdiplus = new GdiPlus();
@@ -3268,6 +3270,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       ws2_32.initialize(process);
       iphlpapi.initialize(process);
       psapi.initialize(process);
+      powrprof.initialize();
       imagehlp.initialize(process);
       ifc20.initialize(process);
       gdiplus.initialize(process);
@@ -3348,6 +3351,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       process.registerModule(bcrypt.name, bcrypt);
       process.registerModule(ws2_32.name, ws2_32);
       process.registerModule(psapi.name, psapi);
+      process.registerModule(powrprof.name, powrprof);
       process.registerModule(iphlpapi.name, iphlpapi);
       process.registerModule(tapi32.name, tapi32);
       process.registerModule(setupapi.name, setupapi);
@@ -3432,6 +3436,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       process.dispatcher.registerModule(bcrypt.name, bcrypt.exports);
       process.dispatcher.registerModule(ws2_32.name, ws2_32.exports);
       process.dispatcher.registerModule(psapi.name, psapi.exports);
+      process.dispatcher.registerModule(powrprof.name, powrprof.exports);
       process.dispatcher.registerModule(iphlpapi.name, iphlpapi.exports);
       process.dispatcher.registerModule(tapi32.name, tapi32.exports);
       process.dispatcher.registerModule(setupapi.name, setupapi.exports);
