@@ -33,6 +33,8 @@ function reportedWndProc(window: WindowInfo, wide: boolean): number {
 }
 
 export function registerWindowPropExports(exports: Record<string, ThunkImplementation>): void {
+    const GWL_HINSTANCE = -6;
+
     const setWindowLong = (args: number[], wide: boolean): number => {
         const hWnd = args[0];
         const nIndex = args[1];
@@ -90,6 +92,13 @@ export function registerWindowPropExports(exports: Record<string, ThunkImplement
                 if (window.isSystemControl && proc !== 0) {
                     window.wndProcSubclassed = proc !== getDefWindowProcAddress();
                 }
+                break;
+            }
+            case GWL_HINSTANCE: {
+                const wmWin = System.getInstance().windowManager.getWindow(hWnd);
+                if (!wmWin) return 0;
+                prev = wmWin.instance ?? wmWin.wndClass.hInstance;
+                wmWin.instance = dwNewLong >>> 0;
                 break;
             }
             case GWL_ID:
@@ -155,6 +164,10 @@ export function registerWindowPropExports(exports: Record<string, ThunkImplement
         switch (idx) {
             case GWL_WNDPROC:
                 return reportedWndProc(window, wide);
+            case GWL_HINSTANCE: {
+                const wmWin = System.getInstance().windowManager.getWindow(hWnd);
+                return (wmWin?.instance ?? wmWin?.wndClass.hInstance ?? 0) >>> 0;
+            }
             case GWL_ID:
                 return (window.controlId ?? 0) >>> 0;
             case GWL_STYLE:

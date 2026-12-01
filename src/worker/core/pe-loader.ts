@@ -1554,10 +1554,11 @@ export class PELoader {
     }
 
     private getDllSearchDirectories(loadFlags = 0, loadDir?: string): string[] {
-        const exePath = System.getInstance().executablePath;
+        const system = System.getInstance();
+        const exePath = system.executablePath;
         const lastSlash = exePath.lastIndexOf('\\');
         const appDir = lastSlash > 2 ? exePath.slice(0, lastSlash + 1) : 'C:\\';
-        return dllSearchDirectories({ appDir, currentDir: this.vfs?.currentDir ?? 'C:\\', loadFlags, loadDir });
+        return dllSearchDirectories({ appDir, currentDir: this.vfs?.currentDir ?? 'C:\\', pathEnv: system.process?.environment.get('PATH'), loadFlags, loadDir });
     }
 
     /**

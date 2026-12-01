@@ -762,6 +762,16 @@ export class DInput implements IModule {
             const ppvOut = args[3];
             Logger.log(LogCategory.SYSTEM, `DirectInput8Create called: riid=0x${(riidPtr ?? 0).toString(16)} ppvOut=0x${(ppvOut ?? 0).toString(16)}`);
             if (!ppvOut) return DIERR_INVALIDPARAM;
+            // Non-aggregated creation also initializes the interface. In particular
+            // callers that probe with a null instance must see the initialization
+            // error instead of a seemingly valid object.
+            if (!args[4]) {
+                const hr = directInputInitialize(args[0] >>> 0, args[1] >>> 0, true);
+                if (hr !== DI_OK) {
+                    Mem.writeUint32(ppvOut, 0);
+                    return hr;
+                }
+            }
 
             const { iid, vtableName } = this.resolveDirectInput8Interface(mem, riidPtr);
             const vtableAddr = this.vtables[vtableName]?.address;

@@ -454,6 +454,15 @@ describe("DLL search order", () => {
         ]);
     });
 
+    test("the standard search appends the guest PATH after the system directories", () => {
+        const pathEnv = ';"D:\\Game Plugins";C:\\windows\\system32;d:\\game plugins; C:\\Tools ';
+        expect(dllSearchDirectories({ ...ctx, pathEnv })).toEqual([
+            ...dllSearchDirectories(ctx), "D:\\Game Plugins\\", "C:\\Tools\\",
+        ]);
+        expect(dllSearchDirectories({ ...ctx, pathEnv, loadFlags: LOAD_LIBRARY_SEARCH_SYSTEM32 }))
+            .toEqual(["C:\\WINDOWS\\SYSTEM32\\"]);
+    });
+
     test("SetDllDirectory takes the current directory's slot; \"\" removes it; NULL restores it", () => {
         setDllDirectory("D:\\Plugins");
         expect(dllSearchDirectories(ctx).slice(0, 3)).toEqual(["C:\\GAME\\", "D:\\Plugins\\", "C:\\"]);

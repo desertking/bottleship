@@ -33,6 +33,7 @@ export type ForegroundQueueObserver = (next: ForegroundQueue | null, prev: Foreg
 export interface WindowObject {
     hwnd: number;
     wndClass: WindowClass;
+    instance?: number; // GWLP_HINSTANCE, optional for older snapshots
     parent: number; // HWND
     rect: { x: number; y: number; w: number; h: number };
     style: number;
@@ -60,7 +61,7 @@ export const WINDOW_CLASS_FIELDS = {
 } as const satisfies Record<keyof WindowClass, FieldPolicy>;
 
 export const WINDOW_OBJECT_FIELDS = {
-    hwnd: 'save', wndClass: 'save', parent: 'save', rect: 'save', style: 'save', exStyle: 'save', userData: 'save',
+    hwnd: 'save', wndClass: 'save', instance: 'save', parent: 'save', rect: 'save', style: 'save', exStyle: 'save', userData: 'save',
     wndProc: 'save', visible: 'save', title: 'save', clientOffsetX: 'save', clientOffsetY: 'save', creatorThreadId: 'save',
 } as const satisfies Record<keyof WindowObject, FieldPolicy>;
 
@@ -473,6 +474,7 @@ export class WindowManager {
         const window: WindowObject = {
             hwnd,
             wndClass,
+            instance: instance >>> 0,
             parent,
             rect: { x, y, w: width, h: height },
             style,
