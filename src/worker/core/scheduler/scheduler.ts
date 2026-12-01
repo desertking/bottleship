@@ -205,6 +205,7 @@ export const THREAD_FIELDS = {
     lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save',
     lastSwitchTime: 'host', lastSwitchInsn: 'derive', tebAddress: 'save', kernelPinCount: 'save',
     readySinceMs: 'transient', starvationBoostInsns: 'transient', dynPriority: 'transient',
+    lockWakePriority: 'transient',
     quantumUsedInsns: 'transient', quantumUsedMs: 'transient',
     apcQueue: 'save', quitPosted: 'save', quitExitCode: 'save', asyncParkGeneration: 'save',
     dllNotify: 'save',
@@ -1157,7 +1158,7 @@ export class Scheduler {
     private effectivePriority(t: Thread): number {
         const base = this.basePri(t);
         if (t.starvationBoostInsns) return Math.max(base, STARVATION_BOOST_PRIORITY);
-        return t.dynPriority !== undefined && t.dynPriority > base ? t.dynPriority : base;
+        return Math.max(base, t.dynPriority ?? 0, t.lockWakePriority ?? 0);
     }
 
     /** Current priority, as NtQueryInformationThread reports it. */
@@ -1233,6 +1234,10 @@ export class Scheduler {
     /** KiQuantumEnd: the starvation boost ends with its quantum, a wait boost decays by one,
      *  and the thread starts a fresh quantum whether or not it keeps the CPU. */
     private onQuantumEnd(t: Thread, cpu: V86Cpu): void {
+        if (t.lockWakePriority !== undefined) {
+            t.lockWakePriority = undefined;
+            this.forgetPriorityMirror(t);
+        }
         if (t.starvationBoostInsns) {
             this.chargeStarvationBoost(t, cpu);
             if (!t.starvationBoostInsns) this.setDynPriority(t, undefined);
@@ -1250,7 +1255,8 @@ export class Scheduler {
     private idleQuantumEnd(cpu: V86Cpu): void {
         const current = this.getCurrentThread();
         if (!current || current.state !== ThreadState.RUNNING || this.legacyDispatch()) return;
-        if ((current.dynPriority !== undefined || current.starvationBoostInsns) && this.quantumExpired(current, cpu)) {
+        if ((current.dynPriority !== undefined || current.lockWakePriority !== undefined || current.starvationBoostInsns) &&
+            this.quantumExpired(current, cpu)) {
             this.onQuantumEnd(current, cpu);
         }
     }
@@ -4226,6 +4232,7 @@ export class Scheduler {
         if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         thread.priority = priority;
         thread.dynPriority = undefined;
+        thread.lockWakePriority = undefined;
         this.forgetPriorityMirror(thread);
         return true;
     }
@@ -5875,6 +5882,9 @@ export class Scheduler {
 
         const reason = thread.waitInfo?.reason;
         const csRetry = reason === WaitReason.CRITICAL_SECTION || thread.waitInfo?.cvReacquireCs;
+        const signaler = reason === WaitReason.CRITICAL_SECTION && result === WAIT_OBJECT_0 && !this.legacyDispatch()
+            ? this.getCurrentThread()
+            : null;
         const pendingCsWait = csRetry ? thread.waitInfo : null;
         if (this.config.pollBackoff && (reason !== WaitReason.SLEEP || result !== 0)) this.pollActivity.delete(thread.id);
         if (reason === WaitReason.CRITICAL_SECTION) {
@@ -5913,7 +5923,19 @@ export class Scheduler {
 
         // Set return value
         thread.context.eax = result >>> 0;
-        this.applyUnwaitBoost(thread, increment);
+        if (signaler && signaler.id !== thread.id && signaler.state === ThreadState.RUNNING) {
+            // The critical section's event uses a signaler-relative boost. A normal
+            // object-wait boost can leave a low-priority waiter below the releasing thread,
+            // allowing release/reenter loops to take the lock before it ever runs.
+            const priority = Math.min(this.effectivePriority(signaler) + 1, LOW_REALTIME_PRIORITY - 1);
+            if (priority > this.effectivePriority(thread)) {
+                thread.lockWakePriority = priority;
+                this.forgetPriorityMirror(thread);
+                this.dispatchStats.unwaitBoosts++;
+            }
+        } else {
+            this.applyUnwaitBoost(thread, increment);
+        }
 
         // A suspended thread's wait is satisfied exactly like anyone else's — it just does not
         // get to run yet. Park it in SUSPENDED with the result already in EAX; the last
@@ -5932,7 +5954,7 @@ export class Scheduler {
         Logger.verbose(LogCategory.THREAD,
             `wakeThread: T${thread.id} ${reason !== undefined ? WAIT_REASON_NAMES[reason] : '?'} -> READY, result=0x${result.toString(16)}`);
 
-        if (!csRetry && this.currentThreadId !== null && this.currentThreadId !== thread.id &&
+        if ((!csRetry || signaler !== null) && this.currentThreadId !== null && this.currentThreadId !== thread.id &&
             !(globalThis as { __noWakePreempt?: boolean }).__noWakePreempt) {
             this.requestPreempt(thread);
         }

@@ -282,8 +282,9 @@ test("a mirrored zero-timeout event probe stays immediate and shortens only repe
     });
 });
 
-test("a critical-section release wakes the waiter and the running owner can reenter", async () => {
+test("a critical-section release wakes an equal-priority realtime waiter without preempting the owner", async () => {
     await withScheduler(true, ({ scheduler, sync, threads, current, retire, boundary, call, fast, owner }) => {
+        scheduler.setProcessPriorityClass(0x100);
         scheduler.requestSwitch();
         boundary();
         expect(current()).toBe(2);

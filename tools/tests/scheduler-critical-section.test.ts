@@ -81,8 +81,9 @@ async function withThreads(run: (fixture: {
     }
 }
 
-test("A can leave and immediately reenter before B retries the critical section", async () => {
+test("equal realtime priorities still allow the releasing thread to reenter before a waiter", async () => {
     await withThreads(({ scheduler, boundary, schedule, call, owner, cpu }) => {
+        scheduler.setProcessPriorityClass(0x100);
         call("EnterCriticalSection", SECTION);
         schedule();
         expect(scheduler.getCurrentThreadId()).toBe(2);
@@ -153,5 +154,24 @@ test("a signaled condition-variable wait returns only after reacquiring its crit
         expect(owner()).toBe(2);
         expect(cpu.reg32[0]).toBe(1);
         expect(cpu.reg32[4]).toBe(STACK_B + 16);
+    });
+});
+
+test("release boosts a critical-section waiter above the releasing thread for dispatch", async () => {
+    await withThreads(({ scheduler, boundary, schedule, call, owner }) => {
+        call("EnterCriticalSection", SECTION);
+        schedule();
+        expect(scheduler.getCurrentThreadId()).toBe(2);
+        expect(call("EnterCriticalSection", SECTION)).toMatchObject({ blockedNoSwitch: true });
+        boundary();
+        expect(scheduler.getCurrentThreadId()).toBe(1);
+        expect(scheduler.setThreadPriority(0xfffffffe, 5)).toBe(true);
+
+        call("LeaveCriticalSection", SECTION);
+        expect(scheduler.getThreadStateById(2)?.state).toBe(ThreadState.READY);
+        expect(owner()).toBe(0);
+        boundary();
+        expect(scheduler.getCurrentThreadId()).toBe(2);
+        expect(owner()).toBe(2);
     });
 });

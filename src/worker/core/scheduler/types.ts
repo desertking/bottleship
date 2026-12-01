@@ -248,6 +248,8 @@ export interface Thread {
     starvationBoostInsns?: number;
     // Current priority while a wait boost lifts it above base; absent = at base.
     dynPriority?: number;
+    // Priority granted by a critical-section release until the next quantum ends.
+    lockWakePriority?: number;
     // Quantum already used when it was preempted, restored on resume (NT keeps the remainder).
     quantumUsedInsns?: number;
     quantumUsedMs?: number;
