@@ -1515,6 +1515,17 @@ export class PELoader {
 
         const assemblyPath = this.processSxSDlls.get(dllFileName);
         if (assemblyPath) return assemblyPath;
+        const appRule = findDllRule(EmulatorConfig.getInstance().appDirDlls, dllFileName);
+        if (appRule) {
+            const parts = normalizeDllPathToken(appRule).split("\\");
+            if (parts.length > 1 && parts.every(part => part && part !== "." && part !== ".." && !/[:*?]/.test(part))) {
+                const exePath = System.getInstance().executablePath;
+                const appDir = exePath.slice(0, exePath.lastIndexOf("\\") + 1);
+                const bundled = this.statDllFile(this.vfs.resolvePath(appDir + parts.join("\\")));
+                if (bundled) return bundled;
+            }
+        }
+
         const searchPaths = (searchDirectories ?? this.getDllSearchDirectories(loadFlags))
             .map((dir) => `${dir}${dllFileName}`);
 
