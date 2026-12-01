@@ -4,6 +4,7 @@ import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { LoadedPEModule } from "../core/module-registry";
+import { loadedHleModules } from "../core/hle-module-images";
 import { Logger, LogCategory } from "../core/logger";
 import { encodeAnsi } from "./codepage-utils";
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from "./kernel32/process/virtual-process-manager";
@@ -31,19 +32,42 @@ function enumerableModules(): LoadedPEModule[] {
     return mods;
 }
 
+export const enumProcessModules: ThunkImplementation = (_ctx, _mem, args) => {
+    const output = args[1] >>> 0;
+    const capacity = args[2] >>> 0;
+    const needed = args[3] >>> 0;
+    const bases = new Set(enumerableModules().map(module => module.baseAddress >>> 0));
+    for (const module of loadedHleModules()) bases.add(module.base >>> 0);
+    const slots = Math.floor(capacity / 4);
+    let written = 0;
+    for (const base of bases) {
+        if (written === slots) break;
+        if (!output || !Mem.writeUint32(output + written * 4, base)) return 0;
+        written++;
+    }
+    return !needed || Mem.writeUint32(needed, bases.size * 4) ? 1 : 0;
+};
+
+type ModuleInformation = Pick<LoadedPEModule, "name" | "path" | "baseAddress" | "size" | "entryPoint">;
+
 /**
  * A handle that names no registered image has no MODULEINFO, and every caller here
  * fails rather than substitute one: reporting the EXE for an unknown HMODULE hands
  * back a base/size pair for a different module, which a pattern scanner then walks.
  * resolvePeModuleBase already maps NULL and the 0x400000 placeholder to the EXE.
  */
-function moduleFor(hModule: number): LoadedPEModule | undefined {
+function moduleFor(hModule: number): ModuleInformation | undefined {
     const registry = System.getInstance().process?.moduleRegistry;
     if (!registry) return undefined;
-    return registry.getByBase(registry.resolvePeModuleBase(hModule >>> 0));
+    const real = registry.getByBase(registry.resolvePeModuleBase(hModule >>> 0));
+    if (real) return real;
+    const hle = loadedHleModules().find(module => module.base === hModule);
+    if (!hle) return undefined;
+    const name = `${hle.name}.dll`;
+    return { name, path: `C:\\Windows\\System32\\${name}`, baseAddress: hle.base, size: hle.size, entryPoint: 0 };
 }
 
-function baseNameOf(mod: LoadedPEModule): string {
+function baseNameOf(mod: ModuleInformation): string {
     return mod.path ? (mod.path.split("\\").pop() ?? mod.name) : mod.name;
 }
 
@@ -95,25 +119,11 @@ export class Psapi implements IModule {
         };
 
         // BOOL EnumProcessModules(HANDLE hProcess, HMODULE* lphModule, DWORD cb, LPDWORD lpcbNeeded)
-        const enumModules = (lphModule: number, cb: number, lpcbNeeded: number): number => {
-            const mods = enumerableModules();
-            const fits = Math.min(mods.length, Math.floor(cb / 4));
-            for (let i = 0; i < fits; i++) {
-                if (!Mem.writeUint32(lphModule + i * 4, mods[i].baseAddress >>> 0)) return 0;
-            }
-            // Unlike EnumProcesses, lpcbNeeded here IS the full requirement, so a caller
-            // can grow the buffer and retry.
-            if (lpcbNeeded && !Mem.writeUint32(lpcbNeeded, mods.length * 4)) return 0;
-            return 1;
-        };
-
-        this.exports["EnumProcessModules"] = (ctx, mem, args) =>
-            enumModules(args[1] >>> 0, args[2] >>> 0, args[3] >>> 0);
+        this.exports["EnumProcessModules"] = enumProcessModules;
 
         // BOOL EnumProcessModulesEx(HANDLE, HMODULE*, DWORD, LPDWORD, DWORD dwFilterFlag)
         // We are 32-bit only, so LIST_MODULES_32BIT/64BIT/ALL all select the same set.
-        this.exports["EnumProcessModulesEx"] = (ctx, mem, args) =>
-            enumModules(args[1] >>> 0, args[2] >>> 0, args[3] >>> 0);
+        this.exports["EnumProcessModulesEx"] = enumProcessModules;
 
         // DWORD GetModuleBaseNameA(HANDLE hProcess, HMODULE hModule, LPSTR lpBaseName, DWORD nSize)
         this.exports["GetModuleBaseNameA"] = (ctx, mem, args) => {
@@ -154,7 +164,7 @@ export class Psapi implements IModule {
             // module"; a placeholder here silently drops every address past it.
             const ok = Mem.writeUint32(lpmodinfo, mod.baseAddress >>> 0)
                 && Mem.writeUint32(lpmodinfo + 4, mod.size >>> 0)
-                && Mem.writeUint32(lpmodinfo + 8, (mod.baseAddress + mod.entryPoint) >>> 0);
+                && Mem.writeUint32(lpmodinfo + 8, mod.entryPoint ? (mod.baseAddress + mod.entryPoint) >>> 0 : 0);
             if (!ok) return 0;
             Logger.verbose(LogCategory.KERNEL32,
                 `GetModuleInformation(0x${(args[1] >>> 0).toString(16)}) -> "${mod.name}" ` +

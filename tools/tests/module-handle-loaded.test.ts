@@ -15,6 +15,8 @@ import { ModuleRegistry, type LoadedPEModule } from "../../src/worker/core/modul
 import { System } from "../../src/worker/core/system";
 import { kernel32Module } from "../../src/worker/api/kernel32.api";
 import { exports as kernel32, registerFastPathModuleFunctions } from "../../src/worker/modules/kernel32/module/module";
+import { exports as kernel32Process } from "../../src/worker/modules/kernel32/process/process";
+import { enumProcessModules } from "../../src/worker/modules/psapi";
 import { captureModuleImages, restoreModuleImages } from "../../src/worker/savestate/participants/module-images";
 
 const NAME = 0x10000, OUT = 0x10800, ESP = 0x11000, EXE = 0x400000;
@@ -92,6 +94,21 @@ beforeEach(() => {
     (System.getInstance() as any).process = process;
     System.getInstance().executableName = "game.exe";
     materializeHleModuleImages(process);
+});
+
+test("PSAPI and K32 enumerate loaded HLE images alongside native images", () => {
+    const nativeBase = 0x24000000;
+    const hleBase = hleImageBase("kernel32");
+    process.moduleRegistry.register(module("private.dll", nativeBase));
+    markHleModuleLoaded("kernel32");
+    const needed = OUT + 16;
+    const ctx = { esp: ESP, eip: 0 } as never;
+    expect(kernel32Process.K32EnumProcessModules(ctx, mem, [0xffffffff, OUT, 8, needed])).toBe(1);
+    expect(Mem.readUint32(OUT)).toBe(EXE);
+    expect(Mem.readUint32(OUT + 4)).toBe(nativeBase);
+    expect(Mem.readUint32(needed)).toBe(12);
+    expect(enumProcessModules(ctx, mem, [0xffffffff, OUT, 12, needed])).toBe(1);
+    expect(Mem.readUint32(OUT + 8)).toBe(hleBase);
 });
 
 describe("GetModuleHandle observes loaded HLE images without loading them", () => {

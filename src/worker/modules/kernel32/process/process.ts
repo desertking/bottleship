@@ -25,6 +25,7 @@ import { exports as fileIo } from '../file-io';
 import { encodeUTF16LE } from '../file-io-strings';
 import { getWsaNativeSocketTable } from '../../wsa-stub-shared';
 import { encodeAnsi } from '../../codepage-utils';
+import { enumProcessModules } from '../../psapi';
 import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
@@ -1271,6 +1272,8 @@ function getEnvironmentVariable(wide: boolean): ThunkImplementation {
 }
 
 export const exports: Record<string, ThunkImplementation> = {
+    K32EnumProcessModules: enumProcessModules,
+    K32EnumProcessModulesEx: enumProcessModules,
     GetEnvironmentVariableA: getEnvironmentVariable(false),
     GetEnvironmentVariableW: getEnvironmentVariable(true),
     ...createActCtxExports(),
