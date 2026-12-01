@@ -891,8 +891,9 @@ export class PELoader {
             return { kind: "none" };
         }
 
-        // Find DLL in VFS
-        const dllPath = this.findDllPath(dllNameLower, loadFlags, searchDirectories);
+        // Keep the requested suffix. Stripping .dll first would turn a probe
+        // for an absent foo.dll.dll into a load of the existing foo.dll.
+        const dllPath = this.findDllPath(dllName, loadFlags, searchDirectories);
         if (!dllPath) return { kind: "none" };
         if (versionedD3dx && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
             return { kind: "none" };

@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { PELoader } from "../../src/worker/core/pe-loader";
 import { APIRegistry } from "../../src/worker/core/api-registry";
+import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { System } from "../../src/worker/core/system";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
@@ -13,10 +14,12 @@ import {
 const system = System.getInstance();
 const originalProcess = system.process;
 const originalExePath = system.executablePath;
+const originalAppDirDlls = EmulatorConfig.getInstance().appDirDlls;
 afterEach(() => {
     system.process = originalProcess;
     system.executablePath = originalExePath;
     resetDllSearchState();
+    EmulatorConfig.getInstance().appDirDlls = originalAppDirDlls;
 });
 
 /** PE32 with one ordinal export and an optional ordinal import. */
@@ -117,6 +120,19 @@ test("a full path without search flags keeps the application directory for depen
     });
     await loader.loadDll("C:\\PLUGIN\\root.dll");
     expect(registry.getByName("leaf")!.path).toBe("C:\\APP\\leaf.dll");
+});
+
+test("probing a compound DLL suffix does not load an image with a shorter name", async () => {
+    const { loader } = setup({ "C:\\APP\\module.dll": image() });
+    expect(loader.peekLoadDll("C:\\APP\\module.dll.dll")).toEqual({ kind: "none" });
+    expect(await loader.loadDll("C:\\APP\\module.dll")).not.toBeNull();
+    expect(await loader.loadDll("C:\\APP\\module.dll.dll")).toBeNull();
+});
+
+test("an explicit bundle rule resolves its private runtime subdirectory", async () => {
+    EmulatorConfig.getInstance().appDirDlls = ["Runtime/runtime.dll"];
+    const { loader } = setup({ "C:\\APP\\Runtime\\runtime.dll": image() });
+    expect((await loader.loadDll("runtime.dll"))?.path).toBe("C:\\APP\\Runtime\\runtime.dll");
 });
 
 test("DLL_LOAD_DIR searches its directory and preserves the selected fallback directories", () => {
