@@ -7,10 +7,11 @@
  */
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { posix, win32 } from "node:path";
 
-export function hasDotElement(path: string): boolean {
-    return resolve(path).split(/[\\/]/).some(part => part.startsWith("."));
+export function hasDotElement(path: string, platform: string = process.platform): boolean {
+    const paths = platform === "win32" ? win32 : posix;
+    return paths.resolve(path).split(paths.sep).some(part => part.startsWith("."));
 }
 
 export function reProjectRoot(
@@ -20,10 +21,11 @@ export function reProjectRoot(
     systemTemp: string = tmpdir(),
 ): string {
     if (env.BS_RE_PROJECT_ROOT) return env.BS_RE_PROJECT_ROOT;
-    const inRepo = join(repo, "tmp", "ghidra_project");
-    if (!hasDotElement(inRepo)) return inRepo;
-    const root = resolve(repo);
+    const paths = platform === "win32" ? win32 : posix;
+    const inRepo = paths.join(repo, "tmp", "ghidra_project");
+    if (!hasDotElement(inRepo, platform)) return inRepo;
+    const root = paths.resolve(repo);
     const key = createHash("sha256").update(platform === "win32" ? root.toLowerCase() : root).digest("hex").slice(0, 12);
     const base = (platform === "win32" ? env.LOCALAPPDATA : undefined) ?? systemTemp;
-    return join(base, "bottleship-re", key, "ghidra_project");
+    return paths.join(base, "bottleship-re", key, "ghidra_project");
 }
