@@ -2437,21 +2437,24 @@ export class WinMM implements IModule {
 
         // ==================== MMIO Functions ====================
 
-        this.exports["mmioOpenA"] = (ctx, mem, args) => {
+        const mmioOpen = (wide: boolean): ThunkImplementation => (_ctx, mem, args) => {
             const szFilename = args[0];
             const lpmmioinfo = args[1];
             const dwOpenFlags = args[2];
+            const api = wide ? "mmioOpenW" : "mmioOpenA";
 
             let filename = "";
-            if (szFilename) {
+            if (wide && szFilename) {
+                filename = Marshaler.readWideString(mem.subarray(0, szFilename + 520), szFilename);
+            } else if (szFilename) {
                 for (let i = 0; i < 260; i++) {
                     const ch = mem[szFilename + i];
-                    if (ch === 0) break;
+                    if (!ch) break;
                     filename += String.fromCharCode(ch);
                 }
             }
 
-            Logger.verbose(LogCategory.SYSTEM, `mmioOpenA: file="${filename}", flags=0x${dwOpenFlags.toString(16)}`);
+            Logger.verbose(LogCategory.SYSTEM, `${api}: file="${filename}", flags=0x${dwOpenFlags.toString(16)}`);
 
             // MEMORY file: MMIOINFO describes a block of the CALLER's memory that is to be read
             // as if it were a file. Engines that load a container themselves and then want mmio's
@@ -2490,7 +2493,7 @@ export class WinMM implements IModule {
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_WERRORRET, 0);
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_HMMIO, handle);
                 Logger.verbose(LogCategory.SYSTEM,
-                    `mmioOpenA: MEMORY file at 0x${pchBuffer.toString(16)} size=${cchBuffer} -> handle ${handle}`);
+                    `${api}: MEMORY file at 0x${pchBuffer.toString(16)} size=${cchBuffer} -> handle ${handle}`);
                 return handle;
             }
 
@@ -2510,7 +2513,7 @@ export class WinMM implements IModule {
                 }
             } catch (e) {
                 failure = MMIOERR_CANNOTREAD;
-                Logger.warn(LogCategory.SYSTEM, `mmioOpenA: failed to read "${filename}": ${e}`);
+                Logger.warn(LogCategory.SYSTEM, `${api}: failed to read "${filename}": ${e}`);
             }
 
             // A file we cannot read is an OPEN FAILURE (Wine mmioDosIOProc MMIOM_OPEN →
@@ -2523,7 +2526,7 @@ export class WinMM implements IModule {
             if (!source) {
                 if (lpmmioinfo) Mem.writeUint32(lpmmioinfo + MMIOINFO_WERRORRET, failure);
                 Logger.verbose(LogCategory.SYSTEM,
-                    `mmioOpenA: "${filename}" not opened (err=${failure}${(dwOpenFlags & MMIO_CREATE) ? ", MMIO_CREATE unsupported" : ""})`);
+                    `${api}: "${filename}" not opened (err=${failure}${(dwOpenFlags & MMIO_CREATE) ? ", MMIO_CREATE unsupported" : ""})`);
                 return 0;
             }
 
@@ -2533,9 +2536,11 @@ export class WinMM implements IModule {
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_WERRORRET, 0);
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_HMMIO, handle);
             }
-            Logger.verbose(LogCategory.SYSTEM, `mmioOpenA: opened "${filename}" as handle ${handle}, size=${source.size}`);
+            Logger.verbose(LogCategory.SYSTEM, `${api}: opened "${filename}" as handle ${handle}, size=${source.size}`);
             return handle;
         };
+        this.exports["mmioOpenA"] = mmioOpen(false);
+        this.exports["mmioOpenW"] = mmioOpen(true);
 
         this.exports["mmioClose"] = (ctx, mem, args) => {
             const hmmio = args[0];
