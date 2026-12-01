@@ -22,6 +22,7 @@ import { invalidateGuestCode, invalidateAllGuestCode } from '../../../core/memor
 import { Marshaler } from '../../../core/memory/marshaler';
 import { SystemResourceProvider, IO_COMPLETION_ALL_ACCESS } from '../../../core/resources/system-resource-provider';
 import { exports as fileIo } from '../file-io';
+import { encodeUTF16LE } from '../file-io-strings';
 import { getWsaNativeSocketTable } from '../../wsa-stub-shared';
 import { encodeAnsi } from '../../codepage-utils';
 import { isDifferentCommandLine } from '../../shell32';
@@ -47,6 +48,7 @@ const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_BAD_FORMAT = 11;
 const ERROR_BAD_EXE_FORMAT = 193;
 const ERROR_CALL_NOT_IMPLEMENTED = 120;
+const ERROR_ENVVAR_NOT_FOUND = 203;
 const ERROR_PARTIAL_COPY = 299;
 const ERROR_NO_MORE_FILES = 18;
 const ERROR_THREAD_MODE_ALREADY_BACKGROUND = 400;
@@ -1234,7 +1236,43 @@ let rpmPartial = 0;
 // @transient(diagnostics)
 let lastRpmPartialLog = 0;
 
+function getEnvironmentVariable(wide: boolean): ThunkImplementation {
+    return (_ctx, mem, args) => {
+        const [namePtr, outPtr, capacity] = args;
+        const system = System.getInstance();
+        const environment = system.process?.environment;
+        if (!namePtr) {
+            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        const name = (wide ? Marshaler.readStringW(mem, namePtr) : Marshaler.readString(mem, namePtr)).toUpperCase();
+        let value = environment?.get(name);
+        if (value === undefined && environment) {
+            for (const [key, entry] of environment) {
+                if (key.toUpperCase() !== name) continue;
+                value = entry;
+                break;
+            }
+        }
+        if (value === undefined) {
+            system.scheduler.setLastError(ERROR_ENVVAR_NOT_FOUND);
+            return 0;
+        }
+        const bytes = wide ? encodeUTF16LE(value) : encodeAnsi(value + '\0');
+        const required = bytes.length / (wide ? 2 : 1);
+        if ((capacity >>> 0) < required) return required;
+        if (!outPtr || Mem.writeBytes(outPtr >>> 0, bytes) !== bytes.length) {
+            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (required === 1) system.scheduler.setLastError(0);
+        return required - 1;
+    };
+}
+
 export const exports: Record<string, ThunkImplementation> = {
+    GetEnvironmentVariableA: getEnvironmentVariable(false),
+    GetEnvironmentVariableW: getEnvironmentVariable(true),
     ...createActCtxExports(),
 
     'IsProcessorFeaturePresent': (ctx, mem, args) => {
