@@ -32,7 +32,7 @@ import {
 } from "./shared-state";
 import { captureComRefs, liveComObjects, restoreComRefs, type ComRefsState } from "./com-refs";
 import {
-    captureDeviceBackBufferSurfaces, captureDeviceSlotRefs, cubeFaceSurfaces, deviceBoundDepthStencil, deviceBoundRenderTarget,
+    AUTO_DEPTH_STENCIL_SLOT, captureDeviceBackBufferSurfaces, captureDeviceSlotRefs, cubeFaceSurfaces, deviceBoundDepthStencil, deviceBoundRenderTarget,
     indexBufferMeta, setDeviceBackBufferSurface, setDeviceRenderTarget, setDeviceSlotRef, surfaceMeta, textureLevelSurfaces,
     textureMeta, vertexBufferMeta, releaseSurfaceMetadata, dropDeviceBackBufferSurface,
     type BufferMeta, type SurfaceMeta, type TextureMeta,
@@ -58,7 +58,10 @@ import { captureExState, restoreExState, type SavedExState } from "./ex";
 import { captureResourceContract, restoreResourceContract, type SavedContract } from "./resource-contract";
 import { captureShaderValidators, restoreShaderValidators } from "./shader-validator";
 import { captureOpenWindows, restoreOpenWindows } from "./state-block-shadow-window";
-import { bindD3D9DevicePointer, forgetRtFastPaths, newD3D9Device, registerDeviceFinalizer, resetSetterShadows } from "./device";
+import {
+    bindD3D9DevicePointer, forgetRtFastPaths, newD3D9Device, registerAutoDepthStencilFinalizer,
+    registerDeviceFinalizer, resetSetterShadows,
+} from "./device";
 import { d3d9SplitAudit, d3d9SplitFlush, d3d9SplitStats } from "./split";
 import { resetSwapChainRegistry } from "./swapchain";
 
@@ -704,12 +707,15 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     }
     restoreSwapChains(state.swapChains, restorePresentation);
 
+    const automaticDepth = new Set(state.devices.flatMap(d => d.slotRefs
+        .filter(([slot]) => slot === AUTO_DEPTH_STENCIL_SLOT).map(([, ptr]) => ptr)));
     for (const s of state.surfaces) {
         const device = deviceFor(s.devicePtr, `surface ${name32(s.ptr)}`);
         adoptComObject(s.ptr);
         resourceToDevice.set(s.ptr, device);
         surfaceMeta.set(s.ptr, { ...s.meta });
-        if (s.kind === "depth") registerStandaloneSurfaceFinalizer(s.ptr, s.devicePtr);
+        if (automaticDepth.has(s.ptr)) registerAutoDepthStencilFinalizer(s.ptr);
+        else if (s.kind === "depth") registerStandaloneSurfaceFinalizer(s.ptr, s.devicePtr);
         else if (s.kind === "implicit") {
             registerComFinalizer(s.ptr, () => {
                 dropDeviceBackBufferSurface(s.devicePtr, s.ptr);
