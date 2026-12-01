@@ -97,14 +97,21 @@ function* liveSurfaces(): Iterable<DirectDrawSurfaceState> {
 export async function readBackD3D8Surfaces(): Promise<number> {
     let read = 0;
     for (const d of devices.values()) {
-        const seen = new Set<DirectDrawSurfaceState>();
-        for (const st of liveSurfaces()) {
-            if (seen.has(st) || !gpuHoldsLatest(st)) continue;
-            seen.add(st);
-            await d.readSavestateSurface(st);
-            read++;
+        const surfaces = new Map<number, DirectDrawSurfaceState>([
+            [D3D8DeviceAdapter.BACK_BUFFER_ID, d.renderTarget],
+            ...d.texSurfaces,
+        ]);
+        for (const [ptr, info] of surfaceInfo) {
+            if (resourceToDevice.get(ptr) === d || resourceToDevice.get(info.texturePtr) === d) {
+                surfaces.set(ptr, info.surface);
+            }
         }
-        break;
+        const seen = new Set<DirectDrawSurfaceState>();
+        for (const [id, st] of surfaces) {
+            if (seen.has(st)) continue;
+            seen.add(st);
+            if (await d.readSavestateSurface(id, st)) read++;
+        }
     }
     return read;
 }
@@ -211,6 +218,9 @@ export async function restoreD3D8State(s: D3D8State, makeRenderer: typeof device
         for (const { ptr, device: saved } of s.devices) {
             const device = new D3D8DeviceAdapter(renderer, saved.width, saved.height, backend);
             device.restoreSavestate(saved, surface);
+            if (byPtr.size === 0) {
+                for (const st of restored) device.restoreBitmapPixels(st);
+            }
             devices.set(ptr, device);
             byPtr.set(ptr, device);
             registerLossTrackedDevice(ptr);

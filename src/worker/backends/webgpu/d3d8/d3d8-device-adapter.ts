@@ -1,3 +1,4 @@
+import { CaptureRefusal } from '../../../savestate/object-codecs';
 import { surfaceSyncManager } from '../../../modules/ddraw/surface-sync';
 /**
  * D3D8 Device Adapter — holds D3D8 state, delegates rendering to FFPRenderer.
@@ -4195,8 +4196,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return null;
     }
 
-    async readSavestateSurface(surface: DirectDrawSurfaceState): Promise<void> {
-        await this.renderer.syncSurfaceToMemory(surface);
+    async readSavestateSurface(id: number, surface: DirectDrawSurfaceState): Promise<boolean> {
+        if (surface.surfaceType !== "render_surface" || !this.gpuWrites.needsReadback(surface)) return false;
+        // The implicit back buffer is reconstructed by the next frame. Textures can
+        // be sampled for many frames before the guest renders to them again.
+        if (id === D3D8DeviceAdapter.BACK_BUFFER_ID && !surface.surfacePtr) return false;
+        if (!this.ensureSurfaceGuestStorage(id) || !await this.readbackSurface(id, null)) {
+            throw new CaptureRefusal(`d3d8: could not read render surface 0x${id.toString(16)} for the savestate`);
+        }
+        surface.cpuSyncedVersion = surface.version;
+        return true;
+    }
+
+    /** The split front stores the raw pixels but leaves RGBA decoding to the twin. */
+    restoreBitmapPixels(surface: DirectDrawSurfaceState): void {
+        if (surface.surfaceType === "bitmap_texture" && surface.contentVersion && surface.surfacePtr) {
+            const memory = this.bytes.view();
+            if (memory) decodeBitmapSurfaceFromGuest(surface, memory, true);
+        }
     }
 
     captureSavestate(surface: (st: DirectDrawSurfaceState) => number): D3D8SavedDevice {
@@ -4484,6 +4501,10 @@ function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uin
     // The pixels changed (BitmapTextureSurface.contentVersion). Bumped before any early
     // return: a caller that skips the decode still rewrote guest memory.
     surface.contentVersion = (surface.contentVersion ?? 0) + 1;
+    decodeBitmapSurfaceFromGuest(surface, guestMem, decode);
+}
+
+function decodeBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uint8Array, decode: boolean): void {
     if (!surface.surfacePtr) return;
 
     // DXT/BC textures hold compressed 4×4 blocks (declared 32bpp by the surface-format
