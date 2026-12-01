@@ -467,7 +467,7 @@ function restoreSeedFromAncestors(gdi: GDIContext, hdc: number, window: WindowIn
  * composite when the window is not effectively visible. Shared by ReleaseDC and the
  * held-DC flush so both apply one policy (EndPaint has its own, publish-bracketed copy).
  */
-function publishWindowDC(hWnd: number, hDC: number): boolean {
+export function publishWindowDC(hWnd: number, hDC: number): boolean {
     const gdi = System.getInstance().gdiContext;
     const dc = gdi.hdcStates.get(hDC);
     if (!dc?.windowBlit || (!dc.dirty && !dc.skipOverlayFlush)) return false;
@@ -515,7 +515,7 @@ export function flushHeldWindowDCs(): void {
 }
 
 /** Client-area memory DC; composited to overlay on EndPaint / ReleaseDC. */
-function createWindowClientDC(gdi: GDIContext, hWnd: number): number {
+export function createWindowClientDC(gdi: GDIContext, hWnd: number): number {
     const window = getWindowByHandle(hWnd);
     if (!window) {
         return gdi.createDC();

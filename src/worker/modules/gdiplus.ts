@@ -18,6 +18,8 @@ import { savestateParticipants, savestatesEnabled } from "../savestate/participa
 import { Mem } from "../core/memory/mem-accessor";
 import { bundledFontFamilies, resolveWindowsFontName } from "./gdi32/font-map";
 import { installedFontLineMetrics } from "./gdi32/font-resource";
+import { createWindowClientDC, publishWindowDC } from "./user32/window";
+import { windows } from "./user32/shared-state";
 
 // GpStatus enum
 const Ok = 0;
@@ -96,6 +98,7 @@ interface GpGraphicsState {
     canvas: OffscreenCanvas;
     ctx: OffscreenCanvasRenderingContext2D;
     sourceImage: number;  // handle of GpImage this was created from
+    windowDC?: { hwnd: number; hdc: number };
 }
 
 // ---------------------------------------------------------------------------
@@ -341,14 +344,23 @@ export class GdiPlus implements IModule {
         this.process = process;
         const self = this;
         this.registerFontExports();
-        this.exports.GdipCreateFromHDC = (_ctx, _mem, [hdc, out]) => {
-            const canvas = System.getInstance().gdiContext.getCanvasForHDC(hdc >>> 0);
-            const ctx = canvas?.getContext("2d");
-            if (!canvas || !ctx || !out) return InvalidParameter;
+        const createFromDC = (hdc: number, out: number, windowDC?: GpGraphicsState["windowDC"]): number => {
+            const ctx = System.getInstance().gdiContext.getDC(hdc);
+            if (!ctx || !out) return InvalidParameter;
             const handle = this.allocHandle();
             if (!Mem.writeUint32(out >>> 0, handle)) return InvalidParameter;
-            this.gpGraphics.set(handle, { handle, canvas, ctx, sourceImage: 0 });
+            this.gpGraphics.set(handle, { handle, canvas: ctx.canvas, ctx, sourceImage: 0, windowDC });
             return Ok;
+        };
+        this.exports.GdipCreateFromHDC = (_ctx, _mem, [hdc, out]) => createFromDC(hdc >>> 0, out);
+        this.exports.GdipCreateFromHWND = (_ctx, _mem, [window, out]) => {
+            const hwnd = window >>> 0;
+            if (!out || (hwnd && !windows.has(hwnd))) return InvalidParameter;
+            const gdi = System.getInstance().gdiContext;
+            const hdc = createWindowClientDC(gdi, hwnd);
+            const status = createFromDC(hdc, out, { hwnd, hdc });
+            if (status !== Ok && hdc) gdi.releaseDC(hdc);
+            return status;
         };
         const getDpi: ThunkImplementation = (_ctx, _mem, [handle, out]) =>
             this.gpGraphics.has(handle >>> 0) && out && Mem.writeFloat32(out >>> 0, displayDpi)
@@ -742,6 +754,7 @@ export class GdiPlus implements IModule {
 
             if (gfx && img?.imageBitmap) {
                 gfx.ctx.drawImage(img.imageBitmap, x, y);
+                if (gfx.windowDC) System.getInstance().gdiContext.markDirty(gfx.windowDC.hdc);
             }
             return Ok;
         };
@@ -775,6 +788,11 @@ export class GdiPlus implements IModule {
                 });
             }
 
+            if (gfx.windowDC) {
+                const { hwnd, hdc } = gfx.windowDC;
+                publishWindowDC(hwnd, hdc);
+                System.getInstance().gdiContext.releaseDC(hdc);
+            }
             self.gpGraphics.delete(handle);
             return Ok;
         };
@@ -785,6 +803,9 @@ export class GdiPlus implements IModule {
             try { img.imageBitmap?.close(); } catch { /* ignore */ }
         }
         this.gpImages.clear();
+        for (const gfx of this.gpGraphics.values()) {
+            if (gfx.windowDC) System.getInstance().gdiContext.releaseDC(gfx.windowDC.hdc);
+        }
         this.gpGraphics.clear();
         this.gpFontFamilies.clear();
         this.gpFonts.clear();
