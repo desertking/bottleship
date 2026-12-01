@@ -389,6 +389,10 @@ const syncModule = (() => {
     const CS_OFFSET_RECURSION = 8;
     const CS_OFFSET_OWNER = 12;
     const CS_OFFSET_LOCKSEMAPHORE = 16;
+    const CS_OFFSET_SPINCOUNT = 20;
+    const CS_DEBUG_SIZE = 32;
+    const CS_DEBUG_LIST_OFFSET = 8;
+    const CS_FORCE_DEBUG_INFO = 0x10000000;
 
     const registerCsOwner = (lpCriticalSection: number, ownerThreadId: number): void => {
         try {
@@ -527,15 +531,37 @@ const syncModule = (() => {
     };
 
     exports['InitializeCriticalSectionEx'] = (ctx, mem, args) => {
-        const lpCriticalSection = args[0];
+        const lpCriticalSection = args[0] >>> 0;
         const dwSpinCount = args[1];
         const flags = args[2];
         Logger.verbose(LogCategory.KERNEL32, `InitializeCriticalSectionEx(lp=0x${lpCriticalSection.toString(16)}, spin=${dwSpinCount}, flags=${flags})`);
 
-        if (lpCriticalSection !== 0 && lpCriticalSection + CS_SIZE <= mem.length) {
-            setCriticalSectionUnlocked(mem, lpCriticalSection);
+        const failed = { value: 0, stackCleanup: 12 };
+        if (!lpCriticalSection || lpCriticalSection + CS_SIZE > mem.length) {
+            getScheduler().setLastError(ERROR_INVALID_PARAMETER);
+            return failed;
         }
 
+        let debugInfo = 0xffffffff;
+        if (flags & CS_FORCE_DEBUG_INFO) {
+            const process = System.getInstance().process;
+            if (!process) return failed;
+            try {
+                debugInfo = process.memory.alloc(CS_DEBUG_SIZE, 'THUNK_DATA', 'rw');
+            } catch {
+                getScheduler().setLastError(ERROR_NO_SYSTEM_RESOURCES);
+                return failed;
+            }
+            const data = new Uint8Array(CS_DEBUG_SIZE);
+            const view = new DataView(data.buffer);
+            view.setUint32(4, lpCriticalSection, true);
+            view.setUint32(8, debugInfo + CS_DEBUG_LIST_OFFSET, true);
+            view.setUint32(12, debugInfo + CS_DEBUG_LIST_OFFSET, true);
+            Mem.writeBytes(debugInfo, data);
+        }
+        Mem.writeUint32(lpCriticalSection, debugInfo);
+        Mem.writeUint32(lpCriticalSection + CS_OFFSET_SPINCOUNT, dwSpinCount & 0x7fffffff);
+        setCriticalSectionUnlocked(mem, lpCriticalSection);
         return { value: 1, stackCleanup: 12 };
     };
 
@@ -546,6 +572,15 @@ const syncModule = (() => {
         if (lpCriticalSection !== 0 && lpCriticalSection + 24 <= mem.length) {
             // Close LockSemaphore event if it exists
             const lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
+            const debugInfo = Mem.readUint32(lpCriticalSection) ?? 0;
+            const memory = System.getInstance().process?.memory;
+            // Statically initialized critical sections can point into a PE image.
+            if (memory?.getSize(debugInfo) === CS_DEBUG_SIZE &&
+                Mem.readUint32(debugInfo + 4) === lpCriticalSection &&
+                Mem.readUint32(debugInfo + 8) === debugInfo + CS_DEBUG_LIST_OFFSET) {
+                memory.free(debugInfo);
+            }
+            Mem.writeUint32(lpCriticalSection, 0);
             if (lockSem !== 0) {
                 try {
                     System.getInstance().resourceProvider.unregisterKernelObject(lockSem);
