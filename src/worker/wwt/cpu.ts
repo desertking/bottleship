@@ -132,6 +132,9 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
 }
 
 export class WwtCpu {
+    // The WWT compiler's shared bounds check reserves 16 bytes at the RAM end
+    // for wide scalar accesses. Keep that tail out of Win32 page allocations.
+    readonly guestLayoutTailGuard = PAGE;
     readonly io = new WwtIo(() => {
         if (this.machine.enableMmio()) this.requestYield();
     });

@@ -1297,7 +1297,7 @@ export class Process {
         // The layout spans the RAM v86 was actually created with — EMU_MEMORY_SIZE is the
         // DEFAULT for that, not a ceiling on it. Clamping to it would leave RAM past the
         // default addressable by the guest but owned by no bucket.
-        this.addressSpace.initializeLayout(this.getMemory().length);
+        this.addressSpace.initializeLayout(this.getMemory().length, this.v86?.cpu?.guestLayoutTailGuard);
         Mem.sync();
     }
 
