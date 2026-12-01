@@ -137,6 +137,23 @@ describe('RIDEV_INPUTSINK routing', () => {
 });
 
 describe('Raw Input packet layout and lifetime', () => {
+    test('restores registrations and pending WM_INPUT handles into a fresh manager', () => {
+        const saved = rig();
+        saved.raw.register([record(2, 0x100)]);
+        saved.raw.feedMouse(6, -7, 0, 0, 0, 0);
+        const message = saved.next();
+        const state = saved.raw.captureState();
+        saved.raw.release(message.lParam);
+        const loaded = rig();
+        loaded.raw.restoreState(state);
+        expect(loaded.raw.getRegistered()).toEqual([record(2, 0x100)]);
+        expect(loaded.raw.getPacket(message.lParam, 8)).toBeNull();
+        expect(loaded.packet(message.lParam).getInt32(28, true)).toBe(6);
+        expect(loaded.packet(message.lParam).getInt32(32, true)).toBe(-7);
+        loaded.raw.feedMouse(8, -9, 0, 0, 0, 0);
+        expect(loaded.next().lParam).toBeGreaterThan(message.lParam);
+    });
+
     test('40-byte mouse packet contains relative motion, five button edges and signed wheel', () => {
         const r = rig();
         r.raw.register([record()]);

@@ -16,6 +16,7 @@ import {
 } from './shared-state';
 import { GUEST_INPUT_FLAG } from '../../../input/sab-layout';
 import type { CursorState } from '../../runtime/input/input-manager';
+import type { RawInputState } from '../../runtime/input/raw-input';
 
 const WS_DISABLED_ACCEL = 0x08000000;
 const WS_MINIMIZE_ACCEL = 0x20000000;
@@ -81,6 +82,7 @@ export interface User32InputState {
     heldKeys: number[];
     heldButtons: number;
     cursor: CursorState;
+    rawInput: RawInputState | null;
     ddeInstances: number[];
     ddeConversations: number[];
 }
@@ -126,13 +128,20 @@ export function createInputExports(): Record<string, ThunkImplementation> {
     // @participant(user32-input)
     const ddeClientOnly = new Set<number>();
     if (savestatesEnabled()) savestateParticipants.add({
-        id: 'user32-input', version: 5, order: 42,
+        id: 'user32-input', version: 6, order: 42,
         schema: stateKeys<User32InputState>({
             windowProperties: true, nextDdeInstance: true, nextDdeStringHandle: true, nextDdeConv: true,
             ddeStrings: true, ddeServices: true, ddeLastError: true, ddeClientOnly: true, heldKeys: true, heldButtons: true,
-            ddeInstances: true, ddeConversations: true, cursor: true,
+            ddeInstances: true, ddeConversations: true, cursor: true, rawInput: true,
         }),
+        migrations: {
+            5: {
+                schemaHash: 'f6f9a5ba9190e0b0',
+                migrate: state => ({ ...(state as Record<string, SaveValue>), rawInput: null }),
+            },
+        },
         capture: () => {
+            const input = System.getInstance().inputManager;
             const state: User32InputState = {
                 windowProperties: [...windowProperties].map(([h, props]) => [h, [...props]]),
                 nextDdeInstance, nextDdeStringHandle, nextDdeConv,
@@ -140,9 +149,10 @@ export function createInputExports(): Record<string, ThunkImplementation> {
                 ddeServices: [...ddeServices].map(([name, insts]) => [name, [...insts]]),
                 ddeLastError: [...ddeLastError],
                 ddeClientOnly: [...ddeClientOnly],
-                heldKeys: System.getInstance().inputManager.captureHeldKeys(),
-                heldButtons: System.getInstance().inputManager.captureHeldButtons(),
-                cursor: System.getInstance().inputManager.captureCursor(),
+                heldKeys: input.captureHeldKeys(),
+                heldButtons: input.captureHeldButtons(),
+                cursor: input.captureCursor(),
+                rawInput: input.rawInput.captureState(),
                 ddeInstances: [...ddeInstances],
                 ddeConversations: [...ddeConversations],
             };
@@ -150,9 +160,15 @@ export function createInputExports(): Record<string, ThunkImplementation> {
         },
         restore: (saved) => {
             const s = saved as unknown as User32InputState;
-            System.getInstance().inputManager.restoreHeldKeys(s.heldKeys);
-            System.getInstance().inputManager.restoreHeldButtons(s.heldButtons);
-            System.getInstance().inputManager.restoreCursor(s.cursor);
+            const input = System.getInstance().inputManager;
+            input.restoreHeldKeys(s.heldKeys);
+            input.restoreHeldButtons(s.heldButtons);
+            input.restoreCursor(s.cursor);
+            if (s.rawInput) {
+                input.rawInput.restoreState(s.rawInput);
+                const { x, y } = input.getDInputAccum();
+                input.rawInput.seedMouse(x, y, input.getMouseState().buttons);
+            }
             self.postMessage({ type: "set_cursor_pos", x: s.cursor.x | 0, y: s.cursor.y | 0 });
             windowProperties.clear();
             for (const [h, props] of s.windowProperties) windowProperties.set(h, new Map(props));

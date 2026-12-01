@@ -15,6 +15,12 @@ export interface RawInputRegistration {
     hwnd: number;
 }
 
+export interface RawInputState {
+    registrations: RawInputRegistration[];
+    packets: Array<[handle: number, hwnd: number, threadId: number, bytes: Uint8Array]>;
+    nextHandle: number;
+}
+
 interface RawInputWindows {
     getWindow(hwnd: number): { hwnd: number; creatorThreadId?: number } | undefined;
     getForegroundHwnd(): number;
@@ -22,6 +28,7 @@ interface RawInputWindows {
     postInputMessage(hwnd: number, msg: number, wParam: number, lParam: number, x?: number, y?: number): void;
 }
 
+const FIRST_PACKET_HANDLE = 0x71000000;
 const PACKET_CAPACITY = 1024;
 const PACKET_STRIDE = 40;
 
@@ -35,7 +42,7 @@ export class RawInputManager {
     private readonly lengths = new Uint8Array(PACKET_CAPACITY);
     private readonly free = new Uint16Array(PACKET_CAPACITY);
     private freeCount = 0;
-    private nextHandle = 0x71000000;
+    private nextHandle = FIRST_PACKET_HANDLE;
     private mouseX = 0;
     private mouseY = 0;
     private buttons = 0;
@@ -66,6 +73,38 @@ export class RawInputManager {
 
     getRegistered(): readonly RawInputRegistration[] {
         return [...this.registrations.values()].sort((a, b) => a.usage - b.usage);
+    }
+
+    captureState(): RawInputState {
+        return {
+            registrations: this.getRegistered().map(record => ({ ...record })),
+            packets: Array.from(this.slots, ([handle, slot]) => {
+                const start = slot * PACKET_STRIDE;
+                return [handle, this.owners[slot], this.threads[slot], this.bytes.slice(start, start + this.lengths[slot])];
+            }),
+            nextHandle: this.nextHandle,
+        };
+    }
+
+    restoreState(state: RawInputState): void {
+        this.reset();
+        if (!Number.isInteger(state.nextHandle) || state.nextHandle < FIRST_PACKET_HANDLE || state.nextHandle > 0xffffffff ||
+            state.packets.length > PACKET_CAPACITY || this.register(state.registrations)) {
+            throw new Error('savestate: invalid Raw Input state');
+        }
+        for (const [handle, hwnd, threadId, packet] of state.packets) {
+            if (!Number.isInteger(handle) || handle < FIRST_PACKET_HANDLE || handle >= state.nextHandle || this.slots.has(handle) ||
+                (packet.length !== 32 && packet.length !== 40)) {
+                throw new Error('savestate: invalid Raw Input packet');
+            }
+            const slot = this.free[--this.freeCount];
+            this.bytes.set(packet, slot * PACKET_STRIDE);
+            this.owners[slot] = hwnd;
+            this.threads[slot] = threadId;
+            this.lengths[slot] = packet.length;
+            this.slots.set(handle, slot);
+        }
+        this.nextHandle = state.nextHandle;
     }
 
     validateRegistration(r: RawInputRegistration): number {
