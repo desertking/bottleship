@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 
-test("identical byte, word and dword stores keep translated code and changed stores discard it", async () => {
+test("code stores retain identical translations and reuse a previous variant only when its decoded bytes return", async () => {
     const ramSize = 4 << 20;
     const compilerPath = process.env.BOTTLESHIP_TEST_WWT_FAST_COMPILER ??
         new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
@@ -10,6 +10,7 @@ test("identical byte, word and dword stores keep translated code and changed sto
     const machine = new BottleShipMachine(compiler, ramSize);
     await machine.init();
     machine.canWriteCode = () => true;
+    machine.codeEnd = () => ramSize - 0x1000;
     const cpu = machine.newCpu();
     const memory = new Uint8Array(machine.memory.buffer);
     const words = new Uint32Array(machine.memory.buffer);
@@ -50,6 +51,21 @@ test("identical byte, word and dword stores keep translated code and changed sto
             call(writer + 32);
             expect(machine.lookup(target)).toBe(0);
             expect(call(target)).toBe(69);
+
+            store(writer + 64, 21);
+            call(writer + 64);
+            expect(machine.lookup(target)).toBe(0);
+            expect(call(target)).toBe(21);
+            call(writer + 32);
+            expect(machine.lookup(target)).toBe(0);
+
+            // The input window also covers unrelated bytes beyond the decoded routine.
+            memory[target + 12] ^= 0xff;
+            const compiled = machine.translationStats.compiled;
+            const reused = machine.translationStats.reusedDemandModules;
+            expect(call(target)).toBe(69);
+            expect(machine.translationStats.compiled).toBe(compiled);
+            expect(machine.translationStats.reusedDemandModules).toBe(reused + 1);
         }
     } finally {
         machine.dispose();

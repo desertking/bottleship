@@ -6,6 +6,7 @@ import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
 import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
 import type { PhysxBinding } from "./physx";
 import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
+import { WwtDemandReuse } from "./demand-reuse";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 
@@ -110,10 +111,11 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
-        bundledCallRegions: 0,
+        bundledCallRegions: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
     };
+    private readonly demandReuse?: WwtDemandReuse;
     private demandCompiler?: WwtDemandCompiler;
     private readonly peCompiler = new PeAotCompiler();
     private peAotWrites = Promise.resolve();
@@ -166,6 +168,7 @@ export class BottleShipMachine implements WwtMachine {
             throw new RangeError("Unsupported WWT demand-translation policy");
         }
         this.abi = compiler.abi;
+        if (this.abi.version === 11 && this.abi.fault.SMC_CHECK !== undefined) this.demandReuse = new WwtDemandReuse();
         this.stopAddress = this.abi.stop_address;
         this.yieldAddress = this.abi.yield_address;
         this.guestOffset = sharedRam?.offset ?? 0;
@@ -257,6 +260,7 @@ export class BottleShipMachine implements WwtMachine {
         this.warmRecorder?.close();
         this.wallClock?.dispose();
         this.demandCompiler?.dispose();
+        this.demandReuse?.clear();
         this.refreshWallTimers = undefined;
         this.parkExit = undefined;
         this.traps?.clear();
@@ -679,6 +683,20 @@ export class BottleShipMachine implements WwtMachine {
         }
     }
 
+    private compileDemand(input: Uint8Array, address: number, known: number[], opt: number, calls: number[] = []):
+        { module: WebAssembly.Module; wasm?: Uint8Array<ArrayBuffer>; built: number } {
+        const cache = this.demandReuse;
+        const reuse = cache?.lookup(address, input, known, calls, opt);
+        if (reuse?.module) return { module: reuse.module, built: performance.now() };
+
+        const wasm = this.compiler.translate(input, address, known, this.guestLimit, this.guestMmio, opt,
+            this.guestOffset !== 0, this.stagedHelpers !== undefined, calls);
+        const built = performance.now();
+        const module = new WebAssembly.Module(wasm);
+        if (reuse) cache!.remember(reuse.site, address, input, reuse.known, calls, opt, module, wasm.byteLength);
+        return { module, wasm, built };
+    }
+
     private translateAt(cpu: number, address: number): number {
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
@@ -753,15 +771,15 @@ export class BottleShipMachine implements WwtMachine {
                     if (callEntries.length) {
                         const bundled = new Set(callEntries);
                         try {
-                            wasm = this.compiler.translate(code.subarray(0, regionEnd - address),
-                                address, regionKnown.filter(pc => !bundled.has(pc)), this.guestLimit,
-                                false, 1, false, false, callEntries);
-                            built = performance.now();
-                            const module = new WebAssembly.Module(wasm);
+                            const result = this.compileDemand(code.subarray(0, regionEnd - address),
+                                address, regionKnown.filter(pc => !bundled.has(pc)), 1, callEntries);
+                            ({ wasm, built } = result);
+                            const { module } = result;
                             this.installCompiledModule(module, address.toString(16),
                                 pc => pc >= address && pc < regionEnd && (this.canExecute?.(pc) ?? true),
                                 undefined, true, address);
-                            this.translationStats.bundledCallRegions++;
+                            if (wasm) this.translationStats.bundledCallRegions++;
+                            else this.translationStats.reusedDemandModules++;
                             break;
                         } catch {
                             wasm = undefined;
@@ -773,10 +791,7 @@ export class BottleShipMachine implements WwtMachine {
             const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
             const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
             try {
-                wasm = this.compiler.translate(input, address, inputEntries, this.guestLimit, this.guestMmio, this.regionOpt,
-                    this.guestOffset !== 0, this.stagedHelpers !== undefined);
-                built = performance.now();
-                compiled = new WebAssembly.Module(wasm);
+                ({ wasm, built, module: compiled } = this.compileDemand(input, address, inputEntries, this.regionOpt));
             } catch (error) {
                 if (foreground) {
                     foreground = false;
@@ -796,9 +811,13 @@ export class BottleShipMachine implements WwtMachine {
             }
             this.installCompiledModule(compiled, address.toString(16), undefined, undefined,
                 this.wallClock !== undefined || this.guestOffset !== 0, address);
-            this.hotBlocks?.note(address, input.length, flags, this.regionOpt, inputEntries);
-            this.warmRecorder?.demand(address, input, inputEntries, flags, this.regionOpt, built - start, wasm);
-            if (foreground && pool?.hasIdleWorker) {
+            if (wasm) {
+                this.hotBlocks?.note(address, input.length, flags, this.regionOpt, inputEntries);
+                this.warmRecorder?.demand(address, input, inputEntries, flags, this.regionOpt, built - start, wasm);
+            } else {
+                this.translationStats.reusedDemandModules++;
+            }
+            if (wasm && foreground && pool?.hasIdleWorker) {
                 const snapshot = code.slice();
                 this.translationStats.demandPoolSubmitted++;
                 pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
