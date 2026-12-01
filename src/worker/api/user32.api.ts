@@ -461,6 +461,7 @@ export const user32Module: ModuleDescriptor = {
         // String functions
         makeFunc("CharLowerBuffA", 2),
         makeFunc("CharToOemBuffA", 3),
+        makeFunc("OemToCharBuffA", 3),
         makeFunc("CharToOemA", 2),
         makeFunc("OemToCharA", 2),
         makeFunc("SwapMouseButton", 1),
