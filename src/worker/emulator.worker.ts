@@ -2646,6 +2646,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       }
     }
 
+    startV2SynthForBundle(system);
+
     // Signal host that loading is done and the game is starting
     self.postMessage({ type: "loading_progress", phase: "done", percent: 100, label: "" });
     // A previous run's crash is not this run's state. Dropped HERE, not at load start:
@@ -2695,6 +2697,64 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     self.postMessage({ type: "error", message: "bundle load failed: " + error.message });
   }
 };
+
+function startV2SynthForBundle(system: System): void {
+  if ((globalThis as { __v2SynthHle?: boolean }).__v2SynthHle !== true) return;
+  const process = system.process;
+  const v86 = process?.v86;
+  if (!process || !v86) return;
+  const v2Cpu = v86?.cpu || v86?.v86?.cpu;
+  if (v2Cpu?.syncGuestLeafSentinel === undefined
+    && typeof preemptionManager.getWasmExports()?.run_guest_until !== "function") {
+    Logger.warn(LogCategory.SYSTEM, "[v2synth] synchronous guest calls are unavailable on this CPU backend");
+  } else {
+    prepareV2Synth();
+    let v2Tries = 0;
+    let offloadAttempted = false;
+    let scanning = false;
+    const generation = process.resetGeneration;
+    const stillCurrent = () => system.process === process && process.resetGeneration === generation;
+    const flags = globalThis as { __wwtV2RenderWorker?: boolean; __wwtV2RenderStats?: unknown };
+    flags.__wwtV2RenderStats = undefined;
+    const v2Timer = setInterval(async () => {
+      if (!stillCurrent()) { clearInterval(v2Timer); return; }
+      if (scanning) return;
+      if (++v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
+      let staged = false;
+      let loaded = false;
+      try {
+        staged = startImageStatus()?.kind === "staged";
+        loaded = lastLoad() !== null;
+      } catch {
+        staged = false;
+        loaded = false;
+      }
+      if (!v2SynthReady(staged, loaded)) { prepareV2Synth(); return; }
+      scanning = true;
+      try {
+        if (flags.__wwtV2RenderWorker && !offloadAttempted && v86 instanceof WwtEmulator) {
+          const { hasV2RenderEntry, installV2RenderProbe, V2_ENTRY } = await import("./wwt/v2-render-probe");
+          if (!stillCurrent()) return;
+          const cpu = v86.cpu;
+          const machine = cpu.renderProbeMachine;
+          if (machine && hasV2RenderEntry(machine)) {
+            offloadAttempted = true;
+            const stats = await installV2RenderProbe(machine, cpu, () => system.scheduler.getCurrentThreadId(),
+              () => system.scheduler.parkWwtProbe(process.v86.cpu), () => system.services.render.getGuestPresentSerial());
+            if (!stillCurrent()) return;
+            setV2OffloadedRenderEntry(V2_ENTRY);
+            flags.__wwtV2RenderStats = stats;
+          }
+        }
+      } catch (error) {
+        Logger.warn(LogCategory.SYSTEM, `[v2synth] render worker: ${error}`);
+      } finally {
+        scanning = false;
+      }
+      if (stillCurrent() && libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
+    }, 2000);
+  }
+}
 
 const loadBundle = (payload: BundleLoadPayload) => {
   lastBundlePayload = payload;
@@ -3607,58 +3667,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       }
       bootMark("hypercall-init-done");
 
-      const v2Requested = (globalThis as { __v2SynthHle?: boolean }).__v2SynthHle === true;
-      const v2Cpu = v86?.cpu || v86?.v86?.cpu;
-      if (v2Requested && v2Cpu?.syncGuestLeafSentinel === undefined
-        && typeof preemptionManager.getWasmExports()?.run_guest_until !== "function") {
-        Logger.warn(LogCategory.SYSTEM, "[v2synth] synchronous guest calls are unavailable on this CPU backend");
-      } else if (v2Requested) {
-        prepareV2Synth();
-        let v2Tries = 0;
-        let offloadAttempted = false;
-        let scanning = false;
-        const generation = process.resetGeneration;
-        const stillCurrent = () => system.process === process && process.resetGeneration === generation;
-        const flags = globalThis as { __wwtV2RenderWorker?: boolean; __wwtV2RenderStats?: unknown };
-        flags.__wwtV2RenderStats = undefined;
-        const v2Timer = setInterval(async () => {
-          if (!stillCurrent()) { clearInterval(v2Timer); return; }
-          if (scanning) return;
-          if (++v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
-          let staged = false;
-          let loaded = false;
-          try {
-            staged = startImageStatus()?.kind === "staged";
-            loaded = lastLoad() !== null;
-          } catch {
-            staged = false;
-            loaded = false;
-          }
-          if (!v2SynthReady(staged, loaded)) { prepareV2Synth(); return; }
-          scanning = true;
-          try {
-            if (flags.__wwtV2RenderWorker && !offloadAttempted && v86 instanceof WwtEmulator) {
-              const { hasV2RenderEntry, installV2RenderProbe, V2_ENTRY } = await import("./wwt/v2-render-probe");
-              if (!stillCurrent()) return;
-              const cpu = v86.cpu;
-              const machine = cpu.renderProbeMachine;
-              if (machine && hasV2RenderEntry(machine)) {
-                offloadAttempted = true;
-                const stats = await installV2RenderProbe(machine, cpu, () => system.scheduler.getCurrentThreadId(),
-                  () => system.scheduler.parkWwtProbe(process.v86.cpu), () => system.services.render.getGuestPresentSerial());
-                if (!stillCurrent()) return;
-                setV2OffloadedRenderEntry(V2_ENTRY);
-                flags.__wwtV2RenderStats = stats;
-              }
-            }
-          } catch (error) {
-            Logger.warn(LogCategory.SYSTEM, `[v2synth] render worker: ${error}`);
-          } finally {
-            scanning = false;
-          }
-          if (stillCurrent() && libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
-        }, 2000);
-      }
 
       system.scheduler.config.pollBackoff = (globalThis as { __schedulerPollBackoff?: boolean }).__schedulerPollBackoff === true;
       hypercallDataManager.setPollBackoff(system.scheduler.config.pollBackoff);
