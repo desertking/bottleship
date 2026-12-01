@@ -13,6 +13,7 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     dnsapi: 'stub queries return an error without allocating records and the record free calls keep no state',
     iphlpapi: 'adapter queries read the session virtual network topology and write into caller-owned guest buffers',
     winhttp: 'the proxy configuration stub returns failure without writing or opening a handle',
+    dpnhpast: 'the versioned system DLL is a synthetic PE placeholder with no HLE exports or host resources',
     crypt32: 'certificate and message calls fail or answer fixed values; no store or context is opened',
     winspool: 'OpenPrinter fails and the queries answer fixed values; no printer handle exists',
     hid: 'HidD queries answer fixed data; no device is opened',
