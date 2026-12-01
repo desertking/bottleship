@@ -441,6 +441,7 @@ function dclText(dcl: SmDcl, ctx: ShaderCtx): string {
         if (usage === undefined) throw new Error(`unknown dcl usage ${dcl.usage}`);
         mnemonic += `_${usage}${dcl.usageIndex ? dcl.usageIndex : ''}`;
     }
+    if (dcl.partialPrecision) mnemonic += '_pp';
     return `${mnemonic} ${registerName(dcl.reg, ctx)}${maskSuffix(dcl.writeMask)}`;
 }
 
@@ -669,7 +670,8 @@ function parseSource(text: string, ctx: ShaderCtx, line: number): SmSource {
     let complement = false;
     let negated = false;
     let not = false;
-    if (rest.startsWith('1-')) { complement = true; rest = rest.slice(2).trim(); }
+    const complementPrefix = /^1\s*-\s*/.exec(rest);
+    if (complementPrefix) { complement = true; rest = rest.slice(complementPrefix[0].length); }
     else if (rest.startsWith('-')) { negated = true; rest = rest.slice(1).trim(); }
     else if (rest.startsWith('!')) { not = true; rest = rest.slice(1).trim(); }
 
@@ -799,8 +801,14 @@ function floatBits(value: number): number {
 }
 
 function encodeDcl(mnemonic: string, operand: string, ctx: ShaderCtx, line: number): number[] {
-    const suffix = mnemonic.slice(3).replace(/^_/, '');
     const dest = parseDest(operand, ctx, line);
+    const partialPrecision = mnemonic.endsWith('_pp');
+    const usageMnemonic = partialPrecision ? mnemonic.slice(0, -3) : mnemonic;
+    const suffix = usageMnemonic.slice(3).replace(/^_/, '');
+    if (partialPrecision && (!ctx.isPixelShader || ctx.major < 2 || dest.reg.type === RegType.SAMPLER)) {
+        throw new ShaderAsmError('partial precision requires a pixel shader input declaration', line);
+    }
+    dest.partialPrecision = partialPrecision;
     let dclToken = PARAM_TOKEN_BIT;
 
     if (dest.reg.type === RegType.SAMPLER) {

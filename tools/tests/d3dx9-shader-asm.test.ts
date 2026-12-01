@@ -147,6 +147,26 @@ describe('the edits a D3D8→D3D9 wrapper makes between the two calls', () => {
     });
 });
 
+describe('legacy pixel shader syntax accepted by D3DX9_33', () => {
+    test('partial precision declarations preserve the destination modifier', () => {
+        const shader = assembleShader('ps_2_0\ndcl_pp t0\nmov oC0, t0\n');
+        expect([...shader]).toEqual([
+            0xffff0200, 0x0200001f, 0x80000000, 0xb02f0000,
+            0x02000001, 0x800f0800, 0xb0e40000, 0x0000ffff,
+        ]);
+        expect(disassembleShader(shader)).toContain('dcl_pp t0');
+        const semantic = assembleShader('ps_3_0\ndcl_texcoord_pp v0\nmov oC0, v0\n');
+        expect([...semantic.slice(1, 4)]).toEqual([0x0200001f, 0x80000005, 0x902f0000]);
+        expect(disassembleShader(semantic)).toContain('dcl_texcoord_pp v0');
+    });
+
+    test('spaces around the complement operator preserve bytecode', () => {
+        expect([...assembleShader('ps_1_1\nmov r0, 1 - v0.a\n')]).toEqual([
+            0xffff0101, 0x00000001, 0x800f0000, 0x96ff0000, 0x0000ffff,
+        ]);
+    });
+});
+
 describe('the assembler fails honestly', () => {
     const expectError = (source: string, line: number, fragment: string) => {
         let caught: unknown;
