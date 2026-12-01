@@ -192,6 +192,20 @@ describe('binding policy', () => {
         }
     });
 
+    it('retains the layouts before each round of font and multimedia exports', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['gdi32', 'ole32', 'winmm'];
+        const thunks = (names: string[]) => names.map((name, i): [number, string] => [10 + i, name]);
+        const original = ['gdi32:GetDeviceCaps', 'gdi32:ExtTextOutA', 'winmm:mmioOpenA', 'winmm:mmioClose'];
+        const round3 = ['gdi32:GetBitmapDimensionEx', ...original];
+        const round4 = [...round3.slice(0, 3), 'gdi32:GetCharWidthI', 'gdi32:GetCharABCWidthsI',
+            'gdi32:GetCharacterPlacementW', round3[3]!, 'winmm:mmioOpenW', round3[4]!];
+        const before = await noteBootIdentity({ ...input, layout: { thunks: thunks(original), modules } });
+        const recent = await noteBootIdentity({ ...input, layout: { thunks: thunks(round3), modules } });
+        const current = await noteBootIdentity({ ...input, layout: { thunks: thunks(round4), modules } });
+        expect(current.legacyLayouts).toEqual([recent.bootLayout, before.bootLayout]);
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];

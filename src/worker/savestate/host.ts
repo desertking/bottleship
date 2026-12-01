@@ -96,29 +96,31 @@ export async function noteBootIdentity(input: {
         }
     };
     await addLegacyLayout(layout, false);
-    // Existing snapshots carry their own thunk table. Recognize the layout
-    // before these static upstream exports were registered during boot.
-    const upstreamExports = new Set([
-        'gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex',
-        'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream',
-    ]);
-    const beforeNewExports: Array<[number, string]> = [];
-    const priorMprImports = new Map<number, readonly string[]>();
-    let newExports = 0;
-    for (const [id, name] of thunks) {
-        if (upstreamExports.delete(name.toLowerCase())) newExports++;
-        else beforeNewExports.push([id - newExports, name]);
-        const imports = input.legacyMprImports?.get(id);
-        if (imports) {
-            const previousId = id - newExports;
-            priorMprImports.set(previousId, [...(priorMprImports.get(previousId) ?? []), ...imports]);
+    // Existing snapshots carry their own thunk table. Walk backwards through
+    // releases that added static exports and retain each intermediate layout.
+    let legacyMprImports = input.legacyMprImports;
+    for (const exports of [
+        ['gdi32:getcharwidthi', 'gdi32:getcharabcwidthsi', 'gdi32:getcharacterplacementw', 'winmm:mmioopenw'],
+        ['gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex', 'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream'],
+    ]) {
+        const firstExports = new Set(exports);
+        const previous: Array<[number, string]> = [];
+        const priorMprImports = new Map<number, readonly string[]>();
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            if (firstExports.delete(name.toLowerCase())) removed++;
+            else previous.push([id - removed, name]);
+            const imports = legacyMprImports?.get(id);
+            if (imports) {
+                const previousId = id - removed;
+                priorMprImports.set(previousId, [...(priorMprImports.get(previousId) ?? []), ...imports]);
+            }
         }
-    }
-    if (newExports) {
-        thunks = beforeNewExports;
+        if (!removed) continue;
+        thunks = previous;
+        legacyMprImports = priorMprImports;
         await addLegacyLayout({ thunks, modules });
     }
-    const legacyMprImports = newExports ? priorMprImports : input.legacyMprImports;
     const beforeUpstreamSync = new Set([
         'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',
         'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
