@@ -236,7 +236,7 @@ import { hypercallDataManager } from "./core/cpu/hypercall-data";
 import { d3d9WasmArena } from "./backends/webgpu/d3d9/d3d9-wasm-arena";
 import { bootMark, dumpBootTimeline } from "./core/boot-timer";
 import { setBootOverlayActive } from "./runtime/boot-status";
-import { ThreadState } from "./core/scheduler/types";
+import { STACK_ALLOCATION_GRANULARITY, ThreadState } from "./core/scheduler/types";
 import { libHleManager } from "./core/hle-lib/lib-hle-manager";
 import { prepareV2Synth, v2SynthReady } from "./core/hle-lib/libs/v2synth/descriptor";
 import { hookRegistry } from "./core/hooks";
@@ -1455,12 +1455,15 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     // The old 64KB stack at 0x80000-0x90000 was too small for games with deep call
     // stacks (e.g., UT's recursive UObject deserialization during level loading).
     const peStackReserve = module.sizeOfStackReserve || 0;
-    const mainStackSize = Math.max(peStackReserve, 0x100000); // At least 1MB
+    const minStackSize = Math.max(peStackReserve, 0x100000);
+    const mainStackSize = Math.ceil(minStackSize / STACK_ALLOCATION_GRANULARITY) * STACK_ALLOCATION_GRANULARITY;
     // Every CreateThread reserves the same, since dwStackSize only names the initial commit.
     system.scheduler?.setImageStackReserve(mainStackSize);
     let stackPointer: number;
     if (system.process?.memory) {
-      const stackBase = system.process.memory.alloc(mainStackSize, 'HEAP');
+      // The NT_TIB bounds must describe complete pages. Runtimes can otherwise
+      // round StackBase down past live frames on the stack's highest page.
+      const stackBase = system.process.memory.alloc(mainStackSize, 'HEAP', undefined, STACK_ALLOCATION_GRANULARITY);
       stackPointer = stackBase + mainStackSize;
       Logger.log(LogCategory.SYSTEM,
         `Main thread stack: 0x${stackBase.toString(16)}-0x${stackPointer.toString(16)} (${(mainStackSize / 1024).toFixed(0)}KB, PE requested ${(peStackReserve / 1024).toFixed(0)}KB)`);
