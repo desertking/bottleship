@@ -155,8 +155,8 @@ function buildSxSRedirectPath(asm: ParsedAssembly, dllFile: string): string {
 
 function parseAssemblyIdentityAttributes(attrs: string): ParsedAssembly {
     const read = (key: string): string => {
-        const m = attrs.match(new RegExp(`${key}\\s*=\\s*"([^"]*)"`, 'i'));
-        return m?.[1] ?? '';
+        const m = attrs.match(new RegExp(`(?:^|\\s)${key}\\s*=\\s*(["'])(.*?)\\1`, 'i'));
+        return m?.[2] ?? '';
     };
     return {
         name: read('name'),
