@@ -167,6 +167,20 @@ describe('legacy pixel shader syntax accepted by D3DX9_33', () => {
     });
 });
 
+test('matrix instruction masks match Microsoft D3DX9_33', () => {
+    const source = 'vs_1_1\ndcl_position v0\nm4x3 r0, v0, c0\nmov oPos.xyz, r0\nmov oPos.w, v0.w\n';
+    const reference = [0xfffe0101, 0x0000001f, 0x80000000, 0x900f0000,
+        0x00000015, 0x80070000, 0x90e40000, 0xa0e40000,
+        0x00000001, 0xc0070000, 0x80e40000, 0x00000001, 0xc0080000,
+        0x90ff0000, 0x0000ffff];
+    for (const mask of ['', '.xyz', '.xyzw']) {
+        expect([...assembleShader(source.replace('m4x3 r0', 'm4x3 r0' + mask))]).toEqual(reference);
+    }
+    expect(() => assembleShader(source.replace('m4x3 r0', 'm4x3 r0.xy'))).toThrow('write mask');
+    const twoRows = 'vs_1_1\ndcl_position v0\nm3x2 r0, v0, c0\nmov oPos.xy, r0\nmov oPos.zw, v0\n';
+    expect(assembleShader(twoRows)[5]).toBe(0x80030000);
+});
+
 describe('the assembler fails honestly', () => {
     const expectError = (source: string, line: number, fragment: string) => {
         let caught: unknown;

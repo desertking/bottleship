@@ -956,6 +956,14 @@ export function assembleShader(source: string): Uint32Array {
             dest.saturate = mnemonic.saturate;
             dest.partialPrecision = mnemonic.partialPrecision;
             dest.centroid = mnemonic.centroid;
+            const matrixMask = opcode === Op.M3x2 ? 0x3
+                : opcode === Op.M4x3 || opcode === Op.M3x3 ? 0x7 : 0;
+            if (matrixMask) {
+                if (dest.writeMask !== 0xf && dest.writeMask !== matrixMask) {
+                    throw new ShaderAsmError(`${NAME_BY_OPCODE[opcode]} requires a matching destination write mask`, line);
+                }
+                dest.writeMask = matrixMask;
+            }
             operandTokens.push(encodeDst(dest));
             operandCount += 1;
         }
