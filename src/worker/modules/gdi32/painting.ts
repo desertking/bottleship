@@ -1,4 +1,4 @@
-import { registerGlyphOutlineExports } from './glyph-outline-api';
+import { readPlacedGlyphs, registerGlyphOutlineExports } from './glyph-outline-api';
 
 import { type HleDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { applyDcOriginToExports, isRegionHandle, mapLogicalRectToDevice, registerPaintingDcStateExports } from './painting-dc-state';
@@ -2285,23 +2285,25 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    const charWidths = (wide: boolean): ThunkImplementation => (_ctx, mem, args): number => {
+    const charWidths = (wide: boolean, indexed = false): ThunkImplementation => (_ctx, mem, args): number => {
         const hdc = args[0] >>> 0;
         const first = args[1] >>> 0;
         const last = args[2] >>> 0;
-        const out = args[3] >>> 0;
-        if (!hdc || !out || last < first || last > 0xffff) return 0;
-        const count = last - first + 1;
+        const out = args[indexed ? 4 : 3] >>> 0;
+        const count = indexed ? last : last - first + 1;
+        if (!hdc || !out || count < 0 || count > 0x10000 || (!indexed && (last < first || last > 0xffff))) return 0;
         if (out + count * 4 > mem.length || !isValidAddress(mem, out, count * 4, 'rw')) return 0;
         const gdi = System.getInstance().gdiContext;
         const dcCtx = gdi.getMeasureContext(hdc);
         if (!dcCtx) return 0;
-        // ANSI codes name the selected font's code page; W codes are UTF-16 units.
-        const characters = wide ? null : decodeAnsiCharRange(first, last,
-            fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
-        if (!wide && !characters) return 0;
+        const characters = indexed
+            ? readPlacedGlyphs(mem, first, count, args[3] >>> 0)
+            : wide
+                ? Array.from({ length: count }, (_, i) => String.fromCharCode(first + i))
+                : decodeAnsiCharRange(first, last, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
+        if (!characters) return 0;
         for (let i = 0; i < count; i++) {
-            const ch = wide ? String.fromCharCode(first + i) : characters![i]!;
+            const ch = characters[i]!;
             let width = 8;
             try { width = Math.round(dcCtx.measureText(ch).width); } catch (_) { /* keep fallback */ }
             Mem.writeUint32(out + i * 4, width);
@@ -2312,6 +2314,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetCharWidth32A'] = exports['GetCharWidthA'];
     exports['GetCharWidthW'] = charWidths(true);
     exports['GetCharWidth32W'] = exports['GetCharWidthW'];
+    exports['GetCharWidthI'] = charWidths(true, true);
 
     exports['ExtTextOutA'] = (_ctx, _mem, args) => extTextOut(args, false);
     exports['ExtTextOutW'] = (_ctx, _mem, args) => extTextOut(args, true);
@@ -2771,23 +2774,24 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
 
     // GetCharABCWidths(hdc, uFirst, uLast, lpabc): W takes UTF-16 code units, A takes
     // character codes in the selected font's code page (a packed pair on a multi-byte one).
-    const charAbcWidths = (wide: boolean): ThunkImplementation => (ctx, mem, args): number => {
+    const charAbcWidths = (wide: boolean, indexed = false): ThunkImplementation => (_ctx, mem, args): number => {
         const hdc = args[0];
         const wFirst = args[1] >>> 0;
         const wLast = args[2] >>> 0;
-        const lpABC = args[3];
+        const lpABC = args[indexed ? 4 : 3] >>> 0;
+        const count = indexed ? wLast : wLast - wFirst + 1;
 
-        Logger.verbose(LogCategory.GDI32, `GetCharABCWidths${wide ? 'W' : 'A'}(hdc=0x${hdc.toString(16)}, first=${wFirst}, last=${wLast})`);
-
-        if (!lpABC || wLast < wFirst || wLast > 0xffff) return 0;
+        if (!lpABC || count < 0 || count > 0x10000 || (!indexed && (wLast < wFirst || wLast > 0xffff))) return 0;
+        if (!isValidAddress(mem, lpABC, count * 12, 'rw')) return 0;
 
         const gdi = System.getInstance().gdiContext;
         const dcCtx = gdi.getMeasureContext(hdc);
-        const count = wLast - wFirst + 1;
-        if (!isValidAddress(mem, lpABC, count * 12, 'rw')) return 0;
-        const characters = wide
-            ? Array.from({ length: count }, (_, i) => String.fromCharCode(wFirst + i))
-            : decodeAnsiCharRange(wFirst, wLast, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
+        if (indexed && !dcCtx) return 0;
+        const characters = indexed
+            ? readPlacedGlyphs(mem, wFirst, count, args[3] >>> 0)
+            : wide
+                ? Array.from({ length: count }, (_, i) => String.fromCharCode(wFirst + i))
+                : decodeAnsiCharRange(wFirst, wLast, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
         if (!characters) return 0;
         for (let i = 0; i < count; i++) {
             const ch = characters[i]!;
@@ -2811,6 +2815,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     };
     exports['GetCharABCWidthsA'] = charAbcWidths(false);
     exports['GetCharABCWidthsW'] = charAbcWidths(true);
+    exports['GetCharABCWidthsI'] = charAbcWidths(true, true);
 
     applyDcOriginToExports(exports, [
         'TextOutA', 'TextOutW', 'ExtTextOutA', 'ExtTextOutW', 'Rectangle', 'Ellipse', 'RoundRect',

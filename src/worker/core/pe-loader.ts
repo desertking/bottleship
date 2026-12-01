@@ -132,6 +132,8 @@ export class PELoader {
     private apiRegistry: APIRegistry;
     private moduleRegistry: ModuleRegistry | null = null;
     private vfs: VirtualFileSystem | null = null;
+    // @transient(imports resolved before executable entry)
+    private processSxSDlls = new Map<string, string>();
 
     /**
      * DLLs that must NOT be loaded as real x86 code. Their native code uses OS features
@@ -720,6 +722,8 @@ export class PELoader {
 
         // Process Imports (now async to support real DLL loading)
         const importDirRVA = peView.getUint32(optHeaderPtr + 104, true);
+        const { resolveProcessSxSDlls } = await import('../modules/kernel32/process/actctx');
+        this.processSxSDlls = await resolveProcessSxSDlls(this.memory, baseAddress);
         // One C runtime for the whole process, decided before the first import is bound.
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
         if (importDirRVA !== 0) {
@@ -867,8 +871,10 @@ export class PELoader {
             return { kind: "none" }; // IAT will be resolved to HLE thunk stubs
         }
 
-        // D3DX9 versioned redist DLLs (d3dx9_24 … d3dx9_43) — always HLE via canonical d3dx9 module.
-        if (isD3dx9VersionedDll(dllNameLower)) {
+        // The helper library defaults to HLE. An explicit app-directory rule
+        // selects the shipped DLL, just as for other DirectX helper libraries.
+        const versionedD3dx = isD3dx9VersionedDll(dllNameLower);
+        if (versionedD3dx && findDllRule(EmulatorConfig.getInstance().appDirDlls, dllName) === null) {
             Logger.log(LogCategory.SYSTEM, `[PE] Skipping native load of "${dllName}" — d3dx9 HLE active`);
             return { kind: "none" };
         }
@@ -890,6 +896,9 @@ export class PELoader {
         // Find DLL in VFS
         const dllPath = this.findDllPath(dllNameLower, loadFlags, searchDirectories);
         if (!dllPath) return { kind: "none" };
+        if (versionedD3dx && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
+            return { kind: "none" };
+        }
         if (!EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(dllNameLower)
             && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
             return { kind: "none" };
@@ -1506,6 +1515,8 @@ export class PELoader {
             return null;
         }
 
+        const assemblyPath = this.processSxSDlls.get(dllFileName);
+        if (assemblyPath) return assemblyPath;
         const searchPaths = (searchDirectories ?? this.getDllSearchDirectories(loadFlags))
             .map((dir) => `${dir}${dllFileName}`);
 

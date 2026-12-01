@@ -449,3 +449,32 @@ test.each([932, 936, 949, 950])("glyph DBCS support leaves global ANSI round tri
     const decoded = getCodePageDecoder(codePage).decode(bytes);
     expect(encodeAnsiString(decoded, codePage)).toEqual(bytes);
 });
+
+
+test("wide character placement writes UTF-16 glyph identifiers", () => {
+    const restoreCanvas = installFakeOffscreenCanvas();
+    const system = System.getInstance();
+    const previousGdi = system.gdiContext;
+    const previousProcess = system.process;
+    const memory = new Uint8Array(4096);
+    const view = new DataView(memory.buffer);
+    try {
+        system.gdiContext = fakeGdi();
+        system.process = { getCurrentMemory: () => memory } as never;
+        Mem.bind(() => memory);
+        scenario = freshScenario();
+        scenario.width = 18;
+        view.setUint16(128, 0x0141, true);
+        view.setUint32(256, 36, true);
+        view.setUint32(256 + 24, 768, true);
+        view.setUint32(256 + 28, 1, true);
+        const api = createPaintingExports();
+        expect(api.GetCharacterPlacementW(null as never, memory, [1, 128, 1, 100, 256, 0]) & 0xffff).toBe(18);
+        expect(view.getUint16(768, true)).toBe(0x0141);
+        expect(view.getUint32(256 + 28, true)).toBe(1);
+    } finally {
+        system.gdiContext = previousGdi;
+        system.process = previousProcess;
+        restoreCanvas();
+    }
+});

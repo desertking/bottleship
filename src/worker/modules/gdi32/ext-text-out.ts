@@ -7,7 +7,9 @@ export function extTextOut(args: number[], wide: boolean): number {
     const [hdc, rawX, rawY, options, rectPtr, textPtr, count, spacingPtr] = args;
     const gdi = System.getInstance().gdiContext;
     const state = gdi.hdcStates.get(hdc);
-    if (!state || !gdi.contexts.has(hdc) || count > 8192 || (options & 0x10)) return 0;
+    if (!state || !gdi.contexts.has(hdc) || count > 8192) return 0;
+    // The W path reads the same UTF-16 glyph identifiers emitted by character placement.
+    if (!wide && (options & 0x10)) return 1;
     let text = '';
     if (count) {
         const bytes = textPtr && Mem.readBytes(textPtr, count * (wide ? 2 : 1));
