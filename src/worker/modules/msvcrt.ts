@@ -359,7 +359,7 @@ export class Msvcrt implements IModule {
             bootAddresses: this.bootAddresses(),
             files,
             streams,
-            fileMutexes: [...this.fileMutexes],
+            fileMutexes: [...(this.fileMutexes ?? [])],
         };
     }
 
@@ -1036,11 +1036,12 @@ export class Msvcrt implements IModule {
             const filePtr = args[0] >>> 0;
             if (!this.fileStreams.has(filePtr) && this.stdStreamIndex(filePtr) < 0) return 0;
             const scheduler = System.getInstance().scheduler;
-            let mutex = this.fileMutexes.get(filePtr);
+            const locks = this.fileMutexes ??= new Map();
+            let mutex = locks.get(filePtr);
             if (!mutex) {
                 mutex = scheduler.createMutex(false);
                 if (!mutex) return 0;
-                this.fileMutexes.set(filePtr, mutex);
+                locks.set(filePtr, mutex);
             }
             const ret = Mem.readUint32(ctx.esp);
             if (ret === null) return 0;
@@ -1048,14 +1049,14 @@ export class Msvcrt implements IModule {
             return result === WAIT_BLOCKED_NO_SWITCH ? { value: 0, blockedNoSwitch: true, stackCleanup: 0 } : 0;
         };
         exports["_unlock_file"] = (_ctx, _mem, args) => {
-            const mutex = this.fileMutexes.get(args[0] >>> 0);
+            const mutex = this.fileMutexes?.get(args[0] >>> 0);
             if (mutex) System.getInstance().scheduler.releaseMutex(mutex);
             return 0;
         };
     }
 
     reset(): void {
-        this.fileMutexes.clear();
+        this.fileMutexes?.clear();
         this.randSeed = 1;
         this.newHandlerPtr = 0;
         this.newMode = 0;
@@ -2315,7 +2316,12 @@ export class Msvcrt implements IModule {
     private write(fd: number, buffer: number, count: number): number {
         const size = count >>> 0;
         if (fd === 1 || fd === 2) {
-            const bytes = Mem.readBytes(buffer, size) ?? new Uint8Array();
+            if (!size) return 0;
+            const bytes = Mem.readBytes(buffer, size);
+            if (!bytes) {
+                this.setErrno(14);
+                return -1;
+            }
             const text = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(asBufferSource(bytes));
             Logger.info(LogCategory.SYSTEM, `[CRT] ${text.trimEnd()}`);
             return size;
@@ -3205,7 +3211,7 @@ export class Msvcrt implements IModule {
     // and store a mapping. Real FILE structs aren't needed since apps only pass
     // the pointer back to us.
     private fileStreams: Map<number, MsvcrtFileStream> = new Map();
-    private fileMutexes = new Map<number, number>();
+    private fileMutexes?: Map<number, number>;
     private nextFilePtr = 0x70000000; // pseudo-pointer space for FILE*
     /**
      * When true, fopen hands out a REAL zeroed guest FILE struct instead of the
@@ -3473,9 +3479,11 @@ export class Msvcrt implements IModule {
     }
 
     private closeFileMutex(filePtr: number): void {
-        const handle = this.fileMutexes.get(filePtr);
+        const locks = this.fileMutexes;
+        if (!locks) return;
+        const handle = locks.get(filePtr);
         if (!handle) return;
-        this.fileMutexes.delete(filePtr);
+        locks.delete(filePtr);
         const system = System.getInstance();
         system.scheduler.syncObjects.closeMutex(handle);
     }
@@ -3722,13 +3730,16 @@ export class Msvcrt implements IModule {
     }
 
     private fwrite(bufPtr: number, size: number, count: number, filePtr: number): number | Promise<ThunkResult> {
-        const stream = this.fileStreams.get(filePtr);
-        if (!stream) return 0;
-        this.flushGetcBuffer(filePtr, stream.handle);
         const elemSize = size >>> 0;
         const numElems = count >>> 0;
         const totalBytes = elemSize * numElems;
-        if (totalBytes === 0 || elemSize === 0) return 0;
+        if (totalBytes === 0 || totalBytes > 0xffffffff) return 0;
+        const stream = this.fileStreams.get(filePtr);
+        if (!stream) {
+            const fd = this.stdStreamIndex(filePtr);
+            return fd > 0 ? Math.max(0, Math.floor(this.write(fd, bufPtr, totalBytes) / elemSize)) : 0;
+        }
+        this.flushGetcBuffer(filePtr, stream.handle);
         const data = Mem.readBytes(bufPtr, totalBytes);
         if (!data) { stream.err = true; return 0; }
         // Note: bytes go out verbatim even in text mode (no LF→CRLF expansion),
