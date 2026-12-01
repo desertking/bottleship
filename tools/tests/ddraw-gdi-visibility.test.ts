@@ -11,7 +11,7 @@
  */
 
 import { afterEach, describe, expect, test, beforeEach } from "bun:test";
-import { ddrawShowsContent } from "../../src/worker/modules/ddraw/gdi-visibility";
+import { ddrawShowsContent, shouldSuppress3DGdiOverlay } from "../../src/worker/modules/ddraw/gdi-visibility";
 import { DirectDrawClipperObject, DirectDrawSurfaceObject } from "../../src/worker/modules/ddraw/com-objects";
 import { windows as sharedWindows } from "../../src/worker/modules/user32/shared-state";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
@@ -118,4 +118,16 @@ describe("ddrawShowsContent", () => {
         const ctx = context({ coopHwnd: 0, flags: DDSCL_NORMAL, clipperHwnd: GAME_HWND });
         expect(ddrawShowsContent(ctx)).toBe(false);
     });
+});
+
+test("an exclusive fullscreen 3D presenter owns the screen alongside a windowed DirectDraw primary", () => {
+    const ctx = context({ coopHwnd: GAME_HWND, flags: DDSCL_NORMAL });
+    const presenter = {
+        captureFrame: async () => new Blob(),
+        getCounters: () => ({}),
+        suppressGdiOverlay: true,
+        presentsExclusiveFullscreen: true,
+    };
+    expect(shouldSuppress3DGdiOverlay(presenter, ctx)).toBe(true);
+    expect(shouldSuppress3DGdiOverlay({ ...presenter, presentsExclusiveFullscreen: false }, ctx)).toBe(false);
 });

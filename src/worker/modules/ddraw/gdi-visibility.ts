@@ -121,7 +121,8 @@ export function shouldSuppress3DGdiOverlay(
     renderActive: RenderActive | null,
     ddrawCtx: DDrawContext | null | undefined,
 ): boolean {
-    if (!(renderActive as { suppressGdiOverlay?: boolean } | null)?.suppressGdiOverlay) return false;
+    if (!renderActive?.suppressGdiOverlay) return false;
+    if (renderActive.presentsExclusiveFullscreen) return true;
     if (!ddrawHasPrimary(ddrawCtx)) return true; // pure 3D presenter — it owns the canvas outright
     return ddrawOwnsScreen(ddrawCtx);
 }
