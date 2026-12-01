@@ -841,11 +841,13 @@ export class WinMM implements IModule {
         System.getInstance().scheduler?.notifyWinmmTimerThread(this.timerThreadId, this.timerWakeEvent);
         if (s.queued.length > 0 && this.timerWakeEvent) System.getInstance().scheduler?.setEvent(this.timerWakeEvent);
         if (s.midiOut && s.midiOut.handles.length > 0 && !this.midiOut) throw new Error('winmm: MIDI output handles cannot be restored before the module is initialized');
+        const restoreMidiOut = () => this.midiOut?.restoreState(s.midiOut ?? { nextHandle: MIDI_FIRST_HANDLE, handles: [], output: null });
         if (s.mci) {
             if (!this.mci) throw new Error('winmm: MCI devices cannot be restored before the module is initialized');
-            this.mci.restoreState(s.mci);
+            const pending = this.mci.restoreState(s.mci);
+            if (pending) return pending.then(restoreMidiOut);
         }
-        return this.midiOut?.restoreState(s.midiOut ?? { nextHandle: MIDI_FIRST_HANDLE, handles: [], output: null });
+        return restoreMidiOut();
     }
 
     private publishTimerResolution(): void {

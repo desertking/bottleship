@@ -371,26 +371,37 @@ export class WinmmMci {
         return { nextDeviceId: this.nextMCIDeviceId, aliases: [...this.mciAliases], devices };
     }
 
-    restoreState(s: MciState): void {
+    restoreState(s: MciState): void | Promise<void> {
         if (this.mciDevices.size > 0) throw new Error('winmm: MCI state loads only into a fresh worker');
         this.nextMCIDeviceId = s.nextDeviceId;
         this.mciAliases = new Map(s.aliases);
         const now = TimeService.getInstance().nowMs();
+        let pending: void | Promise<void> = undefined;
         for (const { device: saved, sequencer, videoFile } of s.devices) {
             const device = { ...saved, windowRect: saved.windowRect ? { ...saved.windowRect } : undefined } as MCIDevice;
             if (device.windowRect === undefined) delete device.windowRect;
             if (videoFile) device.videoFileBytes = videoFile;
             this.mciDevices.set(device.id, device);
             if (!sequencer) continue;
-            const err = this.openSequencer(device);
-            if (err !== MMSYSERR_NOERROR) throw new Error(`winmm: MCI sequencer ${device.id} (${device.elementName ?? '?'}) cannot be reopened: error ${err}`);
-            device.timeFormat = saved.timeFormat;
-            device.timeFormatId = saved.timeFormatId;
-            const seq = this.sequencers.get(device.id)!;
-            seq.player.seek(sequencer.positionMs);
-            seq.notifyHwnd = sequencer.notifyHwnd;
-            if (sequencer.playing) this.runSequencer(device, seq, now, sequencer.toMs);
+            const reopen = () => {
+                const finish = (bytes: Uint8Array | null) => {
+                    const err = bytes ? this.startSequencer(device, bytes) : MCIERR_FILE_NOT_FOUND;
+                    if (err !== MMSYSERR_NOERROR) throw new Error(`winmm: MCI sequencer ${device.id} (${device.elementName ?? '?'}) cannot be reopened: error ${err}`);
+                    device.timeFormat = saved.timeFormat;
+                    device.timeFormatId = saved.timeFormatId;
+                    const seq = this.sequencers.get(device.id)!;
+                    seq.player.seek(sequencer.positionMs);
+                    seq.notifyHwnd = sequencer.notifyHwnd;
+                    if (sequencer.playing) this.runSequencer(device, seq, now, sequencer.toMs);
+                };
+                const path = this.resolveMciVideoVfsPath(device);
+                const bytes = path ? this.readMciVideoFileSync(path) : null;
+                if (bytes || !path) return finish(bytes);
+                return this.readMciVideoFile(path).then(finish);
+            };
+            pending = pending ? pending.then(reopen) : reopen();
         }
+        return pending;
     }
 
     private tokenizeMciCommand(command: string): string[] {

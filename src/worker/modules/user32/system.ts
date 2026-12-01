@@ -439,6 +439,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             spiSettings: true,
             sysColors: true, sysColorBrushes: true,
         }),
+        migrations: {
+            1: { schemaHash: 'b93e806912786ec3', migrate: saved => ({ ...(saved as object), moduleIconHandles: [] }) },
+        },
         capture: () => {
             const state: User32SystemState = {
                 mouseButtonsSwapped,

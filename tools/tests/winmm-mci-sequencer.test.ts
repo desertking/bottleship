@@ -79,6 +79,7 @@ describe("MCI sequencer device", () => {
     const restore: Array<() => void> = [];
     const mem = new Uint8Array(0x10000);
     let exports: Record<string, (...a: never[]) => unknown>;
+    let mci: WinmmMci;
     let ticker: ((now: number) => void) | null;
     let released: number;
     let now = 5000;
@@ -117,7 +118,7 @@ describe("MCI sequencer device", () => {
         system.scheduler = { wakeMessageWaiters: () => undefined };
         (globalThis as unknown as { __posted: number[][] }).__posted = posted;
         resetGmBankForTests();
-        const mci = new WinmmMci({
+        mci = new WinmmMci({
             readAnsiString: (ptr: number, max: number) => {
                 let s = "";
                 for (let i = 0; i < max && mem[ptr + i]; i++) s += String.fromCharCode(mem[ptr + i]!);
@@ -177,8 +178,15 @@ describe("MCI sequencer device", () => {
         expect(send("play music")).toBe(0);
         expect(send("status music mode")).toBe(0);
         expect(returned).toBe("playing");
+        const saved = mci.captureState();
         expect(send("close music")).toBe(0);
         expect(released).toBe(1);
+        const restored = mci.restoreState(saved);
+        expect(restored).toBeInstanceOf(Promise);
+        await restored;
+        expect(mci.deviceIdOf("music")).toBe(saved.devices[0]!.device.id);
+        expect(mci.captureState()).toEqual(saved);
+        expect(send("close music")).toBe(0);
     });
 
     test("the asynchronous command interface publishes its device ID on the owner", async () => {
