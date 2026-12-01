@@ -226,6 +226,17 @@ export class Ole32 implements IModule {
             return comApartments.enter(threadId, ComApartments.modelFromCoInit(coInit >>> 0));
         };
 
+        this.exports["CoGetApartmentType"] = (_ctx, mem, args) => {
+            const [typePtr, qualifierPtr] = args;
+            if (!typePtr || !qualifierPtr || !isValidAddress(mem, typePtr, 4, "rw")
+                || !isValidAddress(mem, qualifierPtr, 4, "rw")) return E_INVALIDARG;
+            const threadId = System.getInstance().scheduler.getCurrentThreadId();
+            const { type, qualifier, hr } = comApartments.describe(threadId);
+            Mem.writeUint32(typePtr, type >>> 0);
+            Mem.writeUint32(qualifierPtr, qualifier);
+            return hr;
+        };
+
         // CoUninitialize - uninitialize COM library
         this.exports["CoUninitialize"] = (ctx, mem, args) => {
             Logger.log(LogCategory.COM, 'CoUninitialize called');

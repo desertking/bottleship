@@ -180,6 +180,28 @@ describe("apartments (RoInitialize / CoInitializeEx)", () => {
         expect(activationApartmentError(7)).toBe(0);
         comApartments.reset();
     });
+
+    test("apartment query reports the main STA, other STAs and implicit MTA", () => {
+        const apts = new ComApartments();
+        expect(apts.describe(5)).toEqual({ type: -1, qualifier: 0, hr: 0x800401f0 });
+        apts.enter(1, "sta");
+        apts.enter(2, "sta");
+        apts.enter(3, "mta");
+        expect(apts.describe(1)).toEqual({ type: 3, qualifier: 0, hr: S_OK });
+        expect(apts.describe(2)).toEqual({ type: 0, qualifier: 0, hr: S_OK });
+        expect(apts.describe(3)).toEqual({ type: 1, qualifier: 0, hr: S_OK });
+        expect(apts.describe(5)).toEqual({ type: 1, qualifier: 1, hr: S_OK });
+
+        apts.leave(1);
+        apts.restoreState(apts.captureState());
+        expect(apts.describe(2)).toEqual({ type: 0, qualifier: 0, hr: S_OK });
+        apts.enter(4, "sta");
+        expect(apts.describe(4)).toEqual({ type: 3, qualifier: 0, hr: S_OK });
+
+        apts.restoreState([[1, "sta", 1, 0], [2, "sta", 1, 0]]);
+        expect(apts.describe(1)).toEqual({ type: 3, qualifier: 0, hr: S_OK });
+        expect(apts.describe(2)).toEqual({ type: 0, qualifier: 0, hr: S_OK });
+    });
 });
 
 describe("module identity", () => {
