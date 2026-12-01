@@ -47,9 +47,11 @@ export interface D3D8PsObject {
     compiled: CompiledPs;
 }
 
-export interface D3D8ShaderConstantsState {
+export interface D3D8SavedShaders {
     nextId: number; activeVsHandle: number; activePsHandle: number;
     vsConstants: Float32Array; psConstants: Float32Array; vsConstantsVersion: number; psConstantsVersion: number;
+    vertexShaders?: Array<{ handle: number; decl: Uint32Array; bytecode: Uint32Array | null }>;
+    pixelShaders?: Array<{ handle: number; bytecode: Uint32Array }>;
 }
 
 export class D3D8ShaderRegistry {
@@ -67,19 +69,34 @@ export class D3D8ShaderRegistry {
     vsConstantsVersion = 0;
     psConstantsVersion = 0;
 
-    hasShaderObjects(): boolean {
-        return this.vsObjects.size > 0 || this.psObjects.size > 0;
-    }
-
-    constantsForSavestate(): D3D8ShaderConstantsState {
+    captureSavestate(): D3D8SavedShaders {
         return {
             nextId: this.nextId, activeVsHandle: this.activeVsHandle, activePsHandle: this.activePsHandle,
             vsConstants: this.vsConstants.slice(), psConstants: this.psConstants.slice(),
             vsConstantsVersion: this.vsConstantsVersion, psConstantsVersion: this.psConstantsVersion,
+            vertexShaders: [...this.vsObjects].map(([handle, shader]) => ({
+                handle, decl: shader.rawDecl.slice(), bytecode: shader.bytecode?.slice() ?? null,
+            })),
+            pixelShaders: [...this.psObjects].map(([handle, shader]) => ({
+                handle, bytecode: shader.bytecode.slice(),
+            })),
         };
     }
 
-    restoreConstantsFromSavestate(s: D3D8ShaderConstantsState): void {
+    restoreSavestate(s: D3D8SavedShaders): void {
+        const vertex = new Map<number, D3D8VsObject>();
+        const pixel = new Map<number, D3D8PsObject>();
+        for (const { handle, decl, bytecode } of s.vertexShaders ?? []) {
+            vertex.set(handle, { guestHandle: handle, ...this.decodeVertexShader(decl, bytecode) });
+        }
+        for (const { handle, bytecode } of s.pixelShaders ?? []) {
+            pixel.set(handle, { guestHandle: handle, bytecode, compiled: compilePixelShader(bytecode) });
+        }
+        if ((s.activeVsHandle && !vertex.has(s.activeVsHandle)) || (s.activePsHandle && !pixel.has(s.activePsHandle))) {
+            throw new Error("D3D8 savestate references an absent active shader");
+        }
+        this.vsObjects = vertex;
+        this.psObjects = pixel;
         this.nextId = s.nextId;
         this.activeVsHandle = s.activeVsHandle;
         this.activePsHandle = s.activePsHandle;
@@ -113,36 +130,30 @@ export class D3D8ShaderRegistry {
         return minor <= 4 && ver <= D3D8_PS_VERSION;
     }
 
+    private decodeVertexShader(declTokens: Uint32Array, bytecode: Uint32Array | null): Omit<D3D8VsObject, "guestHandle"> {
+        const parsed = parseVsdDeclaration(declTokens);
+        if (bytecode !== null && !this.validateVsVersion(bytecode)) throw new Error("invalid D3D8 vertex shader version");
+        return {
+            decl: parsed.elements,
+            declStride: parsed.stride,
+            streamStrides: parsed.streamStrides,
+            rawDecl: parsed.rawTokens,
+            bytecode,
+            compiled: bytecode === null ? null : compileVertexShader(bytecode),
+        };
+    }
+
     /** `declTokens` through D3DVSD_END; `fnTokens` null for a declaration-only shader. */
     createVertexShaderFromTokens(
         declTokens: Uint32Array,
         fnTokens: Uint32Array | null,
     ): { hr: number; handle: number } {
         try {
-            const parsed = parseVsdDeclaration(declTokens);
-            let compiled: CompiledVs | null = null;
-            let bytecode: Uint32Array | null = null;
-
-            if (fnTokens !== null) {
-                bytecode = fnTokens;
-                if (!this.validateVsVersion(bytecode)) {
-                    return { hr: D3DERR_INVALIDCALL, handle: 0 };
-                }
-                compiled = compileVertexShader(bytecode);
-            }
-
+            const shader = this.decodeVertexShader(declTokens, fnTokens);
             const handle = this.allocHandle();
-            this.vsObjects.set(handle, {
-                guestHandle: handle,
-                decl: parsed.elements,
-                declStride: parsed.stride,
-                streamStrides: parsed.streamStrides,
-                rawDecl: parsed.rawTokens,
-                bytecode,
-                compiled,
-            });
+            this.vsObjects.set(handle, { guestHandle: handle, ...shader });
             Logger.log(LogCategory.SYSTEM,
-                `D3D8 CreateVertexShader handle=0x${handle.toString(16)} decl=${parsed.elements.length} streams=[${parsed.streamStrides.join(",")}] bytecode=${compiled ? "yes" : "decl-only"}`);
+                `D3D8 CreateVertexShader handle=0x${handle.toString(16)} decl=${shader.decl.length} streams=[${shader.streamStrides.join(",")}] bytecode=${shader.compiled ? "yes" : "decl-only"}`);
             return { hr: 0, handle };
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `D3D8 CreateVertexShader failed: ${e}`);

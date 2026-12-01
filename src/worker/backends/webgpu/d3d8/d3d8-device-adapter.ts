@@ -146,7 +146,7 @@ import { RGBA } from '../ddraw/types';
 import { computeFvfStride } from '../ddraw/compute/vertex-converter';
 import type { VertexBlendInput } from '../ddraw/compute/vertex-converter';
 import { MAX_FFP_SAMPLED_STAGES } from '../ddraw/ffp-stages';
-import { D3D8ShaderRegistry, D3D8VsObject, type D3D8ShaderConstantsState } from './d3d8-shader-registry';
+import { D3D8ShaderRegistry, D3D8VsObject, type D3D8SavedShaders } from './d3d8-shader-registry';
 import { D3D8ProgrammableRenderer } from './d3d8-programmable-draw';
 import { retainBuffer, releaseBuffer } from "../../../modules/d3d8/buffer-lifetime";
 import { d3d8Census } from "../../../modules/d3d8/census";
@@ -335,7 +335,7 @@ export interface D3D8SavedDevice {
     viewport: Viewport; fvf: number; activeVertexShaderHandle: number;
     streamSources: Array<{ vb: number; stride: number }>; indexIB: number; baseVertexIndex: number;
     palettes: Array<[number, Uint32Array]>; currentTexturePalette: number; textures: number[]; textureHandles: number[]; pixelShaderHandle: number;
-    shaderState: D3D8ShaderConstantsState; depthStencilSurfacePtr: number; renderTarget: number; rtOverride: number;
+    shaderState: D3D8SavedShaders; depthStencilSurfacePtr: number; renderTarget: number; rtOverride: number;
     frameIdCounter: number; presentCount: number;
     vbData: Array<[number, { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number }]>;
     ibData: Array<[number, { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number }]>;
@@ -4192,8 +4192,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     savestateRefusal(): string | null {
         if (this.stateBlockRecorder.isRecording()) return 'd3d8: a state block is being recorded';
-        if (this.shaders.hasShaderObjects()) return 'd3d8: vertex or pixel shaders are not part of a v1 savestate';
-        if (this.programmable && this.activeVertexShaderHandle & 1) return 'd3d8: a vertex shader handle is active';
         return null;
     }
 
@@ -4212,7 +4210,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             streamSources: this.streamSources.map(x => ({ ...x })), indexIB: this.indexIB, baseVertexIndex: this.baseVertexIndex,
             palettes: this.texturePalettes.entriesForSavestate(), currentTexturePalette: this.texturePalettes.currentTexturePalette,
             textures: this.textures.map(ref), textureHandles: [...this.textureHandles], pixelShaderHandle: this.pixelShaderHandle,
-            shaderState: this.shaders.constantsForSavestate(),
+            shaderState: this.shaders.captureSavestate(),
             depthStencilSurfacePtr: this.depthStencilSurfacePtr,
             renderTarget: ref(this.renderTarget), rtOverride: ref(this.rtOverride),
             frameIdCounter: this.frameIdCounter, presentCount: this.presentCount,
@@ -4246,7 +4244,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         d.textures.forEach((id, i) => { this.textures[i] = get(id); });
         d.textureHandles.forEach((h, i) => { this.textureHandles[i] = h; });
         this.pixelShaderHandle = d.pixelShaderHandle;
-        this.shaders.restoreConstantsFromSavestate(d.shaderState);
+        this.shaders.restoreSavestate(d.shaderState);
+        this.updateDeclOnlyMapping();
         this.depthStencilSurfacePtr = d.depthStencilSurfacePtr;
         this.renderTarget = get(d.renderTarget) as RenderSurface;
         this.rtOverride = get(d.rtOverride) as RenderSurface | null;

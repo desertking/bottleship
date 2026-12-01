@@ -81,6 +81,34 @@ describe('d3d8 savestate participant', () => {
         expect(dev.activeRenderTarget).toBe(dev.renderTarget);
     });
 
+    it('round-trips shaders, their active handles and the next guest handle', async () => {
+        scene();
+        const dev = devices.get(0x8000)!;
+        const decl = new Uint32Array([0x20000000, 0x40020000, 0xffffffff]);
+        const vsTokens = new Uint32Array([0xfffe0101, 1, 0xc00f0000, 0x90e40000, 0x0000ffff]);
+        const psTokens = new Uint32Array([0xffff0101, 1, 0x800f0000, 0x90e40000, 0x0000ffff]);
+        const deleted = dev.createVertexShader(decl, null);
+        const vs = dev.createVertexShader(decl, vsTokens);
+        const ps = dev.createPixelShader(psTokens);
+        const declOnly = dev.createVertexShader(decl, null);
+        expect([deleted.hr, vs.hr, ps.hr, declOnly.hr]).toEqual([0, 0, 0, 0]);
+        expect(dev.deleteVertexShader(deleted.handle)).toBe(0);
+        expect(dev.setVertexShaderHandle(vs.handle)).toBe(0);
+        expect(dev.setPixelShader(ps.handle)).toBe(0);
+        const saved = structuredClone(captureD3D8State());
+        resetD3D8SharedState();
+        await restoreD3D8State(saved, async () => ({ renderer: renderer(), backend: undefined as never }));
+        const restored = devices.get(0x8000)!;
+        expect(restored.shaders.getActiveVs()?.guestHandle).toBe(vs.handle);
+        expect(restored.shaders.getActiveVs()?.bytecode).toEqual(vsTokens);
+        expect(restored.shaders.getActiveVs()?.compiled).not.toBeNull();
+        expect(restored.shaders.getActivePs()?.guestHandle).toBe(ps.handle);
+        expect(restored.shaders.getActivePs()?.bytecode).toEqual(psTokens);
+        expect(restored.shaders.getVsObject(declOnly.handle)?.bytecode).toBeNull();
+        expect(restored.shaders.getVsObject(deleted.handle)).toBeUndefined();
+        expect(restored.createVertexShader(decl, null).handle).toBe(declOnly.handle + 2);
+    });
+
     it('refuses inside BeginScene', () => {
         scene();
         d3d8SceneState().set(0x8000, true);
