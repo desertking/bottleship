@@ -2578,6 +2578,12 @@ class OpfsOverlay {
     /** Per-path close counter, so an open in flight can see it was revoked mid-await. */
     private syncHandleRevocations = new Map<string, number>();
     private readonly MAX_SYNC_HANDLES = 32;
+    private readonly SYNC_READ_WINDOW_BYTES = 64 * 1024;
+    private readonly syncReadWindows = new WeakMap<object, {
+        offset: number;
+        data: Uint8Array | null;
+        next: number;
+    }>();
     /**
      * In-flight commit promises keyed by file. CloseHandle drives flushFile() as a
      * fire-and-forget task; a guest that immediately reopens + reads the same file
@@ -3178,9 +3184,25 @@ class OpfsOverlay {
         if (idx >= 0) this.syncHandleLru.splice(idx, 1);
         this.syncHandleLru.push(key);
 
-        const buffer = new Uint8Array(length);
+        const window = this.syncReadWindows.get(handle);
+        const relative = offset - (window?.offset ?? offset);
+        if (window?.data && relative >= 0 && relative + length <= window.data.length) {
+            window.next = offset + length;
+            return window.data.slice(relative, relative + length);
+        }
+
+        // Reuse a bounded read window for adjacent small requests. Sync access handles
+        // are exclusive, and writers discard the window before modifying the same handle.
+        const widen = length > 0 && length < this.SYNC_READ_WINDOW_BYTES && window?.next === offset;
+        const buffer = new Uint8Array(widen ? this.SYNC_READ_WINDOW_BYTES : length);
         const bytesRead = readSyncAccessHandle(handle, buffer, offset);
-        return buffer.subarray(0, bytesRead);
+        const delivered = Math.min(bytesRead, length);
+        this.syncReadWindows.set(handle, {
+            offset,
+            data: bytesRead > delivered ? buffer.subarray(0, bytesRead) : null,
+            next: offset + delivered,
+        });
+        return widen ? buffer.slice(0, delivered) : buffer.subarray(0, delivered);
     }
 
     /**
@@ -3299,6 +3321,7 @@ class OpfsOverlay {
         this.syncHandleRevocations.set(key, (this.syncHandleRevocations.get(key) ?? 0) + 1);
         const handle = this.syncHandleCache.get(key);
         if (handle) {
+            this.syncReadWindows.delete(handle);
             handle.close();
             this.syncHandleCache.delete(key);
             const idx = this.syncHandleLru.indexOf(key);
@@ -3503,6 +3526,7 @@ class OpfsOverlay {
         const sh = await this.ensureSyncHandle(path, true);
         if (!sh) return false;
         try {
+            this.syncReadWindows.delete(sh);
             sh.write(buf, { at: offset });
             sh.flush();
             return true;
@@ -3669,6 +3693,7 @@ class OpfsOverlay {
                         // The successor waits for this commit; its queued entry holds no physical lock.
                         const sh = await this.ensureSyncHandle(path, true, false, true);
                         if (sh) {
+                            this.syncReadWindows.delete(sh);
                             if (replace) sh.truncate(pendingOffset + pending.length);
                             const written = sh.write(pending, { at: pendingOffset });
                             if (requireDurable && written !== pending.length) throw new Error('Incomplete OPFS write');
