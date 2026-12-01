@@ -238,7 +238,7 @@ import { bootMark, dumpBootTimeline } from "./core/boot-timer";
 import { setBootOverlayActive } from "./runtime/boot-status";
 import { STACK_ALLOCATION_GRANULARITY, ThreadState } from "./core/scheduler/types";
 import { libHleManager } from "./core/hle-lib/lib-hle-manager";
-import { prepareV2Synth, v2SynthReady } from "./core/hle-lib/libs/v2synth/descriptor";
+import { prepareV2Synth, setV2OffloadedRenderEntry, v2SynthReady } from "./core/hle-lib/libs/v2synth/descriptor";
 import { hookRegistry } from "./core/hooks";
 import { Galaxy } from "./modules/galaxy";
 import { registerWin32FastDispatch } from "./modules/win32-fast-dispatch";
@@ -3615,9 +3615,16 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       } else if (v2Requested) {
         prepareV2Synth();
         let v2Tries = 0;
-        const v2Timer = setInterval(() => {
-          v2Tries++;
-          if (v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
+        let offloadAttempted = false;
+        let scanning = false;
+        const generation = process.resetGeneration;
+        const stillCurrent = () => system.process === process && process.resetGeneration === generation;
+        const flags = globalThis as { __wwtV2RenderWorker?: boolean; __wwtV2RenderStats?: unknown };
+        flags.__wwtV2RenderStats = undefined;
+        const v2Timer = setInterval(async () => {
+          if (!stillCurrent()) { clearInterval(v2Timer); return; }
+          if (scanning) return;
+          if (++v2Tries > 150) { clearInterval(v2Timer); Logger.warn(LogCategory.SYSTEM, "[v2synth] no V2 synth found in the executable — late scan stopped"); return; }
           let staged = false;
           let loaded = false;
           try {
@@ -3628,7 +3635,28 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
             loaded = false;
           }
           if (!v2SynthReady(staged, loaded)) { prepareV2Synth(); return; }
-          if (libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
+          scanning = true;
+          try {
+            if (flags.__wwtV2RenderWorker && !offloadAttempted && v86 instanceof WwtEmulator) {
+              const { hasV2RenderEntry, installV2RenderProbe, V2_ENTRY } = await import("./wwt/v2-render-probe");
+              if (!stillCurrent()) return;
+              const cpu = v86.cpu;
+              const machine = cpu.renderProbeMachine;
+              if (machine && hasV2RenderEntry(machine)) {
+                offloadAttempted = true;
+                const stats = await installV2RenderProbe(machine, cpu, () => system.scheduler.getCurrentThreadId(),
+                  () => system.scheduler.parkWwtProbe(process.v86.cpu), () => system.services.render.getGuestPresentSerial());
+                if (!stillCurrent()) return;
+                setV2OffloadedRenderEntry(V2_ENTRY);
+                flags.__wwtV2RenderStats = stats;
+              }
+            }
+          } catch (error) {
+            Logger.warn(LogCategory.SYSTEM, `[v2synth] render worker: ${error}`);
+          } finally {
+            scanning = false;
+          }
+          if (stillCurrent() && libHleManager.lateScan("v2synth")) clearInterval(v2Timer);
         }, 2000);
       }
 

@@ -97,13 +97,15 @@ export class BottleShipMachine implements WwtMachine {
     private parkExit?: { address: number; publish: (cpu: number, pc: number) => void };
     private entryTrampoline?: WebAssembly.Module;
     private physx?: PhysxBinding;
-    private probeEntry?: { pc: number; decide: (cpu: number) => number };
+    private probeEntry?: { pc: number; decide: (cpu: number) => number; dispose: () => void };
+    private disposed = false;
 
     get probeCompiler() { return { module: this.compiler.module, relaxed: this.compiler.relaxedX87 }; }
 
-    setProbeEntry(pc: number, decide: (cpu: number) => number): void {
+    setProbeEntry(pc: number, decide: (cpu: number) => number, dispose: () => void): void {
+        if (this.disposed) throw new Error("WWT machine has been disposed");
         if (this.probeEntry || this.parkExit?.address === pc) throw new Error("WWT probe entry is already in use");
-        this.probeEntry = { pc, decide };
+        this.probeEntry = { pc, decide, dispose };
         const slot = this.lookup(pc);
         if (slot > 1) this.wrapEntry(slot, decide);
     }
@@ -267,6 +269,9 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     dispose(): void {
+        this.disposed = true;
+        this.probeEntry?.dispose();
+        this.probeEntry = undefined;
         this.warmPackage?.close();
         this.warmRecorder?.close();
         this.wallClock?.dispose();

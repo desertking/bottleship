@@ -3,6 +3,8 @@ import type { BottleShipMachine } from "./machine";
 import { V2_ENTRY, V2_IMAGE_START, V2_IMAGE_END, V2_STACK_BYTES, V2_MAX_FRAMES, type V2RenderTask } from "./v2-render-lane";
 import { sameV2Bytes } from "./v2-render-memory";
 
+export { V2_ENTRY } from "./v2-render-lane";
+
 type Result = { cpuMs: number; state: Uint8Array; slices: V2RenderTask["slices"] };
 type Pending = {
     task: V2RenderTask;
@@ -18,6 +20,11 @@ type Pending = {
 };
 
 const signature = [0x60, 0x9b, 0xd9, 0x3d, 0x44, 0x4f, 0x8c, 0, 0x66, 0xa1, 0x44, 0x4f, 0x8c, 0];
+
+export function hasV2RenderEntry(machine: BottleShipMachine): boolean {
+    const ram = new Uint8Array(machine.memory.buffer);
+    return machine.abi.version === 11 && signature.every((byte, index) => byte === ram[V2_ENTRY + index]);
+}
 
 export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtCpu, thread: () => number,
     park: () => (() => void) | undefined, presents: () => number) {
@@ -84,7 +91,7 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
         });
     };
 
-    machine.setProbeEntry(V2_ENTRY, native => {
+    const decide = (native: number): number => {
         if (thread() !== 2) return 0;
         const esp = data.getUint32(native + abi.GPR + 16, true);
         if (pending) {
@@ -176,6 +183,17 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
         try { worker.postMessage({ task, sequence }); }
         catch (error) { finish(undefined, String(error)); }
         return machine.yieldAddress;
-    });
+    };
+    const dispose = () => {
+        if (pending) clearTimeout(pending.timer);
+        pending = undefined;
+        worker.terminate();
+    };
+    try {
+        machine.setProbeEntry(V2_ENTRY, decide, dispose);
+    } catch (error) {
+        dispose();
+        throw error;
+    }
     return () => ({ ...stats, pending: Boolean(pending) });
 }

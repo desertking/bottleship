@@ -91,7 +91,9 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
     if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated === false) {
         throw new Error("WWT needs cross-origin isolation (COOP and COEP) for shared WebAssembly memory");
     }
-    const relaxedX87 = fast && (globalThis as { __x87Strict?: boolean }).__x87Strict !== true;
+    const fpuFlags = globalThis as { __x87Strict?: boolean; __wwtK4RelaxedX87?: boolean };
+    const relaxedX87 = fast && fpuFlags.__x87Strict !== true &&
+        (import.meta.env.VITE_WWT_X87_OPT_IN !== "1" || fpuFlags.__wwtK4RelaxedX87 === true);
     const useWarmCompiler = fast && warmCompiler === "4b9e181e";
     const abi11File = useWarmCompiler ? "wwt_abi11_4b9e181e.wasm" : "wwt_abi11.wasm";
     const compiler = await WwtCompiler.load(prefix + (fast ? abi11File : "wwt_wasm.wasm"),

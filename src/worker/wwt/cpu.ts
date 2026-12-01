@@ -332,6 +332,10 @@ export class WwtCpu {
     setClockRunning(running: boolean): void { this.machine.wallClock?.setRunning(running); }
     dispose(): void { this.machine.dispose?.(); }
 
+    get renderProbeMachine(): BottleShipMachine | undefined {
+        return this.machine instanceof BottleShipMachine ? this.machine : undefined;
+    }
+
     setCodePermissionReader(canWrite: (address: number) => boolean): void {
         this.readCodePermission = canWrite;
         this.machine.canWriteCode = address => this.canWriteCode(address);

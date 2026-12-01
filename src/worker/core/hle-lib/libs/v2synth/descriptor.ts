@@ -55,6 +55,11 @@ interface V2Site {
 // @transient(addresses resolved from the active image and cleared when the game switches)
 let site: V2Site | null = null;
 
+let offloadedRenderEntry: number | undefined;
+export function setV2OffloadedRenderEntry(entry?: number): void {
+    offloadedRenderEntry = entry;
+}
+
 // The guest seeds new oscillators from RDTSC. Keep the active seeds in guest
 // RAM and draw fresh entropy when the synthesizer initializes another voice.
 const noiseSeed = (): number => (Math.random() * 0x100000000) >>> 0;
@@ -139,7 +144,7 @@ function resolveV2(view: ResolverModuleView): HookedFunctionMatch[] {
         `SR constants 0x${dat.toString(16)}, Ronan tick 0x${ronanTick.toString(16)} process 0x${ronanProcess.toString(16)}`);
     return [
         { name: FN_INIT, address: init },
-        { name: FN_RENDER, address: render },
+        ...(render === offloadedRenderEntry ? [] : [{ name: FN_RENDER, address: render }]),
         { name: FN_MIDI, address: midi },
         { name: FN_GLOBALS, address: globals },
     ];
@@ -246,6 +251,7 @@ export const v2SynthDescriptor: LibDescriptor = {
     },
     onReset() {
         site = null;
+        offloadedRenderEntry = undefined;
         loadSettledAt = 0;
         resetV2Accel();
     },
