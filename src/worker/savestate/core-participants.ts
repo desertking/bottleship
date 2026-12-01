@@ -301,10 +301,11 @@ export function registerCoreParticipants(childExecutable?: string): void {
     // including allocator-owned expansion/FLS blocks. Older guest layouts are incompatible.
     // v5/v6: transient anti-starvation and wait-boost fields on Thread; the saved record is unchanged.
     savestateParticipants.add({
-        id: 'scheduler', version: 6, order: 20, schema: schema(SCHEMAS.scheduler),
+        id: 'scheduler', version: 7, order: 20, schema: schema(SCHEMAS.scheduler),
         migrations: {
             4: { schemaHash: 'fdd4fb1af912be88', migrate: state => state },
             5: { schemaHash: '6e63a2c8bf374ef0', migrate: state => state },
+            6: { schemaHash: 'b9dd925ec6c3f638', migrate: state => state },
         },
         capture: (ctx) => {
             const state = refusing('scheduler', () => System.getInstance().scheduler.captureState((o, w) => ctx.ref(o, w)));
