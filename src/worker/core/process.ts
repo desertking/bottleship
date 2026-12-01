@@ -6,7 +6,7 @@ import { PELoader } from './pe-loader';
 import { SystemResourceProvider } from './resources/system-resource-provider';
 import { APIRegistry } from './api-registry';
 import { ThunkMemoryManager } from './thunking/thunk-memory-manager';
-import { AddressSpace, RegionKind, RegionPerms } from './memory/address-space';
+import { AddressSpace, type RegionEntry, RegionKind, RegionPerms } from './memory/address-space';
 import { Mem } from './memory/mem-accessor';
 import { MAX_ALLOC_BYTES, MEM_LOWMEM_SIZE, MEM_HEAP_BASE } from './cpu/emulator-config';
 import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager';
@@ -304,6 +304,24 @@ export class MemoryManager {
         const floor = this.alignUp(heap.everMax + DLL_IMAGE_GRANULARITY, DLL_IMAGE_GRANULARITY);
         const ceiling = heap.slabTop ?? heap.limit;
         return start >= floor && end <= ceiling;
+    }
+
+    /** Find a DLL overflow mapping between the two heap allocation frontiers.
+     * The caller maps the image before yielding so later heap allocations skip it. */
+    findImageBaseInHeap(imageSize: number, isStaleImage: (region: RegionEntry) => boolean): number | undefined {
+        const span = this.alignUp(imageSize, DLL_IMAGE_GRANULARITY);
+        for (const kind of ['HEAP', 'HEAP_HIGH'] as const) {
+            const heap = this.bucketState.get(kind);
+            if (!heap) continue;
+            const limit = heap.slabTop ?? heap.limit;
+            let base = this.alignUp(heap.everMax + DLL_IMAGE_GRANULARITY, DLL_IMAGE_GRANULARITY);
+            while (base + span <= limit) {
+                const blocker = this.addressSpace.findBlockingRegion(base, span, isStaleImage);
+                if (!blocker) return base;
+                base = this.alignUp(blocker.base + blocker.size, DLL_IMAGE_GRANULARITY);
+            }
+        }
+        return undefined;
     }
 
     alloc(size: number, kind?: RegionKind, perms?: RegionPerms, alignment?: number): number {

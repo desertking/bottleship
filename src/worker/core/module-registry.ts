@@ -262,7 +262,7 @@ export class ModuleRegistry {
      * Allocate base address for a new DLL
      * Returns aligned address and updates internal pointer
      */
-    allocateBase(imageSize: number): number {
+    allocateBase(imageSize: number, findOverflowBase?: () => number | undefined): number {
         // Align image size to 64KB boundary
         const alignedSize = (imageSize + DLL_BASE_ALIGNMENT - 1) & ~(DLL_BASE_ALIGNMENT - 1);
 
@@ -282,9 +282,11 @@ export class ModuleRegistry {
         }
 
         const base = this.nextDllBase;
-        // Running past the bucket would hand out SURFACE VA and corrupt texture pixels
-        // instead of failing — a LoadLibrary failure is the honest outcome.
+        // Leave the HLE image arena and following regions intact. A caller with a
+        // process allocator can place the DLL in a separate free heap span.
         if (base + alignedSize > DLL_BASE_LIMIT) {
+            const overflow = findOverflowBase?.();
+            if (overflow !== undefined) return overflow;
             throw new Error(
                 `ModuleRegistry: module VA exhausted (need 0x${alignedSize.toString(16)} at ` +
                 `0x${base.toString(16)}, limit 0x${DLL_BASE_LIMIT.toString(16)})`);

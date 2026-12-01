@@ -746,14 +746,15 @@ export class AddressSpace {
      * Layout buckets and MemoryManager sub-allocations are excluded — only "foreign"
      * non-allowOverlap regions (e.g. PE images mapped by PELoader) are returned.
      */
-    findBlockingRegion(base: number, size: number): RegionEntry | null {
+    findBlockingRegion(base: number, size: number, ignore?: (region: RegionEntry) => boolean): RegionEntry | null {
         const end = base + size;
         return this.regions.find(r =>
             !r.allowOverlap &&
             r.owner !== 'Layout' &&
             r.owner !== 'MemoryManager' &&
             r.base < end &&
-            r.base + r.size > base
+            r.base + r.size > base &&
+            !ignore?.(r)
         ) ?? null;
     }
 

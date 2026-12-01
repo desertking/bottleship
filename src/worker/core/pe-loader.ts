@@ -1232,7 +1232,9 @@ export class PELoader {
                 return preferredBase;
             }
         }
-        return registry.allocateBase(sizeOfImage);
+        return registry.allocateBase(sizeOfImage, () => memory?.findImageBaseInHeap(sizeOfImage, region =>
+            region.kind === 'ROM' && region.owner === 'PELoader' &&
+            !registry.getByBase(region.allocationBase ?? region.base)));
     }
 
     /**
