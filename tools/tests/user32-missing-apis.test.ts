@@ -24,7 +24,21 @@ describe("USER32 API descriptors", () => {
         expect(arity("IsCharLowerA")).toBe(1);
         expect(arity("IsMenu")).toBe(1);
         expect(arity("CharPrevA")).toBe(2);
+        expect(arity("GetProcessWindowStation")).toBe(0);
+        expect(arity("GetUserObjectInformationA")).toBe(5);
+        expect(arity("GetUserObjectInformationW")).toBe(5);
     });
+});
+
+test("the process window station has visible display surfaces", () => {
+    const station = callSystem("GetProcessWindowStation", []);
+    const out = 0x4000;
+    const needed = 0x4010;
+    mem.fill(0xff, out, out + 12);
+    expect(callSystem("GetUserObjectInformationW", [station, 1, out, 12, needed])).toBe(1);
+    const view = new DataView(mem.buffer);
+    expect(view.getUint32(needed, true)).toBe(12);
+    expect([0, 4, 8].map(offset => view.getUint32(out + offset, true))).toEqual([0, 0, 1]);
 });
 
 describe("CharPrevA", () => {

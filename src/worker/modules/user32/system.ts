@@ -903,6 +903,40 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
+    // The guest process runs on the one interactive window station.
+    const processWindowStation = 0xd1000001;
+    const userObjectFlags = new Uint8Array(12);
+    new DataView(userObjectFlags.buffer).setUint32(8, 1 /* WSF_VISIBLE */, true);
+    exports['GetProcessWindowStation'] = () => processWindowStation;
+
+    const getUserObjectInformation: ThunkImplementation = (_ctx, _mem, args) => {
+        const [handle, index, info, length, lengthNeeded] = args;
+        const scheduler = System.getInstance().scheduler;
+        if ((handle >>> 0) !== processWindowStation) {
+            scheduler.setLastError(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
+        if (index !== 1 /* UOI_FLAGS */) {
+            scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
+            return 0;
+        }
+        if (lengthNeeded && !Mem.writeUint32(lengthNeeded >>> 0, userObjectFlags.length)) {
+            scheduler.setLastError(998); // ERROR_NOACCESS
+            return 0;
+        }
+        if ((length >>> 0) < userObjectFlags.length) {
+            scheduler.setLastError(122); // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        if (!info || !Mem.writeBytes(info >>> 0, userObjectFlags)) {
+            scheduler.setLastError(998); // ERROR_NOACCESS
+            return 0;
+        }
+        return 1;
+    };
+    exports['GetUserObjectInformationA'] = getUserObjectInformation;
+    exports['GetUserObjectInformationW'] = getUserObjectInformation;
+
     // void SetLastErrorEx(DWORD dwErrCode, DWORD dwType)
     // On real Windows this just calls SetLastError, ignoring dwType.
     exports['SetLastErrorEx'] = (ctx, mem, args) => {
