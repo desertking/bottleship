@@ -13,6 +13,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { scanCString, scanWString, findString } from './crt-string-scan';
 import type { Vc6LocaleSnapshot } from "./crt-cpp-locale-vc6";
 import { System } from "../core/system";
+import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import { shutdownProcess } from "./kernel32/process/process";
 import { exports as fileIo } from "./kernel32/file-io";
 import { VfsFileHandle, type VirtualFileSystem } from "../runtime/filesystem/vfs";
@@ -105,7 +106,7 @@ export const MSVCRT_FIELDS = {
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
     encodedNullAddr: 'derive', hugeValAddr: 'derive', sysErrlistAddr: 'derive', sysNerrAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
     localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
-    stringState: 'host', vc9AbiState: 'host',
+    stringState: 'host', vc9AbiState: 'host', fileMutexes: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface MsvcrtState {
@@ -137,6 +138,7 @@ export interface MsvcrtState {
     bootAddresses: Array<[string, number]>;
     files: Array<[number, SavedCrtFile]>;
     streams: Array<[number, SavedCrtStream]>;
+    fileMutexes?: Array<[number, number]>;
 }
 
 export interface SavedCrtFile { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }
@@ -160,7 +162,7 @@ export const MSVCRT_SCHEMA = {
         newMode: true, strerrorBuf: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
         fdNext: true, crtAllocations: true, localeAddr: true, currentLocale: true, lconvAddr: true, nextFilePtr: true,
         useRealFileStructs: true, environment: true, strtok: true, umask: true, time: true, cvtBuffers: true, vc9Io: true,
-        bootAddresses: true, files: true, streams: true,
+        bootAddresses: true, files: true, streams: true, fileMutexes: true,
     }),
     file: stateKeys<SavedCrtFile>({ path: true, position: true, access: true, source: true, sequential: true }),
     stream: stateKeys<SavedCrtStream>({ fd: true, ungetChar: true, ungetWide: true, wideRead: true, text: true, eof: true, err: true, structPtr: true, bufPtr: true }),
@@ -357,6 +359,7 @@ export class Msvcrt implements IModule {
             bootAddresses: this.bootAddresses(),
             files,
             streams,
+            fileMutexes: [...this.fileMutexes],
         };
     }
 
@@ -386,6 +389,7 @@ export class Msvcrt implements IModule {
         this.fdHandles.clear();
         this.handleFds.clear();
         this.fileStreams.clear();
+        this.fileMutexes = new Map(s.fileMutexes ?? []);
         this.temporaryFiles.clear();
         this.crtAllocations.clear();
         for (let i = 0; i + 1 < s.crtAllocations.length; i += 2) this.crtAllocations.set(s.crtAllocations[i]!, s.crtAllocations[i + 1]!);
@@ -1028,9 +1032,30 @@ export class Msvcrt implements IModule {
         });
         registerVc9SetjmpExports(exports, { process: this.process });
         registerLegacyCrtStringExports(exports);
+        exports["_lock_file"] = (ctx, _mem, args) => {
+            const filePtr = args[0] >>> 0;
+            if (!this.fileStreams.has(filePtr) && this.stdStreamIndex(filePtr) < 0) return 0;
+            const scheduler = System.getInstance().scheduler;
+            let mutex = this.fileMutexes.get(filePtr);
+            if (!mutex) {
+                mutex = scheduler.createMutex(false);
+                if (!mutex) return 0;
+                this.fileMutexes.set(filePtr, mutex);
+            }
+            const ret = Mem.readUint32(ctx.esp);
+            if (ret === null) return 0;
+            const result = scheduler.waitForSingleObjectWithContext(mutex, 0xffffffff, ret, ctx.esp + 4, ctx);
+            return result === WAIT_BLOCKED_NO_SWITCH ? { value: 0, blockedNoSwitch: true, stackCleanup: 0 } : 0;
+        };
+        exports["_unlock_file"] = (_ctx, _mem, args) => {
+            const mutex = this.fileMutexes.get(args[0] >>> 0);
+            if (mutex) System.getInstance().scheduler.releaseMutex(mutex);
+            return 0;
+        };
     }
 
     reset(): void {
+        this.fileMutexes.clear();
         this.randSeed = 1;
         this.newHandlerPtr = 0;
         this.newMode = 0;
@@ -3180,6 +3205,7 @@ export class Msvcrt implements IModule {
     // and store a mapping. Real FILE structs aren't needed since apps only pass
     // the pointer back to us.
     private fileStreams: Map<number, MsvcrtFileStream> = new Map();
+    private fileMutexes = new Map<number, number>();
     private nextFilePtr = 0x70000000; // pseudo-pointer space for FILE*
     /**
      * When true, fopen hands out a REAL zeroed guest FILE struct instead of the
@@ -3285,10 +3311,16 @@ export class Msvcrt implements IModule {
             // pointer and the new stream is about to be re-homed onto it.
             if (existing.bufPtr) { try { this.free(existing.bufPtr); } catch { /* best-effort */ } }
         }
-        if (!path || !mode) return 0;
+        if (!path || !mode) {
+            this.closeFileMutex(filePtr);
+            return 0;
+        }
 
         const fresh = this.fopenPath(path, mode);
-        if (!fresh) return 0;
+        if (!fresh) {
+            this.closeFileMutex(filePtr);
+            return 0;
+        }
         const stream = this.fileStreams.get(fresh);
         if (!stream) return 0;
         // Re-home the new stream onto the caller's FILE*, then drop the placeholder the
@@ -3423,6 +3455,7 @@ export class Msvcrt implements IModule {
         if (!stream) return -1;
         const handleClosed = this.dropFd(stream.fd);
         this.fileStreams.delete(filePtr);
+        this.closeFileMutex(filePtr);
         if (stream.bufPtr) { try { this.free(stream.bufPtr); } catch { /* best-effort */ } }
         if (stream.structPtr) { try { this.free(stream.structPtr); } catch { /* best-effort */ } }
         if (this.temporaryFiles.get(stream.handle.path)?.owner === stream) {
@@ -3437,6 +3470,14 @@ export class Msvcrt implements IModule {
         }
         if (!handleClosed) { this.setErrno(9); return -1; }
         return 0;
+    }
+
+    private closeFileMutex(filePtr: number): void {
+        const handle = this.fileMutexes.get(filePtr);
+        if (!handle) return;
+        this.fileMutexes.delete(filePtr);
+        const system = System.getInstance();
+        system.scheduler.syncObjects.closeMutex(handle);
     }
 
     /** tmpfile: a new binary update stream on a unique file, deleted when it is closed. */

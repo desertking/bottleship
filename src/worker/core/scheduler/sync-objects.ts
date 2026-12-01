@@ -324,6 +324,12 @@ export class SyncObjectManager {
         return handle;
     }
 
+    closeMutex(handle: number): void {
+        if (!this.mutexHandles.delete(handle)) return;
+        hypercallDataManager.unregisterMutexMirror(handle);
+        this.resourceProvider.unregisterKernelObject(handle);
+    }
+
     foreignMutexOwner(handle: number, threadId: number): number | null {
         if (!this.mutexHandles.has(handle)) return null;
         const mirrored = hypercallDataManager.readMutexMirrorState(handle);
