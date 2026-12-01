@@ -66,6 +66,7 @@ export interface WwtMachine {
     warmProfile?(digest: string): readonly number[];
     warmStats?(): WarmPackageStats | undefined;
     closeWarmRecording?(): number | undefined;
+    onHotSmc?: (cpu: number, eip: number) => boolean;
     init(): Promise<void>;
     enableMmio(): boolean;
     newCpu(): number;
