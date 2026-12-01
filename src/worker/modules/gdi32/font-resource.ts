@@ -197,6 +197,25 @@ export function registeredFontFamilies(): string[] {
         .map(entry => entry.family);
 }
 
+export function installedFontLineMetrics(name: string): {
+    em: number; ascent: number; descent: number; spacing: number;
+} | null {
+    const key = name.toLowerCase();
+    for (const { family, fullName, bytes } of installedFonts.values()) {
+        if (family.toLowerCase() !== key && fullName?.toLowerCase() !== key) continue;
+        const head = sfntTable(bytes, TAG_HEAD);
+        const hhea = sfntTable(bytes, TAG_HHEA);
+        if (!head || !hhea || head + 20 > bytes.length || hhea + 10 > bytes.length) continue;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const em = view.getUint16(head + 18);
+        const ascent = view.getInt16(hhea + 4);
+        const descent = -view.getInt16(hhea + 6);
+        const spacing = ascent + descent + view.getInt16(hhea + 8);
+        if (em && ascent >= 0 && descent >= 0 && spacing > 0) return { em, ascent, descent, spacing };
+    }
+    return null;
+}
+
 async function loadFontResource(resolvedPath: string, data: Uint8Array, generation: number): Promise<InstalledFont | null> {
     const face = parseSfntFace(data);
     if (!face) {

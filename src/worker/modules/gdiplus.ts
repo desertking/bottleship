@@ -15,6 +15,9 @@ import { Logger, LogCategory } from "../core/logger";
 import { asBlobPart, asArrayBufferView } from "../../dom-buffer";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import { savestateParticipants, savestatesEnabled } from "../savestate/participant";
+import { Mem } from "../core/memory/mem-accessor";
+import { bundledFontFamilies, resolveWindowsFontName } from "./gdi32/font-map";
+import { installedFontLineMetrics } from "./gdi32/font-resource";
 
 // GpStatus enum
 const Ok = 0;
@@ -22,6 +25,31 @@ const GenericError = 1;
 const InvalidParameter = 2;
 const OutOfMemory = 3;
 const Win32Error = 8;
+const FontFamilyNotFound = 14;
+
+interface GpFontFamily {
+    name: string;
+    em: number;
+    ascent: number;
+    descent: number;
+    spacing: number;
+}
+
+interface GpFont {
+    family: GpFontFamily;
+    size: number;
+    style: number;
+    unit: number;
+}
+
+// head.unitsPerEm and hhea metrics from the regular faces in public/fonts.
+const bundledLineMetrics = new Map([
+    ["liberation sans", { em: 2048, ascent: 1854, descent: 434, spacing: 2355 }],
+    ["liberation serif", { em: 2048, ascent: 1825, descent: 443, spacing: 2355 }],
+    ["liberation mono", { em: 2048, ascent: 1705, descent: 615, spacing: 2320 }],
+]);
+const knownBundledFamilies = new Set(bundledFontFamilies().map(name => name.toLowerCase()));
+const displayDpi = 96;
 
 // PixelFormat constants
 const PixelFormat32bppARGB = 0x0026200A;
@@ -170,15 +198,112 @@ export class GdiPlus implements IModule {
     private nextHandle = 0x70000;
     private gpImages = new Map<number, GpImage>();
     private gpGraphics = new Map<number, GpGraphicsState>();
+    private gpFontFamilies = new Map<number, GpFontFamily>();
+    private gpFonts = new Map<number, GpFont>();
 
     private allocHandle(): number { return this.nextHandle++; }
+
+    private registerFontExports(): void {
+        const floatBits = new DataView(new ArrayBuffer(4));
+        const readFloatArg = (bits: number) => {
+            floatBits.setUint32(0, bits, true);
+            return floatBits.getFloat32(0, true);
+        };
+        const publish = <T>(objects: Map<number, T>, value: T, out: number): number => {
+            const handle = this.allocHandle();
+            if (!out || !Mem.writeUint32(out >>> 0, handle)) return InvalidParameter;
+            objects.set(handle, value);
+            return Ok;
+        };
+        const fontFamily = (name: string, out: number): number => {
+            const metrics = installedFontLineMetrics(name)
+                ?? (knownBundledFamilies.has(name.toLowerCase())
+                    ? bundledLineMetrics.get(resolveWindowsFontName(name).toLowerCase()) : undefined);
+            return metrics ? publish(this.gpFontFamilies, { name, ...metrics }, out) : FontFamilyNotFound;
+        };
+        const familyFor = (handle: number) => this.gpFontFamilies.get(handle >>> 0);
+        const fontFor = (handle: number) => this.gpFonts.get(handle >>> 0);
+
+        this.exports.GdipCreateFontFamilyFromName = (_ctx, mem, [name, collection, out]) =>
+            name && !collection && out ? fontFamily(Marshaler.readWideString(mem, name >>> 0), out) : InvalidParameter;
+        this.exports.GdipGetGenericFontFamilySansSerif = (_ctx, _mem, [out]) => fontFamily("Microsoft Sans Serif", out);
+        this.exports.GdipGetGenericFontFamilySerif = (_ctx, _mem, [out]) => fontFamily("Times New Roman", out);
+        this.exports.GdipGetGenericFontFamilyMonospace = (_ctx, _mem, [out]) => fontFamily("Courier New", out);
+        this.exports.GdipGetFamilyName = (_ctx, _mem, [handle, out]) => {
+            const family = familyFor(handle);
+            if (!family || !out) return InvalidParameter;
+            const name = new Uint8Array(64); // WCHAR[LF_FACESIZE]
+            const view = new DataView(name.buffer);
+            for (let i = 0; i < Math.min(family.name.length, 31); i++) {
+                view.setUint16(i * 2, family.name.charCodeAt(i), true);
+            }
+            return Mem.writeBytes(out >>> 0, name) ? Ok : InvalidParameter;
+        };
+        this.exports.GdipCloneFontFamily = (_ctx, _mem, [handle, out]) => {
+            const family = familyFor(handle);
+            return family ? publish(this.gpFontFamilies, family, out) : InvalidParameter;
+        };
+        this.exports.GdipDeleteFontFamily = (_ctx, _mem, [handle]) =>
+            this.gpFontFamilies.delete(handle >>> 0) ? Ok : InvalidParameter;
+        this.exports.GdipIsStyleAvailable = (_ctx, _mem, [handle, style, out]) => {
+            return familyFor(handle) && out && Mem.writeUint32(out >>> 0, (style & ~15) === 0 ? 1 : 0)
+                ? Ok : InvalidParameter;
+        };
+        const metrics: Record<string, "em" | "ascent" | "descent" | "spacing"> = {
+            GdipGetEmHeight: "em", GdipGetCellAscent: "ascent",
+            GdipGetCellDescent: "descent", GdipGetLineSpacing: "spacing",
+        };
+        for (const [exportName, metric] of Object.entries(metrics)) {
+            this.exports[exportName] = (_ctx, _mem, [handle, _style, out]) => {
+                const family = familyFor(handle);
+                return family && out && Mem.writeUint16(out >>> 0, family[metric]) ? Ok : InvalidParameter;
+            };
+        }
+
+        this.exports.GdipCreateFont = (_ctx, _mem, [handle, sizeBits, style, unit, out]) => {
+            const family = familyFor(handle);
+            const size = readFloatArg(sizeBits);
+            if (!family || !Number.isFinite(size) || size < 0 || (style & ~15) !== 0 || (unit >>> 0) > 6) return InvalidParameter;
+            return publish(this.gpFonts, { family, size, style, unit }, out);
+        };
+        this.exports.GdipCloneFont = (_ctx, _mem, [handle, out]) => {
+            const font = fontFor(handle);
+            return font ? publish(this.gpFonts, font, out) : InvalidParameter;
+        };
+        this.exports.GdipDeleteFont = (_ctx, _mem, [handle]) => this.gpFonts.delete(handle >>> 0) ? Ok : InvalidParameter;
+        this.exports.GdipGetFamily = (_ctx, _mem, [handle, out]) => {
+            const font = fontFor(handle);
+            return font ? publish(this.gpFontFamilies, font.family, out) : InvalidParameter;
+        };
+        this.exports.GdipGetFontSize = (_ctx, _mem, [handle, out]) => {
+            const font = fontFor(handle);
+            return font && out && Mem.writeFloat32(out >>> 0, font.size) ? Ok : InvalidParameter;
+        };
+        for (const [exportName, property] of [["GdipGetFontStyle", "style"], ["GdipGetFontUnit", "unit"]] as const) {
+            this.exports[exportName] = (_ctx, _mem, [handle, out]) => {
+                const font = fontFor(handle);
+                return font && out && Mem.writeUint32(out >>> 0, font[property]) ? Ok : InvalidParameter;
+            };
+        }
+        const writeHeight = (handle: number, dpi: number, out: number): number => {
+            const font = fontFor(handle);
+            if (!font || !out || !Number.isFinite(dpi) || dpi <= 0) return InvalidParameter;
+            // World, display, pixel, point, inch, document (1/300in), millimeter.
+            const pixelsPerUnit = [1, dpi / 75, 1, dpi / 72, dpi, dpi / 300, dpi / 25.4][font.unit];
+            const height = font.size * pixelsPerUnit * font.family.spacing / font.family.em;
+            return Mem.writeFloat32(out >>> 0, height) ? Ok : InvalidParameter;
+        };
+        this.exports.GdipGetFontHeight = (_ctx, _mem, [handle, _graphics, out]) => writeHeight(handle, displayDpi, out);
+        this.exports.GdipGetFontHeightGivenDPI = (_ctx, _mem, [handle, dpi, out]) =>
+            writeHeight(handle, readFloatArg(dpi), out);
+    }
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
             id: 'gdiplus', version: 1, covers: ['gdiplus'], schema: ['nextHandle'],
             capture: () => {
-                if (this.gpImages.size || this.gpGraphics.size) {
-                    throw new CaptureRefusal('gdiplus: live image or graphics handles');
+                if (this.gpImages.size || this.gpGraphics.size || this.gpFontFamilies.size || this.gpFonts.size) {
+                    throw new CaptureRefusal('gdiplus: live image, graphics, or font handles');
                 }
                 return this.nextHandle;
             },
@@ -196,6 +321,7 @@ export class GdiPlus implements IModule {
         if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
         const self = this;
+        this.registerFontExports();
 
         // ---------------------------------------------------------------
         // GdiplusStartup / GdiplusShutdown
@@ -627,6 +753,8 @@ export class GdiPlus implements IModule {
         }
         this.gpImages.clear();
         this.gpGraphics.clear();
+        this.gpFontFamilies.clear();
+        this.gpFonts.clear();
         this.nextHandle = 0x70000;
     }
 }
