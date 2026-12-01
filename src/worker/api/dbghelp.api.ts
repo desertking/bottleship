@@ -39,6 +39,7 @@ export const dbghelpModule: ModuleDescriptor = {
         makeFunc("StackWalk64", 9),
         makeFunc("UnDecorateSymbolName", 4),
         makeFunc("ImageNtHeader", 1),
+        makeFunc("ImageRvaToVa", 4),
         makeFunc("MakeSureDirectoryPathExists", 1),
         makeFunc("SearchTreeForFile", 3),
         makeFunc("SymFromAddr", 5), // hProcess, Address (DWORD64), Displacement, Symbol

@@ -129,7 +129,7 @@ export interface UnresolvedMerge {
  * Mirrors PELoader.DLL_FORCE_STUB — DLLs stubbed even when the bundle ships a real one.
  * Kept in sync by name; the loader's copy is private.
  */
-const FORCE_STUB_DLLS = new Set(['ifc20', 'ifc21', 'ifc22', 'mscoree']);
+const FORCE_STUB_DLLS = new Set(['ifc20', 'ifc21', 'ifc22']);
 
 function toPosix(p: string): string {
     return p.replace(/\\/g, '/');
@@ -861,7 +861,7 @@ export class ApiCoverageIndex {
      * null for these before any import is examined, so a shipped copy is dead weight.
      *   - VIDEO_DLL_NAMES while EMU_NATIVE_VIDEO_DLLS is false (smackw32, binkw32)
      *   - every versioned d3dx9 redist
-     *   - DLL_FORCE_STUB (ifc2x force-feedback, mscoree)
+     *   - DLL_FORCE_STUB (ifc2x force-feedback)
      * Missing this reads a shipped smackw32.dll as "the guest's own decoder runs", which
      * points a video bug at exactly the wrong layer.
      */

@@ -189,30 +189,36 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
      * is the only difference from strtok — and the reason a caller may interleave two
      * tokenizations that strtok would corrupt.
      */
-    exports["strtok_s"] = (_c, _m, a) => {
+    const secureTokenizer = (wide: boolean): ThunkImplementation => (_c, _m, a) => {
         const strPtr = (a[0] ?? 0) >>> 0;
         const delimPtr = (a[1] ?? 0) >>> 0;
         const ctxPtr = (a[2] ?? 0) >>> 0;
         if (!delimPtr || !ctxPtr) return 0;
-        let cursor = strPtr ? strPtr : ((Mem.readUint32(ctxPtr) ?? 0) >>> 0);
+        const cursor = strPtr || (Mem.readUint32(ctxPtr) ?? 0);
         if (!cursor) return 0;
 
-        const delims = host.readCString(delimPtr, 256);
-        const rest = host.readCString(cursor, MAX_STR);
+        const read = wide ? host.readWString : host.readCString;
+        const charSize = wide ? 2 : 1;
+        const delims = read(delimPtr, 256);
+        const rest = read(cursor, MAX_STR);
         let i = 0;
-        while (i < rest.length && delims.includes(rest[i]!)) i++;
+        while (i < rest.length && delims.includes(rest.charAt(i))) i++;
         if (i >= rest.length) { Mem.writeUint32(ctxPtr, 0); return 0; }
-        const tokenStart = cursor + i;
+        const tokenStart = cursor + i * charSize;
         let end = i;
-        while (end < rest.length && !delims.includes(rest[end]!)) end++;
+        while (end < rest.length && !delims.includes(rest.charAt(end))) end++;
         if (end < rest.length) {
-            Mem.writeUint8(cursor + end, 0);
-            Mem.writeUint32(ctxPtr, (cursor + end + 1) >>> 0);
+            const delimiter = cursor + end * charSize;
+            if (wide) Mem.writeUint16(delimiter, 0);
+            else Mem.writeUint8(delimiter, 0);
+            Mem.writeUint32(ctxPtr, cursor + (end + 1) * charSize);
         } else {
             Mem.writeUint32(ctxPtr, 0);
         }
         return tokenStart >>> 0;
     };
+    exports["strtok_s"] = secureTokenizer(false);
+    exports["wcstok_s"] = secureTokenizer(true);
 
     exports["vsprintf_s"] = (_c, _m, a) => {
         const dst = (a[0] ?? 0) >>> 0;

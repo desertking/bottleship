@@ -78,6 +78,14 @@ describe("resolveImportBinding", () => {
         expect(b.dllName).toBe("kernel32");
     });
 
+    it("uses a bundled CLR host only with an explicit application rule", () => {
+        const imports = [{ name: "_CorExeMain" }];
+        const host = { modules: ["mscoree"], files: ["mscoree"] };
+        expect(resolveImportBinding("mscoree.dll", imports, deps(host)).isThunked).toBe(true);
+        const explicit = deps({ ...host, appDirRule: () => "mscoree.dll" });
+        expect(resolveImportBinding("mscoree.dll", imports, explicit).isThunked).toBe(false);
+    });
+
     it("a d3dx9 redist stays thunked — the canonical module is the only implementation", () => {
         const b = resolveImportBinding("d3dx9_43.dll", [{ name: "D3DXSomethingNew" }], deps({
             modules: ["d3dx9"], files: ["d3dx9_43"],

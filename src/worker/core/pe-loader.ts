@@ -145,8 +145,6 @@ export class PELoader {
         'ifc21',   // IFC20's native code throws C++ exceptions on init failure instead
         'ifc22',   // of returning error codes; heroes3 catch blocks don't set "no FF"
                    // flag properly, breaking mouse input on the adventure map.
-        'mscoree', // .NET runtime host — games link it for _CorDllMain managed-DLL detection.
-                   // Native code needs full CLR; safe to stub (returns 0).
     ]);
 
     /**

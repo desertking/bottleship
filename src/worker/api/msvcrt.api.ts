@@ -217,6 +217,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("strcpy_s", 3),
         makeFunc("strcat_s", 3),
         makeFunc("strtok_s", 3),
+        makeFunc("wcstok_s", 3),
         makeFunc("vsprintf_s", 4),
         makeFunc("sscanf_s", 16),
         makeFunc("_aligned_malloc", 2),

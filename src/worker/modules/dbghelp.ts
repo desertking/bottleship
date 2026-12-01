@@ -7,6 +7,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { encodeAnsi } from "./codepage-utils";
 import { isValidAddress } from "../core/memory/address-guard";
 import { System } from "../core/system";
+import { readPeHeaders, rvaToFileOffset } from "@bottleship/formats/pe";
 import {
     stackWalk32, stackWalk64, symGetModuleBase32, symGetModuleBase64,
     captureStackWalks, restoreStackWalks, resetStackWalks, type StackWalkRow,
@@ -118,6 +119,33 @@ export function createDbgHelpExports(): Record<string, ThunkImplementation> {
             const nt = (base + lfanew) >>> 0;
             if (Mem.readUint32(nt) !== 0x00004550) return 0; // 'PE\0\0'
             return nt;
+        };
+
+        // ImageRvaToVa takes a flat file mapping, so section bytes live at
+        // PointerToRawData + (Rva - VirtualAddress).
+        exports['ImageRvaToVa'] = (_ctx, _mem, args) => {
+            const nt = args[0] >>> 0;
+            const base = args[1] >>> 0;
+            const rva = args[2] >>> 0;
+            const lastSection = args[3] >>> 0;
+            if (!base) return 0;
+            const peOffset = Mem.readUint32(base + 0x3c);
+            if (peOffset === null || base + peOffset !== nt) return 0;
+            const count = Mem.readUint16(nt + 6);
+            const optionalSize = Mem.readUint16(nt + 20);
+            if (count === null || optionalSize === null) return 0;
+            const sectionTable = nt + 24 + optionalSize;
+            const bytes = Mem.readBytes(base, sectionTable + count * 40 - base);
+            const headers = bytes && readPeHeaders(bytes);
+            if (!headers) return 0;
+            const fileOffset = rvaToFileOffset(headers, rva);
+            if (fileOffset === null || !Mem.readBytes(base + fileOffset, 1)) return 0;
+            if (lastSection) {
+                const index = headers.sections.findIndex(section =>
+                    rva >= section.virtualAddress && rva - section.virtualAddress < section.rawSize);
+                Mem.writeUint32(lastSection, index < 0 ? 0 : sectionTable + index * 40);
+            }
+            return base + fileOffset;
         };
 
         // BOOL MakeSureDirectoryPathExists(PCSTR DirPath)

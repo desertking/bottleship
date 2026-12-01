@@ -12,3 +12,11 @@ test("mscoree!_CorDllMain is a three-argument stdcall entry point", () => {
     expect(registry.getArgCount("mscoree", "_CorDllMain")).toBe(3);
     expect(registry.getStackCleanupBytes("mscoree", "_CorDllMain")).toBe(12);
 });
+
+test("the stub CLR host declares its startup exports with failing return values", () => {
+    const registry = APIRegistry.getInstance();
+    expect(registry.getArgCount("mscoree", "_CorExeMain")).toBe(0);
+    expect(registry.getUnimplementedReturnClass("mscoree", "_CorExeMain")).toBe("minusOne");
+    expect(registry.getStackCleanupBytes("mscoree", "CorBindToRuntimeEx")).toBe(24);
+    expect(registry.getUnimplementedReturnClass("mscoree", "CorBindToRuntimeEx")).toBe("hresult");
+});

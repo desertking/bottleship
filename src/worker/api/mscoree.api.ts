@@ -16,5 +16,24 @@ export const mscoreeModule: ModuleDescriptor = {
         returnType: "u32",
         callingConvention: "stdcall",
         description: "BOOL; answered FALSE as before, the stdcall frame is what matters",
+    }, {
+        name: "_CorExeMain",
+        params: [],
+        returnType: "i32",
+        callingConvention: "stdcall",
+        onUnimplemented: "minusOne",
+    }, {
+        name: "CorBindToRuntimeEx",
+        params: [
+            { name: "version", type: "u32" },
+            { name: "buildFlavor", type: "u32" },
+            { name: "startupFlags", type: "u32" },
+            { name: "clsid", type: "u32" },
+            { name: "iid", type: "u32" },
+            { name: "object", type: "u32" },
+        ],
+        returnType: "i32",
+        callingConvention: "stdcall",
+        onUnimplemented: "hresult",
     }],
 };
