@@ -76,10 +76,8 @@ export const MEM_HLE_IMAGE_BASE = MEM_ROM_BASE + MEM_ROM_SIZE - MEM_HLE_IMAGE_SI
 // size and the image's SizeOfImage are the same constant and cannot drift apart.
 export const HLE_IMAGE_SLOT_SIZE = 0x40000;
 
-// SURFACE_PIXELS: DirectDraw surface pixel data — placed LAST so it can expand
-// freely via expandLayoutBucket up to the end of RAM. Texture-heavy hidden-object
-// games (Natalie Brooks) chew through hundreds of MB of 1024x1024 SYSMEM textures.
-// Default 320MB; layout clamps to actual RAM size (EMU_MEMORY_SIZE) at init.
+// SURFACE_PIXELS: the dedicated DirectDraw backing pool following ROM.
+// It clamps to the actual RAM size, and allocations spill into HEAP_HIGH when full.
 export const MEM_SURFACE_BASE = 0x2C000000;   // After ROM
 export const MEM_SURFACE_SIZE = 0x14000000;   // 320MB default — ends at 0x40000000 (= 1GB)
 

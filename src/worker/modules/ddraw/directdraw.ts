@@ -11,8 +11,6 @@ import {
     EMU_DDRAW_DEFAULT_CAPS,
     DDCAPS2_CANRENDERWINDOWED,
     DDCAPS_OVERLAY,
-    MEM_SURFACE_BASE,
-    MEM_SURFACE_SIZE,
 } from "../../core/cpu/emulator-config";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { framePacer } from "../../core/frame-pacer";
@@ -484,12 +482,11 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
         // Fix: read raw lpSurface from descriptor and use it if it looks valid.
         if (isTexture && isSystemMemory && !isPtrValid) {
             const rawLpSurface = view.getUint32(lpDesc + 36, true); // offset 36 = DDSURFACEDESC2.lpSurface
-            // Only use if: non-null, not in our SURFACE allocation region (0x21-0x26),
-            // within addressable memory, and passes safety checks
-            const isInOurSurfaceRegion = rawLpSurface >= MEM_SURFACE_BASE && rawLpSurface < (MEM_SURFACE_BASE + MEM_SURFACE_SIZE);
-            if (rawLpSurface > 0x10000 && !isInOurSurfaceRegion &&
+            // Only use a valid guest pointer outside our backing allocations.
+            if (rawLpSurface > 0x10000 &&
                 rawLpSurface + surfaceSize <= mem.length &&
-                isValidAddress(mem, rawLpSurface, surfaceSize)) {
+                isValidAddress(mem, rawLpSurface, surfaceSize) &&
+                context.process.addressSpace.getRegion(rawLpSurface)?.kind !== 'SURFACE') {
                 Logger.warn(LogCategory.DDRAW,
                     `[CREATESURFACE-FIX] Using game's lpSurface=0x${rawLpSurface.toString(16)} ` +
                     `(no DDSD_LPSURFACE flag) for SYSMEM TEXTURE ${normalizedDesc.width}x${normalizedDesc.height} ` +
@@ -941,6 +938,9 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                     lastUploadVersion: -1,
                     surfaceEverWritten: false,
                     mipMapCount: Math.max(1, requestedMipLevels - level),
+                    // The root owns the list. Sharing it would put each level inside
+                    // its own descendants and recurse during a savestate capture.
+                    mipSublevels: undefined,
                     gpuTexture: undefined,
                     gpuTextureView: undefined,
                     gpuTextureFormat: undefined,
