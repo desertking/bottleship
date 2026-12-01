@@ -584,7 +584,12 @@ interface RegisterRef {
 }
 
 function parseRegisterRef(text: string, ctx: ShaderCtx, line: number): RegisterRef {
-    const relative = RELATIVE_RE.exec(text);
+    // Older assembly commonly puts a literal constant index inside brackets,
+    // or places the literal before the address register.
+    const normalized = text
+        .replace(/^c\[\s*([0-9]+)\s*\]$/i, 'c$1')
+        .replace(/^c\[\s*([0-9]+)\s*\+\s*([a-z]+[0-9]*(?:\s*\.\s*[xyzwrgba])?)\s*\]$/i, 'c[$2 + $1]');
+    const relative = RELATIVE_RE.exec(normalized);
     if (relative) {
         const [, kind, baseDigits, indexName, component, offsetDigits] = relative;
         const base = parseRegisterName(`${kind}0`, ctx, line);
@@ -614,7 +619,7 @@ function parseRegisterRef(text: string, ctx: ShaderCtx, line: number): RegisterR
             relSwizzle: swizzle,
         };
     }
-    const parsed = parseRegisterName(text, ctx, line);
+    const parsed = parseRegisterName(normalized, ctx, line);
     return { reg: { type: parsed.type, num: parsed.num, relative: false } };
 }
 
@@ -760,14 +765,14 @@ function parseMnemonic(raw: string, ctx: ShaderCtx, line: number): Mnemonic {
 }
 
 function parseVersion(text: string, line: number): ShaderCtx {
-    const match = /^(vs|ps)_([0-9]+)_([0-9]+)$/i.exec(text.trim());
+    const match = /^(vs|ps)([_.])([0-9]+)\2([0-9]+)$/i.exec(text.trim());
     if (!match) {
         throw new ShaderAsmError(`expected a shader version (vs_1_1, ps_2_0, …) but found '${text.trim()}'`, line);
     }
     const ctx = {
         isPixelShader: match[1].toLowerCase() === 'ps',
-        major: Number(match[2]),
-        minor: Number(match[3]),
+        major: Number(match[3]),
+        minor: Number(match[4]),
     };
     if (ctx.major < 1 || ctx.major > 3) {
         throw new ShaderAsmError(`unsupported shader version '${text.trim()}'`, line);

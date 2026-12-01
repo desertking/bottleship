@@ -123,6 +123,23 @@ describe('the edits a D3D8→D3D9 wrapper makes between the two calls', () => {
         expect(program.instructions[0].src.length).toBe(1);
     });
 
+    test('legacy dotted version declarations use the canonical bytecode', () => {
+        for (const name of ['vs_1_1_skinned', 'ps_1_1_coissue']) {
+            const fixture = byName(name);
+            const dotted = fixture.asm!.replace(/\b([vp]s)_(\d+)_(\d+)\b/i, '$1.$2.$3');
+            expect(dotted).not.toBe(fixture.asm);
+            expect(hex(assembleShader(dotted))).toEqual(fixture.tokens);
+        }
+    });
+
+    test('bracketed constant indices and offset-first relative operands preserve tokens', () => {
+        const fixture = byName('vs_2_0_loop');
+        const legacy = fixture.asm!.replace('def c0,', 'def c[0],')
+            .replace('c[a0.x + 3]', 'c[3 + a0.x]')
+            .replace('c[aL + 1]', 'c[1+aL]');
+        expect(hex(assembleShader(legacy))).toEqual(fixture.tokens);
+    });
+
     test('CRLF, tabs, ; comments and uppercase mnemonics all assemble', () => {
         const canonical = assembleShader('vs_1_1\nmov oPos, v0\n');
         const foreign = '; a legacy comment\r\n\tVS_1_1\r\n\tMOV oPos, v0\t// trailing\r\n';
