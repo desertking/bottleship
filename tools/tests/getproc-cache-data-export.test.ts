@@ -62,7 +62,7 @@ afterAll(() => {
 beforeEach(() => {
     gen = new ThunkGenerator();
     gen.setBaseAddress(0x21046000);
-    dispatcher = { thunkGenerator: gen, pendingRegistrations: new Map() };
+    dispatcher = { thunkGenerator: gen, pendingRegistrations: new Map(), applyPendingRegistrations: () => {} };
     const process: any = {
         thunkGenerator: gen, resetGeneration: Math.random(), lastError: 0, dispatcher,
         getCurrentMemory: () => mem,
@@ -74,6 +74,15 @@ beforeEach(() => {
 });
 
 describe("pre-populated GetProcAddress cache", () => {
+    test("a charset suffix probe only resolves names actually exported by the DLL", () => {
+        const kernel = hleImageBase("kernel32")!;
+        for (const name of ["GetFileAttributesExW", "FindFirstFileExW"]) {
+            expect(getProcAddress(kernel, name + "W")).toBe(0);
+            expect(System.getInstance().scheduler.getLastError()).toBe(127);
+            expect(getProcAddress(kernel, name)).not.toBe(0);
+        }
+    });
+
     test("warming cannot expose debug-only symbols on a release CRT", () => {
         const msvcrt = hleImageBase("msvcrt")!;
         for (const name of ["_msize_dbg", "_malloc_dbg", "_CrtDbgReport"]) {

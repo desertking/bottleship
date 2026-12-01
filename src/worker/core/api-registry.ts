@@ -439,15 +439,14 @@ export class APIRegistry {
         return undefined;
     }
 
-    /** True when this module, rather than some other descriptor, owns the function signature. */
+    /** Whether this module owns the export name or a supported stdcall spelling. */
     public hasModuleFunctionSignature(dllName: string, functionName: string): boolean {
         const dll = dllName.toLowerCase().replace(/\.dll$/, "");
         const func = functionName.toLowerCase();
         if (this.argCountCache.has(`${dll}:${func}`)) return true;
 
-        const baseName = functionName.replace(/[WA]$/, "").toLowerCase();
-        if (this.argCountCache.has(`${dll}:${baseName}`)) return true;
-
+        // A/W suffix inference can recover an import's ABI, but cannot establish
+        // export ownership. P/Invoke probes FooWW before falling back to FooW.
         if (!/@\d+$/i.test(functionName)) {
             if (this.baseNameToKeys.get(`${dll}:${func}`)?.length === 1) return true;
             if (this.baseNameToKeys.get(`${dll}:_${func}`)?.length === 1) return true;
