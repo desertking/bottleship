@@ -1934,6 +1934,17 @@ export class VirtualFileSystem {
         // original-case segment (rare path — exact dir queries only).
         if (!this.romDirs.has(rel)) return null;
         const dirPrefix = `${rel}/`;
+        const explicit = this.romIndex.get(dirPrefix);
+        if (explicit?.isDirectory) {
+            const originalRel = this.romEntryOriginalRel(explicit, dirPrefix).slice(0, -1);
+            return {
+                path: this.romPathFromRel(originalRel),
+                name: originalRel.slice(originalRel.lastIndexOf("/") + 1),
+                kind: "dir",
+                size: 0,
+                source: "rom",
+            };
+        }
         const depth = rel.split("/").length - 1;
         for (const [key, entry] of this.romIndex.entries()) {
             if (!key.startsWith(dirPrefix)) continue;

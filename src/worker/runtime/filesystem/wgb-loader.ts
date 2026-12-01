@@ -527,9 +527,9 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string,
 
     for (const entry of archive.listEntries()) {
         const entryName = normalizeZipPath(entry.name);
-        if (!entryName.startsWith(prefix) || entry.isDirectory || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
+        if (!entryName.startsWith(prefix) || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
         const rel = entryName.slice(prefix.length);
-        index.set(rel, entry);
+        if (rel) index.set(rel, entry);
     }
     if (index.size === 0) {
         Logger.warn(LogCategory.SYSTEM,
