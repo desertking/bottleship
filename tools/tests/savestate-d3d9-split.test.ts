@@ -102,6 +102,24 @@ describe("a split device", () => {
         expect(frontSeeds).toBe(0);
     });
 
+    test("large texture source spans reach the twin in bounded native-layout chunks", async () => {
+        const { r } = await splitRig();
+        const device = devices.get(r.devicePtr)!;
+        const ptr = 0x50000;
+        const pitch = 2048 * 4;
+        const height = 1024;
+        expect(device.createTexture(ptr, 2048, height, 1, 21, 0, 1)).not.toBe(0);
+        const source = new Uint8Array((64 << 20) + 1);
+        source[0] = 3;
+        source[4 << 20] = 7;
+        source[pitch * height - 1] = 11;
+        expect(device.setTextureLevelPixels(ptr, 0, source, pitch)).toBe(true);
+        d3d9SplitFlush();
+        const restored = device.renderTwin!.getTextureLevelPixels(ptr, 0)!.data;
+        expect([restored[0], restored[4 << 20], restored[restored.length - 1]]).toEqual([3, 7, 11]);
+        expect(d3d9SplitStats()!.encodeErrors).toEqual({});
+    });
+
     test("failure to read a live back buffer refuses capture", async () => {
         const { r } = await splitRig();
         const twin = priv(twinOf(r));

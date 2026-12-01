@@ -5689,6 +5689,32 @@ export class D3D9Device {
         return true;
     }
 
+    /** Apply a bounded split-stream upload in the texture's native layout. */
+    restoreTextureLevelBytes(texPtr: number, level: number, offset: number, src: Uint8Array): void {
+        const index = this.textures.getIndex(texPtr);
+        if (index === null) throw new Error("d3d9: split upload names an unknown texture");
+
+        if (level === 0) {
+            const data = this.textures.getData(index);
+            if (!data || offset + src.length > data.length) throw new Error("d3d9: split upload exceeds texture storage");
+            data.set(src, offset);
+            this.textures.setDirty(index, true);
+            this.arenaSamplerBankGeneration++;
+            return;
+        }
+
+        const key = `${texPtr}:${level}`;
+        let data = this.mipLevelData.get(key);
+        if (!data) {
+            const width = Math.max(1, this.textures.getWidth(index) >>> level);
+            const height = Math.max(1, this.textures.getHeight(index) >>> level);
+            data = new Uint8Array(getD3DTextureLayout(this.textures.getFormat(index), width, height).bytes);
+            this.mipLevelData.set(key, data);
+        }
+        if (offset + src.length > data.length) throw new Error("d3d9: split upload exceeds mip storage");
+        data.set(src, offset);
+    }
+
     clearMipLevelData(texPtr?: number): void {
         if (texPtr === undefined) {
             this.mipLevelData.clear();

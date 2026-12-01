@@ -157,6 +157,19 @@ const TRANSFORMS: Record<string, Transform> = {
 };
 
 const POST_RECORDS: Record<string, SplitPostRecord<D3D9Device>> = {
+    setTextureLevelPixels: (front, args, result, emit) => {
+        if (result !== true) return;
+        const [ptr, level, src] = args as [number, number, Uint8Array];
+        const chunkBytes = 4 * 1024 * 1024;
+        if (src.byteLength <= chunkBytes) {
+            emit("setTextureLevelPixels", args, result);
+            return;
+        }
+        const { data } = front.getTextureLevelPixels(ptr, level)!;
+        for (let offset = 0; offset < data.length; offset += chunkBytes) {
+            emit("restoreTextureLevelBytes", [ptr, level, offset, data.subarray(offset, offset + chunkBytes)]);
+        }
+    },
     // Software vertex processing runs on the front (it owns the constants the twin may not
     // have yet); the twin takes the destination buffer as written.
     processVertices: (front, args, result, emit) => {
