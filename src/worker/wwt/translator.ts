@@ -11,6 +11,8 @@ const FLAG_GUEST_OFFSET = 1 << 13;
 const FLAG_SHARED_STAGED_HELPERS = 1 << 14;
 const FLAG_MEM_TRAPS = 1 << 4;
 const FLAG_STRICT_X87 = 1 << 11;
+// ABI 11 uses bit 12 for compare lowering. ABI 12 uses it for the staged x87 mode.
+const FLAG_COMPACT_X87_COMPARE = 1 << 12;
 
 type X87Import = (cpu: number, op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number) => bigint;
 
@@ -98,37 +100,38 @@ export class WwtCompiler {
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
         private readonly inlinePageWalk: boolean, readonly sourceDigest: string, readonly relaxedX87: boolean,
-        private readonly peProgress?: PeProgressSink, strictCacheId?: string) {
+        private readonly peProgress?: PeProgressSink, variantCacheId?: string, readonly compactX87Compare = false) {
         this.wasm = this.instantiate();
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
-        this.cacheId = this.abi.version === 11 && !relaxedX87 ? strictCacheId ?? sourceDigest : sourceDigest;
+        this.cacheId = this.abi.version === 11 ? variantCacheId ?? sourceDigest : sourceDigest;
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
     }
 
     static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink,
-        relaxedX87 = false): WwtCompiler {
-        const compiler = new WwtCompiler(module, false, false, cacheId, relaxedX87, peProgress);
+        relaxedX87 = false, compactX87Compare = false): WwtCompiler {
+        const compiler = new WwtCompiler(module, false, false, cacheId, relaxedX87, peProgress, undefined, compactX87Compare);
         if (compiler.abi.version !== 11) throw new Error("Expected WWT ABI 11 compiler");
         return compiler;
     }
 
-    static async load(url: string, flatRam = false, inlinePageWalk = false, relaxedX87 = false): Promise<WwtCompiler> {
+    static async load(url: string, flatRam = false, inlinePageWalk = false, relaxedX87 = false, compactX87Compare = false): Promise<WwtCompiler> {
         const response = await fetch(url);
         if (!response.ok) throw new Error(`WWT CPU compiler: HTTP ${response.status} at ${url}`);
-        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk, relaxedX87);
+        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk, relaxedX87, compactX87Compare);
     }
 
-    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false, relaxedX87 = false): Promise<WwtCompiler> {
+    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false, relaxedX87 = false, compactX87Compare = false): Promise<WwtCompiler> {
         const [module, digest] = await Promise.all([
             WebAssembly.compile(bytes), crypto.subtle.digest("SHA-256", bytes),
         ]);
         const hex = (bytes: ArrayBuffer) =>
             Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
         const sourceDigest = hex(digest);
-        // The package builder uses the raw provider digest for the deployment default.
-        const strictCacheId = relaxedX87 ? undefined : hex(await crypto.subtle.digest(
-            "SHA-256", new TextEncoder().encode("x87-strict:" + sourceDigest)));
-        return new WwtCompiler(module, flatRam, inlinePageWalk, sourceDigest, relaxedX87, undefined, strictCacheId);
+        // A pretranslated package must use the same lowering switches as demand translation.
+        const variant = `${compactX87Compare ? "x87-compact-compare:" : ""}${relaxedX87 ? "" : "x87-strict:"}`;
+        const variantCacheId = variant ? hex(await crypto.subtle.digest(
+            "SHA-256", new TextEncoder().encode(variant + sourceDigest))) : undefined;
+        return new WwtCompiler(module, flatRam, inlinePageWalk, sourceDigest, relaxedX87, undefined, variantCacheId, compactX87Compare);
     }
 
     flags(guestLimit: number, guestMmio = false): number {
@@ -136,7 +139,7 @@ export class WwtCompiler {
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
             return fixedLimit | (this.relaxedX87 ? 0 : FLAG_STRICT_X87) | (this.memTraps ? FLAG_MEM_TRAPS : 0)
-                | (this.abi.fault.SMC_CHECK !== undefined ? FLAG_SMC_DEOPT : 0);
+                | (this.abi.fault.SMC_CHECK !== undefined ? FLAG_SMC_DEOPT : 0) | (this.compactX87Compare ? FLAG_COMPACT_X87_COMPARE : 0);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)

@@ -1,7 +1,7 @@
 import { createV2Lane, type V2RenderTask } from "./v2-render-lane";
 
 type Request =
-    | { module: WebAssembly.Module; relaxed: boolean; limit: number; output: SharedArrayBuffer; queue: Int32Array }
+    | { module: WebAssembly.Module; relaxed: boolean; compactX87Compare: boolean; limit: number; output: SharedArrayBuffer; queue: Int32Array }
     | { task: V2RenderTask; sequence: number };
 const worker = self as unknown as { onmessage: (event: MessageEvent<Request>) => void;
     postMessage: (data: unknown) => void };
@@ -13,7 +13,7 @@ let mailbox: { output: Uint8Array<SharedArrayBuffer>; queue: Int32Array } | unde
 worker.onmessage = async ({ data }) => {
     try {
         if ("module" in data) {
-            lane = await createV2Lane(data.module, data.relaxed, data.limit);
+            lane = await createV2Lane(data.module, data.relaxed, data.limit, data.compactX87Compare);
             mailbox = { output: new Uint8Array(data.output), queue: data.queue };
             worker.postMessage({ ready: true });
             return;

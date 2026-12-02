@@ -28,9 +28,9 @@ const operations = {
 
 type Operation = keyof typeof operations;
 
-async function makeMachine(file: string, relaxedX87 = false) {
+async function makeMachine(file: string, relaxedX87 = false, compactX87Compare = false) {
     const bytes = await Bun.file(new URL(`../../public/wwt-provider/${file}`, import.meta.url)).arrayBuffer();
-    const compiler = await WwtCompiler.fromBytes(bytes, false, false, relaxedX87);
+    const compiler = await WwtCompiler.fromBytes(bytes, false, false, relaxedX87, compactX87Compare);
     const machine = compiler.abi.version === 11
         ? new BottleShipMachine(compiler, 4 << 20, 0x40000, 0)
         : new BottleShipMachine(compiler, 4 << 20);
@@ -322,5 +322,79 @@ test("WWT Delphi Trunc preserves the original CPU and stack results", async () =
     } finally {
         machine.freeCpu(cpu);
         machine.dispose();
+    }
+});
+
+test("compact relaxed x87 comparisons preserve status, integer flags and stack state", async () => {
+    const baseline = await makeMachine("wwt_abi11.wasm", true);
+    const compact = await makeMachine("wwt_abi11.wasm", true, true);
+    const values = [-Infinity, -1, -0, 0, Number.MIN_VALUE, 1, Infinity, NaN];
+    try {
+        expect(compact.compiler.cacheId).not.toBe(baseline.compiler.cacheId);
+        for (const op of ["compare", "compareMem32", "compareFlags"] as const) {
+            for (const a of values) {
+                for (const b of values) {
+                    expect(compact.run(op, 0x037f, a, b)).toBe(baseline.run(op, 0x037f, a, b));
+                }
+            }
+        }
+        // FTST sets the sticky invalid bit for an unordered operand. A
+        // subsequent FUCOM leaves it set and overwrites only the condition bits.
+        const instructions = Uint8Array.of(
+            0xd9, 0xe4, // ftst
+            0xdd, 0xe1, // fucom st(1)
+            0xdf, 0xe0, // fnstsw ax
+            0xf6, 0xc4, 0x41, // test ah, 0x41
+            0x9c, 0x5a, // pushfd; pop edx
+            0xc3,
+        );
+        const run = (machine: BottleShipMachine, bits: bigint, status: number, top: number) => {
+            const cpu = machine.newCpu();
+            const mem = new Uint8Array(machine.memory.buffer);
+            const view = new DataView(mem.buffer);
+            const a = machine.abi.cpu;
+            const entry = code + 0x4000;
+            mem.set(instructions, entry);
+            view.setUint32(cpu + a.GPR, 0x12345678, true);
+            view.setUint32(cpu + a.GPR + 16, stack, true);
+            view.setUint32(stack, machine.stopAddress, true);
+            view.setUint32(cpu + a.PREEMPT_AT, 0x70000000, true);
+            view.setUint16(cpu + a.FPU_SW, status, true);
+            view.setUint8(cpu + a.FPU_TAG, (1 << top) | (1 << ((top + 1) & 7)));
+            view.setUint32(cpu + a.FPU_TOP, top, true);
+            view.setBigUint64(cpu + a.FPU_ST + top * 8, bits, true);
+            view.setFloat64(cpu + a.FPU_ST + ((top + 1) & 7) * 8, 1, true);
+            try {
+                expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+                return {
+                    gpr: [...new Uint32Array(mem.buffer, cpu + a.GPR, 8)],
+                    sw: view.getUint16(cpu + a.FPU_SW, true),
+                    top: view.getUint32(cpu + a.FPU_TOP, true),
+                    tag: view.getUint8(cpu + a.FPU_TAG),
+                    stack: [...mem.slice(cpu + a.FPU_ST, cpu + a.FPU_ST + 64)],
+                };
+            } finally {
+                machine.freeCpu(cpu);
+            }
+        };
+        for (const [bits, conditions, invalid] of [
+            [0x7ff0000000000001n, 0x4500, 1], // signaling NaN
+            [0xfff8000000000033n, 0x4500, 1], // quiet NaN
+            [0x3ff0000000000000n, 0x4000, 0], // equal
+            [0x7ff0000000000000n, 0, 0], // greater
+            [0x8000000000000000n, 0x0100, 0], // less
+        ] as const) {
+            for (const status of [0, 0x4720, 0x0021]) {
+                for (const top of [0, 7]) {
+                    const result = run(compact.machine, bits, status, top);
+                    expect(result).toEqual(run(baseline.machine, bits, status, top));
+                    expect(result.sw).toBe((status & ~0x4700) | conditions | invalid);
+                    expect(result.gpr[0]).toBe(0x12340000 | (top << 11) | result.sw);
+                }
+            }
+        }
+    } finally {
+        compact.machine.dispose();
+        baseline.machine.dispose();
     }
 });

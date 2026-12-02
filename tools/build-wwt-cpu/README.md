@@ -21,7 +21,11 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `eaf1aa950b679f02f7dfa127da5f51d0db45eaa3d28c47d0b72f77a2567d5b3d`.
+The shipped fast compiler SHA-256 is `e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac`.
+
+Set `__wwtCompactX87Compare=true` before launch to try the compact status-bit
+lowering for relaxed x87 comparisons in ABI 11. Demand and PE translations
+use a separate cache identity for this mode.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 

@@ -5,10 +5,10 @@ import { WwtCompiler } from "./translator";
 let compiler: WwtCompiler;
 
 self.onmessage = ({ data }: MessageEvent<DemandCompileJob | {
-    module: WebAssembly.Module; relaxedX87: boolean;
+    module: WebAssembly.Module; relaxedX87: boolean; compactX87Compare: boolean;
 }>) => {
     if ("module" in data) {
-        compiler = WwtCompiler.fromAbi11Module(data.module, "", undefined, data.relaxedX87);
+        compiler = WwtCompiler.fromAbi11Module(data.module, "", undefined, data.relaxedX87, data.compactX87Compare);
         return;
     }
     const started = performance.now();

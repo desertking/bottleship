@@ -17,8 +17,8 @@ export type V2RenderTask = {
     tick: number;
 };
 
-export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean, limit: number) {
-    const compiler = WwtCompiler.fromAbi11Module(module, "v2-worker-probe", undefined, relaxed);
+export async function createV2Lane(module: WebAssembly.Module, relaxed: boolean, limit: number, compactX87Compare = false) {
+    const compiler = WwtCompiler.fromAbi11Module(module, "v2-worker-probe", undefined, relaxed, compactX87Compare);
     const machine = new BottleShipMachine(compiler, limit, 0x10000, 0);
     await machine.init();
     const cpu = machine.newCpu();

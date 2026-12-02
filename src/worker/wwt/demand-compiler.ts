@@ -44,7 +44,7 @@ export class WwtDemandCompiler {
                     complete?.({});
                 };
                 this.workers.push(slot);
-                worker.postMessage({ module: compiler.module, relaxedX87: compiler.relaxedX87 });
+                worker.postMessage({ module: compiler.module, relaxedX87: compiler.relaxedX87, compactX87Compare: compiler.compactX87Compare });
             } catch {
                 this.dispose();
                 break;

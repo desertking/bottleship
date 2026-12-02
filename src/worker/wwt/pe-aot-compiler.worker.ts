@@ -11,7 +11,7 @@ const scope = self as unknown as {
 
 scope.onmessage = async (event: MessageEvent<PeAotCompileRequest>) => {
     try {
-        const { module, cacheId, relaxedX87, file, profile, guestLimit, lateBound } = event.data;
+        const { module, cacheId, relaxedX87, compactX87Compare, file, profile, guestLimit, lateBound } = event.data;
         const startedAt = performance.timeOrigin + performance.now();
         let pending: PeAotWork | undefined;
         let lastUpdate = -Infinity;
@@ -30,7 +30,7 @@ scope.onmessage = async (event: MessageEvent<PeAotCompileRequest>) => {
             pending = { stage, completed, total: total || undefined };
             lastStage = stage;
             if (changed || performance.now() - lastUpdate >= 125) publish();
-        }, relaxedX87);
+        }, relaxedX87, compactX87Compare);
         scope.postMessage({ type: "compiling", startedAt });
         let retained = lateBound?.retained;
         if (lateBound && !retained) {

@@ -4,6 +4,7 @@ export interface PeAotCompileRequest {
     module: WebAssembly.Module;
     cacheId: string;
     relaxedX87?: boolean;
+    compactX87Compare?: boolean;
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
     guestLimit: number;

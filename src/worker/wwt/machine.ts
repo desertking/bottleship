@@ -22,7 +22,7 @@ const FOREGROUND_DEMAND_WINDOW = 1024;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
-const LATE_PE_COMPILER_HASH = "3cb956ad3eed5e773324f622bf98e36a50c999500950be874f20d23751567cea";
+const LATE_PE_COMPILER_HASH = "d331cdc1f1ea4d69caeda9c6564e26afcb86d49b12272c02ab2ccd30e0785997";
 const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
 const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
@@ -100,7 +100,10 @@ export class BottleShipMachine implements WwtMachine {
     private probeEntry?: { pc: number; decide: (cpu: number) => number; dispose: () => void };
     private disposed = false;
 
-    get probeCompiler() { return { module: this.compiler.module, relaxed: this.compiler.relaxedX87 }; }
+    get probeCompiler() {
+        return { module: this.compiler.module, relaxed: this.compiler.relaxedX87,
+            compactX87Compare: this.compiler.compactX87Compare };
+    }
 
     setProbeEntry(pc: number, decide: (cpu: number) => number, dispose: () => void): void {
         if (this.disposed) throw new Error("WWT machine has been disposed");
@@ -947,6 +950,7 @@ export class BottleShipMachine implements WwtMachine {
                 module: this.compiler.module,
                 cacheId: this.compiler.cacheId,
                 relaxedX87: this.compiler.relaxedX87,
+                compactX87Compare: this.compiler.compactX87Compare,
                 file,
                 profile,
                 guestLimit: this.guestLimit,
@@ -1047,7 +1051,7 @@ export class BottleShipMachine implements WwtMachine {
                 this.canLinkUpstreamImage(bounds) && verifyCurrent();
             if (!current()) return;
             this.latePeCompiler ??= WwtCompiler.load(new URL(
-                `${import.meta.env.BASE_URL}wwt-provider/wwt_abi11_pe.wasm`, self.location.href).href, true, false, this.compiler.relaxedX87);
+                `${import.meta.env.BASE_URL}wwt-provider/wwt_abi11_pe.wasm`, self.location.href).href, true, false, this.compiler.relaxedX87, this.compiler.compactX87Compare);
             const compiler = await this.latePeCompiler;
             if (compiler.abi.version !== this.abi.version ||
                 compiler.sourceDigest !== LATE_PE_COMPILER_HASH) {
@@ -1065,6 +1069,7 @@ export class BottleShipMachine implements WwtMachine {
             if (!module || !entries || !matches(entries)) {
                 wasm = await compileAbi11Pe({
                     module: compiler.module, cacheId: compiler.cacheId, relaxedX87: compiler.relaxedX87,
+                    compactX87Compare: compiler.compactX87Compare,
                     file, profile, guestLimit: this.guestLimit, lateBound: { targets, retained },
                 }, undefined, undefined, LARGE_PE_COMPILE_BUDGET_MS);
                 module = await WebAssembly.compile(wasm);
