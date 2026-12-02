@@ -321,6 +321,7 @@ export function createChildVfsServer(vfs: VirtualFileSystem, buffer: SharedArray
 
 export function createChildVfsClient(
     buffer: SharedArrayBuffer, send: (request: Request) => void, cwd: string,
+    mapPath: (path: string, direction: 'toParent' | 'toChild') => string = path => path,
 ): VirtualFileSystem {
     const control = new Int32Array(buffer, 0, 2);
     const payload = new Uint8Array(buffer, 8);
@@ -329,7 +330,7 @@ export function createChildVfsClient(
     let failed = false;
     const call = (method: string, args: unknown[]): any => {
         if (failed) throw new Error('Child VFS transport is closed after timeout');
-        if (pathMethods.has(method)) args[0] = local.resolvePath(String(args[0]));
+        if (pathMethods.has(method)) args[0] = mapPath(local.resolvePath(String(args[0])), 'toParent');
         Atomics.store(control, 0, 0);
         send({ method, args: args.map(arg => arg && typeof arg === 'object' && 'childHandle' in arg
             ? { childHandle: (arg as RemoteHandle).childHandle } : arg) });
@@ -340,6 +341,7 @@ export function createChildVfsClient(
         const response = JSON.parse(decoder.decode(payload.slice(0, Atomics.load(control, 1))));
         if (response.error) throw new Error(response.error);
         const value = response.value;
+        if (value && typeof value.path === 'string') value.path = mapPath(value.path, 'toChild');
         if (value && typeof value === 'object' && 'childHandle' in value) {
             Object.defineProperty(value, 'position', {
                 get: () => call('tell', [value]),
@@ -389,7 +391,8 @@ export function createChildVfsClient(
         },
         // Promise-returning methods retain their contract even though the transport is blocking.
         rehydrateSavestateHandle: (saved: VfsFileHandle) => {
-            const handle = call('rehydrateSavestateHandle', [saved]) as RemoteHandle;
+            const path = mapPath(saved.path, 'toParent');
+            const handle = call('rehydrateSavestateHandle', [{ ...saved, path }]) as RemoteHandle;
             handle.sequentialFlag = saved.sequentialFlag;
             return handle;
         },

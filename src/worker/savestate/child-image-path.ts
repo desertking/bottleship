@@ -19,3 +19,13 @@ export function sameTemporaryChildImage(a: string, b: string): boolean {
     return temporaryChildRoot(left) === temporaryChildRoot(right) &&
         a.slice(left.length).replace(/\//g, '\\').toLowerCase() === b.slice(right.length).replace(/\//g, '\\').toLowerCase();
 }
+
+/** The restored child keeps its guest-visible paths while the launcher owns a new extraction. */
+export function remapTemporaryChildPath(path: string, fromExecutable: string, toExecutable: string): string {
+    if (fromExecutable === toExecutable || !sameTemporaryChildImage(fromExecutable, toExecutable)) return path;
+    const from = temporaryChildDirectory(fromExecutable)!;
+    const to = temporaryChildDirectory(toExecutable)!;
+    const key = path.replace(/\//g, '\\').toLowerCase();
+    const prefix = from.replace(/\//g, '\\').toLowerCase();
+    return key === prefix || key.startsWith(prefix + '\\') ? to + path.slice(from.length) : path;
+}

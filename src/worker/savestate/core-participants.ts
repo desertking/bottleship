@@ -187,8 +187,9 @@ interface SavedChildInvocation {
 
 export function registerChildWorkingDirectory(process: Process): void {
     const system = System.getInstance();
+    // File objects are reopened by resources (order 10), using the saved invocation.
     savestateParticipants.add({
-      id: 'child-working-directory', version: 2, order: 59,
+      id: 'child-working-directory', version: 2, order: 9,
       schema: stateKeys<SavedChildInvocation>({ cwd: true, executable: true, args: true, commandLine: true, environment: true }),
       capture: () => ({
         cwd: system.fileSystem.currentDir, executable: system.executablePath,

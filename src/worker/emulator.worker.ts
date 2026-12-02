@@ -10,7 +10,7 @@ import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError,
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerChildWorkingDirectory, registerCoreParticipants } from "./savestate/core-participants";
-import { childLaunchValue, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
+import { childLaunchValue, remapTemporaryChildPath, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
 import { sha256Hex } from "./savestate/chunk-store";
 import { Process } from "./core/process";
 import { System, type GuestImagePatch } from "./core/system";
@@ -4116,7 +4116,10 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           semaphore: (initialCount, maximumCount) => system.scheduler.createSemaphore(initialCount, maximumCount),
         });
         system.fileSystem = createChildVfsClient(boot.io,
-          request => self.postMessage({ type: 'child_io', request }), boot.currentDirectory);
+          request => self.postMessage({ type: 'child_io', request }), boot.currentDirectory,
+          (path, direction) => direction === 'toParent'
+            ? remapTemporaryChildPath(path, system.executablePath, boot.imagePath)
+            : remapTemporaryChildPath(path, boot.imagePath, system.executablePath));
         process.loader.setVfs(system.fileSystem);
         system.onProcessExit = payload => {
           // The process HAS exited, whatever the barrier managed to drain. Reporting the
