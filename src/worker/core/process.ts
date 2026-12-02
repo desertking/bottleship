@@ -192,8 +192,22 @@ export class MemoryManager {
         const free = this.sysPoolFree.get(aligned);
         if (free && free.length > 0) return free.pop()!;
         if (!this.sysPoolArena || this.sysPoolArena.next + aligned > this.sysPoolArena.limit) {
-            const arenaSize = Math.max(MemoryManager.SYS_POOL_ARENA_SIZE, this.alignUp(aligned, 0x10000));
-            const base = this.allocSlabArena(arenaSize);
+            let arenaSize = Math.max(MemoryManager.SYS_POOL_ARENA_SIZE, this.alignUp(aligned, 0x10000));
+            let base: number;
+            try {
+                base = this.allocSlabArena(arenaSize);
+            } catch {
+                // A full top-down frontier can leave released ranges in the heap.
+                // Take a smaller arena through the allocator that can reuse them.
+                arenaSize = Math.max(aligned, 0x10000);
+                try {
+                    base = this.alloc(arenaSize, "HEAP", "rw", 16);
+                } catch (error) {
+                    if (!(error instanceof MemoryAllocationError) || arenaSize === aligned) throw error;
+                    arenaSize = aligned;
+                    base = this.alloc(arenaSize, "HEAP", "rw", 16);
+                }
+            }
             this.sysPoolArena = { next: base, limit: base + arenaSize };
         }
         const addr = this.sysPoolArena.next;
