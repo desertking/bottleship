@@ -40,6 +40,7 @@ import {
 import { computeFvfStride } from "../../../backends/webgpu/ddraw/compute/vertex-converter";
 import { drawCostProfiler, DC } from "../../../backends/webgpu/ddraw/draw-cost-profiler";
 import * as frameCapture from "../frame-capture";
+import type { FFPLightingState } from "./ffp-lighting";
 import { ddrawTransferSamples, sampleDDrawGeometry } from "./transfer-census";
 import { ddrawWorkerCaptures } from "../worker-capture";
 import { MAX_FFP_SAMPLED_STAGES, MAX_FFP_TEX_MATRICES } from "../../../backends/webgpu/ddraw/ffp-stages";
@@ -634,6 +635,12 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         // A declined live draw still has to respect the worker's ownership of the scene.
         const drawLocally = delegated ? false : capture?.live !== true ||
             capture.allowLocalDraw(rtState, [texStateObj ?? null, ...stageTexturesScratch.slice(1)], !geometry);
+        let lighting: FFPLightingState | null | undefined;
+        if (drawLocally && devObj) {
+            lighting = devObj instanceof Direct3DDevice7Object
+                ? devObj.getDrawLightingState()
+                : devObj.getFFPLightingState();
+        }
         if (drawLocally && isIndexed) {
             context.executor.drawIndexedPrimitive(
                 rtState,
@@ -652,7 +659,7 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 stageTexturesScratch,
                 texMatrices,
                 0,
-                devObj?.getFFPLightingState() ?? undefined
+                lighting ?? undefined
             );
         } else if (drawLocally) {
             context.executor.drawPrimitive(
@@ -669,7 +676,7 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 mvpMatrix,
                 stageTexturesScratch,
                 texMatrices,
-                devObj?.getFFPLightingState() ?? undefined
+                lighting ?? undefined
             );
         }
 

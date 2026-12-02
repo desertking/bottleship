@@ -2491,49 +2491,65 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         return this.lightsEnabled;
     }
 
-    getFFPLightingState(): FFPLightingState | null {
-        const lightingEnabled = !!this.renderStates[D3DRENDERSTATE_LIGHTING];
-        
-        const ambientVal = this.renderStates[D3DRENDERSTATE_AMBIENT] >>> 0;
-        const ambientColor: RGBA = {
-            r: ((ambientVal >> 16) & 0xFF) / 255.0,
-            g: ((ambientVal >> 8) & 0xFF) / 255.0,
-            b: (ambientVal & 0xFF) / 255.0,
-            a: ((ambientVal >> 24) & 0xFF) / 255.0,
-        };
+    private drawLighting: FFPLightingState | undefined;
+    private readonly sortedLightIndices: number[] = [];
 
-        const enabledLights: D3DLight7Data[] = [];
-        // Collect enabled lights, sorted by index for deterministic behavior
-        const sortedIndices = Array.from(this.lightsEnabled).sort((a, b) => a - b);
-        for (const index of sortedIndices) {
-            const light = this.lights.get(index);
-            if (light) {
-                enabledLights.push(light);
-            }
-            if (enabledLights.length >= 8) break; // Hard limit for emulation
-        }
-
-        return {
-            lightingEnabled,
-            material: this.material,
-            lights: enabledLights,
-            ambientColor,
-            worldMatrix: this.worldMatrix,
-            worldViewMatrix: this.computeWorldView(),
-            viewMatrix: this.viewMatrix,
-            diffuseSource: this.renderStates[D3DRENDERSTATE_DIFFUSEMATERIALSOURCE] ?? 0,
-            ambientSource: this.renderStates[D3DRENDERSTATE_AMBIENTMATERIALSOURCE] ?? 0,
-            specularSource: this.renderStates[D3DRENDERSTATE_SPECULARMATERIALSOURCE] ?? 0,
-            emissiveSource: this.renderStates[D3DRENDERSTATE_EMISSIVEMATERIALSOURCE] ?? 0,
-        };
+    /** The immediate backend consumes this synchronously. Capture callers use a fresh snapshot. */
+    getDrawLightingState(): FFPLightingState {
+        this.drawLighting = this.buildLightingState(this.drawLighting);
+        return this.drawLighting;
     }
 
-    /** World×View (camera/eye space) for D3DTSS_TCI_CAMERASPACE* texgen. Row-major,
-     *  same convention as getCachedMVP's world*view step. */
-    private computeWorldView(): Float32Array {
+    getFFPLightingState(): FFPLightingState {
+        return this.buildLightingState();
+    }
+
+    private buildLightingState(reuse?: FFPLightingState): FFPLightingState {
+        const ambientVal = this.renderStates[D3DRENDERSTATE_AMBIENT] >>> 0;
+        const enabledLights = reuse?.lights ?? [];
+        enabledLights.length = 0;
+        const sortedIndices = this.sortedLightIndices;
+        sortedIndices.length = 0;
+        for (const index of this.lightsEnabled) sortedIndices.push(index);
+        sortedIndices.sort((a, b) => a - b);
+        for (const index of sortedIndices) {
+            const light = this.lights.get(index);
+            if (light) enabledLights.push(light);
+            if (enabledLights.length >= 8) break;
+        }
+
+        const state: FFPLightingState = reuse ?? {
+            lightingEnabled: false,
+            material: this.material,
+            lights: enabledLights,
+            ambientColor: { r: 0, g: 0, b: 0, a: 0 },
+            worldMatrix: this.worldMatrix,
+            viewMatrix: this.viewMatrix,
+            diffuseSource: 0,
+            ambientSource: 0,
+            specularSource: 0,
+            emissiveSource: 0,
+        };
+        state.lightingEnabled = !!this.renderStates[D3DRENDERSTATE_LIGHTING];
+        state.material = this.material;
+        state.worldMatrix = this.worldMatrix;
+        state.viewMatrix = this.viewMatrix;
+        state.ambientColor.r = ((ambientVal >>> 16) & 0xFF) / 255;
+        state.ambientColor.g = ((ambientVal >>> 8) & 0xFF) / 255;
+        state.ambientColor.b = (ambientVal & 0xFF) / 255;
+        state.ambientColor.a = (ambientVal >>> 24) / 255;
+        state.worldViewMatrix = this.computeWorldView(state.worldViewMatrix ?? new Float32Array(16));
+        state.diffuseSource = this.renderStates[D3DRENDERSTATE_DIFFUSEMATERIALSOURCE] ?? 0;
+        state.ambientSource = this.renderStates[D3DRENDERSTATE_AMBIENTMATERIALSOURCE] ?? 0;
+        state.specularSource = this.renderStates[D3DRENDERSTATE_SPECULARMATERIALSOURCE] ?? 0;
+        state.emissiveSource = this.renderStates[D3DRENDERSTATE_EMISSIVEMATERIALSOURCE] ?? 0;
+        return state;
+    }
+
+    /** World×View (camera/eye space) for D3DTSS_TCI_CAMERASPACE* texgen. */
+    private computeWorldView(wv: Float32Array): Float32Array {
         const world = this.worldMatrix;
         const view = this.viewMatrix;
-        const wv = new Float32Array(16);
         for (let i = 0; i < 4; i++) {
             const ai0 = world[i * 4 + 0], ai1 = world[i * 4 + 1], ai2 = world[i * 4 + 2], ai3 = world[i * 4 + 3];
             wv[i * 4 + 0] = ai0 * view[0] + ai1 * view[4] + ai2 * view[8] + ai3 * view[12];
