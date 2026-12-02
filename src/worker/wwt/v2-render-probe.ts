@@ -15,7 +15,7 @@ type Pending = {
     nativeEsp: number;
     presents: number;
     sequence: number;
-    wake: () => void;
+    wake?: () => void;
     timer: ReturnType<typeof setTimeout>;
 };
 
@@ -60,19 +60,27 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
 
     let pending: Pending | undefined;
     let disabled = false;
+    let warmed = false;
     const stats = { entries: 0, offloaded: 0, committed: 0, fallback: 0, conflicts: 0, misses: 0,
         cpuMs: 0, serviceMs: 0, snapshotMs: 0, validationMs: 0, renderToCommitMs: 0, commitMisses: 0,
-        overlappedPresents: 0, maxLateMs: 0, frames: 0, lastError: "" };
+        overlappedPresents: 0, maxLateMs: 0, frames: 0, warmupMs: 0, warmupCpuMs: 0, lastError: "" };
     function finish(result?: Result, error?: string) {
         if (!pending || pending.ended !== undefined) return;
         clearTimeout(pending.timer);
-        pending.ended = performance.now();
-        pending.result = result;
         if (error) {
             stats.lastError = error;
             disabled = true;
             worker.terminate();
         }
+        if (!pending.wake) {
+            stats.warmupMs = performance.now() - pending.submitted;
+            stats.warmupCpuMs = result?.cpuMs ?? 0;
+            warmed = result !== undefined;
+            pending = undefined;
+            return;
+        }
+        pending.ended = performance.now();
+        pending.result = result;
         pending.wake();
     }
     worker.onerror = event => finish(undefined, event.message);
@@ -170,19 +178,26 @@ export async function installV2RenderProbe(machine: BottleShipMachine, cpu: WwtC
             });
         const task: V2RenderTask = { state, slices, returnPc, tick: data.getUint32(machine.tickAddr, true) };
         stats.snapshotMs += performance.now() - snapshotStarted;
-        cpu.publishGuestState(native, V2_ENTRY);
-        const wake = park();
-        if (!wake) return 0;
+        // The first task compiles the lane's hot path privately. The guest runs
+        // its original render call while the lane warms and keeps its own PCM.
+        let wake: (() => void) | undefined;
+        if (warmed) {
+            cpu.publishGuestState(native, V2_ENTRY);
+            wake = park();
+            if (!wake) return 0;
+        }
         const timer = setTimeout(() => finish(undefined, "V2 render timeout"), 30_000);
         sequence++;
         pending = { task, submitted: performance.now(), expectedMs: frames / 44_100 * 1000,
             nativeEsp: esp, presents: presents(), sequence, wake, timer };
-        stats.offloaded++;
-        stats.frames += frames;
+        if (wake) {
+            stats.offloaded++;
+            stats.frames += frames;
+        }
         Atomics.store(queue, 0, sequence);
         try { worker.postMessage({ task, sequence }); }
         catch (error) { finish(undefined, String(error)); }
-        return machine.yieldAddress;
+        return wake ? machine.yieldAddress : 0;
     };
     const dispose = () => {
         if (pending) clearTimeout(pending.timer);
