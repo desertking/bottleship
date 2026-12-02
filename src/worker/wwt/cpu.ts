@@ -813,34 +813,41 @@ export class WwtCpu {
         this.data.setUint16(cpu + A.FPU_SW, this.fpu_status_word[0] & ~0x3800, true);
         this.bytes[cpu + A.FPU_TAG] = ~this.fpu_stack_empty[0];
         let i64Valid = this.exactX87Integers[64];
+        const extHi = A.FPU_EXT_HI;
+        const extLo = A.FPU_EXT_LO;
+        const extended = extHi !== undefined && extLo !== undefined;
         for (let i = 0; i < 8; i++) {
-            const value = this.readFpuSlot(i);
+            const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
+            const exponent = this.data.getUint16(at + 8, true);
+            const raw = exponent !== RELAXED_TAG || this.data.getUint16(at + 10, true) !== 0;
+            const low = raw ? this.data.getUint32(at, true) : 0;
+            const high = raw ? this.data.getUint32(at + 4, true) : 0;
+            const value = raw ? decodeF80(low, high, exponent) : this.data.getFloat64(at, true);
             this.data.setFloat64(cpu + A.FPU_ST + i * 8, value, true);
             const bit = 1 << i;
             const integer = i64Valid & bit ? this.data.getBigInt64(this.exactX87Integers.byteOffset + i * 8, true) : undefined;
             if (integer !== undefined && Number(integer) !== value) i64Valid &= ~bit;
-            if (A.FPU_EXT_HI !== undefined && A.FPU_EXT_LO !== undefined) {
-                const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
-                const exponent = this.data.getUint16(at + 8, true);
-                const raw = exponent !== RELAXED_TAG || this.data.getUint16(at + 10, true) !== 0;
-                let hi = 0;
-                let lo = 0n;
+            if (extended) {
+                const destination = cpu + extLo + i * 8;
                 if (raw) {
-                    hi = exponent | EXT_PRESENT;
-                    lo = this.data.getBigUint64(at, true);
+                    this.setCpuWord(cpu, extHi + 4 * i, exponent | EXT_PRESENT);
+                    this.data.setUint32(destination, low, true);
+                    this.data.setUint32(destination + 4, high, true);
                 } else if (integer !== undefined && (i64Valid & bit)) {
                     const negative = integer < 0n;
                     const magnitude = negative ? -integer : integer;
                     const exponent = magnitude === 0n ? 0 : magnitude.toString(2).length - 1;
-                    hi = EXT_PRESENT | (negative ? 0x8000 : 0) | (magnitude === 0n ? 0 : 0x3fff + exponent);
-                    lo = magnitude << BigInt(63 - exponent);
+                    const hi = EXT_PRESENT | (negative ? 0x8000 : 0) | (magnitude === 0n ? 0 : 0x3fff + exponent);
+                    this.setCpuWord(cpu, extHi + 4 * i, hi);
+                    this.data.setBigUint64(destination, magnitude << BigInt(63 - exponent), true);
+                } else {
+                    this.setCpuWord(cpu, extHi + 4 * i, 0);
                 }
-                this.setCpuWord(cpu, A.FPU_EXT_HI + 4 * i, hi);
-                if (hi) this.data.setBigUint64(cpu + A.FPU_EXT_LO + i * 8, lo, true);
             }
         }
         if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
-            this.bytes.set(this.exactX87Integers.subarray(0, 64), cpu + A.FPU_I64);
+            const source = this.exactX87Integers.byteOffset;
+            this.bytes.copyWithin(cpu + A.FPU_I64, source, source + 64);
             this.bytes[cpu + A.FPU_I64_VALID] = i64Valid;
         }
         this.setCpuWord(cpu, A.MXCSR, this.mxcsr[0]);
@@ -851,7 +858,8 @@ export class WwtCpu {
     publishGuestState(cpu: number, eip: number): void {
         const A = this.machine.abi.cpu;
         if (A.RETIRED_INSNS !== undefined) this.instruction_counter[0] = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
-        this.reg32.set(this.words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8));
+        const gpr = (cpu + A.GPR) >>> 2;
+        this.words.copyWithin(this.reg32.byteOffset >>> 2, gpr, gpr + 8);
         this.instruction_pointer[0] = eip;
         this.flags[0] = this.machine.eflags(cpu);
         this.flags_changed[0] = 0;
@@ -866,7 +874,9 @@ export class WwtCpu {
             const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
             const hi = A.FPU_EXT_HI === undefined ? 0 : this.cpuWord(cpu, A.FPU_EXT_HI + i * 4);
             if (hi && A.FPU_EXT_LO !== undefined) {
-                this.data.setBigUint64(at, this.data.getBigUint64(cpu + A.FPU_EXT_LO + i * 8, true), true);
+                const source = cpu + A.FPU_EXT_LO + i * 8;
+                this.data.setUint32(at, this.data.getUint32(source, true), true);
+                this.data.setUint32(at + 4, this.data.getUint32(source + 4, true), true);
                 this.data.setUint16(at + 8, hi, true);
                 this.data.setUint16(at + 10, 1, true);
             } else {
@@ -878,11 +888,13 @@ export class WwtCpu {
         if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
             const valid = this.bytes[cpu + A.FPU_I64_VALID];
             this.exactX87Integers[64] = valid;
-            if (valid) this.exactX87Integers.set(this.bytes.subarray(cpu + A.FPU_I64, cpu + A.FPU_I64 + 64));
+            const source = cpu + A.FPU_I64;
+            if (valid) this.bytes.copyWithin(this.exactX87Integers.byteOffset, source, source + 64);
         }
         this.mxcsr[0] = this.cpuWord(cpu, A.MXCSR);
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);
-        this.independentMmxRegisters.set(this.bytes.subarray(cpu + A.MMX, cpu + A.MMX + this.independentMmxRegisters.byteLength));
+        const mmx = cpu + A.MMX;
+        this.bytes.copyWithin(this.independentMmxRegisters.byteOffset, mmx, mmx + this.independentMmxRegisters.byteLength);
         this.fpu_simd_dirty[0] = 1;
     }
 
