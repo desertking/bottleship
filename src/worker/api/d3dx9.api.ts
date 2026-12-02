@@ -52,6 +52,8 @@ export const d3dx9Module: ModuleDescriptor = {
         makeFunc("D3DXSavePRTCompBufferToFileW", 3, { onUnimplemented: "hresult" }),
         makeFunc("D3DXMatrixIdentity", 1),
         makeFunc("D3DXMatrixMultiply", 3),
+        makeFunc("D3DXMatrixMultiplyTranspose", 3),
+        makeFunc("D3DXMatrixTranspose", 2),
         makeFunc("D3DXMatrixTranslation", 4),
         makeFunc("D3DXMatrixRotationX", 2),
         makeFunc("D3DXMatrixRotationY", 2),
