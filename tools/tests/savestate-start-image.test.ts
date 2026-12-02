@@ -137,6 +137,26 @@ describe('start image', () => {
         expect(failed.pending).toEqual([]);
     });
 
+    it('passes declared save directories to the overlay check only when they exist in the image', async () => {
+        const { key, out, served } = await serve();
+        const dir = 'C:\\Game\\Saves';
+        out.manifest.files = [{ path: dir, kind: 'dir', size: 0 }];
+        out.manifest.independentSaveDirectories = [dir];
+        const publish = () => served.set(`${key}.json`, new TextEncoder().encode(JSON.stringify(out.manifest)));
+        publish();
+        const v = await visitor(served);
+        v.io.overlayFits = async (files, independent) => {
+            expect(files).toEqual(out.manifest.files!);
+            expect(independent).toEqual([dir]);
+            return null;
+        };
+        v.io.importFiles = async () => {};
+        expect(await stageStartImage(v.io, key, 'other')).toMatchObject({ kind: 'staged' });
+        out.manifest.independentSaveDirectories = ['C:\\Other'];
+        publish();
+        await expect(stageStartImage(v.io, key, 'other')).rejects.toThrow('invalid independent save directory');
+    });
+
     it('checks the CPU format before fetching chunks or importing game files', async () => {
         const { key, served } = await serve();
         const v = await visitor(served);

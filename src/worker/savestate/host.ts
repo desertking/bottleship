@@ -723,12 +723,17 @@ export function isGameSaveFile(path: string): boolean {
     return SAVE_FILE.test(path);
 }
 
-async function overlayFits(files: StartImageFile[]): Promise<string | null> {
+async function overlayFits(files: StartImageFile[], independentSaveDirectories: readonly string[]): Promise<string | null> {
     const vfs = System.getInstance().fileSystem;
     const image = new Map(files.map(f => [f.path.toLowerCase(), f]));
+    const savePrefixes = independentSaveDirectories.map(dir => dir.toLowerCase() + '\\');
     for (const e of vfs.listOverlayEntries().entries) {
         if (!isGameSaveFile(e.path)) continue;
-        const f = image.get(e.path.toLowerCase());
+        const path = e.path.toLowerCase();
+        const f = image.get(path);
+        // A menu that discovers its saves on demand can reuse its image with
+        // additional save files. Entries captured by the image must still match.
+        if (!f && savePrefixes.some(prefix => path.startsWith(prefix))) continue;
         if (!f || f.kind !== e.kind) return `${e.path} is not in the start image`;
         if (e.kind === 'dir') continue;
         if (f.size !== e.size) return `${e.path} differs from the start image`;

@@ -25,6 +25,7 @@ export interface StartImageManifest {
     chunks: Array<[hash: string, bytes: number]>;
     createdAt: number;
     files?: StartImageFile[];
+    independentSaveDirectories?: string[];
     packs?: StartImagePack[];
 }
 
@@ -57,7 +58,7 @@ export interface StartImageIo {
     /** A reason skips an otherwise valid image. Throw for a damaged or incompatible slot. */
     verifySlot?(bytes: Uint8Array): void | string;
     build?: string;
-    overlayFits?(files: StartImageFile[]): Promise<string | null>;
+    overlayFits?(files: StartImageFile[], independentSaveDirectories: readonly string[]): Promise<string | null>;
     importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
     progress?(done: number, total: number): void;
 }
@@ -105,6 +106,13 @@ function parseManifest(bytes: Uint8Array, key: string): StartImageManifest {
     if (m.key !== key) throw new Error(`manifest is for ${m.key}, this boot is ${key}`);
     if (!isChunkHash(m.slotHash) || !Array.isArray(m.chunks) || !m.chunks.every(([h, n]) => isChunkHash(h) && Number.isInteger(n) && n > 0)) {
         throw new Error('manifest malformed');
+    }
+    if (m.independentSaveDirectories !== undefined) {
+        const files = new Map((m.files ?? []).map(file => [file.path.toLowerCase(), file.kind]));
+        if (!Array.isArray(m.independentSaveDirectories) || !m.independentSaveDirectories.every(path =>
+            typeof path === 'string' && files.get(path.toLowerCase()) === 'dir')) {
+            throw new Error('invalid independent save directory');
+        }
     }
     return m;
 }
@@ -186,7 +194,7 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     const m = parseManifest(raw, key);
     const carriesFiles = Array.isArray(m.files);
     if (carriesFiles) {
-        const misfit = io.overlayFits ? await io.overlayFits(m.files!) : 'this boot cannot compare its game files';
+        const misfit = io.overlayFits ? await io.overlayFits(m.files!, m.independentSaveDirectories ?? []) : 'this boot cannot compare its game files';
         if (misfit) return { kind: 'skipped', reason: `own game files: ${misfit}` };
     } else if (m.overlay !== overlay) {
         return { kind: 'skipped', reason: 'the game files differ from the start image (own saves or settings)' };
