@@ -715,8 +715,7 @@ export class BottleShipMachine implements WwtMachine {
         stats.demandPoolTranslateMs += result.translateMs;
         stats.demandPoolCompileMs += result.compileMs;
         const end = address + code.length;
-        if (end > (this.codeEnd?.(address) ?? this.guestLimit) ||
-            this.guestMmio || this.physx?.stats.active || !code.every((byte, i) => this.guestBytes[address + i] === byte)) {
+        if (end > (this.codeEnd?.(address) ?? this.guestLimit) || this.guestMmio || this.physx?.stats.active) {
             return;
         }
         const started = performance.now();
@@ -729,7 +728,11 @@ export class BottleShipMachine implements WwtMachine {
                 if (pc < address || pc >= end || !(this.canExecute?.(pc) ?? true)) return;
                 if (!this.lookup(pc)) missing++;
             }
+            // Foreground translations may already cover every entry when the worker replies.
             if (!missing) return;
+            for (let i = 0; i < code.length; i++) {
+                if (this.guestBytes[address + i] !== code[i]) return;
+            }
             this.installCompiledModule(result.module, address.toString(16), undefined, undefined, true, address);
             stats.demandPoolInstalled++;
             stats.demandPoolEntries += missing;
