@@ -19,6 +19,7 @@ const operations = {
     sqrt: [0xd9, 0xfa],
     sqrtSticky: [0xd9, 0xfa],
     compare: [0xda, 0xe9],
+    compareMem32: [0xd8, 0x58, 32],
     compareFlags: [0xdf, 0xe9],
     storeFloat: [0xd9, 0x1a],
     storeDouble: [0xdd, 0x1a],
@@ -27,9 +28,9 @@ const operations = {
 
 type Operation = keyof typeof operations;
 
-async function makeMachine(file: string) {
+async function makeMachine(file: string, relaxedX87 = false) {
     const bytes = await Bun.file(new URL(`../../public/wwt-provider/${file}`, import.meta.url)).arrayBuffer();
-    const compiler = await WwtCompiler.fromBytes(bytes);
+    const compiler = await WwtCompiler.fromBytes(bytes, false, false, relaxedX87);
     const machine = compiler.abi.version === 11
         ? new BottleShipMachine(compiler, 4 << 20, 0x40000, 0)
         : new BottleShipMachine(compiler, 4 << 20);
@@ -143,6 +144,30 @@ test("inline x87 matches the extended path in results, flags and stack position"
     } finally {
         fast.machine.dispose();
         exact.machine.dispose();
+    }
+});
+
+test("relaxed x87 comparisons preserve conditions, invalid status and integer flags", async () => {
+    const fast = await makeMachine("wwt_abi11.wasm", true);
+    const cases = [
+        [1, 2, 0x0100, 0x00],
+        [2, 1, 0x0000, 0x01],
+        [-0, 0, 0x4000, 0x40],
+        [Infinity, Infinity, 0x4000, 0x40],
+        [-Infinity, Infinity, 0x0100, 0x00],
+        [NaN, 1, 0x4501, 0x45],
+        [1, NaN, 0x4501, 0x45],
+    ];
+    try {
+        for (const [a, b, status, flags] of cases) {
+            const compare = (op: Operation) => Buffer.from(fast.run(op, 0x037f, a, b), "hex");
+            expect(compare("compareMem32").readUInt16LE(16)).toBe(status);
+            const quietStatus = status === 0x4501 ? 0x4500 : (flags << 8);
+            expect(compare("compare").readUInt16LE(16)).toBe(quietStatus);
+            expect(compare("compareFlags").readUInt32LE(12) & 0x45).toBe(flags);
+        }
+    } finally {
+        fast.machine.dispose();
     }
 });
 
