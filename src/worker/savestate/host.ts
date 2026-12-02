@@ -5,7 +5,7 @@ import { restoreBootExceptionHandler } from '../core/bootloader';
 import { WwtEmulator } from '../wwt/emulator';
 import { Logger, LogCategory } from '../core/logger';
 import { OpfsPackDir, PackedChunkStore, sha256Hex } from './chunk-store';
-import { inLanes, STORE_LANES, writeRamChunks } from './ram';
+import { inLanes, STORE_LANES, validateRamManifest, writeRamChunks } from './ram';
 import { captureSession, checkSavestate, coverageRefusal, restoreSession, RestoreFailed, savestateIncompatibilities, type SavestateTarget } from './session';
 import { CaptureRefusal } from './object-codecs';
 import type { ChunkStore } from './chunk-store';
@@ -547,11 +547,14 @@ async function fetchStartImageFile(gameId: string, file: string, limit: number):
     return bytes;
 }
 
-export async function stageStartImageAtEntry(freshWorker: boolean, ownRegistry?: PersistedRegistryState | null): Promise<StartImageOutcome> {
+export async function stageStartImageAtEntry(
+    freshWorker: boolean, ownRegistry?: PersistedRegistryState | null, legacyMemoryBytes?: number,
+): Promise<StartImageOutcome> {
     stagedStartImage = null;
     if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
     let keys: string[] = [];
     let registry: PersistedRegistryState['keys'] | undefined;
+    let resizeForLegacyImage = false;
     try {
         const identity = requireBoot();
         const game = gameDir();
@@ -579,6 +582,12 @@ export async function stageStartImageAtEntry(freshWorker: boolean, ownRegistry?:
                     if (registry && ownRegistry && !startImageRegistryFits(registry, ownRegistry.keys)) {
                         return 'the game registry differs from the start image (own settings)';
                     }
+                    const ram = check.state.header.ram;
+                    if (ram.length === legacyMemoryBytes && ram.length !== bootTarget.guestMemory().length) {
+                        validateRamManifest(ram, legacyMemoryBytes);
+                        resizeForLegacyImage = true;
+                        return 'the compatible start image was captured at the former default RAM size';
+                    }
                 },
                 writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
                 now: () => performance.now(),
@@ -588,6 +597,9 @@ export async function stageStartImageAtEntry(freshWorker: boolean, ownRegistry?:
                 progress: (done, total) => postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`),
             }, keys, overlay);
         });
+        if (resizeForLegacyImage && legacyMemoryBytes !== undefined) {
+            startImageOutcome = { kind: 'resize', memoryBytes: legacyMemoryBytes };
+        }
         if (startImageOutcome.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
     } catch (e) {
         startImageOutcome = { kind: 'failed', reason: e instanceof Error ? e.message : String(e) };

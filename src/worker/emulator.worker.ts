@@ -420,7 +420,11 @@ let peAotLaunchId = 0;
 let wwtWarmActivityTimer: ReturnType<typeof setInterval> | undefined;
 /** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
 let peAotAttempt = 0;
-let preparedPendingBundle: { payload: BundleLoadPayload; bundle: import("./runtime/filesystem/wgb-loader").WgbBundle } | null = null;
+let preparedPendingBundle: {
+  payload: BundleLoadPayload;
+  bundle: import("./runtime/filesystem/wgb-loader").WgbBundle;
+  legacyImageRam?: number;
+} | null = null;
 let heartbeatInterval: number | null = null;
 let schedulerInterval: number | null = null;
 let registryFlushInterval: number | null = null;
@@ -1815,7 +1819,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
   // A previous run's lost devices/surfaces are not this run's state.
   resetDeviceLossContract();
 
-  const prepared = preparedPendingBundle && preparedPendingBundle.payload === payload ? preparedPendingBundle.bundle : null;
+  const preparedBoot = preparedPendingBundle?.payload === payload ? preparedPendingBundle : null;
+  const prepared = preparedBoot?.bundle ?? null;
   preparedPendingBundle = null;
   await prepareFullGameSwitch(prepared !== null);
   peAotLaunchId = payload.launchId ?? 0;
@@ -2051,7 +2056,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     }
 
     const requestedRam = bundle.manifest.emulator?.memory?.ram;
-    const bundleRam = requestedRam === undefined ? EMU_MEMORY_SIZE : EmulatorConfig.getInstance().validateRam(requestedRam);
+    const configuredRam = requestedRam === undefined ? EMU_MEMORY_SIZE : EmulatorConfig.getInstance().validateRam(requestedRam);
+    const bundleRam = preparedBoot?.legacyImageRam ?? configuredRam;
     if (await switchWwtRuntime(wwtModeFor(bundle.manifest), () => {
       bootsInThisWorker--;
       pendingBundle = payload;
@@ -2510,6 +2516,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       let loadFailed: string | null = null;
       let restored = false;
       let fromImage = false;
+      let replacingForImage = false;
       let imageFailure: string | null = null;
       const reportImageFailure = (reason: string, retry: boolean) =>
         self.postMessage({ type: "start_image_failed", gameId, reason, retry });
@@ -2531,8 +2538,24 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           legacyMprImports: system.process?.loader.legacyMprImports,
         });
         savestateStep = "start image";
-        const image = await stageStartImageAtEntry(bootsInThisWorker === 1 && !payload.skipStartImage, persistedState);
+        const legacyImageRam = !preparedBoot?.legacyImageRam && configuredRam !== EMU_MEMORY_SIZE &&
+          system.process?.v86 instanceof WwtEmulator ? EMU_MEMORY_SIZE : undefined;
+        const image = await stageStartImageAtEntry(
+          bootsInThisWorker === 1 && !payload.skipStartImage, persistedState, legacyImageRam,
+        );
         (globalThis as Record<string, unknown>).__bsStartImage = image;
+        if (image.kind === "resize") {
+          await deferPe?.finishStartupPeAot(false);
+          aotController?.abort();
+          aotPageSeed.reset();
+          startAotSeed?.(false);
+          replacingForImage = await switchWwtRuntime(wwtModeFor(bundle.manifest), () => {
+            bootsInThisWorker--;
+            pendingBundle = payload;
+            preparedPendingBundle = { payload, bundle, legacyImageRam: image.memoryBytes };
+          }, image.memoryBytes);
+          if (replacingForImage) return;
+        }
         fromImage = image.kind === "staged";
         if (image.kind === "failed") reportImageFailure(image.reason, false);
         savestateStep = "restore";
@@ -2580,13 +2603,15 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         } else if (e instanceof RestoreFailed) loadFailed = e.message;
         else if (savestateStep !== "restore") noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
-        if (!restored && loadFailed === null && requestedPhysx === "scan") await enablePhysx();
-        await deferPe?.finishStartupPeAot(!restored && loadFailed === null);
-        if (loadFailed === null) {
-          if (requestedPhysx && requestedPhysx !== "scan") await enablePhysx();
-          if (!(aotState.ready && "loaded" in aotState.ready && aotState.ready.loaded > 0)) resumeRestoredServices();
-          resumeEmulator();
-          if (startupWwt) framePacer.start();
+        if (!replacingForImage) {
+          if (!restored && loadFailed === null && requestedPhysx === "scan") await enablePhysx();
+          await deferPe?.finishStartupPeAot(!restored && loadFailed === null);
+          if (loadFailed === null) {
+            if (requestedPhysx && requestedPhysx !== "scan") await enablePhysx();
+            if (!(aotState.ready && "loaded" in aotState.ready && aotState.ready.loaded > 0)) resumeRestoredServices();
+            resumeEmulator();
+            if (startupWwt) framePacer.start();
+          }
         }
       }
       if (imageFailure !== null) reportImageFailure(imageFailure, loadFailed !== null);
@@ -2884,7 +2909,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         bundle = await WgbLoader.fromBuffer(pendingBundle.data as Uint8Array);
       }
 
-      preparedPendingBundle = { payload: pendingBundle, bundle };
+      const legacyImageRam = preparedPendingBundle?.legacyImageRam;
+      preparedPendingBundle = { payload: pendingBundle, bundle, legacyImageRam };
       // Apply emulator configuration from manifest for RAM (and reset stale prior-game overrides)
       const emulatorConfig = EmulatorConfig.getInstance();
       emulatorConfig.reset();
@@ -2892,7 +2918,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       wwtMode = wwtModeFor(bundle.manifest);
       postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
       if (bundle.manifest.emulator?.memory?.ram !== undefined) {
-        ramSize = emulatorConfig.memory.ram;
+        ramSize = legacyImageRam ?? emulatorConfig.memory.ram;
         Logger.log(
           LogCategory.SYSTEM,
           `EmulatorConfig: RAM from manifest applied at v86 initialization: ${(ramSize / 1024 / 1024).toFixed(0)} MB`

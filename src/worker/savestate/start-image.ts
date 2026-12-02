@@ -34,6 +34,7 @@ export interface StartImageFile { path: string; kind: 'file' | 'dir'; size: numb
 
 export type StartImageOutcome =
     | { kind: 'off' }
+    | { kind: 'resize'; memoryBytes: number }
     | { kind: 'none'; reason: string }
     | { kind: 'failed'; reason: string }
     | { kind: 'skipped'; reason: string }
