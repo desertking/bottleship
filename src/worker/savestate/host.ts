@@ -104,7 +104,7 @@ export async function noteBootIdentity(input: {
         'd3dx9:d3dxloadsurfacefromfilew', 'd3dx9:d3dxplanenormalize',
         'd3dx9:d3dxmatrixscaling', 'd3dx9:d3dxmatrixrotationx',
         'd3dx9:d3dxmatrixrotationz', 'd3dx9:d3dxmatrixrotationquaternion',
-        'd3dx9:d3dxvec3transformnormal', 'd3dx9:d3dxgetfvfvertexsize',
+        'd3dx9:d3dxquaternionslerp', 'd3dx9:d3dxvec3transformnormal', 'd3dx9:d3dxgetfvfvertexsize',
         'dbghelp:imagervatova',
         'gdiplus:gdipcreatebitmapfromstream', 'gdiplus:gdipcreatebitmapfromstreamicm',
         'gdiplus:gdiploadimagefromstream', 'gdiplus:gdiploadimagefromstreamicm',
@@ -127,16 +127,37 @@ export async function noteBootIdentity(input: {
         'msvcrt:wcstok_s', 'msvcrt:_lock_file',
         'msvcrt:_unlock_file',
         'user32:getprocesswindowstation', 'user32:getuserobjectinformationa',
-        'user32:getuserobjectinformationw',
+        'user32:getuserobjectinformationw', 'user32:oemtocharbuffa',
         'mscoree:_corexemain', 'mscoree:corbindtoruntimeex',
         'powrprof:callntpowerinformation',
         'uiautomationcore:uiareturnrawelementprovider',
     ];
     const addedModules = new Set(['msftedit', 'powrprof', 'uiautomationcore']);
     const previousModules = modules.filter(name => !addedModules.has(name.toLowerCase().replace(/\.dll$/, '')));
+    const fontAndMmioExports = [
+        'gdi32:getcharwidthi', 'gdi32:getcharabcwidthsi', 'gdi32:getcharacterplacementw', 'winmm:mmioopenw',
+    ];
+    const exportKey = (name: string): string => {
+        const [dll, fn] = name.toLowerCase().split(':', 2);
+        const alias = resolveThunkedDllAlias(dll!);
+        return alias === 'd3dx9' || alias === 'msvcrt' ? `${alias}:${fn}` : name.toLowerCase();
+    };
+    // Older D3DX compatibility builds already had the mesh and OEM helpers,
+    // before the font/MMIO and CLR-host changes were combined with them.
+    const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
+        !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports]);
+    const previousD3dxThunks: Array<[number, string]> = [];
+    let d3dxRemoved = 0;
+    for (const [id, name] of thunks) {
+        if (beforeClrHost.delete(exportKey(name))) d3dxRemoved++;
+        else previousD3dxThunks.push([id - d3dxRemoved, name]);
+    }
+    if (d3dxRemoved || modules.length !== previousModules.length) {
+        await addLegacyLayout({ thunks: previousD3dxThunks, modules: previousModules });
+    }
     for (const exports of [
         beforeCompatibilityExports,
-        ['gdi32:getcharwidthi', 'gdi32:getcharabcwidthsi', 'gdi32:getcharacterplacementw', 'winmm:mmioopenw'],
+        fontAndMmioExports,
         ['gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex', 'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream'],
     ]) {
         const firstExports = new Set(exports);
@@ -144,9 +165,7 @@ export async function noteBootIdentity(input: {
         const priorMprImports = new Map<number, readonly string[]>();
         let removed = 0;
         for (const [id, name] of thunks) {
-            const [dll, fn] = name.toLowerCase().split(':', 2);
-            const key = resolveThunkedDllAlias(dll!) === 'd3dx9' ? `d3dx9:${fn}` : name.toLowerCase();
-            if (firstExports.delete(key)) removed++;
+            if (firstExports.delete(exportKey(name))) removed++;
             else previous.push([id - removed, name]);
             const imports = legacyMprImports?.get(id);
             if (imports) {
