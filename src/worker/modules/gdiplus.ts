@@ -20,13 +20,16 @@ import { bundledFontFamilies, resolveWindowsFontName } from "./gdi32/font-map";
 import { installedFontLineMetrics } from "./gdi32/font-resource";
 import { createWindowClientDC, publishWindowDC } from "./user32/window";
 import { windows } from "./user32/shared-state";
+import { createImageStreamLoader } from "./gdiplus-stream";
 
 // GpStatus enum
 const Ok = 0;
 const GenericError = 1;
 const InvalidParameter = 2;
 const OutOfMemory = 3;
+const NotImplemented = 6;
 const Win32Error = 8;
+const UnknownImageFormat = 13;
 const FontFamilyNotFound = 14;
 
 interface GpFontFamily {
@@ -98,6 +101,7 @@ interface GpGraphicsState {
     canvas: OffscreenCanvas;
     ctx: OffscreenCanvasRenderingContext2D;
     sourceImage: number;  // handle of GpImage this was created from
+    hdc?: number;
     windowDC?: { hwnd: number; hdc: number };
 }
 
@@ -349,7 +353,7 @@ export class GdiPlus implements IModule {
             if (!ctx || !out) return InvalidParameter;
             const handle = this.allocHandle();
             if (!Mem.writeUint32(out >>> 0, handle)) return InvalidParameter;
-            this.gpGraphics.set(handle, { handle, canvas: ctx.canvas, ctx, sourceImage: 0, windowDC });
+            this.gpGraphics.set(handle, { handle, canvas: ctx.canvas, ctx, sourceImage: 0, hdc, windowDC });
             return Ok;
         };
         this.exports.GdipCreateFromHDC = (_ctx, _mem, [hdc, out]) => createFromDC(hdc >>> 0, out);
@@ -490,6 +494,36 @@ export class GdiPlus implements IModule {
                 return GenericError;
             }
         };
+
+        const loadImageFromStream = createImageStreamLoader(process, async ({ chunks, out }) => {
+            let bitmap: ImageBitmap;
+            try {
+                bitmap = await createImageBitmap(new Blob(chunks.map(asBlobPart)));
+            } catch {
+                return UnknownImageFormat;
+            }
+            const handle = self.allocHandle();
+            if (!Mem.writeUint32(out, handle)) {
+                bitmap.close();
+                return InvalidParameter;
+            }
+            self.gpImages.set(handle, {
+                handle,
+                width: bitmap.width,
+                height: bitmap.height,
+                pixelFormat: PixelFormat32bppARGB,
+                imageBitmap: bitmap,
+                rgba: null,
+                locked: false,
+                lockBitsPtr: 0,
+                lockFlags: 0,
+            });
+            return Ok;
+        });
+        this.exports.GdipLoadImageFromStream = loadImageFromStream;
+        this.exports.GdipLoadImageFromStreamICM = loadImageFromStream;
+        this.exports.GdipCreateBitmapFromStream = loadImageFromStream;
+        this.exports.GdipCreateBitmapFromStreamICM = loadImageFromStream;
 
         // ---------------------------------------------------------------
         // GdipCloneImage
@@ -754,9 +788,30 @@ export class GdiPlus implements IModule {
 
             if (gfx && img?.imageBitmap) {
                 gfx.ctx.drawImage(img.imageBitmap, x, y);
-                if (gfx.windowDC) System.getInstance().gdiContext.markDirty(gfx.windowDC.hdc);
+                if (gfx.hdc) System.getInstance().gdiContext.markDirty(gfx.hdc);
             }
             return Ok;
+        };
+
+        this.exports.GdipDrawImageRectRectI = (_ctx, _mem, args) => {
+            const [graphics, image, destX, destY, destW, destH, srcX, srcY, srcW, srcH, unit, attrs, callback] = args;
+            const gfx = self.gpGraphics.get(graphics >>> 0);
+            const img = self.gpImages.get(image >>> 0);
+            if (!gfx || !img) return InvalidParameter;
+            if (unit !== 2 || attrs || callback) return NotImplemented;
+            if (img.imageBitmap) {
+                gfx.ctx.drawImage(img.imageBitmap, srcX | 0, srcY | 0, srcW | 0, srcH | 0,
+                    destX | 0, destY | 0, destW | 0, destH | 0);
+                if (gfx.hdc) System.getInstance().gdiContext.markDirty(gfx.hdc);
+            }
+            return Ok;
+        };
+        this.exports.GdipDrawImageRectI = (ctx, mem, [graphics, image, x, y, width, height]) => {
+            const img = self.gpImages.get(image >>> 0);
+            if (!img) return InvalidParameter;
+            return this.exports.GdipDrawImageRectRectI(ctx, mem, [
+                graphics, image, x, y, width, height, 0, 0, img.width, img.height, 2, 0, 0, 0,
+            ]);
         };
 
         // ---------------------------------------------------------------
