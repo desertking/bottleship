@@ -52,6 +52,13 @@ function readVec3(addr: number): [number, number, number] | null {
     return [x, y, z];
 }
 
+function readVec4(addr: number): [number, number, number, number] | null {
+    const xyz = readVec3(addr);
+    if (!xyz) return null;
+    const w = Mem.readFloat32(addr + 12);
+    return w === null ? null : [...xyz, w];
+}
+
 function writeVec3(addr: number, x: number, y: number, z: number): boolean {
     if (!addr) return false;
     return Mem.writeFloat32(addr, x)
@@ -164,12 +171,9 @@ export function createMathExports(): Record<string, ThunkImplementation> {
 
     exports['D3DXMatrixRotationQuaternion'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
-        const pQuat = args[1] >>> 0;
-        if (!pQuat) return 0;
-        const xyz = readVec3(pQuat);
-        const w = Mem.readFloat32(pQuat + 12);
-        if (!xyz || w === null) return 0;
-        const [x, y, z] = xyz;
+        const q = readVec4(args[1] >>> 0);
+        if (!q) return 0;
+        const [x, y, z, w] = q;
         const m = new Float32Array([
             1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
             2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
@@ -356,6 +360,26 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         const w = v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + m[15];
         if (w === 0) return 0;
         return writeVec3(pOut, x / w, y / w, z / w) ? pOut : 0;
+    };
+
+    exports['D3DXQuaternionSlerp'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const first = readVec4(args[1] >>> 0);
+        const second = readVec4(args[2] >>> 0);
+        if (!pOut || !first || !second) return 0;
+        const t = u32AsFloat(args[3]);
+        const dot = first.reduce((sum, component, i) => sum + component * second[i], 0);
+        let a = 1 - t;
+        let b = dot < 0 ? -t : t;
+        const cosine = Math.abs(dot);
+        if (1 - cosine > 0.001) {
+            const angle = Math.acos(cosine);
+            const sine = Math.sin(angle);
+            a = Math.sin(angle * a) / sine;
+            b = Math.sin(angle * b) / sine;
+        }
+        const values = first.map((component, i) => component * a + second[i] * b);
+        return values.every((value, i) => Mem.writeFloat32(pOut + 4 * i, value)) ? pOut : 0;
     };
 
     exports['D3DXVec3TransformNormal'] = (_ctx, _mem, args) => {

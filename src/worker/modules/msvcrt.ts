@@ -430,7 +430,13 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 3, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 4, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            migrations: {
+                3: {
+                    schemaHash: '390386ea6bb9e328',
+                    migrate: saved => ({ ...(saved as Record<string, SaveValue>), fileMutexes: [] }),
+                },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
@@ -1046,7 +1052,7 @@ export class Msvcrt implements IModule {
             const ret = Mem.readUint32(ctx.esp);
             if (ret === null) return 0;
             const result = scheduler.waitForSingleObjectWithContext(mutex, 0xffffffff, ret, ctx.esp + 4, ctx);
-            return result === WAIT_BLOCKED_NO_SWITCH ? { value: 0, blockedNoSwitch: true, stackCleanup: 0 } : 0;
+            return result === WAIT_BLOCKED_NO_SWITCH ? { value: 0, blockedNoSwitch: true } : 0;
         };
         exports["_unlock_file"] = (_ctx, _mem, args) => {
             const mutex = this.fileMutexes?.get(args[0] >>> 0);

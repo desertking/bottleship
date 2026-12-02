@@ -195,7 +195,13 @@ function refusing<T>(run: () => T): T {
 
 export function registerUser32Participants(): void {
     savestateParticipants.add({
-        id: 'window-manager', version: 1, order: 30, schema: WINDOW_MANAGER_SCHEMA as unknown as SaveValue,
+        id: 'window-manager', version: 2, order: 30, schema: WINDOW_MANAGER_SCHEMA as unknown as SaveValue,
+        migrations: {
+            1: {
+                schemaHash: ['0a7d493b700e7f53', 'fe8c3365611a98f5'],
+                migrate: saved => saved,
+            },
+        },
         capture: () => refusing(() => System.getInstance().windowManager.captureState()) as unknown as SaveValue,
         restore: (s) => System.getInstance().windowManager.restoreState(s as unknown as WindowManagerState),
     });
