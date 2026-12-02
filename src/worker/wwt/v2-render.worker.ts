@@ -5,7 +5,9 @@ type Request =
     | { task: V2RenderTask; sequence: number };
 const worker = self as unknown as { onmessage: (event: MessageEvent<Request>) => void;
     postMessage: (data: unknown) => void };
+// @transient(compiler and private memory owned by the render worker lifetime)
 let lane: Awaited<ReturnType<typeof createV2Lane>> | undefined;
+// @transient(shared transport owned by the render worker lifetime)
 let mailbox: { output: Uint8Array<SharedArrayBuffer>; queue: Int32Array } | undefined;
 
 worker.onmessage = async ({ data }) => {

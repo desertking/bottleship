@@ -55,6 +55,7 @@ interface V2Site {
 // @transient(addresses resolved from the active image and cleared when the game switches)
 let site: V2Site | null = null;
 
+// @transient(active V2 worker dispatch address, cleared on HLE reset)
 let offloadedRenderEntry: number | undefined;
 export function setV2OffloadedRenderEntry(entry?: number): void {
     offloadedRenderEntry = entry;
