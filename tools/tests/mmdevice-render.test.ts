@@ -74,6 +74,11 @@ test('the default endpoint activates an x86 shared render stream and restores it
         writeGuidToMem(memory, iid, 'f294acfc-3146-4483-a7bf-addca7c260e2');
         expect(call('client_GetService', client, iid, out)).toBe(0);
         const render = Mem.readUint32(out)!;
+        writeGuidToMem(memory, iid, 'f4b1a599-7266-4319-a8ca-e70acb11e8cd');
+        expect(call('client_GetService', client, iid, out)).toBe(0);
+        const session = Mem.readUint32(out)!;
+        const sessionEvents = out + 48;
+        expect(call('session_RegisterAudioSessionNotification', session, sessionEvents)).toBe(0);
         expect(call('render_GetBuffer', render, 600, out)).toBe(0);
         const staging = Mem.readUint32(out)!;
         new DataView(memory.buffer).setFloat32(staging, 0.25, true);
@@ -95,6 +100,8 @@ test('the default endpoint activates an x86 shared render stream and restores it
         expect(call('client_GetCurrentPadding', client, out)).toBe(0);
         expect(Mem.readUint32(out)).toBe(120);
 
+        expect(call('session_UnregisterAudioSessionNotification', session, sessionEvents)).toBe(0);
+        expect(call('session_Release', session)).toBe(0);
         const saved = device.capture()!;
         const timerState = wheel.captureState();
         device.reset();

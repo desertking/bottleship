@@ -415,8 +415,10 @@ export class MMDevice {
                 this.serviceStream(self)!.grouping = readGuidFromMem(mem, value);
                 return 0;
             }],
-            ['RegisterAudioSessionNotification', 2, () => 0x80004001],
-            ['UnregisterAudioSessionNotification', 2, () => 0x80004001],
+            // This virtual endpoint does not deliver session notifications. Match Wine's
+            // IAudioSessionControl, which accepts registration and removal without calling the sink.
+            ['RegisterAudioSessionNotification', 2, () => 0],
+            ['UnregisterAudioSessionNotification', 2, () => 0],
         ];
     }
 
