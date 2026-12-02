@@ -15,6 +15,7 @@
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Logger, LogCategory } from '../../core/logger';
+import { maxD3D9TextureDimension } from '../d3d9/caps';
 import { devices } from '../d3d9/shared-state';
 import { createGuestTexture } from '../d3d9/resource-registry';
 import { System } from '../../core/system';
@@ -35,8 +36,6 @@ const D3DDEVTYPE_HAL = 1;
 
 /** D3DX's own default when the caller asks for one and gives nothing to derive it from. */
 const DEFAULT_EXTENT = 256;
-/** What our device advertises; the caps blob is the authority, this is the fallback. */
-const MAX_EXTENT = 8192;
 const MAX_VOLUME_EXTENT = 2048;
 
 /** Full mip chain length for an extent — ceil(log2(max)) + 1. */
@@ -70,11 +69,11 @@ function resolveFormat(requested: number, usage: number, rType: number): number 
 /** Largest extent this device will hold, from its own caps when it has published them. */
 function maxExtent(devicePtr: number, volume: boolean): number {
     const device = devices.get(devicePtr >>> 0) as unknown as {
-        getCaps?: () => { MaxTextureWidth?: number; MaxVolumeExtent?: number } | null;
+        getCaps?: () => { MaxVolumeExtent?: number } | null;
     } | undefined;
     const caps = device?.getCaps?.() ?? null;
     if (volume) return caps?.MaxVolumeExtent || MAX_VOLUME_EXTENT;
-    return caps?.MaxTextureWidth || MAX_EXTENT;
+    return maxD3D9TextureDimension();
 }
 
 interface Requirements {
@@ -97,7 +96,7 @@ function adjust(r: Requirements): number {
 
     const clamp = (v: number | null): number | null => {
         if (v === null) return null;
-        if (v === 0 || v === D3DX_DEFAULT) return null;   // "you decide" — resolved below
+        if (v === D3DX_DEFAULT || (r.square && v === 0)) return null;   // "you decide" — resolved below
         return Math.max(1, Math.min(v, limit));
     };
 

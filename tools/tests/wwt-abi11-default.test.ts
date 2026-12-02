@@ -197,6 +197,32 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         });
     }
 
+    test("passes unsigned native CPU addresses to the preemption callback at 2 GiB", async () => {
+        const guestLimit = 0x80000000;
+        const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+        const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+        const machine = new BottleShipMachine(compiler, guestLimit);
+        try {
+            await machine.init();
+            const cpu = machine.newCpu();
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            const view = new DataView(machine.memory.buffer);
+            const code = Uint8Array.of(0xb9, 112, 0, 0, 0, 0x49, 0x75, 0xfd, 0xc3);
+            new Uint8Array(machine.memory.buffer).set(code, PARK);
+            machine.codeEnd = () => PARK + code.length;
+            view.setUint32(machine.tickAddr, 100, true);
+            view.setUint32(cpu + PREEMPT_AT, 99, true);
+            machine.onPreempt = (pointer) => {
+                expect(pointer).toBe(cpu);
+                expect(view.getUint32(pointer + GPR + 4, true)).toBe(111);
+                return true;
+            };
+            expect(machine.run(cpu, PARK)).toBe(machine.yieldAddress);
+        } finally {
+            machine.dispose();
+        }
+    });
+
     for (const opt of [0, 1]) {
         test(`an OSR loop at opt ${opt} yields with the live state and resumes at its header`, async () => {
             const { compiler, machine } = await fastMachine();

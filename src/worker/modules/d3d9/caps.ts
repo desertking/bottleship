@@ -1,3 +1,4 @@
+import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 import {
     D3DFMT_A8R8G8B8,
@@ -154,6 +155,16 @@ const CONSERVATIVE_MAX_TEXTURE_DIMENSION_2D = 4096;
     dv.setUint32(96, 0, true);  // MaxVolumeExtent
 }
 
+export function maxD3D9TextureDimension(): number {
+    const limits = getD3D9WebGpuCapabilityLimits();
+    return Math.min(
+        EmulatorConfig.getInstance().d3d9TextureLimit ?? Infinity,
+        BASE_CAPS9_MAX_TEXTURE_WIDTH,
+        BASE_CAPS9_MAX_TEXTURE_HEIGHT,
+        limits?.maxTextureDimension2D ?? CONSERVATIVE_MAX_TEXTURE_DIMENSION_2D,
+    );
+}
+
 export function writeDeviceCaps9(pCaps: number): boolean {
     if (REAL_CAPS9.length !== D3DCAPS9_SIZE) {
         throw new Error(`D3DCAPS9 blob is ${REAL_CAPS9.length} bytes, expected ${D3DCAPS9_SIZE}`);
@@ -164,12 +175,7 @@ export function writeDeviceCaps9(pCaps: number): boolean {
     // Re-clear the fields on every call so a test/runtime that removes a contract
     // cannot retain stale capability bits from an earlier query.
     const dv = new DataView(REAL_CAPS9.buffer, REAL_CAPS9.byteOffset, REAL_CAPS9.byteLength);
-    const limits = getD3D9WebGpuCapabilityLimits();
-    const maxTextureDimension2D = Math.min(
-        BASE_CAPS9_MAX_TEXTURE_WIDTH,
-        BASE_CAPS9_MAX_TEXTURE_HEIGHT,
-        limits?.maxTextureDimension2D ?? CONSERVATIVE_MAX_TEXTURE_DIMENSION_2D,
-    );
+    const maxTextureDimension2D = maxD3D9TextureDimension();
     // MaxTextureAspectRatio is a ratio, but it cannot exceed the largest
     // texture dimension this backend can create. Keep the pre-device answer
     // conservative and tighten it to the live device once one exists.

@@ -1766,9 +1766,10 @@ const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void
 };
 
 /** Replace the WWT runtime at a clean game switch, reusing the worker's canvas. */
-async function switchWwtRuntime(mode: WwtMode, queueBoot: () => void): Promise<boolean> {
+async function switchWwtRuntime(mode: WwtMode, queueBoot: () => void, ramSize?: number): Promise<boolean> {
   const current = System.getInstance().process?.v86;
-  if (!(current instanceof WwtEmulator) || activeWwtMode === mode) return false;
+  if (!(current instanceof WwtEmulator)) return false;
+  if (activeWwtMode === mode && (ramSize === undefined || current.mem8.length === ramSize)) return false;
   const canvas = state.canvas;
   if (!canvas) throw new Error("No canvas for WWT mode switch");
   queueBoot();
@@ -2049,11 +2050,13 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       }
     }
 
+    const requestedRam = bundle.manifest.emulator?.memory?.ram;
+    const bundleRam = requestedRam === undefined ? EMU_MEMORY_SIZE : EmulatorConfig.getInstance().validateRam(requestedRam);
     if (await switchWwtRuntime(wwtModeFor(bundle.manifest), () => {
       bootsInThisWorker--;
       pendingBundle = payload;
       preparedPendingBundle = { payload, bundle };
-    })) return;
+    }, bundleRam)) return;
 
     // Resolve the per-game container key (WGB v2 gameId, namespaced) and open this game's writable
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
@@ -2376,11 +2379,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       ddraw.updateDisplayFromConfig();
     }
 
-    // Warn if RAM override is specified but v86 is already initialized
-    if (bundle.manifest.emulator?.memory?.ram !== undefined && system.process) {
+    // Warn if the existing runtime could not apply the requested RAM size.
+    if (requestedRam !== undefined && system.process?.getCurrentMemory().length !== bundleRam) {
       Logger.warn(
         LogCategory.SYSTEM,
-        `EmulatorConfig: RAM override specified in manifest (${(bundle.manifest.emulator.memory.ram / 1024 / 1024).toFixed(0)} MB) but v86 is already initialized. RAM can only be set at v86 initialization time.`
+        `EmulatorConfig: RAM override specified in manifest (${(requestedRam / 1024 / 1024).toFixed(0)} MB) but v86 is already initialized. RAM can only be set at v86 initialization time.`
       );
     }
 

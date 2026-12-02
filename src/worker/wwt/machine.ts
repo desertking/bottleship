@@ -208,9 +208,10 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     async init(): Promise<void> {
+        // Wasm i32 imports expose CPU pointers above 2 GiB as signed JS numbers.
         const kernel = new WebAssembly.Instance(new WebAssembly.Module(this.compiler.kernel()), {env: {
             memory: this.memory, table: this.table, lookup_l1: this.lookupL1,
-            thunk_base: 0, thunk_size: 0, miss: (cpu: number, address: number) => this.onMiss(cpu, address),
+            thunk_base: 0, thunk_size: 0, miss: (cpu: number, address: number) => this.onMiss(cpu >>> 0, address),
             host_call: () => { throw new Error("WWT host call outside BottleShip thunk dispatch"); },
         }});
         this.table.set(0, kernel.exports.miss_entry as WasmFn);
@@ -554,7 +555,7 @@ export class BottleShipMachine implements WwtMachine {
             ...section(3, [1, 0]), ...section(7, [1, ...name("enter"), 0, 2]),
             ...section(10, [1, body.length, ...body]),
         ));
-        const wrapped = new WebAssembly.Instance(this.entryTrampoline, { env: { decide, original } });
+        const wrapped = new WebAssembly.Instance(this.entryTrampoline, { env: { decide: (cpu: number) => decide(cpu >>> 0), original } });
         this.table.set(slot, wrapped.exports.enter as WasmFn);
     }
 
@@ -1109,12 +1110,12 @@ export class BottleShipMachine implements WwtMachine {
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
             guest_limit: this.guestLimit - this.abi.null_limit - 16,
             guest_offset: this.guestOffset,
-            fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
-            preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
+            fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu >>> 0, code, pc, info),
+            preempt: (cpu: number, pc: number) => this.resumePreempt(cpu >>> 0, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
             ...this.stagedHelpers,
             ...(this.x87 && { x87: this.x87 }),
-            mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu, address >>> 0, size, !!write) ?? address,
+            mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu >>> 0, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
         }});
         this.evalFlags ??= instance.exports.eflags as WasmFn;
