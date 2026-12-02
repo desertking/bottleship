@@ -5,7 +5,7 @@ import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext,
+    CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext,
     type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
@@ -599,8 +599,20 @@ export function restoreOpenGL(
                 const count = s.count as number;
                 if (count > 0) {
                     const i32 = copyBytes(blob, s.i32 as string, count * CMD_I32 * 4, "command stream");
-                    const f32 = copyBytes(blob, s.f32 as string, count * CMD_F32 * 4, "command stream");
-                    ctx.commands.restore(count, new Int32Array(i32.buffer), new Float32Array(f32.buffer));
+                    const bytes = blob(s.f32 as string).slice();
+                    let floats: Float32Array;
+                    if (bytes.byteLength === count * LEGACY_CMD_F32 * 4) {
+                        // Older states did not carry polygon offset in queued draw records.
+                        const legacy = new Float32Array(bytes.buffer);
+                        floats = new Float32Array(count * CMD_F32);
+                        for (let i = 0; i < count; i++) {
+                            floats.set(legacy.subarray(i * LEGACY_CMD_F32, (i + 1) * LEGACY_CMD_F32), i * CMD_F32);
+                        }
+                    } else {
+                        if (bytes.byteLength !== count * CMD_F32 * 4) throw new Error("opengl32: invalid command stream length");
+                        floats = new Float32Array(bytes.buffer);
+                    }
+                    ctx.commands.restore(count, new Int32Array(i32.buffer), floats);
                     if (s.lightingUsed !== undefined) {
                         const used = s.lightingUsed as number;
                         if (!Number.isInteger(used) || used <= 0 || used % 4 || used * 4 > MAX_LIGHTING_BYTES) {

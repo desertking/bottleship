@@ -30,7 +30,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
-    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
+    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     COMBINER_FN_REPLACE, COMBINER_FN_MODULATE, COMBINER_FN_ADD, COMBINER_FN_ADD_SIGNED,
@@ -239,8 +239,8 @@ export class OpenGLBackendExecutor {
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
     private lastPipeline: GPURenderPipeline | null = null;
     private lastPipelineTopology = "";
-    private readonly lastPipelineWords = new Uint32Array(13);
-    private readonly pipelineWords = new Uint32Array(13);
+    private readonly lastPipelineWords = new Float64Array(15);
+    private readonly pipelineWords = new Float64Array(15);
 
     private readonly textureCache = new Map<number, CachedTexture>();
     private readonly samplerCache = new Map<string, GPUSampler>();
@@ -577,6 +577,13 @@ export class OpenGLBackendExecutor {
                     this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, useTex0, useTex1, format0, format1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
+                    const offsetFill = topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
+                    const units = F[f + CF_POLYGON_OFFSET_UNITS];
+                    // Hardware slope is measured per render pixel.
+                    const slope = Math.fround(F[f + CF_POLYGON_OFFSET_FACTOR] * scale);
+                    const depthBias = offsetFill && Number.isFinite(units)
+                        ? Math.min(2147483647, Math.max(-2147483648, Math.round(units))) : 0;
+                    const depthBiasSlopeScale = offsetFill && Number.isFinite(slope) ? slope : 0;
                     const pw = this.pipelineWords;
                     pw[0] = flags & (DF_BLEND | DF_DEPTH_TEST | DF_DEPTH_MASK | DF_COLOR_MASK_R | DF_COLOR_MASK_G
                         | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_GPU_LIGHTING | DF_LIST_MESH);
@@ -584,11 +591,12 @@ export class OpenGLBackendExecutor {
                     pw[4] = cullEnabled ? 1 : 0; pw[5] = cullFace; pw[6] = I[i + CI_FRONT_FACE];
                     pw[7] = I[i + CI_STENCIL_FUNC]; pw[8] = I[i + CI_STENCIL_MASK]; pw[9] = I[i + CI_STENCIL_WRITE_MASK];
                     pw[10] = I[i + CI_STENCIL_FAIL]; pw[11] = I[i + CI_STENCIL_ZFAIL]; pw[12] = I[i + CI_STENCIL_ZPASS];
+                    pw[13] = depthBias; pw[14] = depthBiasSlopeScale;
                     let reuse = this.lastPipeline !== null && this.lastPipelineTopology === topology
                         && !(globalThis as { __noGlPipelineMemo?: boolean }).__noGlPipelineMemo;
                     if (reuse) {
                         const lw = this.lastPipelineWords;
-                        for (let w = 0; w < 13; w++) if (lw[w] !== pw[w]) { reuse = false; break; }
+                        for (let w = 0; w < pw.length; w++) if (lw[w] !== pw[w]) { reuse = false; break; }
                     }
                     const pipeline = reuse ? this.lastPipeline! : this.getOrCreatePipeline(device, {
                         gpuLighting,
@@ -600,6 +608,8 @@ export class OpenGLBackendExecutor {
                         depthTest: (flags & DF_DEPTH_TEST) !== 0,
                         depthWrite: (flags & DF_DEPTH_MASK) !== 0,
                         depthFunc: I[i + CI_DEPTH_FUNC] >>> 0,
+                        depthBias,
+                        depthBiasSlopeScale,
                         cullEnabled,
                         cullFace,
                         frontFace: I[i + CI_FRONT_FACE] >>> 0,
@@ -1649,6 +1659,8 @@ export class OpenGLBackendExecutor {
                 // In OpenGL depth writes happen only when depth test is enabled.
                 depthWriteEnabled: cfg.depthTest && cfg.depthWrite,
                 depthCompare,
+                depthBias: cfg.depthBias ?? 0,
+                depthBiasSlopeScale: cfg.depthBiasSlopeScale ?? 0,
                 stencilFront,
                 stencilBack: stencilFront,
                 stencilReadMask: cfg.stencilMask >>> 0,

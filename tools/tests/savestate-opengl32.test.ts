@@ -7,7 +7,7 @@ import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
-import { CI_FLAGS, createOpenGLContext, DF_GPU_LIGHTING, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_FLAGS, CMD_F32, createOpenGLContext, DF_GPU_LIGHTING, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
@@ -556,4 +556,26 @@ describe("opengl32 savestate participant", () => {
         expect(r.participant.version).toBe(4);
         expect(savestateParticipants.schemas().opengl32).toEqual({ version: 4, schemaHash: "ca0bccc7148e42a1" });
     });
+});
+
+test("filled polygon offset is stored per draw and stops when disabled", () => {
+    const r = makeRig();
+    const offsetFill = 0x8037;
+    const draw = () => {
+        r.call("glBegin", GL_TRIANGLES);
+        r.call("glVertex3f", bits(0), bits(0), bits(0));
+        r.call("glVertex3f", bits(1), bits(0), bits(0));
+        r.call("glVertex3f", bits(0), bits(1), bits(0));
+        r.call("glEnd");
+    };
+    r.call("glEnable", offsetFill);
+    r.call("glPolygonOffset", bits(-1), bits(-2));
+    draw();
+    r.call("glDisable", offsetFill);
+    draw();
+    expect(r.ctx.commands.count).toBe(2);
+    expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(-1);
+    expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(-2);
+    expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_FACTOR]).toBe(0);
+    expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_UNITS]).toBe(0);
 });

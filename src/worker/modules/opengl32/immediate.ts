@@ -8,7 +8,7 @@ import {
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
-    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
+    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
     DF_QUADS_INDEXED, DF_GPU_LIGHTING,
@@ -17,7 +17,7 @@ import {
 import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
-    GL_INVALID_OPERATION, GL_FILL,
+    GL_INVALID_OPERATION, GL_FILL, GL_POLYGON_OFFSET_FILL,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
 } from "./constants";
@@ -316,6 +316,7 @@ export function drawRecordMatches(ctx: OpenGLContext, I: Int32Array, F: Float32A
     const unit0 = ctx.textureUnits[0]!;
     const unit1 = ctx.textureUnits[1]!;
     const fc = ctx.fogColor;
+    const offsetFill = ctx.enableFlags.has(GL_POLYGON_OFFSET_FILL);
     return I[p + CI_MODE] === (mode | 0)
         && I[p + CI_FLAGS] === flags
         && I[p + CI_TEX_ID0] === ((unit0.enabled2d ? boundTextureStorageId(unit0) : 0) | 0)
@@ -356,6 +357,8 @@ export function drawRecordMatches(ctx: OpenGLContext, I: Int32Array, F: Float32A
         && F[pf + CF_FOG_END] === Math.fround(ctx.fogEnd)
         && F[pf + CF_DEPTH_RANGE_NEAR] === Math.fround(ctx.depthRangeNear)
         && F[pf + CF_DEPTH_RANGE_FAR] === Math.fround(ctx.depthRangeFar)
+        && F[pf + CF_POLYGON_OFFSET_FACTOR] === (offsetFill ? ctx.polygonOffsetFactor : 0)
+        && F[pf + CF_POLYGON_OFFSET_UNITS] === (offsetFill ? ctx.polygonOffsetUnits : 0)
         && texEnvSlotsEqual(I, F, p, pf, unit0, unit1);
 }
 
@@ -406,6 +409,9 @@ export function writeDrawRecord(ctx: OpenGLContext, I: Int32Array, F: Float32Arr
     F[f + CF_FOG_END] = ctx.fogEnd;
     F[f + CF_DEPTH_RANGE_NEAR] = ctx.depthRangeNear;
     F[f + CF_DEPTH_RANGE_FAR] = ctx.depthRangeFar;
+    const offsetFill = ctx.enableFlags.has(GL_POLYGON_OFFSET_FILL);
+    F[f + CF_POLYGON_OFFSET_FACTOR] = offsetFill ? ctx.polygonOffsetFactor : 0;
+    F[f + CF_POLYGON_OFFSET_UNITS] = offsetFill ? ctx.polygonOffsetUnits : 0;
 }
 
 function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, extraFlags = 0, capture?: GLDrawEmissionCapture): void {

@@ -2,7 +2,7 @@ import type { ThunkImplementation, X86Context } from "../../core/thunking/thunk-
 import type { WriteBufRunConsumer, WriteBufRunTables } from "../../core/thunking/wbuf-run";
 import { type OpenGLContext, VERT_FLOATS, applyColorMaterial } from "./context";
 import { immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
-import { GL_INVALID_OPERATION } from "./constants";
+import { GL_INVALID_OPERATION, GL_POLYGON_OFFSET_FILL, GL_TEXTURE_2D } from "./constants";
 
 export const GL_RUN_BEGIN = 1;
 export const GL_RUN_VERTEX3 = 2;
@@ -19,7 +19,6 @@ const GL_RUN_TRANSLATE = 12;
 const GL_RUN_ENABLE = 13;
 const GL_RUN_DISABLE = 14;
 const GL_RUN_FIRST_CALL = 16;
-const GL_TEXTURE_2D_CAP = 0x0DE1;
 const NOOP: ThunkImplementation = () => 0;
 const DEDICATED: Record<string, number> = {
     glEnd: GL_RUN_END, glPushMatrix: GL_RUN_PUSH, glPopMatrix: GL_RUN_POP,
@@ -159,12 +158,12 @@ export class GLRingRun implements WriteBufRunConsumer {
                 }
                 case GL_RUN_ENABLE:
                     this.one[0] = mem32[a]! >>> 0;
-                    if (this.one[0] === GL_TEXTURE_2D_CAP) this.memo = -1;
+                    if (this.one[0] === GL_TEXTURE_2D || this.one[0] === GL_POLYGON_OFFSET_FILL) this.memo = -1;
                     this.enable(this.noCtx, mem8, this.one);
                     break;
                 case GL_RUN_DISABLE:
                     this.one[0] = mem32[a]! >>> 0;
-                    if (this.one[0] === GL_TEXTURE_2D_CAP) this.memo = -1;
+                    if (this.one[0] === GL_TEXTURE_2D || this.one[0] === GL_POLYGON_OFFSET_FILL) this.memo = -1;
                     this.disable(this.noCtx, mem8, this.one);
                     break;
                 default: {
