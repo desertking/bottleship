@@ -74,6 +74,7 @@ interface TranslatorExports {
     wwt_x87_eval?(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): bigint;
     wwt_x87_result?(): number;
     wwt_abi(): number;
+    wwt_indirect_cache?(): void;
     wwt_guest_offset_version?(): number;
     wwt_pe_aot_policy_version?(): number;
     wwt_translate_pe: TranslatePe;
@@ -90,6 +91,7 @@ export class WwtTranslationStackOverflow extends Error {}
 export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
+    get supportsIndirectCache(): boolean { return typeof this.wasm.wwt_indirect_cache === "function"; }
     readonly cacheId: string;
     private wasm: TranslatorExports;
     private x87Functions?: WebAssembly.Table;

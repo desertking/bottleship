@@ -121,6 +121,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly guestWords: Uint32Array;
     private readonly nativeEnd: number;
     private readonly allocatedL2 = new Map<number, number>();
+    private readonly lookupEpoch?: WebAssembly.Global<"i32">;
     private readonly jumpAliases = new Map<number, number>();
     private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases === true;
     private readonly demandSuperblocks = (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
@@ -186,6 +187,9 @@ export class BottleShipMachine implements WwtMachine {
             throw new RangeError("Unsupported WWT demand-translation policy");
         }
         this.abi = compiler.abi;
+        if (compiler.supportsIndirectCache) {
+            this.lookupEpoch = new WebAssembly.Global({ value: "i32", mutable: true }, 1);
+        }
         if (this.abi.version === 11 && this.abi.fault.SMC_CHECK !== undefined) this.demandReuse = new WwtDemandReuse();
         this.stopAddress = this.abi.stop_address;
         this.yieldAddress = this.abi.yield_address;
@@ -291,7 +295,17 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     l1At(page: number): number { return this.words[this.lookupL1 / 4 + page]; }
-    setL1(page: number, value: number): void { this.words[this.lookupL1 / 4 + page] = value; }
+    setL1(page: number, value: number): void { this.writeLookupWord(this.lookupL1 / 4 + page, value, this.zeroL2); }
+
+    private writeLookupWord(word: number, value: number, empty = 0): void {
+        const epoch = this.lookupEpoch;
+        if (epoch && epoch.value !== 0) {
+            const previous = this.words[word];
+            // Empty slots cannot have been cached. Zero disables hits after epoch wrap.
+            if (previous !== empty && previous !== value) epoch.value = (epoch.value + 1) | 0;
+        }
+        this.words[word] = value;
+    }
     lookup(address: number): number {
         return this.words[this.l1At(address >>> 12) / 4 + (address & (PAGE - 1))];
     }
@@ -414,7 +428,7 @@ export class BottleShipMachine implements WwtMachine {
             if (this.lookup(pc) === slot) {
                 const page = pc >>> 12;
                 const l2 = this.l1At(page);
-                this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
+                this.writeLookupWord(l2 / 4 + (pc & (PAGE - 1)), 0);
                 const entries = this.entriesByPage.get(page)!;
                 entries.delete(pc);
                 this.traps?.remove(pc);
@@ -618,7 +632,7 @@ export class BottleShipMachine implements WwtMachine {
         const page = pc >>> 12;
         const l2 = this.l1At(page);
         if (l2 !== this.zeroL2 && this.words[l2 / 4 + (pc & (PAGE - 1))] === slot) {
-            this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
+            this.writeLookupWord(l2 / 4 + (pc & (PAGE - 1)), 0);
             this.entriesByPage.get(page)?.delete(pc);
         }
     }
@@ -1188,6 +1202,7 @@ export class BottleShipMachine implements WwtMachine {
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
             guest_limit: this.guestLimit - this.abi.null_limit - 16,
             guest_offset: this.guestOffset,
+            ...(this.lookupEpoch && { lookup_epoch: this.lookupEpoch }),
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu >>> 0, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu >>> 0, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
@@ -1323,7 +1338,7 @@ export class BottleShipMachine implements WwtMachine {
             this.entriesByPage.set(page, new Set());
             this.markCodePage(page);
         }
-        this.words[l2 / 4 + (pc & (PAGE - 1))] = slot;
+        this.writeLookupWord(l2 / 4 + (pc & (PAGE - 1)), slot);
         this.entriesByPage.get(page)!.add(pc);
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
         if (this.physx?.stats.active) this.wrapPhysxEntry(pc, slot);

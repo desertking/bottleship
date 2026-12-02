@@ -28,6 +28,10 @@ lowering for relaxed x87 comparisons in ABI 11. Demand and PE translations
 use a separate cache identity for this mode. Build its ABI 11 provider using
 `--compact-x87-compare` and add `--late-bound-pe` for the late-bound PE variant.
 
+Set `__wwtIndirectCache=true` before launch to try a last-target cache for
+indirect calls and jumps in ABI 11 demand modules. Build the provider with
+`--indirect-cache`. The provider has its own cache and package identity.
+
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
 To rebuild the protected compiler, initialize the v86 submodule and install Python 3, Git, Clang and Rust with the `wasm32-unknown-unknown` target. Use the GitHub source archive of Glavin001/WebWindows at `5c845c1b45659cfb5ed00a0da5d3870025c022f3`. The script verifies the archive checksum, applies the BottleShip changes in a temporary directory and uses the locked Cargo dependencies.
