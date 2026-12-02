@@ -15,6 +15,7 @@ const RECORDING_BUFFER_BYTES = 1024 * 1024;
 const DEMAND_READ_SLICE_MS = 4;
 const DEMAND_VERIFY_JOBS = 4;
 const DEMAND_VERIFY_BYTES = 8 * 1024 * 1024;
+const DEMAND_LOOKAHEAD = 128;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const EMPTY_KNOWN_HASH = sha256HexSync(new Uint8Array());
@@ -168,7 +169,9 @@ export class WwtWarmPackage {
     private readonly controller = new AbortController();
     private readonly demand = new Map<number, DemandEntries>();
     private readonly demandOrder: DemandEntry[] = [];
+    private readonly boundedDemand = (globalThis as { __wwtBoundedWarmDemand?: boolean }).__wwtBoundedWarmDemand === true;
     private compileAt = 0;
+    private compileEnd = this.boundedDemand ? DEMAND_LOOKAHEAD : Infinity;
     private compileWrapped = false;
     private compiling = false;
     private manifest?: WarmManifest;
@@ -377,23 +380,34 @@ export class WwtWarmPackage {
         if (!entry) return undefined;
         if (!entry.module) {
             this.stats.demandNotReady++;
-            this.compileAt = entry.index + 1;
-            this.compileWrapped = false;
+            this.followDemand(entry.index);
             this.pumpCompile();
         } else if (entry.index >= this.compileAt) {
-            this.compileAt = entry.index + 1;
-            this.compileWrapped = false;
+            this.followDemand(entry.index);
+            if (this.boundedDemand) this.pumpCompile();
+        } else if (this.boundedDemand && entry.index + 1 + DEMAND_LOOKAHEAD > this.compileEnd) {
+            this.compileEnd = entry.index + 1 + DEMAND_LOOKAHEAD;
+            this.pumpCompile();
         }
         return entry.module;
     }
 
+    private followDemand(index: number): void {
+        this.compileAt = index + 1;
+        this.compileWrapped = false;
+        if (this.boundedDemand) this.compileEnd = this.compileAt + DEMAND_LOOKAHEAD;
+    }
+
     private nextToCompile(): DemandEntry | undefined {
         for (;;) {
-            while (this.compileAt < this.demandOrder.length) {
+            const end = Math.min(this.compileEnd, this.demandOrder.length);
+            while (this.compileAt < end) {
                 const entry = this.demandOrder[this.compileAt++];
                 if (entry.wasm && !entry.module) return entry;
             }
-            if (this.compileWrapped || this.stats.demandPending) return undefined;
+            // A verified cache match advances the window. Leave the unrelated
+            // tail dormant until the guest actually reaches that part of the pack.
+            if (this.boundedDemand || this.compileWrapped || this.stats.demandPending) return undefined;
             this.compileWrapped = true;
             this.compileAt = 0;
         }

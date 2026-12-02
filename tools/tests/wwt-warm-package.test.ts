@@ -145,7 +145,7 @@ test("a 2 GiB warm package prepares demand modules before the rest of the stream
     }
 });
 
-test("a first launch reuses exact server Wasm and falls back after a guest code edit", async () => {
+test.each([false, true])("warm demand (bounded=%p) reuses exact Wasm and falls back after a guest code edit", async (bounded) => {
     const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
     const compiler = await WwtCompiler.fromBytes(bytes, true);
     const guestLimit = 4 << 20;
@@ -177,10 +177,12 @@ test("a first launch reuses exact server Wasm and falls back after a guest code 
         profile: { [originalImageHash]: [123] },
     };
     const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const flag = Object.getOwnPropertyDescriptor(globalThis, "__wwtBoundedWarmDemand");
     const originalFetch = globalThis.fetch;
     const fetched: string[] = [];
     const expected = `/game/wwt/${compiler.cacheId}/`;
     Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    Object.defineProperty(globalThis, "__wwtBoundedWarmDemand", { configurable: true, value: bounded });
     globalThis.fetch = (async (input: URL) => {
         const path = input.pathname;
         fetched.push(path);
@@ -241,6 +243,8 @@ test("a first launch reuses exact server Wasm and falls back after a guest code 
         machine.dispose();
         server.close();
         globalThis.fetch = originalFetch;
+        if (flag) Object.defineProperty(globalThis, "__wwtBoundedWarmDemand", flag);
+        else Reflect.deleteProperty(globalThis, "__wwtBoundedWarmDemand");
         if (location) Object.defineProperty(globalThis, "location", location);
         else Reflect.deleteProperty(globalThis, "location");
     }
@@ -319,6 +323,53 @@ test("demand records compile one at a time in the background and follow the late
         WebAssembly.compile = originalCompile;
         WebAssembly.Module = originalModule;
         globalThis.fetch = originalFetch;
+        if (location) Object.defineProperty(globalThis, "location", location);
+        else Reflect.deleteProperty(globalThis, "location");
+    }
+});
+
+test("bounded warm demand compiles ahead only after an exact cache match", async () => {
+    const compiler = "b".repeat(64);
+    const code = Uint8Array.of(0x90);
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const base = 0x20000;
+    const records = 500;
+    const header = {
+        kind: "demand", length: code.length, flags: 0, opt: 0, code: await sha256Hex(code),
+        knownHash: await sha256Hex(new Uint8Array()), sha256: await sha256Hex(wasm),
+    };
+    const frames = Array.from({ length: records }, (_, index) => frame({ ...header, address: base + index }, wasm));
+    const pack = new Uint8Array(frames.flatMap(bytes => [...bytes]));
+    const manifest = { version: 1, compiler, pe: {}, demand: { size: pack.length, sha256: compiler } };
+    const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const flag = Object.getOwnPropertyDescriptor(globalThis, "__wwtBoundedWarmDemand");
+    const originalFetch = globalThis.fetch;
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    Object.defineProperty(globalThis, "__wwtBoundedWarmDemand", { configurable: true, value: true });
+    globalThis.fetch = (async (input: URL) => input.pathname.endsWith("/index.json")
+        ? Response.json(manifest) : new Response(pack)) as typeof fetch;
+    const server = new WwtWarmPackage("/game/wwt", compiler);
+    const waitForCompiles = async (count: number) => {
+        for (let i = 0; i < 200 && server.stats.demandCompiled < count; i++) await Bun.sleep(5);
+        await Bun.sleep(20);
+        expect(server.stats.demandCompiled).toBe(count);
+    };
+    try {
+        await server.ready;
+        await waitForCompiles(128);
+        expect(server.lookupDemand(base + 350, Uint8Array.of(0xcc), [], 0, 0)).toBeUndefined();
+        await waitForCompiles(128);
+        expect(server.lookupDemand(base + 127, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        await waitForCompiles(256);
+        expect(server.lookupDemand(base + 350, code, [], 0, 0)).toBeUndefined();
+        await waitForCompiles(384);
+        expect(server.lookupDemand(base + 351, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.stats.errors).toBe(0);
+    } finally {
+        server.close();
+        globalThis.fetch = originalFetch;
+        if (flag) Object.defineProperty(globalThis, "__wwtBoundedWarmDemand", flag);
+        else Reflect.deleteProperty(globalThis, "__wwtBoundedWarmDemand");
         if (location) Object.defineProperty(globalThis, "location", location);
         else Reflect.deleteProperty(globalThis, "location");
     }
