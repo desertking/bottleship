@@ -327,7 +327,7 @@ test("WWT Delphi Trunc preserves the original CPU and stack results", async () =
 
 test("compact relaxed x87 comparisons preserve status, integer flags and stack state", async () => {
     const baseline = await makeMachine("wwt_abi11.wasm", true);
-    const compact = await makeMachine("wwt_abi11.wasm", true, true);
+    const compact = await makeMachine("wwt_abi11_compact.wasm", true, true);
     const values = [-Infinity, -1, -0, 0, Number.MIN_VALUE, 1, Infinity, NaN];
     try {
         expect(compact.compiler.cacheId).not.toBe(baseline.compiler.cacheId);

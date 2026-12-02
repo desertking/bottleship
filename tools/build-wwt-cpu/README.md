@@ -13,12 +13,12 @@ The WebWindows + Wine reference uses unmodified WebWindows commit `5c845c1b45659
 
 The fast and protected compilers apply the upstream instruction coverage on top of the local x87 and masked-store implementations.
 
-To reproduce `wwt_abi11.wasm`, initialize the v86 submodule, install Clang with its wasm32 target, and select Rust 1.99.0 for x86-64 Linux and install its `wasm32-unknown-unknown` target. Use Python 3.12 or newer. The script checks the source archive SHA-256, builds the unmodified compiler with the upstream lockfile and profile, and compares it with the Wine reference before applying the BottleShip patches and rebuilding.
+To reproduce `wwt_abi11_compact.wasm`, initialize the v86 submodule, install Clang with its wasm32 target, and select Rust 1.99.0 for x86-64 Linux and install its `wasm32-unknown-unknown` target. Use Python 3.12 or newer. The script checks the source archive SHA-256, builds the unmodified compiler with the upstream lockfile and profile, and compares it with the Wine reference before applying the BottleShip patches and rebuilding.
 
 ```sh
 rustup toolchain install 1.99.0 --target wasm32-unknown-unknown
 RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c845c1b45659cfb5ed00a0da5d3870025c022f3.tar.gz public/wwt-provider
-sha256sum public/wwt-provider/wwt_abi11.wasm
+sha256sum public/wwt-provider/wwt_abi11_compact.wasm
 ```
 
 The shipped fast compiler SHA-256 is `e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac`.

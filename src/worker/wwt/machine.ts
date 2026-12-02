@@ -22,7 +22,8 @@ const FOREGROUND_DEMAND_WINDOW = 1024;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
-const LATE_PE_COMPILER_HASH = "d331cdc1f1ea4d69caeda9c6564e26afcb86d49b12272c02ab2ccd30e0785997";
+const LATE_PE_COMPILER_HASH = "3cb956ad3eed5e773324f622bf98e36a50c999500950be874f20d23751567cea";
+const LATE_PE_COMPACT_COMPILER_HASH = "d331cdc1f1ea4d69caeda9c6564e26afcb86d49b12272c02ab2ccd30e0785997";
 const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
 const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
@@ -1050,11 +1051,14 @@ export class BottleShipMachine implements WwtMachine {
             const current = () => this.physx === binding && binding.stats.active && !this.guestMmio &&
                 this.canLinkUpstreamImage(bounds) && verifyCurrent();
             if (!current()) return;
+            const compact = this.compiler.compactX87Compare;
+            const provider = compact ? "wwt_abi11_pe_compact.wasm" : "wwt_abi11_pe.wasm";
             this.latePeCompiler ??= WwtCompiler.load(new URL(
-                `${import.meta.env.BASE_URL}wwt-provider/wwt_abi11_pe.wasm`, self.location.href).href, true, false, this.compiler.relaxedX87, this.compiler.compactX87Compare);
+                `${import.meta.env.BASE_URL}wwt-provider/${provider}`, self.location.href).href,
+                true, false, this.compiler.relaxedX87, compact);
             const compiler = await this.latePeCompiler;
             if (compiler.abi.version !== this.abi.version ||
-                compiler.sourceDigest !== LATE_PE_COMPILER_HASH) {
+                compiler.sourceDigest !== (compact ? LATE_PE_COMPACT_COMPILER_HASH : LATE_PE_COMPILER_HASH)) {
                 throw new Error("Unexpected late-bound PE compiler");
             }
             const existing = baselineModule ?? (baselineBytes && await WebAssembly.compile(baselineBytes));
