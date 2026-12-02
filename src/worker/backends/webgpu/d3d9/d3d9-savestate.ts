@@ -9,7 +9,7 @@ import { D3D9PresentationState } from "./presentation";
 import { resolvePixelShaderComPtr, resolveVertexDeclComPtr, resolveVertexShaderComPtr } from "./d3d9-com-objects";
 import { StreamBindingTable, MAX_VERTEX_STREAMS } from "../shared/vertex-streams";
 import { TexturePaletteStore } from "../shared/texture-palette-store";
-import { getD3DTextureLayout, isD3DFloatFormat } from "../shared/texture-formats";
+import { D3DFMT_A16B16G16R16, getD3DTextureLayout, isD3DFloatFormat } from "../shared/texture-formats";
 import { FOURCC_NULL, isDxDepthStencilFormat } from "../shared/dx-format-support";
 import { Logger, LogCategory } from "../../../core/logger";
 import { releaseReadbackStaging, takeReadbackFailure } from "../shared/gpu-readback";
@@ -346,7 +346,7 @@ const copyOfLevel = (data: Uint8Array): Uint8Array => {
 
 export function isReadableRenderTargetFormat(format: number): boolean {
     return format === 21 || format === 22 || format === 23 || format === 24 || format === 25 || format === 26 || format === 30
-        || isD3DFloatFormat(format);
+        || format === D3DFMT_A16B16G16R16 || isD3DFloatFormat(format);
 }
 
 export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTexture | null {

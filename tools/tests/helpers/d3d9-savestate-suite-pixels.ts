@@ -89,6 +89,22 @@ export function defineD3D9PixelSuite(split = false): void {
             expect(seeded.data).toEqual(before);
         });
 
+        test.skipIf(split)("round-trips an A16B16G16R16 target backed by 8-bit GPU storage", async () => {
+            const { r } = await sceneRig();
+            await ok(r, "IDirect3DDevice9_CreateTexture", r.devicePtr, 3, 2, 1, 1, 36, 0, 0x300, 0);
+            const ptr = r.u32(0x300);
+            const target = () => {
+                const store = priv(r.device).textures;
+                return store.getGpuTexture(store.getIndex(ptr)) as FakeTexture;
+            };
+            const before = Uint8Array.from({ length: 24 }, (_, i) => (i * 19) & 255);
+            target().data.set(before);
+            const first = await capture(r);
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, first.saved, first.graph);
+            expect(target().data).toEqual(before);
+        });
+
         test.skipIf(split)("restores an R32F render target with its native pixel bytes", async () => {
             const { r } = await sceneRig();
             const original = getD3D9FloatCapabilityContract();

@@ -5240,9 +5240,14 @@ export class D3D9Device {
         const dstIs565 = dstFormat === 23;
         const dstIs1555 = dstFormat === 24 || dstFormat === 25;
         const dstIs4444 = dstFormat === 26 || dstFormat === 30;
+        const dstIsUnorm16 = dstFormat === D3DFMT_A16B16G16R16;
         const float = isD3DFloatFormat(dstFormat) ? resolveD3D9FloatTexturePolicy(dstFormat) : null;
+        if (dstIsUnorm16 && !["rgba8unorm", "bgra8unorm", "rgba8unorm-srgb", "bgra8unorm-srgb"].includes(gpuTex.format)) {
+            return false;
+        }
         if (float ? !float.supported || float.gpuFormat !== gpuTex.format
-            : isD3DFloatFormat(this.textures.getFormat(srcIdx)) || !(dstIs32 || dstIs565 || dstIs1555 || dstIs4444)) {
+            : isD3DFloatFormat(this.textures.getFormat(srcIdx))
+                || !(dstIs32 || dstIs565 || dstIs1555 || dstIs4444 || dstIsUnorm16)) {
             Logger.warn(LogCategory.D3D9,
                 `texture readback: no conversion for D3D format ${dstFormat} — refusing rather ` +
                 `than leaving the guest to read pixels nobody wrote`);
@@ -5298,6 +5303,21 @@ export class D3D9Device {
                         dstData[d + 1] = mapped[s + 1];
                         dstData[d + 2] = mapped[s + rOff];
                         dstData[d + 3] = mapped[s + 3];
+                    }
+                }
+            } else if (dstIsUnorm16) {
+                // This target renders into the backend's 8-bit color format. Expand each
+                // channel into the guest's little-endian 16-bit layout without changing
+                // the normalized value, so restoring it gives the same GPU pixels.
+                const out = new DataView(dstData.buffer, dstData.byteOffset, dstData.byteLength);
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        const src = y * padded + x * 4;
+                        const dst = y * dstPitch + x * 8;
+                        out.setUint16(dst, mapped[src + rOff]! * 257, true);
+                        out.setUint16(dst + 2, mapped[src + 1]! * 257, true);
+                        out.setUint16(dst + 4, mapped[src + bOff]! * 257, true);
+                        out.setUint16(dst + 6, mapped[src + 3]! * 257, true);
                     }
                 }
             } else {
