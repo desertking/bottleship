@@ -173,7 +173,7 @@ export class WwtCompiler {
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
         guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false,
-        callEntries: number[] = []): Uint8Array<ArrayBuffer> {
+        callEntries: number[] = [], explicitMemoryChecks = false): Uint8Array<ArrayBuffer> {
         if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
             throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
         }
@@ -196,7 +196,7 @@ export class WwtCompiler {
                 args.setUint32(offset + 4, 0, true);
             }
             const baseFlags = this.flags(guestLimit, guestMmio);
-            const flags = (callEntries.length ? baseFlags & ~FLAG_MEM_TRAPS : baseFlags) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
+            const flags = (callEntries.length || explicitMemoryChecks ? baseFlags & ~FLAG_MEM_TRAPS : baseFlags) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
                 | (relocatedRam && this.relaxedX87 ? FLAG_STAGED_RELAXED_X87 : 0)
                 | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, base, entries, entryCount,
