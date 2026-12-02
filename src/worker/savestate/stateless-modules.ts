@@ -15,6 +15,7 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     winhttp: 'the proxy configuration stub returns failure without writing or opening a handle',
     dpnhpast: 'the versioned system DLL is a synthetic PE placeholder with no HLE exports or host resources',
     crypt32: 'certificate and message calls fail or answer fixed values; no store or context is opened',
+    bcrypt: 'system RNG writes into guest memory and keeps no algorithm handles or RNG state',
     winspool: 'OpenPrinter fails and the queries answer fixed values; no printer handle exists',
     hid: 'HidD queries answer fixed data; no device is opened',
     riched32: 'registers the RichEdit window classes at init into the user32 class table; rich edit windows are user32 system controls, CreateTextServices and DllGetClassObject fail',

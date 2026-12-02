@@ -29,6 +29,7 @@ import { GdiPlus } from "../../../src/worker/modules/gdiplus";
 import { ImageHlp } from "../../../src/worker/modules/imagehlp";
 import { Imm32 } from "../../../src/worker/modules/imm32";
 import { Msacm32 } from "../../../src/worker/modules/msacm32";
+import { Msvcp90 } from "../../../src/worker/modules/msvcp90";
 import { Msvcrt } from "../../../src/worker/modules/msvcrt";
 import { Msvfw32 } from "../../../src/worker/modules/msvfw32";
 import { Ole32 } from "../../../src/worker/modules/ole32";
@@ -79,7 +80,7 @@ export function registerGoldenParticipants() {
     for (const owner of [
         new Avifil32(), new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new DbgHelp(),
         new DInput(), new DMusic(), new DPlayX(), dsound, new GdiPlus(),
-        new ImageHlp(), new Imm32(), new Msacm32(), new Msvcrt(), new Msvfw32(),
+        new ImageHlp(), new Imm32(), new Msacm32(), new Msvcp90(), new Msvcrt(), new Msvfw32(),
         new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),
         new WinMM(), new XInput1_3(),
     ]) owner.registerSavestate();

@@ -20,11 +20,12 @@ const MODULES: Record<string, () => Promise<object>> = {
     wininet: async () => new (await import("../../src/worker/modules/wininet")).Wininet(),
     iphlpapi: async () => new (await import("../../src/worker/modules/iphlpapi")).Iphlpapi(),
     crypt32: async () => new (await import("../../src/worker/modules/crypt32")).Crypt32(),
+    bcrypt: async () => new (await import("../../src/worker/modules/bcrypt")).BCrypt(),
+    rpcrt4: async () => new (await import("../../src/worker/modules/rpcrt4")).Rpcrt4(),
     winspool: async () => new (await import("../../src/worker/modules/winspool")).Winspool(),
     hid: async () => new (await import("../../src/worker/modules/hid")).Hid(),
     riched32: async () => new (await import("../../src/worker/modules/riched32")).Riched32(),
     msftedit: async () => new (await import("../../src/worker/modules/riched32")).Msftedit(),
-    rpcrt4: async () => new (await import("../../src/worker/modules/rpcrt4")).Rpcrt4(),
     oledlg: async () => new (await import("../../src/worker/modules/oledlg")).Oledlg(),
     shell32: async () => new (await import("../../src/worker/modules/shell32")).Shell32(),
     advapi32: async () => new (await import("../../src/worker/modules/advapi32")).Advapi32(),
@@ -48,6 +49,11 @@ describe("stateless modules", () => {
         for (const [name, make] of Object.entries(MODULES)) {
             const instance = await make();
             const extra = Object.keys(instance).filter(k => !HOST_FIELDS.has(k));
+            if (name === "bcrypt") {
+                expect(extra).toEqual(["random"]);
+                expect(Reflect.get(instance, "random")).toBeInstanceOf(Uint8Array);
+                continue;
+            }
             if (name === "iphlpapi") {
                 const { lanNetwork } = await import("../../src/worker/net/lan-network");
                 expect(extra).toEqual(["network"]);
