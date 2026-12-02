@@ -419,7 +419,7 @@ describe("schema pin and mutation", () => {
             "dispatcher": { version: 2, schemaHash: "60ed80f21cfdf1fa" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
             "cpu": { version: 1, schemaHash: "4aad346ee75f6054" },
-            "window-manager": { version: 1, schemaHash: "0a7d493b700e7f53" },
+            "window-manager": { version: 2, schemaHash: "fe8c3365611a98f5" },
             "message-queue": { version: 1, schemaHash: "58fb335bdd9764ed" },
             "user32": { version: 4, schemaHash: "f797c5950ec4a4bf" },
             "user32-timers": { version: 2, schemaHash: "ba3ad8089d775350" },
