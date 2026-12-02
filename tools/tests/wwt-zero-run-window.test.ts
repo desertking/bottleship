@@ -67,6 +67,47 @@ test("fast demand translation limits dynamic code and invalidates straddling ins
     }
 });
 
+test("a split demand miss keeps the foreground window when it calls a demand-compiled neighbor", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const callee = CODE + 0x80;
+        machine.codeEnd = () => CODE + 0x2000;
+        machine.canWriteCode = () => false;
+        // The pool is usable but busy, so the foreground budget still applies.
+        Object.assign(machine, { demandCompiler: { available: true, hasIdleWorker: false, dispose() {} } });
+        memory.set([0xb8, 41, 0, 0, 0, 0xc3], callee);
+        memory.set([0xe8, 0, 0, 0, 0, 0x40, 0xc3], CODE);
+        view.setInt32(CODE + 1, callee - (CODE + 5), true);
+        const call = (pc: number) => {
+            view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+            view.setUint32(cpu + GPR + 16, STACK, true);
+            view.setUint32(STACK, machine.stopAddress, true);
+            expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+            return view.getUint32(cpu + GPR, true);
+        };
+        expect(call(callee)).toBe(41);
+
+        const foreground: number[][] = [];
+        const translate = compiler.translate.bind(compiler);
+        compiler.translate = (bytes, ...args) => {
+            if (args[0] === CODE) foreground.push([bytes.length, args[4]]);
+            return translate(bytes, ...args);
+        };
+        expect(call(CODE)).toBe(42);
+        expect(foreground).toEqual([[1024, 0]]);
+        expect(machine.translationStats.bundledCallRegions).toBe(0);
+    } finally {
+        machine.dispose();
+    }
+});
+
 test("a browser compilation failure retries demand translation with a smaller window", async () => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);

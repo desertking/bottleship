@@ -806,7 +806,9 @@ export class BottleShipMachine implements WwtMachine {
                     this.warmPackage!.stats.errors++;
                 }
             }
-            if (tryWarm && this.wallClock && !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
+            // A split miss budgets only the short foreground window. Building an
+            // optimized call region here would bypass that window and its worker job.
+            if (tryWarm && !split && this.wallClock && !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
                 const page = address >>> 12;
                 const regionEnd = Math.min(end, (page + 1) * PAGE);
                 const owners = this.demandBySource.get(page);
