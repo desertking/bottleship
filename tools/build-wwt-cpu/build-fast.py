@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--late-bound-pe", action="store_true")
     parser.add_argument("--compact-x87-compare", action="store_true")
     parser.add_argument("--indirect-cache", action="store_true")
+    parser.add_argument("--code-page-bits", action="store_true")
     parser.add_argument("--combined-split", action="store_true")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="use an existing cargo-vendor directory")
@@ -38,6 +39,8 @@ def main():
 
     if sha256(args.archive) != SHA256:
         parser.error(f"archive checksum mismatch for {REVISION}")
+    if args.code_page_bits and (args.indirect_cache or args.compact_x87_compare or args.late_bound_pe or args.combined_split):
+        parser.error("--code-page-bits builds the standalone page-bit compiler")
     if args.indirect_cache and (args.compact_x87_compare or args.late_bound_pe or args.combined_split):
         parser.error("--indirect-cache builds the standalone demand compiler")
 
@@ -78,6 +81,8 @@ def main():
         patches = PATCHES + [ROOT / "abi11-x87-compact-compare.patch"] if args.compact_x87_compare else PATCHES
         if args.indirect_cache:
             patches = patches + [ROOT / "abi11-indirect-cache.patch"]
+        if args.code_page_bits:
+            patches = patches + [ROOT / "abi11-code-page-bits.patch"]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:
@@ -93,6 +98,8 @@ def main():
             name += "_compact"
         if args.indirect_cache:
             name += "_ic"
+        if args.code_page_bits:
+            name += "_page_bits"
         dest = args.output / (name + ".wasm")
         shutil.copyfile(artifact, dest)
         print(f"BottleShip ABI11 SHA-256 {sha256(dest)}  {dest}", flush=True)

@@ -411,6 +411,10 @@ export class BottleShipMachine implements WwtMachine {
         if (this.demandBySource.has(page) || this.linkedPeBySource.has(page) ||
             [...(this.entriesByPage.get(page) ?? [])].some(pc => this.jumpAliases.has(pc))) return;
         this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
+        if (this.compiler.codePageBits) {
+            const previous = (page - 1) & (PAGE_COUNT - 1);
+            this.bytes[this.storeMap + previous] &= ~STORE_MAP_CODE_NEXT;
+        }
         this.writableCodePages.delete(page);
     }
 
@@ -640,6 +644,7 @@ export class BottleShipMachine implements WwtMachine {
             this.writeLookupWord(l2 / 4 + (pc & (PAGE - 1)), 0);
             this.entriesByPage.get(page)?.delete(pc);
         }
+        if (this.compiler.codePageBits) this.clearUnusedCodePage(page);
     }
 
     private removeJumpAliasesForWrite(start: number, end: number): boolean {
@@ -1365,14 +1370,17 @@ export class BottleShipMachine implements WwtMachine {
 
     private markCodePage(page: number): void {
         this.bytes[this.storeMap + page] |= STORE_MAP_CODE;
+        // A write starting on the preceding page can straddle into this
+        // code page. Keep that uncommon range check inside the map slow path.
+        if (this.compiler.codePageBits) {
+            const previous = (page - 1) & (PAGE_COUNT - 1);
+            this.bytes[this.storeMap + previous] |= STORE_MAP_CODE_NEXT;
+        } else if (page > 0 && !this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
+            this.bytes[this.storeMap + page - 1] |= STORE_MAP_CODE_NEXT;
+        }
         if (this.wallClock && this.isWritableCodePage(page) && !this.writableCodePages.has(page)) {
             this.writableCodePages.add(page);
             this.publishCodeWritePolicy();
-        }
-        // A write starting on the preceding page can straddle into this
-        // code page. Keep that uncommon range check inside the map slow path.
-        if (page > 0 && !this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
-            this.bytes[this.storeMap + page - 1] |= STORE_MAP_CODE_NEXT;
         }
     }
 

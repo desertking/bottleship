@@ -75,6 +75,7 @@ interface TranslatorExports {
     wwt_x87_result?(): number;
     wwt_abi(): number;
     wwt_indirect_cache?(): void;
+    wwt_code_page_bits?(): void;
     wwt_guest_offset_version?(): number;
     wwt_pe_aot_policy_version?(): number;
     wwt_translate_pe: TranslatePe;
@@ -91,6 +92,7 @@ export class WwtTranslationStackOverflow extends Error {}
 export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
+    readonly codePageBits: boolean;
     get supportsIndirectCache(): boolean { return typeof this.wasm.wwt_indirect_cache === "function"; }
     readonly cacheId: string;
     private wasm: TranslatorExports;
@@ -104,6 +106,7 @@ export class WwtCompiler {
         private readonly inlinePageWalk: boolean, readonly sourceDigest: string, readonly relaxedX87: boolean,
         private readonly peProgress?: PeProgressSink, variantCacheId?: string, readonly compactX87Compare = false) {
         this.wasm = this.instantiate();
+        this.codePageBits = typeof this.wasm.wwt_code_page_bits === "function";
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
         this.cacheId = this.abi.version === 11 ? variantCacheId ?? sourceDigest : sourceDigest;
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
