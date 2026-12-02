@@ -7,7 +7,7 @@ import { noteBootIdentity } from '../../src/worker/savestate/host';
 import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import {
-    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, stageStartImage, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, type StartImageIo,
+    START_IMAGE_SLOT, exportStartImage, markStartImageFailed, prefetchPackedStartImage, stageStartImage, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, type StartImageIo,
 } from '../../src/worker/savestate/start-image';
 
 const KEY: CompatibilityKey = { buildSha: 'b', contentHash: 'c', configHash: 'f', bootLayout: 'l', participants: { cpu: { version: 1, schemaHash: 'x' } } };
@@ -61,6 +61,42 @@ describe('start image', () => {
         for (const [hash] of out.manifest.chunks) expect(await v.chunks.get(hash)).toEqual(await src.chunks.get(hash));
         const again = await stageStartImage(v.io, key, 'ov');
         expect(again).toMatchObject({ kind: 'staged', downloaded: 0 });
+    });
+
+    it('starts packed image downloads before staging and reuses the pending request', async () => {
+        const { key, out, served } = await serve();
+        const pack = new Uint8Array(303);
+        let offset = 0;
+        const items: Array<[string, number, number]> = [];
+        for (const [hash, bytes] of out.manifest.chunks) {
+            pack.set(served.get(`chunks/${hash}`)!, offset);
+            items.push([hash, offset, bytes]);
+            offset += bytes;
+        }
+        const hash = await sha256Hex(pack);
+        out.manifest.packs = [{ hash, bytes: pack.byteLength, items }];
+        served.set(`${key}.json`, new TextEncoder().encode(JSON.stringify(out.manifest)));
+        const v = await visitor(served);
+        const regularFetch = v.io.fetchBytes;
+        let release!: () => void;
+        const downloaded = new Promise<void>(resolve => { release = resolve; });
+        let requested!: () => void;
+        const pending = new Promise<void>(resolve => { requested = resolve; });
+        const prefetch = prefetchPackedStartImage(key, async (file, limit) => {
+            if (file !== `packs/${hash}`) return regularFetch(file, limit);
+            requested();
+            await downloaded;
+            return pack;
+        });
+        await pending;
+        expect(v.pending).toEqual([]);
+        expect(await v.store.read(START_IMAGE_SLOT)).toBeNull();
+        v.io.fetchBytes = async (file, limit) => await prefetch.take(file, limit) ?? regularFetch(file, limit);
+        const staging = stageStartImage(v.io, key, 'ov');
+        release();
+        expect(await staging).toMatchObject({ kind: 'staged', downloaded: 3 });
+        expect(v.fetched).toEqual([`${key}.json`, `${key}.bss`]);
+        prefetch.stop();
     });
 
     it('keeps the registry with the slot and protects different local registry values', async () => {

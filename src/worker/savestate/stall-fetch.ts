@@ -19,6 +19,7 @@ export interface StallFetchOptions {
     stallMs?: number;
     attempts?: number;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
     onRetry?: (attempt: number, error: unknown) => void;
     onBytes?: (bytes: number) => void;
 }
@@ -29,7 +30,7 @@ export async function fetchStartImageBytes(url: string, file: string, limit: num
         try {
             return await fetchOnce(url, file, limit, options);
         } catch (e) {
-            if (attempt >= attempts || !retryable(e)) throw e;
+            if (options.signal?.aborted || attempt >= attempts || !retryable(e)) throw e;
             options.onRetry?.(attempt, e);
         }
     }
@@ -43,6 +44,8 @@ async function fetchOnce(url: string, file: string, limit: number, options: Stal
     const stallMs = options.stallMs ?? START_IMAGE_STALL_MS;
     const doFetch = options.fetchImpl ?? fetch;
     const controller = new AbortController();
+    const signal = options.signal;
+    signal?.throwIfAborted();
     let stalled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cancelBody: (() => void) | undefined;
@@ -52,6 +55,8 @@ async function fetchOnce(url: string, file: string, limit: number, options: Stal
     };
     const requestUrl = new URL(url);
     if (file.endsWith('.json')) requestUrl.searchParams.set('fresh', String(Date.now()));
+    const abort = () => { controller.abort(signal?.reason); cancelBody?.(); };
+    signal?.addEventListener('abort', abort, { once: true });
     arm();
     try {
         const r = await doFetch(requestUrl.href, { cache: 'no-cache', redirect: 'manual', signal: controller.signal });
@@ -67,6 +72,7 @@ async function fetchOnce(url: string, file: string, limit: number, options: Stal
         if (!r.body) {
             const bytes = new Uint8Array(await r.arrayBuffer());
             if (bytes.length > limit) throw new FileTooLarge(file);
+            options.onBytes?.(bytes.length);
             return bytes;
         }
         const declared = Number(r.headers.get('content-length'));
@@ -84,6 +90,7 @@ async function fetchOnce(url: string, file: string, limit: number, options: Stal
                 arm();
                 const { done, value } = await reader.read();
                 if (stalled) throw new FetchStalled(file, stallMs);
+                signal?.throwIfAborted();
                 if (done) break;
                 length += value.length;
                 if (length > limit) throw new FileTooLarge(file);
@@ -104,5 +111,6 @@ async function fetchOnce(url: string, file: string, limit: number, options: Stal
         throw e;
     } finally {
         if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
     }
 }

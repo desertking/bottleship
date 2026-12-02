@@ -109,6 +109,51 @@ function parseManifest(bytes: Uint8Array, key: string): StartImageManifest {
     return m;
 }
 
+// Keep speculative data in this boot only. The regular stager still validates the
+// manifest, slot, pack hashes and compatibility before it writes any game state.
+const PREFETCH_BUDGET = 64 << 20;
+type FetchImageFile = StartImageIo['fetchBytes'];
+
+export function prefetchPackedStartImage(key: string, fetchBytes: FetchImageFile) {
+    const requests = new Map<string, { limit: number; bytes: Promise<Uint8Array | null> }>();
+    let staging = false;
+    const start = (file: string, limit: number) => {
+        const bytes = fetchBytes(file, limit).catch(() => null);
+        requests.set(file, { limit, bytes });
+        return bytes;
+    };
+    void (async () => {
+        const raw = await start(`${key}.json`, MAX_MANIFEST_BYTES);
+        if (!raw || staging) return;
+        const manifest = parseManifest(raw, key);
+        const packs = Array.isArray(manifest.packs) ? manifest.packs : [];
+        const seen = new Set<string>();
+        let remaining = PREFETCH_BUDGET;
+        const batch = packs.filter(pack => {
+            if (!pack || !isChunkHash(pack.hash) || seen.has(pack.hash) ||
+                !Number.isInteger(pack.bytes) || pack.bytes <= 0 || pack.bytes > remaining) return false;
+            seen.add(pack.hash);
+            remaining -= pack.bytes;
+            return true;
+        }).sort((a, b) => b.bytes - a.bytes);
+        await inLanes(batch, FETCH_LANES, async pack => {
+            if (!staging) await start(`packs/${pack.hash}`, pack.bytes);
+        });
+    })().catch(() => undefined);
+    return {
+        async take(file: string, limit: number): Promise<Uint8Array | null> {
+            staging = true;
+            const request = requests.get(file);
+            requests.delete(file);
+            return request?.limit === limit ? request.bytes : null;
+        },
+        stop(): void {
+            staging = true;
+            requests.clear();
+        },
+    };
+}
+
 async function importImageFiles(io: StartImageIo, entries?: StartImageFile[]): Promise<number> {
     if (!entries?.length) return 0;
     if (!io.importFiles) throw new Error('start image carries game files, but this boot cannot write them');

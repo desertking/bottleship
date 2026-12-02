@@ -18,8 +18,8 @@ import type { CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
-import { gameBaseUrl } from '../../deployment-config';
-import { exportStartImage, markStartImageFailed, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, START_IMAGE_SLOT, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
+import { gameBaseUrl, type DeploymentConfig } from '../../deployment-config';
+import { exportStartImage, markStartImageFailed, prefetchPackedStartImage, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, START_IMAGE_SLOT, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
 
 declare const __BUILD_SHA__: string;
 
@@ -554,19 +554,50 @@ function startImageFileUrl(gameId: string, file: string): string | null {
     try { return new URL(gameBase ? path : `../${path}`, base).href; } catch { return null; }
 }
 
-async function fetchStartImageFile(gameId: string, file: string, limit: number): Promise<Uint8Array | null> {
+async function fetchStartImageFile(gameId: string, file: string, limit: number, signal?: AbortSignal, onBytes = noteStartImageBytes): Promise<Uint8Array | null> {
     const url = startImageFileUrl(gameId, file);
     if (!url) return null;
     return fetchStartImageBytes(url, file, limit, {
         onRetry: (attempt, error) => Logger.warn(LogCategory.SYSTEM, `[STARTIMAGE] ${file}: attempt ${attempt} failed (${String(error)}), retrying`),
-        onBytes: noteStartImageBytes,
+        signal, onBytes,
     });
+}
+
+export function prefetchStartImage(hint: DeploymentConfig['startImagePrefetch']) {
+    if (typeof hint?.gameId !== 'string' || typeof hint.key !== 'string' || !/^[a-f0-9]{16}$/.test(hint.key)) return;
+    const { gameId, key } = hint;
+    const controller = new AbortController();
+    let joined = false;
+    let received = 0;
+    const prefetch = prefetchPackedStartImage(key, (file, limit) =>
+        fetchStartImageFile(gameId, file, limit, controller.signal, bytes => {
+            if (joined) noteStartImageBytes(bytes);
+            else received += bytes;
+        }));
+    const stop = (): void => {
+        prefetch.stop();
+        controller.abort();
+    };
+    return {
+        stop,
+        join(actualGame: string, keys: readonly string[]) {
+            if (gameId !== actualGame || !keys.includes(key)) {
+                stop();
+                return undefined;
+            }
+            joined = true;
+            noteStartImageBytes(received);
+            return prefetch.take;
+        },
+    };
 }
 
 export async function stageStartImageAtEntry(
     freshWorker: boolean, ownRegistry?: PersistedRegistryState | null, legacyMemoryBytes?: number,
+    prefetch?: ReturnType<typeof prefetchStartImage>,
 ): Promise<StartImageOutcome> {
     stagedStartImage = null;
+    startImageOutcome = null;
     startImageStaging = null;
     startImageReceived = { bytes: 0, postedAt: 0 };
     if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
@@ -589,8 +620,9 @@ export async function stageStartImageAtEntry(
                     return { kind: 'skipped', reason: 'a saved game was requested' };
                 }
             }
+            const take = prefetch?.join(identity.gameId, keys);
             return stageStartImageCandidates({
-                fetchBytes: (file, limit) => fetchStartImageFile(identity.gameId, file, limit),
+                fetchBytes: async (file, limit) => await take?.(file, limit) ?? fetchStartImageFile(identity.gameId, file, limit),
                 store: await gameStore(game),
                 gameDir: dir,
                 verifySlot: (bytes) => {

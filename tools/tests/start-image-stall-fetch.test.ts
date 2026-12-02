@@ -59,6 +59,16 @@ describe('start image fetch follows progress, not wall time', () => {
         expect(f.calls()).toBe(2);
     });
 
+    it('cancels a speculative request without retrying when the boot no longer needs it', async () => {
+        const abort = new AbortController();
+        const f = fakeFetch(() => new Response(slowBody([new Uint8Array(8)], 1, 1)));
+        const bytes = fetchStartImageBytes(URL_, 'packs/abc', 100, {
+            signal: abort.signal, fetchImpl: f.impl, onBytes: () => abort.abort(),
+        });
+        await expect(bytes).rejects.toMatchObject({ name: 'AbortError' });
+        expect(f.calls()).toBe(1);
+    });
+
     it('does not retry a file that is larger than announced or an HTTP error', async () => {
         const big = fakeFetch(() => new Response(slowBody([new Uint8Array(600), new Uint8Array(600)], 1)));
         await expect(fetchStartImageBytes(URL_, 'packs/abc', 1000, { stallMs: 50, fetchImpl: big.impl })).rejects.toBeInstanceOf(FileTooLarge);

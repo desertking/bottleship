@@ -28,6 +28,8 @@ export interface DeploymentConfig {
     /** Set false to disable background AOT page seeding for this deployment. */
     aotPageSeed?: boolean;
     wwtWarm?: string;
+    /** Optional hint for downloading packed start-image files during a URL bundle load. */
+    startImagePrefetch?: { gameId: string; key: string };
     wwtWarmCompiler?: "4b9e181e";
     /** Keep bulk WWT demand artifacts off the first-frame network path. */
     wwtWarmDeferDemand?: boolean;

@@ -6,7 +6,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
+import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, prefetchStartImage, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerChildWorkingDirectory, registerCoreParticipants } from "./savestate/core-participants";
@@ -1831,7 +1831,17 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     requestAnimationFrame(drawPlaceholder);
   }
 
+  let startImagePrefetch: ReturnType<typeof prefetchStartImage>;
   try {
+    // The deployment hint starts the network read before the WGB is available.
+    // The loaded bundle still decides which start image can be restored.
+    const deploymentConfig = loadDeploymentConfig();
+    if (payload.url && !prepared && bootsInThisWorker === 1 && !payload.skipStartImage) {
+      const deployment = await deploymentConfig;
+      if (startImageFirst(deployment, false, bootsInThisWorker) && deployment.startImagePrefetch) {
+        startImagePrefetch = prefetchStartImage(deployment.startImagePrefetch);
+      }
+    }
     // NOTE: the writable overlay is opened AFTER the bundle's gameId is known (per-game container,
     // see below) — it can't be rooted before we know which game's container to open.
     bootMark("pre-overlay");
@@ -2068,7 +2078,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
     // closed and re-rooted so game B never sees game A's files (#5 isolation). Registry persistence
     // (below) keys by this same gameId.
-    const deployment = await loadDeploymentConfig();
+    const deployment = await deploymentConfig;
     const gameBase = gameBaseUrl();
     const warmUrl = payload.wwtWarm ?? (deployment.wwtWarm && gameBase
       ? new URL(deployment.wwtWarm, gameBase).href : undefined);
@@ -2546,7 +2556,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         const legacyImageRam = !preparedBoot?.legacyImageRam && configuredRam !== EMU_MEMORY_SIZE &&
           system.process?.v86 instanceof WwtEmulator ? EMU_MEMORY_SIZE : undefined;
         const image = await stageStartImageAtEntry(
-          bootsInThisWorker === 1 && !payload.skipStartImage, persistedState, legacyImageRam,
+          bootsInThisWorker === 1 && !payload.skipStartImage, persistedState, legacyImageRam, startImagePrefetch,
         );
         (globalThis as Record<string, unknown>).__bsStartImage = image;
         if (image.kind === "resize") {
@@ -2702,6 +2712,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     (globalThis as { __wgbBlockCache?: unknown }).__wgbBlockCache = undefined;
     WgbCache.releaseMountedSource();
     self.postMessage({ type: "error", message: "bundle load failed: " + error.message });
+  } finally {
+    startImagePrefetch?.stop();
   }
 };
 
