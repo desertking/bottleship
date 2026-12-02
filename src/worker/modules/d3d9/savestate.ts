@@ -218,6 +218,7 @@ const {
     renderTargetShadowSerials: _serials,
     renderTargetWriteLedger: _ledger,
     skipCleanLockReadback: _skip,
+    depthSamplingViews: _depthSamplingViews,
     ...persistedDeviceFields
 } = D3D9_DEVICE_FIELDS;
 

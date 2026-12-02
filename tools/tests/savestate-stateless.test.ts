@@ -3,6 +3,7 @@ import { mprModule } from "../../src/worker/api/mpr.api";
 import { STATELESS_MODULES } from "../../src/worker/savestate/stateless-modules";
 import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
 import { newObjectGraph } from "../../src/worker/savestate/object-codecs";
+import { HLE_SYSTEM_DLL_NAMES } from "../../src/worker/core/hle-system-catalog";
 
 const HOST_FIELDS = new Set(["name", "exports", "process"]);
 
@@ -22,6 +23,8 @@ const MODULES: Record<string, () => Promise<object>> = {
     winspool: async () => new (await import("../../src/worker/modules/winspool")).Winspool(),
     hid: async () => new (await import("../../src/worker/modules/hid")).Hid(),
     riched32: async () => new (await import("../../src/worker/modules/riched32")).Riched32(),
+    msftedit: async () => new (await import("../../src/worker/modules/riched32")).Msftedit(),
+    rpcrt4: async () => new (await import("../../src/worker/modules/rpcrt4")).Rpcrt4(),
     oledlg: async () => new (await import("../../src/worker/modules/oledlg")).Oledlg(),
     shell32: async () => new (await import("../../src/worker/modules/shell32")).Shell32(),
     advapi32: async () => new (await import("../../src/worker/modules/advapi32")).Advapi32(),
@@ -31,11 +34,14 @@ const DESCRIPTORS = {
     dnsapi: async () => (await import("../../src/worker/api/dnsapi.api")).dnsapiModule,
     oleacc: async () => (await import("../../src/worker/api/oleacc.api")).oleaccModule,
     winhttp: async () => (await import("../../src/worker/api/winhttp.api")).winhttpModule,
+    uiautomationcore: async () => (await import("../../src/worker/api/uiautomationcore.api")).uiautomationcoreModule,
 };
 
 describe("stateless modules", () => {
-    test("every declared module has an instance check here", () => {
-        expect([...Object.keys(MODULES), ...Object.keys(DESCRIPTORS), "mpr"].sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
+    test("every declared module has a coverage check here", () => {
+        expect(HLE_SYSTEM_DLL_NAMES.has("dpnhpast")).toBe(true);
+        expect([...Object.keys(MODULES), ...Object.keys(DESCRIPTORS), "mpr", "dpnhpast"].sort())
+            .toEqual(Object.keys(STATELESS_MODULES).sort());
     });
 
     test("declared module instances only hold the expected host references", async () => {
