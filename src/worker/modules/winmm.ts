@@ -18,7 +18,6 @@ import { System } from "../core/system";
 import { Mem } from "../core/memory/mem-accessor";
 import { Marshaler } from "../core/memory/marshaler";
 import { TimerKind } from "../core/scheduler/types";
-import { setTimerHandler } from "../core/scheduler/timer-wheel";
 import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -891,21 +890,6 @@ export class WinMM implements IModule {
         coalescedPeriods: 0,
     };
     private timerCallbackDrainCount = 0;
-
-    constructor() {
-        setTimerHandler(TimerKind.WINMM_TIMER, (_owner, _arg, wheelId) => {
-            const timer = this.timersByWheel.get(wheelId);
-            if (!timer) return;
-            if (!timer.isPeriodic && !timer.collapsedSelfRearm) this.timersByWheel.delete(wheelId);
-            this.onTimerFire(timer);
-        });
-        setTimerHandler(TimerKind.WAVEOUT_COMPLETION, (hwo, _arg, wheelId) => {
-            const device = this.waveOutDevices.get(hwo);
-            if (!device || device.completionPollerId !== wheelId) return;
-            this.syncGuestToSab(device);
-            this.checkCompletions(device);
-        });
-    }
 
     private armTimerWheel(timer: WinMMTimer, delayMs: number, periodic: boolean, now: number): void {
         this.timersByWheel.delete(timer.wheelId);
@@ -1813,6 +1797,21 @@ export class WinMM implements IModule {
     }
 
     initialize(process: Process): void {
+        // The closures own this launch's timers. Bind before restoring the wheel.
+        const wheel = System.getInstance().scheduler?.timerWheel;
+        wheel?.bind(TimerKind.WINMM_TIMER, (_owner, _arg, wheelId) => {
+            const timer = this.timersByWheel.get(wheelId);
+            if (!timer) return;
+            if (!timer.isPeriodic && !timer.collapsedSelfRearm) this.timersByWheel.delete(wheelId);
+            this.onTimerFire(timer);
+        });
+        wheel?.bind(TimerKind.WAVEOUT_COMPLETION, (hwo, _arg, wheelId) => {
+            const device = this.waveOutDevices.get(hwo);
+            if (!device || device.completionPollerId !== wheelId) return;
+            this.syncGuestToSab(device);
+            this.checkCompletions(device);
+        });
+
         if (savestatesEnabled()) this.registerSavestate();
 
         this.exports["timeGetTime"] = () => {
