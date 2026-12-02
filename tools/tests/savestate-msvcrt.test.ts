@@ -117,6 +117,7 @@ describe("msvcrt participant", () => {
             bootAddresses: base.bootAddresses,
             files: [[3, { path: "C:\\sound\\title.ogg", position: 4096, access: 0x80000000, source: "rom", sequential: false }]],
             streams: [[0x70000000, { fd: 3, ungetChar: -1, ungetWide: null, wideRead: false, text: false, eof: false, err: false, structPtr: 0x70000000, bufPtr: null }]],
+            fileMutexes: [[0x70000000, 0x1008]],
         };
         expect(Object.keys(values).sort()).toEqual(Object.keys(base).sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof MsvcrtState, unknown]>) {
@@ -287,7 +288,7 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 3, schemaHash: "390386ea6bb9e328" });
+        expect(schema).toEqual({ version: 4, schemaHash: "add3811bd8f9fcc7" });
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {

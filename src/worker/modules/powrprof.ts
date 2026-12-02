@@ -2,6 +2,7 @@ import { GUEST_NUMBER_OF_PROCESSORS } from "../core/guest-cpu-identity";
 import { isValidUserAddress } from "../core/memory/address-guard";
 import { Mem } from "../core/memory/mem-accessor";
 import type { IModule } from "../core/module";
+import type { Process } from "../core/process";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 
 const PROCESSOR_INFORMATION = 11;
@@ -39,5 +40,5 @@ export class Powrprof implements IModule {
     name = "powrprof";
     exports = { CallNtPowerInformation: callNtPowerInformation };
 
-    initialize(): void {}
+    initialize(_process: Process): void {}
 }

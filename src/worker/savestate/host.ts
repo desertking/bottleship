@@ -156,7 +156,8 @@ export async function noteBootIdentity(input: {
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
         !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports]);
     const previousD3dxThunks = withoutExports(thunks, beforeClrHost);
-    if (previousD3dxThunks.length !== thunks.length || modules.length !== previousModules.length) {
+    if (previousD3dxThunks.some(([, name]) => exportKey(name).startsWith('d3dx9:') &&
+        beforeCompatibilityExports.includes(exportKey(name)))) {
         await addLegacyLayout({ thunks: previousD3dxThunks, modules: previousModules });
     }
     for (const exports of [
@@ -242,7 +243,7 @@ export async function noteBootIdentity(input: {
         contentHash: await sha256Hex(text(safeJson([withoutBlockIndex(input.manifest), entries]))),
         configHash: await sha256Hex(text(safeJson(guestConfig(input.config)))),
         bootLayout: await sha256Hex(text(safeJson(layout))),
-        legacyLayouts,
+        legacyLayouts: [...new Set(legacyLayouts)],
         ...(input.child && { child: true }),
     };
     return boot;

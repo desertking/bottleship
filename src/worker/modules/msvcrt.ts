@@ -474,8 +474,10 @@ export class Msvcrt implements IModule {
         exports["memset"] = (ctx, mem, args) => this.memset(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memcpy"] = (ctx, mem, args) => this.memcpy(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memmove"] = (ctx, mem, args) => this.memmove(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
-        exports["_swab"] = (_ctx, _mem, [src = 0, dest = 0, count = 0]) =>
-            this.swab(src, dest, count | 0);
+        exports["_swab"] = (_ctx, _mem, args) => {
+            const [src = 0, dest = 0, count = 0] = args;
+            return this.swab(src, dest, count | 0);
+        };
 
         exports["strlen"] = (ctx, mem, args) => this.strlen(args[0] ?? 0);
         exports["strcpy"] = (ctx, mem, args) => this.strcpy(args[0] ?? 0, args[1] ?? 0);

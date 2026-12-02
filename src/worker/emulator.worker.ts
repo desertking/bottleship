@@ -3278,7 +3278,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       ws2_32.initialize(process);
       iphlpapi.initialize(process);
       psapi.initialize(process);
-      powrprof.initialize();
+      powrprof.initialize(process);
       imagehlp.initialize(process);
       ifc20.initialize(process);
       gdiplus.initialize(process);
