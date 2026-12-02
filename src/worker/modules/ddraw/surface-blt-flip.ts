@@ -29,6 +29,7 @@ import {
     DDERR_NOTFLIPPABLE,
     DDERR_SURFACEBUSY,
     DDBLT_COLORFILL,
+    DDBLT_WAIT,
     DDERR_INVALIDPARAMS,
     D3DCLEAR_TARGET,
     D3DCLEAR_ZBUFFER,
@@ -49,7 +50,7 @@ import {
     DDGFS_CANFLIP,
 } from "./constants";
 import { readRect, surfaceAt, type Rect } from "./helpers";
-import { noteGuestPrimaryWrite } from "./gdi-visibility";
+import { isDDrawExclusiveFullscreen, noteGuestPrimaryWrite } from "./gdi-visibility";
 import { absToRel } from "./helpers";
 import { copySurfaceRegion, copySurfaceRegionWithColorKey, copySurfaceRegionWithRop, copyCompressedSurfaceRegion, buildFullRect, rectCoversSurface } from "./surface-helpers";
 import { RectPool } from "./rect-pool";
@@ -976,11 +977,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // PERF: Returns number directly when no present needed (common case).
         const finishBlt = (): number | Promise<number> => {
             if (context.surfaces.primary && thisPtr === context.surfaces.primary) {
-                // Blt to primary triggers present for games without explicit Flip.
-                // Non-blocking: yield at most once per rAF cycle. Without this, games that
-                // do many Blts per visual frame (background + sprites + text) would stall
-                // 16ms on EACH Blt, and the spin loop would inflate virtual time N× too fast.
-                return framePacer.waitForFrameSlot({ nonBlocking: true }).then(() => {
+                const commit = (): number => {
                     profiler.start("Blt:present");
                     if (!context.suppressPresent) {
                         void context.presenter.present(dstState, mem, { throttle: true, commit: true });
@@ -989,7 +986,16 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                     rectPool.release(effSrcRect);
                     rectPool.release(effDstRect);
                     return DD_OK;
-                });
+                };
+                // A full exclusive primary copy delivers a new frame. Keep the
+                // guest's WAIT submission from overwriting the scanout slot on
+                // the same refresh. Partial copies can compose within one refresh.
+                if ((dwFlags & DDBLT_WAIT) !== 0 && !context.suppressPresent &&
+                    isDDrawExclusiveFullscreen(context) && rectCoversSurface(effDstRect, dstState)) {
+                    commit();
+                    return framePacer.waitForNextRefresh().then(() => DD_OK);
+                }
+                return framePacer.waitForFrameSlot({ nonBlocking: true }).then(commit);
             }
             rectPool.release(effSrcRect);
             rectPool.release(effDstRect);
