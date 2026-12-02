@@ -52,7 +52,7 @@ import {
     captureRecordingDevices, registerPixelShaderObject, registerStateBlockObject, registerVertexDeclObject,
     registerVertexShaderObject, restoreRecordingDevices,
 } from "./state";
-import { captureQueries, restoreQuery, type SavedQuery } from "./query";
+import { captureQueries, restoreQuery, verifySavedQuery, type SavedQuery } from "./query";
 import { captureSwapChains, restoreSwapChains, type SavedSwapChains } from "./swapchain";
 import { captureExState, restoreExState, type SavedExState } from "./ex";
 import { captureResourceContract, restoreResourceContract, type SavedContract } from "./resource-contract";
@@ -284,7 +284,7 @@ const D3D9_V1_SCHEMA = {
         droppedGpuContent: stateKeys<DroppedGpuContent>({ ptr: true, devicePtr: true, kind: true }),
         query: stateKeys<SavedQuery>({
             ptr: true, devicePtr: true, type: true, issued: true, occlusionBeginDraws: true, occlusionEndDraws: true,
-            disjointBeginTime: true, disjointEndTime: true,
+            disjointBeginTime: true, disjointEndTime: true, measurement: true,
         }),
         swapChains: stateKeys<SavedSwapChains>({ chains: true, presentation: true }),
         ex: stateKeys<SavedExState>({ maxFrameLatencies: true, objects: true, devices: true }),
@@ -607,6 +607,7 @@ export function eachSavedBlob(state: D3D9SavedState, visit: (hash: string, bytes
 }
 
 export function verifyD3D9(state: D3D9SavedState, blob: BlobSource): void {
+    for (const query of state.queries) verifySavedQuery(query);
     for (const { ptr, store } of state.vertexBuffers) {
         const lock = store.lock;
         if (!lock) continue;
@@ -872,10 +873,17 @@ function splitEncodeErrors(): number {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 3, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 4, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         migrations: {
             1: { schemaHash: ["420e07fb58d49c1d", "94431a8e8fb7ec7a"], migrate: s => s },
             2: { schemaHash: ["ad95a45cbaf4ad64", "251e64ca71ddcf7e"], migrate: s => s },
+            3: {
+                schemaHash: "ad95a45cbaf4ad64",
+                migrate: (s) => {
+                    const state = s as unknown as D3D9SavedState;
+                    return { ...state, queries: state.queries.map(query => ({ ...query, measurement: null })) } as unknown as SaveValue;
+                },
+            },
         },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),

@@ -3,10 +3,13 @@ import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import {
+    captureQueries,
     createQueryExports,
     getD3D9QueryLedger,
     notifyDeviceSubmission,
     resetD3D9QueryLedger,
+    resetQueryState,
+    restoreQuery,
     tryFastGetData,
 } from "../../src/worker/modules/d3d9/query";
 import { devices, resetD3D9SharedState } from "../../src/worker/modules/d3d9/shared-state";
@@ -209,6 +212,34 @@ describe("D3D9 query submission readiness", () => {
         expect(flushes).toBe(0);
         expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, D3DGETDATA_FLUSH)).toBe(S_FALSE);
         expect(flushes).toBe(1);
+    });
+
+    test("a settled occlusion result survives save and restore until the next Issue", () => {
+        let ready = false;
+        const manager = {
+            acquire: () => ({ mode: "gpu" }),
+            rearm: () => ({ mode: "gpu" }),
+            release: () => undefined,
+            getSubmittedSerial: () => 1,
+            poll: () => ready
+                ? { state: "ready", value: 160n, sampleScale: 2 }
+                : { state: "pending" },
+        };
+        devices.set(DEVICE, { getQueryManager: () => manager } as any);
+        expect(call("IDirect3DDevice9_CreateQuery", DEVICE, D3DQUERYTYPE_OCCLUSION, QUERY_OUT)).toBe(D3D_OK);
+        const query = Mem.readUint32(QUERY_OUT)!;
+        expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_END)).toBe(D3D_OK);
+        expect(() => captureQueries()).toThrow("awaiting GPU readback");
+        ready = true;
+        const [saved] = captureQueries();
+        ready = false;
+        resetQueryState();
+        restoreQuery(saved!);
+        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(40);
+        expect(captureQueries()).toEqual([saved]);
+        expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_END)).toBe(D3D_OK);
+        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(S_FALSE);
     });
 
     test("the live-device serial domain is not satisfied by an old present counter", () => {
