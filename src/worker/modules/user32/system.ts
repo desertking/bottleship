@@ -905,6 +905,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
     // The guest process runs on the one interactive window station.
     const processWindowStation = 0xd1000001;
+    /** @transient(fixed USEROBJECTFLAGS response for the interactive station) */
     const userObjectFlags = new Uint8Array(12);
     new DataView(userObjectFlags.buffer).setUint32(8, 1 /* WSF_VISIBLE */, true);
     exports['GetProcessWindowStation'] = () => processWindowStation;

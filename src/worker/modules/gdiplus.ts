@@ -48,11 +48,13 @@ interface GpFont {
 }
 
 // head.unitsPerEm and hhea metrics from the regular faces in public/fonts.
+/** @transient(fixed font metrics shared by every session) */
 const bundledLineMetrics = new Map([
     ["liberation sans", { em: 2048, ascent: 1854, descent: 434, spacing: 2355 }],
     ["liberation serif", { em: 2048, ascent: 1825, descent: 443, spacing: 2355 }],
     ["liberation mono", { em: 2048, ascent: 1705, descent: 615, spacing: 2320 }],
 ]);
+/** @transient(fixed index of bundled fonts) */
 const knownBundledFamilies = new Set(bundledFontFamilies().map(name => name.toLowerCase()));
 const displayDpi = 96;
 
