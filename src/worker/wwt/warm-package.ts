@@ -184,7 +184,8 @@ export class WwtWarmPackage {
     private demandAllowed: boolean;
     private demandStarted = false;
 
-    constructor(root: string | undefined, compilerHash: string, private readonly measureDownloads = false, deferDemand = false) {
+    constructor(root: string | undefined, compilerHash: string, private readonly measureDownloads = false, deferDemand = false,
+        private readonly compileDemand: (bytes: Uint8Array<ArrayBuffer>) => Promise<WebAssembly.Module> = bytes => WebAssembly.compile(bytes)) {
         this.demandAllowed = !deferDemand;
         if (!root) return;
         let base: URL;
@@ -419,7 +420,7 @@ export class WwtWarmPackage {
         if (!entry) return;
         this.compiling = true;
         const wasm = entry.wasm!;
-        void WebAssembly.compile(wasm).then(module => {
+        void this.compileDemand(wasm).then(module => {
             entry.module = module;
             this.stats.demandCompiled++;
         }, () => {

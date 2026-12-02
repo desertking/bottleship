@@ -9,6 +9,7 @@ import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
 import { WwtDemandReuse } from "./demand-reuse";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
+import { WwtSharedEflags } from "./shared-eflags";
 
 const PAGE = 4096;
 const PAGE_COUNT = 1 << 20;
@@ -148,13 +149,18 @@ export class BottleShipMachine implements WwtMachine {
     private latePePending: (() => void)[] = [];
     private warmPackage?: WwtWarmPackage;
     private warmRecorder?: WwtWarmRecorder;
+    // @transient(recreated by init from the compiler's flags module)
+    private flagLinker?: WwtSharedEflags;
+    private readonly shareEflags = (globalThis as { __wwtSharedFlagHelper?: boolean }).__wwtSharedFlagHelper === true;
     hotBlocks?: import("./hot-blocks").WwtHotBlocks;
 
     async prepareWarmPackage(url?: string, recording?: unknown, measure?: boolean, deferDemand?: boolean): Promise<void> {
         if (this.guestOffset && (url || recording)) throw new Error("Relocated RAM cannot use existing WWT warm packages");
         this.warmPackage?.close();
         this.warmRecorder?.close();
-        this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId, measure, deferDemand) : undefined;
+        const linker = this.flagLinker;
+        this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId, measure, deferDemand,
+            linker && (async bytes => WebAssembly.compile(linker.link(bytes)))) : undefined;
         this.warmRecorder = await WwtWarmRecorder.open(recording, this.compiler.cacheId);
         await this.warmPackage?.ready;
     }
@@ -245,9 +251,13 @@ export class BottleShipMachine implements WwtMachine {
         this.table.set(1, kernel.exports.resume as WasmFn);
         this.kernelRun = kernel.exports.run as WasmFn;
         const helper = this.guestLimit - 0x20000;
-        const { instance } = this.loadModuleSync(this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit,
-            false, 1, this.guestOffset !== 0), "flags");
+        const helperBytes = this.compiler.translate(Uint8Array.of(0xc3), helper, [], this.guestLimit,
+            false, 1, this.guestOffset !== 0);
+        const { instance } = this.loadModuleSync(helperBytes, "flags");
         const { eflags, eval_cond, page_walk } = instance.exports;
+        if (this.shareEflags && this.abi.version === 11 && typeof eflags === "function") {
+            this.flagLinker = WwtSharedEflags.create(helperBytes, eflags, this.abi.traps_section);
+        }
         if (this.guestOffset && typeof eflags === "function" && typeof eval_cond === "function" && typeof page_walk === "function") {
             this.stagedHelpers = { eflags: eflags as WasmFn, eval_cond: eval_cond as WasmFn, page_walk: page_walk as WasmFn };
         }
@@ -762,7 +772,7 @@ export class BottleShipMachine implements WwtMachine {
         const wasm = this.compiler.translate(input, address, known, this.guestLimit, this.guestMmio, opt,
             this.guestOffset !== 0, this.stagedHelpers !== undefined, calls);
         const built = performance.now();
-        const module = new WebAssembly.Module(wasm);
+        const module = this.compileDemandBytes(wasm);
         if (reuse) cache!.remember(reuse.site, address, input, reuse.known, calls, opt, module, wasm.byteLength);
         return { module, wasm, built };
     }
@@ -901,7 +911,7 @@ export class BottleShipMachine implements WwtMachine {
                             const joined = this.compiler.translate(window, address, external,
                                 this.guestLimit, false, 1, false, false, [], true);
                             built = performance.now();
-                            const module = new WebAssembly.Module(joined);
+                            const module = this.compileDemandBytes(joined);
                             this.installCompiledModule(module, address.toString(16),
                                 pc => pc >= address && pc < superblockEnd && (this.canExecute?.(pc) ?? true),
                                 undefined, true, address);
@@ -1190,6 +1200,10 @@ export class BottleShipMachine implements WwtMachine {
         else this.latePePending.push(enqueue);
     }
 
+    private compileDemandBytes(bytes: Uint8Array<ArrayBuffer>): WebAssembly.Module {
+        return new WebAssembly.Module(this.flagLinker?.link(bytes) ?? bytes);
+    }
+
     loadModuleSync(bytes: Uint8Array | WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds): WwtModule & { entries: number } {
         const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>);
@@ -1261,6 +1275,7 @@ export class BottleShipMachine implements WwtMachine {
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu >>> 0, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
             ...this.stagedHelpers,
+            ...(this.flagLinker && { eflags: this.flagLinker.eflags }),
             ...(this.x87 && { x87: this.x87 }),
             mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu >>> 0, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
