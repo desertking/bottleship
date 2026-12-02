@@ -118,6 +118,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly nativeEnd: number;
     private readonly allocatedL2 = new Map<number, number>();
     private readonly jumpAliases = new Map<number, number>();
+    private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases === true;
     private aliasDepth = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
@@ -425,7 +426,7 @@ export class BottleShipMachine implements WwtMachine {
     private invalidateDemandCodeWrite(start: number, size: number): boolean {
         if (!size || start >= this.guestLimit) return false;
         const end = Math.min(this.guestLimit, start + size);
-        let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => pc < end && pc + 5 > start);
+        let invalidated = this.removeJumpAliasesForWrite(start, end);
         for (let page = start >>> 12; page <= (end - 1) >>> 12; page++) {
             const owners = this.demandBySource.get(page);
             if (owners) for (const translation of owners) {
@@ -606,18 +607,39 @@ export class BottleShipMachine implements WwtMachine {
         return slot;
     }
 
+    private removeJumpAlias(pc: number, slot: number): void {
+        this.jumpAliases.delete(pc);
+        this.traps?.remove(pc);
+        const page = pc >>> 12;
+        const l2 = this.l1At(page);
+        if (l2 !== this.zeroL2 && this.words[l2 / 4 + (pc & (PAGE - 1))] === slot) {
+            this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
+            this.entriesByPage.get(page)?.delete(pc);
+        }
+    }
+
+    private removeJumpAliasesForWrite(start: number, end: number): boolean {
+        if (!this.jumpAliases.size) return false;
+        // A store may start up to four bytes after the first byte of a JMP.
+        const first = Math.max(0, start - 4);
+        if (!this.indexedJumpAliases || end - first >= this.jumpAliases.size) {
+            return this.removeJumpAliases(pc => pc < end && pc + 5 > start);
+        }
+        let removed = false;
+        for (let pc = first; pc < end; pc++) {
+            const slot = this.jumpAliases.get(pc);
+            if (slot === undefined) continue;
+            this.removeJumpAlias(pc, slot);
+            removed = true;
+        }
+        return removed;
+    }
+
     private removeJumpAliases(match: (pc: number, targetSlot: number) => boolean): boolean {
         let removed = false;
         for (const [pc, slot] of this.jumpAliases) {
             if (!match(pc, slot)) continue;
-            this.jumpAliases.delete(pc);
-            this.traps?.remove(pc);
-            const page = pc >>> 12;
-            const l2 = this.l1At(page);
-            if (l2 !== this.zeroL2 && this.words[l2 / 4 + (pc & (PAGE - 1))] === slot) {
-                this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
-                this.entriesByPage.get(page)?.delete(pc);
-            }
+            this.removeJumpAlias(pc, slot);
             removed = true;
         }
         return removed;
