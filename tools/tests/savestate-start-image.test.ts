@@ -264,6 +264,25 @@ describe('binding policy', () => {
         expect(current.legacyLayouts).toContain(withMesh.bootLayout);
     });
 
+    it('finds images from before the D3DX matrix transpose exports shifted thunk IDs', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const layout = (names: string[]) => ({
+            thunks: names.map((name, i): [number, string] => [10 + i, name]),
+            modules: ['d3dx9', 'gdi32'],
+        });
+        const before = await noteBootIdentity({ ...input, layout: layout([
+            'd3dx9:D3DXMatrixIdentity', 'urlmon:HlinkNavigateString', 'gdi32:GetDeviceCaps',
+        ]) });
+        const current = await noteBootIdentity({ ...input, layout: layout([
+            'd3dx9:D3DXMatrixIdentity', 'd3dx9_33:D3DXMatrixTranspose', 'd3dx9:D3DXMatrixMultiplyTranspose',
+            'urlmon:HlinkNavigateString', 'gdi32:GetDeviceCaps',
+        ]) });
+        const [, previousKey] = await startImageKeys({ ...KEY, ...before }, []);
+        const keys = await startImageKeys({ ...KEY, ...current }, current.legacyLayouts);
+        expect(current.legacyLayouts).toContain(before.bootLayout);
+        expect(keys).toContain(previousKey);
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];
