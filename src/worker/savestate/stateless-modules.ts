@@ -18,6 +18,7 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     hid: 'HidD queries answer fixed data; no device is opened',
     riched32: 'registers the RichEdit window classes at init into the user32 class table; rich edit windows are user32 system controls, CreateTextServices and DllGetClassObject fail',
     msftedit: 'registers the Unicode RichEdit control class in the user32 class table',
+    uiautomationcore: 'provider lookup returns no automation object and keeps no state',
     mpr: 'WNet calls report unavailable network resources and keep no connections or handles',
     oledlg: 'OleUIAddVerbMenu answers without creating or keeping a menu',
     oleacc: 'accessibility exports are stubs and keep no host objects or handles',
