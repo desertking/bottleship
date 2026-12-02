@@ -19,6 +19,7 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
 const FOREGROUND_DEMAND_WINDOW = 1024;
+const MAX_DEMAND_SUPERBLOCK_PAGES = 8;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
@@ -124,14 +125,17 @@ export class BottleShipMachine implements WwtMachine {
     private readonly lookupEpoch?: WebAssembly.Global<"i32">;
     private readonly jumpAliases = new Map<number, number>();
     private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases === true;
-    private readonly demandSuperblocks = (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
+    private readonly wideDemandSuperblocks =
+        (globalThis as { __wwtWideDemandSuperblocks?: boolean }).__wwtWideDemandSuperblocks === true;
+    private readonly demandSuperblocks = this.wideDemandSuperblocks ||
+        (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
     private readonly splitDemandBudget = (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
     private aliasDepth = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
-        bundledCallRegions: 0, demandSuperblocks: 0, reusedDemandModules: 0,
+        bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
     };
@@ -758,6 +762,35 @@ export class BottleShipMachine implements WwtMachine {
         return { module, wasm, built };
     }
 
+    private demandSuperblockEnd(address: number, end: number, codeEnd: number): number {
+        const firstPage = address >>> 12;
+        const pageEnd = Math.min(end, (firstPage + 1) * PAGE);
+        if (!this.wideDemandSuperblocks || codeEnd >= this.guestLimit || this.abi.fault.SMC_CHECK === undefined) {
+            return pageEnd;
+        }
+        // Only widen within the current executable range and across read-only
+        // pages. Keep the park trampoline as an external dispatch boundary.
+        const park = this.parkExit?.address ?? 0;
+        const limit = Math.min(end, (firstPage + MAX_DEMAND_SUPERBLOCK_PAGES) * PAGE, park > address ? park : end);
+        let next = Math.min(pageEnd, limit);
+        while (next < limit) {
+            if (this.isWritableCodePage(next >>> 12) || this.canExecute?.(next) === false) break;
+            next = Math.min(next + PAGE, limit);
+        }
+        return next;
+    }
+
+    private isDemandEntry(pc: number): boolean {
+        const owners = this.demandBySource.get(pc >>> 12);
+        if (!owners || pc === this.parkExit?.address) return false;
+        const slot = this.lookup(pc);
+        for (const owner of owners) {
+            const index = slot - owner.firstSlot;
+            if (owner.entries[index] === pc) return true;
+        }
+        return false;
+    }
+
     private translateAt(cpu: number, address: number): number {
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
@@ -831,22 +864,32 @@ export class BottleShipMachine implements WwtMachine {
                 !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
                 const page = address >>> 12;
                 const regionEnd = Math.min(end, (page + 1) * PAGE);
-                const owners = this.demandBySource.get(page);
-                if (owners && !this.isWritableCodePage(page)) {
+                if ((this.wideDemandSuperblocks || this.demandBySource.has(page)) && !this.isWritableCodePage(page)) {
                     const callEntries: number[] = [];
                     const regionKnown = known.filter(pc => pc < regionEnd);
                     const mergeEntries = this.demandSuperblocks ? new Set<number>() : undefined;
                     for (const pc of regionKnown) {
-                        if (![...owners].some(owner => owner.entries.some((entry, index) =>
-                            entry === pc && owner.firstSlot + index === this.lookup(pc)))) continue;
-                        if (mergeEntries) mergeEntries.add(pc);
+                        if (!this.isDemandEntry(pc)) continue;
                         if (callEntries.length < 4) callEntries.push(pc);
-                        if (!mergeEntries && callEntries.length === 4) break;
+                        if (callEntries.length === 4) break;
+                    }
+                    let superblockEnd = regionEnd;
+                    let superblockKnown = regionKnown;
+                    if (mergeEntries) {
+                        superblockEnd = this.demandSuperblockEnd(address, end, codeEnd);
+                        superblockKnown = known.filter(pc => pc < superblockEnd);
+                        for (const pc of superblockKnown) {
+                            if (this.isDemandEntry(pc)) mergeEntries.add(pc);
+                        }
+                        if (superblockEnd > regionEnd && ![...mergeEntries].some(pc => pc >= regionEnd)) {
+                            superblockEnd = regionEnd;
+                            superblockKnown = regionKnown;
+                        }
                     }
                     if (mergeEntries?.size) {
                         try {
-                            const window = code.subarray(0, regionEnd - address);
-                            const external = regionKnown.filter(pc => !mergeEntries.has(pc));
+                            const window = code.subarray(0, superblockEnd - address);
+                            const external = superblockKnown.filter(pc => !mergeEntries.has(pc));
                             // Decode from the miss address. A known jump or fall-through
                             // target can stay in its caller's CFG, and a known call target
                             // is included only when discovery actually reaches the call.
@@ -855,10 +898,11 @@ export class BottleShipMachine implements WwtMachine {
                             built = performance.now();
                             const module = new WebAssembly.Module(joined);
                             this.installCompiledModule(module, address.toString(16),
-                                pc => pc >= address && pc < regionEnd && (this.canExecute?.(pc) ?? true),
+                                pc => pc >= address && pc < superblockEnd && (this.canExecute?.(pc) ?? true),
                                 undefined, true, address);
                             wasm = joined;
                             this.translationStats.demandSuperblocks++;
+                            if (superblockEnd > regionEnd) this.translationStats.wideDemandSuperblocks++;
                             break;
                         } catch {
                             // Retry through the usual bounded bundle and demand paths.
