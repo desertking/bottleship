@@ -6,6 +6,7 @@ import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
 import {
     DDBLT_COLORFILL, DDBLT_WAIT, DDBLTFX_OFFSETS, DDSCAPS_PRIMARYSURFACE, DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN, DDSCL_NORMAL,
 } from "../../src/worker/modules/ddraw/constants";
+import * as rasterStatus from "../../src/worker/modules/ddraw/raster-status";
 import { createSurfaceBltFlipExports } from "../../src/worker/modules/ddraw/surface-blt-flip";
 import { awaitInflightPrefetch, pumpReadbackPrefetch } from "../../src/worker/modules/ddraw/surface-readback-prefetch";
 import { exposeSpriteStorage, markCpuSyncedFromGpu, setAuthorityGpu } from "../../src/worker/modules/ddraw/surface-sync";
@@ -93,7 +94,7 @@ test("full CPU Blts to primary use the source prefetched after the last GPU writ
     }
 });
 
-test("a full exclusive primary Blt with WAIT commits before parking for a fresh refresh", async () => {
+test("a full exclusive primary Blt with WAIT commits and waits for the guest display mode", async () => {
     const mem = new Uint8Array(0x10000);
     Mem.bind(() => mem);
     const source = surface(0x3000, 0);
@@ -113,20 +114,21 @@ test("a full exclusive primary Blt with WAIT commits before parking for a fresh 
         surfaces: { primary: dstCom },
         presenter: { present },
         cooperative: { flags: DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN },
+        display: { refresh: 75 },
         gdiSurfaceVisible: false,
     } as unknown as DDrawContext;
     const blt = createSurfaceBltFlipExports(context).IDirectDrawSurface7_Blt!;
     const copy = (rect: number, flags: number) =>
         blt({ esp: 0 } as never, mem, [dstCom, rect, srcCom, 0, flags, 0]);
     const edge = Promise.withResolvers<void>();
-    const fresh = spyOn(framePacer, "waitForNextRefresh").mockReturnValue(edge.promise);
+    const fresh = spyOn(rasterStatus, "waitForVerticalBlankEdge").mockReturnValue(edge.promise);
     const batched = spyOn(framePacer, "waitForFrameSlot").mockResolvedValue(undefined);
     const partial = 0x7000;
     new Int32Array(mem.buffer, partial, 4).set([0, 0, 2, 2]);
     try {
         const pending = Promise.resolve(copy(0, DDBLT_WAIT));
         expect(present).toHaveBeenCalledTimes(1);
-        expect(fresh).toHaveBeenCalledTimes(1);
+        expect(fresh).toHaveBeenCalledWith(75);
         expect(batched).not.toHaveBeenCalled();
         const returned = await Promise.race([pending, Promise.resolve("parked")]);
         expect(returned).toBe("parked");

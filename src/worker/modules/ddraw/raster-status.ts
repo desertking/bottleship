@@ -26,6 +26,18 @@ export function nextVerticalBlankEdgeMs(nowMs: number, refreshHz: number, end: b
     return nextEdge > nowMs ? nextEdge : nextEdge + frameMs;
 }
 
+export function waitForVerticalBlankEdge(refreshHz: number, end = false): Promise<void> {
+    const deadline = nextVerticalBlankEdgeMs(performance.now(), refreshHz, end);
+    return new Promise(resolve => {
+        const wait = () => {
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) resolve();
+            else setTimeout(wait, Math.ceil(remaining));
+        };
+        wait();
+    });
+}
+
 export function rasterStatusAt(nowMs: number, height: number, refreshHz: number): RasterStatus {
     const lines = Math.max(1, Math.floor(height) || 480);
     const frameMs = 1000 / Math.max(1, refreshHz || 60);

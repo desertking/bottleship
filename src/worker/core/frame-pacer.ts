@@ -396,10 +396,6 @@ class FramePacerImpl {
         return this.pacingMode;
     }
 
-    waitForNextRefresh(): Promise<void> {
-        return this.enabled && this.running ? this.waitVsync() : Promise.resolve();
-    }
-
     /**
      * Vsync-lock wait (mode A / faithful): block until the NEXT rAF edge, deliberately
      * discarding any pre-queued permit so the release lands on a real vsync boundary rather

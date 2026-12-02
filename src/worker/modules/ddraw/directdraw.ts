@@ -99,7 +99,7 @@ import { bytesToGuid, surfaceAt } from "./helpers";
 import { resolveDDrawTearOff } from "./com-tearoff";
 import { isValidAddress, isSafeSurfaceAddress, overlapsThunkCode } from "../../core/memory/address-guard";
 import { computePitch, normalizeSurfaceDesc, readSurfaceDesc, readSurfaceDescV1, writeDisplayModeDesc, writeDisplayModeDescV1, writeSurfaceDesc, writeSurfaceDescV1 } from "./structs";
-import { nextVerticalBlankEdgeMs, rasterStatusAt } from "./raster-status";
+import { rasterStatusAt, waitForVerticalBlankEdge } from "./raster-status";
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, DirectDrawPaletteObject } from "./com-objects";
 import { createGPUTexture, convertRGBAToSurface } from "./gpu-texture-utils";
 import { gpuDeviceUsable } from "../../core/gpu/gpu-device-lifecycle";
@@ -1412,17 +1412,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
             (flags !== DDWAITVB_BLOCKBEGIN && flags !== DDWAITVB_BLOCKEND)) {
             return DD_OK;
         }
-        const deadline = nextVerticalBlankEdgeMs(
-            performance.now(), context.display.refresh, flags === DDWAITVB_BLOCKEND,
-        );
-        return new Promise<number>(resolve => {
-            const wait = () => {
-                const remaining = deadline - performance.now();
-                if (remaining <= 0) resolve(DD_OK);
-                else setTimeout(wait, Math.ceil(remaining));
-            };
-            wait();
-        });
+        return waitForVerticalBlankEdge(context.display.refresh, flags === DDWAITVB_BLOCKEND).then<number>(() => DD_OK);
     };
 
     // IDirectDraw4 methods (DX6)

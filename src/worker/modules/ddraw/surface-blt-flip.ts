@@ -7,6 +7,7 @@ import { System } from "../../core/system";
 import { profiler } from "../../core/profiler";
 import { frameProfiler } from "../../core/frame-profiler";
 import { framePacer, PRESENT_INTERVAL_ONE } from "../../core/frame-pacer";
+import { waitForVerticalBlankEdge } from "./raster-status";
 import { lockCostProfiler } from "./lock-cost-profiler";
 import { DDrawContext } from "./context";
 import {
@@ -1001,11 +1002,12 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 };
                 // A full exclusive primary copy delivers a new frame. Keep the
                 // guest's WAIT submission from overwriting the scanout slot on
-                // the same refresh. Partial copies can compose within one refresh.
-                if ((dwFlags & DDBLT_WAIT) !== 0 && !context.suppressPresent &&
+                // the same emulated refresh, even on a faster host monitor.
+                // Partial copies can compose within one refresh.
+                if ((dwFlags & DDBLT_WAIT) !== 0 && !context.suppressPresent && framePacer.isEnabled() &&
                     isDDrawExclusiveFullscreen(context) && rectCoversSurface(effDstRect, dstState)) {
                     commit();
-                    return framePacer.waitForNextRefresh().then(() => DD_OK);
+                    return waitForVerticalBlankEdge(context.display.refresh).then(() => DD_OK);
                 }
                 return framePacer.waitForFrameSlot({ nonBlocking: true }).then(commit);
             }
