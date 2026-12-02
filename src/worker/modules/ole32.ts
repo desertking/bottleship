@@ -28,6 +28,7 @@ import { StructuredStorage } from "./ole32-storage";
 import { HGlobalStreams } from "./ole32-hglobal-stream";
 import { oleSaveToStream, oleLoadFromStream } from "./ole32-persist-stream";
 import { coCreateDxDiag } from './ole32-dxdiag';
+import { EmulatorConfig } from "../core/emulator-config-manager";
 import { CLSID_MMDEVICE_ENUMERATOR, MMDevice, type MMDeviceState } from "./ole32-mmdevice";
 import { coCreateInstanceEx } from "./ole32-create-ex";
 
@@ -1086,6 +1087,10 @@ export class Ole32 implements IModule {
         iidAddress: number,
     ): number {
         if (clsidNormalized === CLSID_MMDEVICE_ENUMERATOR) {
+            if (!EmulatorConfig.getInstance().osAtLeast(6, 0)) {
+                Mem.writeUint32(ppv, 0);
+                return REGDB_E_CLASSNOTREG;
+            }
             return this.audioEndpoints().create(clsidNormalized, iidNormalized, ppv) ?? REGDB_E_CLASSNOTREG;
         }
         const mlang = coCreateMlang(this.process, clsidNormalized, iidNormalized, ppv);
