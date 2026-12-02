@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { preserveGlobals } from "./helpers/scoped-globals";
+
+preserveGlobals("__wwtSplitDemandBudget");
 
 const GUEST_LIMIT = 4 << 20;
 const CODE = 0x100000;
@@ -67,7 +70,10 @@ test("fast demand translation limits dynamic code and invalidates straddling ins
     }
 });
 
-test("a split demand miss keeps the foreground window when it calls a demand-compiled neighbor", async () => {
+test.each([[undefined], [true]] as const)("a split demand miss uses the selected foreground policy", async enabled => {
+    const flags = globalThis as { __wwtSplitDemandBudget?: boolean };
+    if (enabled === undefined) delete flags.__wwtSplitDemandBudget;
+    else flags.__wwtSplitDemandBudget = enabled;
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
     const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
@@ -101,8 +107,8 @@ test("a split demand miss keeps the foreground window when it calls a demand-com
             return translate(bytes, ...args);
         };
         expect(call(CODE)).toBe(42);
-        expect(foreground).toEqual([[1024, 0]]);
-        expect(machine.translationStats.bundledCallRegions).toBe(0);
+        expect(foreground).toEqual(enabled ? [[1024, 0]] : [[4096, 1]]);
+        expect(machine.translationStats.bundledCallRegions).toBe(enabled ? 0 : 1);
     } finally {
         machine.dispose();
     }

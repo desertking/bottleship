@@ -125,6 +125,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly jumpAliases = new Map<number, number>();
     private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases === true;
     private readonly demandSuperblocks = (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
+    private readonly splitDemandBudget = (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
     private aliasDepth = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
@@ -824,9 +825,10 @@ export class BottleShipMachine implements WwtMachine {
                     this.warmPackage!.stats.errors++;
                 }
             }
-            // A split miss budgets only the short foreground window. Building an
+            // A bounded split miss uses the short foreground window. Building an
             // optimized call region here would bypass that window and its worker job.
-            if (tryWarm && !split && this.wallClock && !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
+            if (tryWarm && !(split && this.splitDemandBudget) && this.wallClock &&
+                !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
                 const page = address >>> 12;
                 const regionEnd = Math.min(end, (page + 1) * PAGE);
                 const owners = this.demandBySource.get(page);
