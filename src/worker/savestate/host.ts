@@ -124,8 +124,8 @@ export async function noteBootIdentity(input: {
         'gdiplus:gdipgetdpiy', 'gdiplus:gdipgetlogfontw',
         'kernel32:k32enumprocessmodules', 'kernel32:k32enumprocessmodulesex',
         'kernelbase:k32enumprocessmodules', 'kernelbase:k32enumprocessmodulesex',
-        'msvcrt:wcstok_s', 'msvcrt:_lock_file',
-        'msvcrt:_unlock_file',
+        'msvcrt:wcstok_s', 'msvcrt:_lock_file', 'msvcrt:_unlock_file',
+        'msvcr90:wcstok_s', 'msvcr90:_lock_file', 'msvcr90:_unlock_file',
         'user32:getprocesswindowstation', 'user32:getuserobjectinformationa',
         'user32:getuserobjectinformationw', 'user32:oemtocharbuffa',
         'mscoree:_corexemain', 'mscoree:corbindtoruntimeex',
@@ -139,25 +139,30 @@ export async function noteBootIdentity(input: {
     ];
     const exportKey = (name: string): string => {
         const [dll, fn] = name.toLowerCase().split(':', 2);
-        const alias = resolveThunkedDllAlias(dll!);
-        return alias === 'd3dx9' || alias === 'msvcrt' ? `${alias}:${fn}` : name.toLowerCase();
+        return resolveThunkedDllAlias(dll!) === 'd3dx9' ? `d3dx9:${fn}` : name.toLowerCase();
     };
+    const swabExports = ['msvcr90:_swab', 'msvcrt:_swab'];
+    function withoutExports(source: BootLayout['thunks'], exports: ReadonlySet<string>): BootLayout['thunks'] {
+        const kept: Array<[number, string]> = [];
+        let removed = 0;
+        for (const [id, name] of source) {
+            if (exports.has(exportKey(name))) removed++;
+            else kept.push([id - removed, name]);
+        }
+        return kept;
+    }
     // Older D3DX compatibility builds already had the mesh and OEM helpers,
     // before the font/MMIO and CLR-host changes were combined with them.
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
-        !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports]);
-    const previousD3dxThunks: Array<[number, string]> = [];
-    let d3dxRemoved = 0;
-    for (const [id, name] of thunks) {
-        if (beforeClrHost.delete(exportKey(name))) d3dxRemoved++;
-        else previousD3dxThunks.push([id - d3dxRemoved, name]);
-    }
-    if (d3dxRemoved || modules.length !== previousModules.length) {
+        !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports]);
+    const previousD3dxThunks = withoutExports(thunks, beforeClrHost);
+    if (previousD3dxThunks.length !== thunks.length || modules.length !== previousModules.length) {
         await addLegacyLayout({ thunks: previousD3dxThunks, modules: previousModules });
     }
     for (const exports of [
         beforeCompatibilityExports,
         fontAndMmioExports,
+        swabExports,
         ['gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex', 'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream'],
     ]) {
         const firstExports = new Set(exports);
@@ -179,6 +184,10 @@ export async function noteBootIdentity(input: {
         thunks = previous;
         legacyMprImports = priorMprImports;
         await addLegacyLayout({ thunks, modules });
+        if (exports === beforeCompatibilityExports) {
+            const withoutSwab = withoutExports(thunks, new Set(swabExports));
+            if (withoutSwab.length !== thunks.length) await addLegacyLayout({ thunks: withoutSwab, modules });
+        }
     }
     const beforeUpstreamSync = new Set([
         'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',

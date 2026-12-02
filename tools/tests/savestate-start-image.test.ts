@@ -206,6 +206,26 @@ describe('binding policy', () => {
         expect(current.legacyLayouts).toEqual([recent.bootLayout, before.bootLayout]);
     });
 
+    it('recognizes earlier layouts with both CRT export tables', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['msvcrt', 'd3dx9', 'gdi32'];
+        const layout = (names: string[], registered = modules) => ({
+            thunks: names.map((name, i): [number, string] => [10 + i, name]), modules: registered,
+        });
+        const original = ['msvcr90:_close', 'msvcrt:_close', 'd3dx9:D3DXMatrixIdentity', 'gdi32:GetDeviceCaps'];
+        const before = await noteBootIdentity({ ...input, layout: layout(original) });
+        const withMesh = await noteBootIdentity({ ...input, layout: layout([
+            ...original.slice(0, 3), 'd3dx9:D3DXQuaternionSlerp', original[3]!,
+        ]) });
+        const current = await noteBootIdentity({ ...input, layout: layout([
+            'msvcr90:_swab', 'msvcr90:wcstok_s', original[0]!, 'msvcrt:_swab', 'msvcrt:wcstok_s', original[1]!,
+            original[2]!, 'd3dx9:D3DXQuaternionSlerp', 'gdi32:GetCharWidthI', original[3]!,
+            'powrprof:CallNtPowerInformation',
+        ], [...modules, 'powrprof', 'msftedit']) });
+        expect(current.legacyLayouts).toContain(before.bootLayout);
+        expect(current.legacyLayouts).toContain(withMesh.bootLayout);
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];
