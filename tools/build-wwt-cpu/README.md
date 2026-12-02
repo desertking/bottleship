@@ -13,19 +13,20 @@ The WebWindows + Wine reference uses unmodified WebWindows commit `5c845c1b45659
 
 The fast and protected compilers apply the upstream instruction coverage on top of the local x87 and masked-store implementations.
 
-To reproduce `wwt_abi11_compact.wasm`, initialize the v86 submodule, install Clang with its wasm32 target, and select Rust 1.99.0 for x86-64 Linux and install its `wasm32-unknown-unknown` target. Use Python 3.12 or newer. The script checks the source archive SHA-256, builds the unmodified compiler with the upstream lockfile and profile, and compares it with the Wine reference before applying the BottleShip patches and rebuilding.
+To reproduce `wwt_abi11.wasm`, initialize the v86 submodule, install Clang with its wasm32 target, and select Rust 1.99.0 for x86-64 Linux and install its `wasm32-unknown-unknown` target. Use Python 3.12 or newer. The script checks the source archive SHA-256, builds the unmodified compiler with the upstream lockfile and profile, and compares it with the Wine reference before applying the BottleShip patches and rebuilding.
 
 ```sh
 rustup toolchain install 1.99.0 --target wasm32-unknown-unknown
 RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c845c1b45659cfb5ed00a0da5d3870025c022f3.tar.gz public/wwt-provider
-sha256sum public/wwt-provider/wwt_abi11_compact.wasm
+sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac`.
+The shipped fast compiler SHA-256 is `b17a5bcf2cd322d0fe5a716eabe8acab8e35f2c42d26ed3f57c03bfd85db8b0f`.
 
 Set `__wwtCompactX87Compare=true` before launch to try the compact status-bit
 lowering for relaxed x87 comparisons in ABI 11. Demand and PE translations
-use a separate cache identity for this mode.
+use a separate cache identity for this mode. Build its ABI 11 provider using
+`--compact-x87-compare` and add `--late-bound-pe` for the late-bound PE variant.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
