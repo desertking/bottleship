@@ -441,6 +441,7 @@ export const enum TimerKind {
     THREADPOOL_WAIT = 13,
     MSS_HEARTBEAT = 14,
     MIDI_SYNTH = 15,
+    AUDIO_RENDER = 16,
 }
 
 // ─── Scheduler Configuration ────────────────────────────────────────────────────

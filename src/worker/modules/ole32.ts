@@ -28,6 +28,7 @@ import { StructuredStorage } from "./ole32-storage";
 import { HGlobalStreams } from "./ole32-hglobal-stream";
 import { oleSaveToStream, oleLoadFromStream } from "./ole32-persist-stream";
 import { coCreateDxDiag } from './ole32-dxdiag';
+import { CLSID_MMDEVICE_ENUMERATOR, MMDevice, type MMDeviceState } from "./ole32-mmdevice";
 import { coCreateInstanceEx } from "./ole32-create-ex";
 
 // COM error codes
@@ -51,7 +52,7 @@ export const OLE32_FIELDS = {
     name: 'transient', exports: 'host', process: 'host', iunknownStubs: 'derive', guidState: 'save', guidCounter: 'save',
     blowfishInstances: 'save', blowfishVtableAddr: 'save', mallocObjAddr: 'save', taskMemSizes: 'save', classRegistrations: 'save',
     nextClassRegistration: 'save', messageFilter: 'save', dragDropRegistrations: 'save', structuredStorage: 'derive',
-    hglobalStreams: 'derive',
+    hglobalStreams: 'derive', mmdevice: 'derive',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface Ole32State {
@@ -69,9 +70,10 @@ export interface Ole32State {
     comServerLoads: string[];
     mlang: MlangState | null;
     webBrowser: WebBrowserState | null;
+    mmdevice: MMDeviceState | null;
 }
 
-const { structuredStorage: _derivedStorage, hglobalStreams: _derivedStreams, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
+const { structuredStorage: _derivedStorage, hglobalStreams: _derivedStreams, mmdevice: _derivedMMDevice, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
 export const OLE32_SCHEMA = {
     module: OLE32_SCHEMA_FIELDS,
     classRegistrationRow: ['cookie', 'clsid', 'punk', 'flags'],
@@ -82,10 +84,16 @@ export const OLE32_SCHEMA = {
     comServerLoadRow: ['module'],
     mlang: ['primaryVtable', 'linkVtable', 'instances', 'primary', 'link', 'refs', 'fonts'],
     webBrowser: ['vtables', 'instances', 'faces', 'refs', 'site', 'unreleased', 'left', 'top', 'width', 'height', 'toolBar', 'bools'],
+    mmdevice: {
+        state: ['tables', 'objects', 'streams'],
+        object: ['addr', 'refs', 'kind', 'value', 'notifications'],
+        stream: ['address', 'channels', 'rate', 'bits', 'frames', 'flags', 'staging', 'pending', 'write', 'read',
+            'played', 'event', 'timer', 'started', 'displayName', 'iconPath', 'grouping', 'data'],
+    },
     state: stateKeys<Ole32State>({
         guidState: true, guidCounter: true, nextClassRegistration: true, messageFilter: true, classRegistrations: true,
         taskMemSizes: true, mallocObjAddr: true, blowfishVtableAddr: true, blowfishInstances: true, dragDropRegistrations: true,
-        apartments: true, comServerLoads: true, mlang: true, webBrowser: true,
+        apartments: true, comServerLoads: true, mlang: true, webBrowser: true, mmdevice: true,
     }),
 };
 const CO_E_IIDSTRING = 0x800401f4;
@@ -106,6 +114,7 @@ export class Ole32 implements IModule {
     private messageFilter = 0;
     private structuredStorage: StructuredStorage | null = null;
     private hglobalStreams: HGlobalStreams | null = null;
+    private mmdevice: MMDevice | null = null;
     private dragDropRegistrations = new DragDropRegistry({
         isOleInitialized: () => comApartments.isOleInitialized(System.getInstance().scheduler.getCurrentThreadId()),
         isWindowValid: (hwnd) => {
@@ -137,6 +146,7 @@ export class Ole32 implements IModule {
             comServerLoads: captureHleComServerLoads(this.process),
             mlang: captureMlang(this.process),
             webBrowser: captureWebBrowser(this.process),
+            mmdevice: this.mmdevice?.capture() ?? null,
         };
     }
 
@@ -170,14 +180,19 @@ export class Ole32 implements IModule {
         restoreHleComServerLoads(this.process, s.comServerLoads);
         restoreMlang(this.process, s.mlang);
         restoreWebBrowser(this.process, s.webBrowser);
+        if (s.mmdevice) this.audioEndpoints().restore(s.mmdevice);
+        else this.mmdevice?.reset();
     }
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'ole32', version: 3, order: 66, covers: ['ole32', 'mlang', 'webbrowser'], schema: OLE32_SCHEMA as unknown as SaveValue,
+            id: 'ole32', version: 4, order: 66, covers: ['ole32', 'mlang', 'webbrowser'], schema: OLE32_SCHEMA as unknown as SaveValue,
             migrations: {
                 2: { schemaHash: "0f1a20eac3ad8590", migrate: saved => ({
                     ...(saved as unknown as Ole32State), mlang: null, webBrowser: null,
+                }) as unknown as SaveValue },
+                3: { schemaHash: "80f55cdbea292675", migrate: saved => ({
+                    ...(saved as unknown as Ole32State), mmdevice: null,
                 }) as unknown as SaveValue },
             },
             capture: () => {
@@ -1055,6 +1070,10 @@ export class Ole32 implements IModule {
         return value.replace(/[{}]/g, "").toLowerCase();
     }
 
+    private audioEndpoints(): MMDevice {
+        return this.mmdevice ??= new MMDevice(this.process, bytes => this.taskMemAlloc(bytes));
+    }
+
     /** HLE / InterfaceRegistry CoCreateInstance path (after native inproc attempt). */
     private coCreateInstanceHle(
         mem: Uint8Array,
@@ -1066,6 +1085,9 @@ export class Ole32 implements IModule {
         context: X86Context,
         iidAddress: number,
     ): number {
+        if (clsidNormalized === CLSID_MMDEVICE_ENUMERATOR) {
+            return this.audioEndpoints().create(clsidNormalized, iidNormalized, ppv) ?? REGDB_E_CLASSNOTREG;
+        }
         const mlang = coCreateMlang(this.process, clsidNormalized, iidNormalized, ppv);
         if (mlang !== null) return mlang;
         const webBrowser = coCreateWebBrowser(this.process, clsidNormalized, iidNormalized, ppv);
@@ -1537,6 +1559,8 @@ export class Ole32 implements IModule {
     reset(): void {
         this.structuredStorage = null;
         this.hglobalStreams = null;
+        this.mmdevice?.reset();
+        this.mmdevice = null;
         releaseHleComServerLoads(this.process, true);
         comApartments.reset();
         this.dragDropRegistrations.reset();

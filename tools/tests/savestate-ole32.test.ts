@@ -104,11 +104,11 @@ describe("ole32 participant", () => {
             taskMemSizes: new Uint32Array([0x600000, 16]), mallocObjAddr: 0, blowfishVtableAddr: 0,
             blowfishInstances: [[0x700000, 3, boxes]], dragDropRegistrations: [[0x10002, 0x407000], [0x10003, 0x408000]],
             apartments: [[2, "mta", 1, 0]], comServerLoads: ["dpnet", "quartz"],
-            mlang: null, webBrowser: null,
+            mlang: null, webBrowser: null, mmdevice: null,
         };
         expect(Object.keys(values).sort()).toEqual(Object.keys(base).sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof Ole32State, unknown]>) {
-            if (field === "mallocObjAddr" || field === "blowfishVtableAddr" || field === "mlang" || field === "webBrowser") continue;
+            if (field === "mallocObjAddr" || field === "blowfishVtableAddr" || field === "mlang" || field === "webBrowser" || field === "mmdevice") continue;
             expect({ field, same: bytes(value) === bytes(base[field]) }).toEqual({ field, same: false });
             comApartments.reset();
             const fresh = boot().ole;
@@ -251,11 +251,11 @@ describe("ole32 participant", () => {
         const undo = ole.registerSavestate();
         try {
             expect(savestateParticipants.coveredModules().has("ole32")).toBe(true);
-            expect(savestateParticipants.schemas().ole32).toEqual({ version: 3, schemaHash: "80f55cdbea292675" });
-            const { mlang, webBrowser, ...legacy } = ole.captureSavestate();
-            expect(savestateParticipants.canMigrate("ole32", 2, 3, "0f1a20eac3ad8590")).toBe(true);
+            expect(savestateParticipants.schemas().ole32).toEqual({ version: 4, schemaHash: "21cba61647803d9c" });
+            const { mlang, webBrowser, mmdevice, ...legacy } = ole.captureSavestate();
+            expect(savestateParticipants.canMigrate("ole32", 2, 4, "0f1a20eac3ad8590")).toBe(true);
             expect(savestateParticipants.migrate("ole32", 2, legacy as unknown as SaveValue)).toEqual({
-                ...legacy, mlang: null, webBrowser: null,
+                ...legacy, mlang: null, webBrowser: null, mmdevice: null,
             });
         } finally {
             undo();
