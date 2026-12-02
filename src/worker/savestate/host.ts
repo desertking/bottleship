@@ -617,6 +617,19 @@ export async function stageStartImageAtEntry(
                 const { slot, at } = decodePendingLoad(pending);
                 const age = typeof at === 'number' ? Date.now() - at : Infinity;
                 if (typeof slot === 'string' && SLOT_NAME.test(slot) && age >= 0 && age <= PENDING_TTL_MS) {
+                    // A save made after restoring a legacy start image still uses the
+                    // former RAM size. Keep the pending request for the resized boot.
+                    if (legacyMemoryBytes !== undefined && legacyMemoryBytes !== bootTarget.guestMemory().length) {
+                        const bytes = await (await gameStore(game)).read(slot);
+                        if (bytes) {
+                            const check = checkSavestate(bootTarget, bytes);
+                            const ram = check.state.header.ram;
+                            if (check.ok && ram.length === legacyMemoryBytes) {
+                                validateRamManifest(ram, legacyMemoryBytes);
+                                return { kind: 'resize', memoryBytes: legacyMemoryBytes } as const;
+                            }
+                        }
+                    }
                     return { kind: 'skipped', reason: 'a saved game was requested' };
                 }
             }
