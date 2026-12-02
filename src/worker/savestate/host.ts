@@ -12,6 +12,7 @@ import { CaptureRefusal } from './object-codecs';
 import type { ChunkStore } from './chunk-store';
 import type { SafePoint } from './halt';
 import { savestateParticipants, savestatesEnabled, type ParticipantRegistry } from './participant';
+import { fetchStartImageBytes } from './stall-fetch';
 import { coverageModules } from './core-participants';
 import type { CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
@@ -521,8 +522,12 @@ let stagedStartImage: { key: string; registry?: PersistedRegistryState['keys'] }
 /** @transient(outcome of this worker's start image staging, reported by startImageStatus) */
 let startImageOutcome: StartImageOutcome | null = null;
 
-export function startImageStatus(): StartImageOutcome | null {
-    return startImageOutcome;
+/** @transient(bytes of the start image fetched so far by this worker's staging) */
+let startImageStaging: { done: number; total: number } | null = null;
+
+export function startImageStatus(): StartImageOutcome | { kind: 'staging'; done: number; total: number } | null {
+    if (startImageOutcome) return startImageOutcome;
+    return startImageStaging ? { kind: 'staging', ...startImageStaging } : null;
 }
 
 function startImageFileUrl(gameId: string, file: string): string | null {
@@ -536,24 +541,16 @@ function startImageFileUrl(gameId: string, file: string): string | null {
 async function fetchStartImageFile(gameId: string, file: string, limit: number): Promise<Uint8Array | null> {
     const url = startImageFileUrl(gameId, file);
     if (!url) return null;
-    const requestUrl = new URL(url);
-    if (file.endsWith('.json')) requestUrl.searchParams.set('fresh', String(Date.now()));
-    const r = await fetch(requestUrl, { cache: 'no-cache', redirect: 'manual', signal: AbortSignal.timeout(60_000) });
-    if (r.status === 404) return null;
-    if (!r.ok || r.redirected || /text\/html/i.test(r.headers.get('content-type') ?? '')) {
-        await r.body?.cancel().catch(() => undefined);
-        if (r.status >= 400) throw new Error(`start image file ${file}: HTTP ${r.status}`);
-        return null;
-    }
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    if (bytes.length > limit) throw new Error(`start image file ${file} is larger than announced`);
-    return bytes;
+    return fetchStartImageBytes(url, file, limit, {
+        onRetry: (attempt, error) => Logger.warn(LogCategory.SYSTEM, `[STARTIMAGE] ${file}: attempt ${attempt} failed (${String(error)}), retrying`),
+    });
 }
 
 export async function stageStartImageAtEntry(
     freshWorker: boolean, ownRegistry?: PersistedRegistryState | null, legacyMemoryBytes?: number,
 ): Promise<StartImageOutcome> {
     stagedStartImage = null;
+    startImageStaging = null;
     if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
     let keys: string[] = [];
     let registry: PersistedRegistryState['keys'] | undefined;
@@ -597,7 +594,7 @@ export async function stageStartImageAtEntry(
                 build: currentBuildSha(),
                 overlayFits,
                 importFiles: importOverlayFiles,
-                progress: (done, total) => postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`),
+                progress: (done, total) => (startImageStaging = { done, total }, postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`)),
             }, keys, overlay);
         });
         if (resizeForLegacyImage && legacyMemoryBytes !== undefined) {

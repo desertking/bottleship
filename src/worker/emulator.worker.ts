@@ -1,4 +1,4 @@
-import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig } from "../deployment-config";
+import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig, startImageFirst } from "../deployment-config";
 import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { physxMode } from "./wwt/physx";
@@ -2075,9 +2075,14 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const active = system.process?.v86;
     const recording = (globalThis as { __wwtWarmRecording?: string }).__wwtWarmRecording;
     const hotEnabled = deployment.spielerpakete !== false && deployment.wwtHot === true && !recording;
+    const demandAfterImage = active instanceof WwtEmulator && deployment.wwtWarmDeferDemand !== true &&
+      startImageFirst(deployment, payload.skipStartImage === true, bootsInThisWorker);
     const warm = active instanceof WwtEmulator
-      ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true)
+      ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true || demandAfterImage)
       : undefined;
+    const releaseDemandAfterImage = () => {
+      if (demandAfterImage && system.process?.v86 === active && active instanceof WwtEmulator) active.cpu.startWarmDemand();
+    };
     if (active instanceof WwtEmulator && hotEnabled) {
       const publishWarmActivity = () => {
         const { blocks, stats } = active.cpu.drainWarmActivity();
@@ -2556,6 +2561,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           }, image.memoryBytes);
           if (replacingForImage) return;
         }
+        releaseDemandAfterImage();
         fromImage = image.kind === "staged";
         if (image.kind === "failed") reportImageFailure(image.reason, false);
         savestateStep = "restore";
@@ -2604,6 +2610,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         else if (savestateStep !== "restore") noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
         if (!replacingForImage) {
+          releaseDemandAfterImage();
           if (!restored && loadFailed === null && requestedPhysx === "scan") await enablePhysx();
           await deferPe?.finishStartupPeAot(!restored && loadFailed === null);
           if (loadFailed === null) {

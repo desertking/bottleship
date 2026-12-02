@@ -50,6 +50,16 @@ export function deploymentWorkerFlags(config: DeploymentConfig): Array<[string, 
     return entries;
 }
 
+export function startImageFirst(deployment: DeploymentConfig, skipStartImage: boolean, boots: number): boolean {
+    if (skipStartImage || boots !== 1) return false;
+    const flags = deploymentWorkerFlags(deployment);
+    const on = (name: string) => {
+        const set = (globalThis as Record<string, unknown>)[name];
+        return set !== undefined ? set === true : flags.some(([flag, value]) => flag === name && value === true);
+    };
+    return on("__savestates") && on("__startImage");
+}
+
 let cached: DeploymentConfig | null = null;
 
 export const DEPLOYMENT_CONFIG_URL = "/deployment.json";
