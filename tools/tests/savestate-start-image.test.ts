@@ -264,6 +264,23 @@ describe('binding policy', () => {
         expect(current.legacyLayouts).toContain(withMesh.bootLayout);
     });
 
+    it('finds legacy images after the startup compatibility exports shift thunk IDs', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const layout = (names: string[]) => ({
+            thunks: names.map((name, i): [number, string] => [10 + i, name]),
+            modules: ['user32', 'oleaut32', 'msvcrt', 'msvcr90'],
+        });
+        const before = await noteBootIdentity({ ...input, layout: layout([
+            'user32:CharUpperW', 'oleaut32:SysAllocString', 'msvcrt:longjmp', 'msvcr90:longjmp',
+        ]) });
+        const current = await noteBootIdentity({ ...input, layout: layout([
+            'user32:CharUpperW', 'user32:CharUpperBuffW', 'user32:CharLowerBuffW',
+            'oleaut32:SysAllocString', 'oleaut32:OaBuildVersion', 'msvcrt:_setjmp', 'msvcrt:longjmp',
+            'msvcr90:_setjmp', 'msvcr90:longjmp',
+        ]) });
+        expect(current.legacyLayouts).toContain(before.bootLayout);
+    });
+
     it('finds images from before the D3DX matrix transpose exports shifted thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const layout = (names: string[]) => ({
