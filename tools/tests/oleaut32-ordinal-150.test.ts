@@ -32,6 +32,16 @@ function createOleaut32ForBstrTests(): Oleaut32 {
     return oleaut;
 }
 
+test("VB6 can call OaBuildVersion by ordinal", () => {
+    const version = oleaut32Module.functions.find(fn => fn.ordinal === 170);
+    expect(version?.name).toBe("OaBuildVersion");
+    expect(version?.params.length).toBe(0);
+    const oleaut = createOleaut32ForBstrTests();
+    const result = oleaut.exports["OaBuildVersion"]!({} as never, mem, []) as number;
+    expect(result >>> 16).toBeGreaterThanOrEqual(30);
+    expect(result & 0xffff).toBeGreaterThan(0);
+});
+
 describe("OLEAUT32 ordinal 150", () => {
     test("describes the SysAllocStringByteLen ABI", () => {
         const ordinal = oleaut32Module.functions.find(fn => fn.name === "ord_150");

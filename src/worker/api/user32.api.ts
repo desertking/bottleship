@@ -94,6 +94,8 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("CharUpperW", 1),
         makeFunc("CharLowerA", 1),
         makeFunc("CharLowerW", 1),
+        makeFunc("CharUpperBuffW", 2),
+        makeFunc("CharLowerBuffW", 2),
         makeFunc("IsCharLowerA", 1),
         makeFunc("IsCharLowerW", 1),
         makeFunc("IsCharUpperA", 1),

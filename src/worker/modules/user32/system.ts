@@ -18,6 +18,7 @@ import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
 import { findResourceInPE } from '../kernel32/resource';
+import { caseMapLut } from '../kernel32/locale';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
 import { savestateParticipants, savestatesEnabled, stateKeys } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
@@ -3118,6 +3119,25 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         }
         return processed;
     };
+
+    const convertWideCaseBuffer = (upper: boolean): ThunkImplementation => (_ctx, mem, args) => {
+        const address = args[0] >>> 0;
+        const length = args[1] >>> 0;
+        const bytes = length * 2;
+        if (!address || !length || address + bytes > mem.length) return 0;
+        const source = Mem.readBytes(address, bytes);
+        if (!source) return 0;
+        const output = source.slice();
+        const view = new DataView(output.buffer, output.byteOffset, output.byteLength);
+        const mapping = caseMapLut(upper);
+        for (let offset = 0; offset < bytes; offset += 2) {
+            view.setUint16(offset, mapping[view.getUint16(offset, true)]!, true);
+        }
+        return Mem.writeBytes(address, output) === bytes ? length : 0;
+    };
+
+    exports['CharUpperBuffW'] = convertWideCaseBuffer(true);
+    exports['CharLowerBuffW'] = convertWideCaseBuffer(false);
 
     const convertCodePageBuffer = (toOem: boolean): ThunkImplementation => (_ctx, mem, args) => {
         const src = args[0] >>> 0;

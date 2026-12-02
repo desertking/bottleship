@@ -1223,7 +1223,7 @@ const SIMPLE_CASE_EXCEPTIONS: ReadonlyArray<readonly [number, number, number]> =
 
 const _caseLut: (Uint16Array | null)[] = [null, null];
 
-function caseMapLut(upper: boolean): Uint16Array {
+export function caseMapLut(upper: boolean): Uint16Array {
     const idx = upper ? 1 : 0;
     let lut = _caseLut[idx];
     if (lut) return lut;

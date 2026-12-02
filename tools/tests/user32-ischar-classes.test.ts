@@ -5,6 +5,7 @@
 // key gets bound, and the game runs with a keyboard that does nothing.
 
 import { describe, expect, test } from "bun:test";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { user32Module } from "../../src/worker/api/user32.api";
 import { createSystemExports } from "../../src/worker/modules/user32/system";
 
@@ -12,6 +13,23 @@ const mem = new Uint8Array(16);
 const system = createSystemExports();
 const call = (name: string, ch: number): number => system[name]!({} as never, mem, [ch]) as number;
 const c = (s: string): number => s.charCodeAt(0);
+
+test("wide case buffers process their declared length, including embedded NULs", () => {
+    Mem.bind(() => mem);
+    const view = new DataView(mem.buffer);
+    view.setUint16(2, c("ä"), true);
+    view.setUint16(4, 0, true);
+    view.setUint16(6, c("ß"), true);
+    view.setUint16(8, c("z"), true);
+    view.setUint16(10, c("z"), true);
+    const convert = (name: string, address: number, length: number) => system[name]!({} as never, mem, [address, length]);
+    expect(convert("CharUpperBuffW", 2, 4)).toBe(4);
+    expect([2, 4, 6, 8, 10].map(offset => view.getUint16(offset, true))).toEqual([c("Ä"), 0, c("ß"), c("Z"), c("z")]);
+    expect(convert("CharLowerBuffW", 2, 4)).toBe(4);
+    expect(view.getUint16(2, true)).toBe(c("ä"));
+    expect(view.getUint16(8, true)).toBe(c("z"));
+    expect(convert("CharLowerBuffW", 2, 8)).toBe(0);
+});
 
 const NAMES = ["IsCharLower", "IsCharUpper", "IsCharAlpha", "IsCharAlphaNumeric"].flatMap((n) => [n + "A", n + "W"]);
 

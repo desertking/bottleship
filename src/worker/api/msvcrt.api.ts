@@ -654,6 +654,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("iswctype", 2),
         makeFunc("iswspace", 1),
         makeFunc("_setjmp3", 2),
+        makeFunc("_setjmp", 1),
         makeFunc("longjmp", 2),
         makeFunc("__CxxLongjmpUnwind", 1, { returnType: "void" }),
         makeFunc("??_V@YAXPAX@Z", 1),

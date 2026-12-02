@@ -23,9 +23,8 @@ export interface Vc9SetjmpHost {
 }
 
 export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementation>, host: Vc9SetjmpHost): void {
-    exports["_setjmp3"] = (_ctx, _mem, args) => {
+    const saveJumpContext: ThunkImplementation = (_ctx, _mem, args) => {
         const buf = args[0] ?? 0;
-        // args[1] = security cookie — ignored on 32-bit bring-up
         if (!buf) return -1;
         const cpu = getCPU(host.process.v86);
         if (!cpu?.reg32) return -1;
@@ -45,6 +44,9 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         Mem.writeUint32(buf + OFF_REGISTRATION * 4, sehHead >>> 0);
         return 0;
     };
+
+    exports["_setjmp"] = saveJumpContext;
+    exports["_setjmp3"] = saveJumpContext;
 
     exports["longjmp"] = (_ctx, _mem, args): ThunkResult | number => {
         const buf = args[0] ?? 0;

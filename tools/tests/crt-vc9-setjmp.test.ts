@@ -59,7 +59,7 @@ describe("crt-vc9-setjmp", () => {
         expect(Mem.readUint32(buf + 6 * 4)).toBe(0x3000);
     });
 
-    test("longjmp resumes the cdecl caller after the return address", () => {
+    test.each(["_setjmp", "_setjmp3"])("longjmp resumes the cdecl caller after %s", (save) => {
         const exports: Record<string, ThunkImplementation> = {};
         registerVc9SetjmpExports(exports, { process: { v86: { cpu: mockCpu } } as any });
 
@@ -68,7 +68,7 @@ describe("crt-vc9-setjmp", () => {
         reg32[6] = 0x11223344;
         reg32[7] = 0x55667788;
         Mem.writeUint32(0x800, 0x00401000);
-        exports["_setjmp3"]!(null as any, mem, [buf, 0]);
+        expect(exports[save]!(null as any, mem, [buf])).toBe(0);
         expect(Mem.readUint32(buf + 8)).toBe(0x55667788);
         expect(Mem.readUint32(buf + 12)).toBe(0x11223344);
 
