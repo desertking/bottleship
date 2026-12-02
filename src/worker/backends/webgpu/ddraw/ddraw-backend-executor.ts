@@ -472,6 +472,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private currentEncoder: GPUCommandEncoder | null = null;
     private currentRenderPass: GPURenderPassEncoder | null = null;
     private currentRenderTarget: DirectDrawSurfaceState | null = null;
+    private appliedDrawPass: GPURenderPassEncoder | null = null;
+    private appliedDrawPipeline: GPURenderPipeline | null = null;
+    private appliedStencilReference: number | undefined;
     private lastBindGroup: GPUBindGroup | null = null;
     private lastUniformOffset: number = -1;
     private lastLightsOffset: number = -1;
@@ -3193,7 +3196,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const indexedBounds = retainedIndexKey === undefined ? undefined : this.retainedIndexRanges.findBounds(retainedIndexKey);
         let minRawIdx = indexedBounds?.min ?? Number.MAX_SAFE_INTEGER;
         let maxRawIdx = indexedBounds?.max ?? 0;
-        if (!indexedBounds && iCount > 0 && this.rangeReadable(memory, indicesAddr, indexDataSize, owned)) {
+        if (!indexedBounds && iCount > 0) {
             // memory is a Uint8Array view into WASM linear memory with
             // byteOffset ~9.5MB. Must add memory.byteOffset when constructing
             // TypedArray views from memory.buffer.
@@ -3538,8 +3541,16 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 }
             }
 
-            const indexScratch = expandedIndices || this.ensureScratchBuffer((indexDataSize + 3) & ~3);
-            if (!expandedIndices) {
+            let indexData: Uint8Array;
+            if (expandedIndices) {
+                indexData = expandedIndices.subarray(0, alignedIndexSize);
+            } else if (appliedIndexBase === 0 && indexDataSize === alignedIndexSize) {
+                // Allocation copies into staging (or writes to the GPU queue) synchronously.
+                // The validated guest range need not pass through a second CPU buffer.
+                indexData = memory.subarray(indicesAddr, indicesAddr + indexDataSize);
+            } else {
+                const indexScratch = this.ensureScratchBuffer(alignedIndexSize);
+                indexScratch.fill(0, indexDataSize, alignedIndexSize);
                 if (appliedIndexBase === 0) {
                     indexScratch.set(memory.subarray(indicesAddr, indicesAddr + indexDataSize));
                 } else {
@@ -3573,8 +3584,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         }
                     }
                 }
+                indexData = indexScratch.subarray(0, alignedIndexSize);
             }
-            const indexData = indexScratch.subarray(0, alignedIndexSize);
             const indexAlloc = this.ringBufferManager.allocateIndexData(indexData);
             if (indexAlloc.overflow) {
 
@@ -4369,6 +4380,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private endCurrentRenderPass(): void {
         if (this.currentRenderPass === this.blitPass) this.colorKeyBlitPipeline.finishSpriteRun();
         this.currentRenderPass!.end();
+        this.appliedDrawPass = null;
     }
 
     /** The open pass, when it is a blit pass, and the destination view it writes. */
@@ -5794,8 +5806,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         // MegaBatch mode: use storage buffer bind group, each draw has separate drawIndex
         if (batch.useMegaBatch && batch.megaBatchBindGroup) {
-            this.currentRenderPass!.setPipeline(batch.pipeline);
-            this.currentRenderPass!.setStencilReference(batch.stencilRef);
+            this.applyDrawPassState(batch.pipeline, batch.stencilRef);
             // MegaBatch: no dynamic offset - storage buffer bound directly
             this.currentRenderPass!.setBindGroup(0, batch.megaBatchBindGroup);
 
@@ -5876,8 +5887,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             }
         } else {
             // Legacy mode: use uniform buffer with dynamic offset, try to merge draws
-            this.currentRenderPass!.setPipeline(batch.pipeline);
-            this.currentRenderPass!.setStencilReference(batch.stencilRef);
+            this.applyDrawPassState(batch.pipeline, batch.stencilRef);
             this.currentRenderPass!.setBindGroup(0, batch.bindGroup, [batch.uniformOffset, batch.lightsOffset]);
             this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, 0);
 
@@ -5996,10 +6006,26 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.currentBatch = null;
     }
 
+    private applyDrawPassState(pipeline: GPURenderPipeline, stencilReference: number): void {
+        const pass = this.currentRenderPass!;
+        if (this.appliedDrawPass !== pass) {
+            this.appliedDrawPass = pass;
+            this.appliedDrawPipeline = null;
+            this.appliedStencilReference = undefined;
+        }
+        if (this.appliedDrawPipeline !== pipeline) {
+            pass.setPipeline(pipeline);
+            this.appliedDrawPipeline = pipeline;
+        }
+        if (this.appliedStencilReference !== stencilReference) {
+            pass.setStencilReference(stencilReference);
+            this.appliedStencilReference = stencilReference;
+        }
+    }
+
     private setupPipelineAndBindings(pr: PrepareDrawResult): void {
         const pipeline = pr.pipeline;
-        this.currentRenderPass!.setPipeline(pipeline);
-        this.currentRenderPass!.setStencilReference(pr.stencilRef);
+        this.applyDrawPassState(pipeline, pr.stencilRef);
 
         // OPTIMIZATION: Skip BindGroupManager lookup if all inputs are identical to last call.
         // This is a massive win for 30k+ draw calls per frame.
