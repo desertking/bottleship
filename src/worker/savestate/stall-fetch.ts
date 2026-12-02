@@ -20,6 +20,7 @@ export interface StallFetchOptions {
     attempts?: number;
     fetchImpl?: typeof fetch;
     onRetry?: (attempt: number, error: unknown) => void;
+    onBytes?: (bytes: number) => void;
 }
 
 export async function fetchStartImageBytes(url: string, file: string, limit: number, options: StallFetchOptions = {}): Promise<Uint8Array | null> {
@@ -86,6 +87,7 @@ async function fetchOnce(url: string, file: string, limit: number, options: Stal
                 if (done) break;
                 length += value.length;
                 if (length > limit) throw new FileTooLarge(file);
+                options.onBytes?.(value.length);
                 parts.push(value);
             }
         } catch (e) {

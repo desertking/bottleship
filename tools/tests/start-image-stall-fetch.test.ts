@@ -68,6 +68,14 @@ describe('start image fetch follows progress, not wall time', () => {
         expect(err.calls()).toBe(1);
     });
 
+    it('reports every received body chunk so a watchdog can follow the download', async () => {
+        const seen: number[] = [];
+        const parts = [new Uint8Array(3), new Uint8Array(5), new Uint8Array(7)];
+        const f = fakeFetch(() => new Response(slowBody(parts, 2)));
+        await fetchStartImageBytes(URL_, 'packs/abc', 100, { fetchImpl: f.impl, onBytes: n => seen.push(n) });
+        expect(seen).toEqual([3, 5, 7]);
+    });
+
     it('treats 404, redirects and HTML answers as no image', async () => {
         expect(await fetchStartImageBytes(URL_, 'k.json', 10, { fetchImpl: fakeFetch(() => new Response('', { status: 404 })).impl })).toBeNull();
         expect(await fetchStartImageBytes(URL_, 'k.json', 10, { fetchImpl: fakeFetch(() => new Response('<p>', { headers: { 'content-type': 'text/html' } })).impl })).toBeNull();

@@ -1756,6 +1756,7 @@ export default function App() {
       }
       if (event.data?.type === "loading_progress") {
         const { phase, percent, label } = event.data;
+        window.dispatchEvent(new CustomEvent("bs-loading-progress", { detail: { phase, percent, label } }));
         // Progress belonging to a load that already died is stale — a fresh load clears
         // exitInfo at its own start, so anything arriving while one is set is the corpse
         // of the previous one talking.

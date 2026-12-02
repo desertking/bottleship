@@ -525,9 +525,25 @@ let startImageOutcome: StartImageOutcome | null = null;
 /** @transient(bytes of the start image fetched so far by this worker's staging) */
 let startImageStaging: { done: number; total: number } | null = null;
 
-export function startImageStatus(): StartImageOutcome | { kind: 'staging'; done: number; total: number } | null {
+/** @transient(bytes received for this worker's start image, including unfinished requests) */
+let startImageReceived = { bytes: 0, postedAt: 0 };
+
+export function startImageStatus(): StartImageOutcome | { kind: 'staging'; done: number; total: number; received: number } | null {
     if (startImageOutcome) return startImageOutcome;
-    return startImageStaging ? { kind: 'staging', ...startImageStaging } : null;
+    return startImageStaging ? { kind: 'staging', ...startImageStaging, received: startImageReceived.bytes } : null;
+}
+
+function noteStartImageBytes(bytes: number): void {
+    startImageReceived.bytes += bytes;
+    if (performance.now() - startImageReceived.postedAt >= 1000) postStagingProgress();
+}
+
+function postStagingProgress(): void {
+    startImageReceived.postedAt = performance.now();
+    const total = startImageStaging?.total ?? 0;
+    const done = Math.max(startImageStaging?.done ?? 0, Math.min(startImageReceived.bytes, total));
+    postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0,
+        `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
 }
 
 function startImageFileUrl(gameId: string, file: string): string | null {
@@ -543,6 +559,7 @@ async function fetchStartImageFile(gameId: string, file: string, limit: number):
     if (!url) return null;
     return fetchStartImageBytes(url, file, limit, {
         onRetry: (attempt, error) => Logger.warn(LogCategory.SYSTEM, `[STARTIMAGE] ${file}: attempt ${attempt} failed (${String(error)}), retrying`),
+        onBytes: noteStartImageBytes,
     });
 }
 
@@ -551,6 +568,7 @@ export async function stageStartImageAtEntry(
 ): Promise<StartImageOutcome> {
     stagedStartImage = null;
     startImageStaging = null;
+    startImageReceived = { bytes: 0, postedAt: 0 };
     if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
     let keys: string[] = [];
     let registry: PersistedRegistryState['keys'] | undefined;
@@ -594,7 +612,7 @@ export async function stageStartImageAtEntry(
                 build: currentBuildSha(),
                 overlayFits,
                 importFiles: importOverlayFiles,
-                progress: (done, total) => (startImageStaging = { done, total }, postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0, `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`)),
+                progress: (done, total) => { startImageStaging = { done, total }; postStagingProgress(); },
             }, keys, overlay);
         });
         if (resizeForLegacyImage && legacyMemoryBytes !== undefined) {
