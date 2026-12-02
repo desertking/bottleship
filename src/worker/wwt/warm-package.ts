@@ -12,9 +12,9 @@ const MAX_HEADER = 256 * 1024;
 const MAX_MANIFEST = 4 * 1024 * 1024;
 const MAX_RECORDS = 262144;
 const RECORDING_BUFFER_BYTES = 1024 * 1024;
-const DEMAND_COMPILE_JOBS = 4;
-const DEMAND_COMPILE_BYTES = 8 * 1024 * 1024;
 const DEMAND_READ_SLICE_MS = 4;
+const DEMAND_VERIFY_JOBS = 4;
+const DEMAND_VERIFY_BYTES = 8 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const EMPTY_KNOWN_HASH = sha256HexSync(new Uint8Array());
@@ -134,7 +134,13 @@ async function openFile(url: URL, signal: AbortSignal, spec: WarmFile,
     return new PackageReader(body.getReader());
 }
 
-type DemandEntries = Map<string, Map<string, WebAssembly.Module>>;
+type DemandEntry = {
+    index: number;
+    wasm?: Uint8Array<ArrayBuffer>;
+    module?: WebAssembly.Module;
+};
+
+type DemandEntries = Map<string, Map<string, DemandEntry>>;
 
 function knownHash(known: readonly number[]): string {
     return known.length ? sha256HexSync(encoder.encode(known.join(","))) : EMPTY_KNOWN_HASH;
@@ -148,6 +154,8 @@ export interface WarmPackageStats {
     peHits: number;
     demandHits: number;
     demandPrepared: number;
+    demandCompiled: number;
+    demandNotReady: number;
     demandBytes: number;
     downloadBytes: number;
     downloadMs: number;
@@ -159,10 +167,14 @@ export interface WarmPackageStats {
 export class WwtWarmPackage {
     private readonly controller = new AbortController();
     private readonly demand = new Map<number, DemandEntries>();
+    private readonly demandOrder: DemandEntry[] = [];
+    private compileAt = 0;
+    private compileWrapped = false;
+    private compiling = false;
     private manifest?: WarmManifest;
     private root?: URL;
     readonly stats: WarmPackageStats = {
-        peHits: 0, demandHits: 0, demandPrepared: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
+        peHits: 0, demandHits: 0, demandPrepared: 0, demandCompiled: 0, demandNotReady: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
         manifestLoaded: false, demandPending: false,
     };
     readonly ready: Promise<void> = Promise.resolve();
@@ -233,7 +245,10 @@ export class WwtWarmPackage {
         if (!this.root || !spec || this.demandStarted || this.controller.signal.aborted) return;
         this.demandStarted = true;
         this.stats.demandPending = true;
-        void this.loadDemand(this.root, spec).finally(() => { this.stats.demandPending = false; });
+        void this.loadDemand(this.root, spec).finally(() => {
+            this.stats.demandPending = false;
+            this.pumpCompile();
+        });
     }
 
     profile(digest: string): readonly number[] {
@@ -306,8 +321,8 @@ export class WwtWarmPackage {
                 if (known === undefined) throw new Error("Invalid WWT demand entries");
                 const aliases = record.knownAliases ?? [];
                 if (!Array.isArray(aliases) || !aliases.every(hash)) throw new Error("Invalid WWT demand aliases");
-                while (pending.length && (pending.length >= DEMAND_COMPILE_JOBS
-                    || pendingBytes + wasmSize > DEMAND_COMPILE_BYTES)) {
+                while (pending.length && (pending.length >= DEMAND_VERIFY_JOBS
+                    || pendingBytes + wasmSize > DEMAND_VERIFY_BYTES)) {
                     const next = pending.shift()!;
                     await next.ready;
                     pendingBytes -= next.bytes;
@@ -330,38 +345,82 @@ export class WwtWarmPackage {
 
     private async prepareDemandRecord(record: DemandRecord, known: string, aliases: string[],
         wasm: Uint8Array<ArrayBuffer>, previous: Promise<void> | undefined): Promise<void> {
-        let module: WebAssembly.Module | undefined;
+        let valid = false;
         try {
-            if (await sha256Hex(wasm) !== record.sha256) throw new Error("Invalid WWT demand artifact");
-            if (!this.controller.signal.aborted) module = await WebAssembly.compile(wasm);
+            valid = await sha256Hex(wasm) === record.sha256;
+            if (!valid) throw new Error("Invalid WWT demand artifact");
         } catch {
             if (!this.controller.signal.aborted) this.stats.errors++;
         }
-        // Verify and compile in parallel, then publish in archive order even if a later job fails.
         await previous;
-        if (!module || this.controller.signal.aborted) return;
+        if (!valid || this.controller.signal.aborted) return;
+        const entry: DemandEntry = { index: this.demandOrder.length, wasm };
+        this.demandOrder.push(entry);
         let contexts = this.demand.get(record.address);
         if (!contexts) this.demand.set(record.address, contexts = new Map());
         for (const entries of [known, ...aliases]) {
             const context = demandContext(record, entries);
             let codes = contexts.get(context);
             if (!codes) contexts.set(context, codes = new Map());
-            codes.set(record.code, module);
+            codes.set(record.code, entry);
         }
         this.stats.demandPrepared++;
         this.stats.demandBytes += wasm.length;
+        this.pumpCompile();
     }
 
     lookupDemand(address: number, code: Uint8Array, known: number[], flags: number, opt: number): WebAssembly.Module | undefined {
         const contexts = this.demand.get(address);
         if (!contexts) return undefined;
         const candidates = contexts.get(demandContext({ address, length: code.length, flags, opt }, knownHash(known)));
-        return candidates?.get(sha256HexSync(code));
+        const entry = candidates?.get(sha256HexSync(code));
+        if (!entry) return undefined;
+        if (!entry.module) {
+            this.stats.demandNotReady++;
+            this.compileAt = entry.index + 1;
+            this.compileWrapped = false;
+            this.pumpCompile();
+        } else if (entry.index >= this.compileAt) {
+            this.compileAt = entry.index + 1;
+            this.compileWrapped = false;
+        }
+        return entry.module;
+    }
+
+    private nextToCompile(): DemandEntry | undefined {
+        for (;;) {
+            while (this.compileAt < this.demandOrder.length) {
+                const entry = this.demandOrder[this.compileAt++];
+                if (entry.wasm && !entry.module) return entry;
+            }
+            if (this.compileWrapped || this.stats.demandPending) return undefined;
+            this.compileWrapped = true;
+            this.compileAt = 0;
+        }
+    }
+
+    private pumpCompile(): void {
+        if (this.compiling || this.controller.signal.aborted) return;
+        const entry = this.nextToCompile();
+        if (!entry) return;
+        this.compiling = true;
+        const wasm = entry.wasm!;
+        void WebAssembly.compile(wasm).then(module => {
+            entry.module = module;
+            this.stats.demandCompiled++;
+        }, () => {
+            if (!this.controller.signal.aborted) this.stats.errors++;
+        }).finally(() => {
+            entry.wasm = undefined;
+            this.compiling = false;
+            this.pumpCompile();
+        });
     }
 
     close(): void {
         this.controller.abort();
         this.demand.clear();
+        this.demandOrder.length = 0;
     }
 }
 

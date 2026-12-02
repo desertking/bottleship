@@ -108,7 +108,7 @@ test("a 2 GiB warm package prepares demand modules before the rest of the stream
     const server = new WwtWarmPackage("/game/wwt", compiler);
     try {
         await server.ready;
-        for (let i = 0; i < 100 && server.stats.demandPrepared === 0; i++) await Bun.sleep(5);
+        for (let i = 0; i < 100 && server.stats.demandCompiled === 0; i++) await Bun.sleep(5);
         expect(server.lookupDemand(address, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
         expect(server.stats.demandBytes).toBe(wasm.length);
 
@@ -120,7 +120,7 @@ test("a 2 GiB warm package prepares demand modules before the rest of the stream
             expect(deferred.stats.demandPending).toBe(false);
             deferred.startDemand();
             deferred.startDemand();
-            for (let i = 0; i < 100 && deferred.stats.demandPrepared === 0; i++) await Bun.sleep(5);
+            for (let i = 0; i < 100 && deferred.stats.demandCompiled === 0; i++) await Bun.sleep(5);
             expect(demandRequests).toBe(2);
             expect(deferred.lookupDemand(address, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
         } finally {
@@ -197,7 +197,7 @@ test("a first launch reuses exact server Wasm and falls back after a guest code 
         expect(await server.pe(peKey)).toEqual({ bytes: demand, seeds: [address] });
         expect(await server.pe(await peAotKey(Uint8Array.of(43), "mode"))).toBeNull();
         expect(await server.pe(await peAotKey(peInput, "other-flags"))).toBeNull();
-        for (let i = 0; i < 100 && server.stats.demandPrepared < 2; i++) await Bun.sleep(5);
+        for (let i = 0; i < 100 && server.stats.demandCompiled < 2; i++) await Bun.sleep(5);
         expect(server.lookupDemand(address, code, known, flags, 0)).toBeInstanceOf(WebAssembly.Module);
         expect(server.lookupDemand(address, code, [address], flags, 0)).toBe(server.lookupDemand(address, code, [], flags, 0));
         expect(server.lookupDemand(address, code, [address + 2], flags, 0)).toBeUndefined();
@@ -214,7 +214,7 @@ test("a first launch reuses exact server Wasm and falls back after a guest code 
 
         await machine.init();
         await machine.prepareWarmPackage("/game/wwt/");
-        for (let i = 0; i < 100 && (machine.warmStats()?.demandPrepared ?? 0) < 2; i++) await Bun.sleep(5);
+        for (let i = 0; i < 100 && (machine.warmStats()?.demandCompiled ?? 0) < 2; i++) await Bun.sleep(5);
         expect(machine.warmStats()?.demandPrepared).toBe(2);
         machine.codeEnd = () => address + code.length;
         const ram = new Uint8Array(machine.memory.buffer);
@@ -240,6 +240,84 @@ test("a first launch reuses exact server Wasm and falls back after a guest code 
     } finally {
         machine.dispose();
         server.close();
+        globalThis.fetch = originalFetch;
+        if (location) Object.defineProperty(globalThis, "location", location);
+        else Reflect.deleteProperty(globalThis, "location");
+    }
+});
+
+test("demand records compile one at a time in the background and follow the latest hit", async () => {
+    const compiler = "b".repeat(64);
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const codes = [1, 2, 3, 4].map(n => new Uint8Array(n).fill(0x90));
+    const empty = await sha256Hex(new Uint8Array());
+    const frames = await Promise.all(codes.map(async (code, i) => frame({
+        kind: "demand", address: 0x20000 + i * 0x100, length: code.length, flags: 0, opt: 0,
+        code: await sha256Hex(code), knownHash: empty, sha256: await sha256Hex(wasm),
+    }, wasm)));
+    const broken = frame({
+        kind: "demand", address: 0x30000, length: 1, flags: 0, opt: 0,
+        code: await sha256Hex(codes[0]), knownHash: empty, sha256: "f".repeat(64),
+    }, wasm);
+    const pack = new Uint8Array([...frames, broken].reduce((n, f) => n + f.length, 0));
+    let at = 0;
+    for (const f of [...frames, broken]) { pack.set(f, at); at += f.length; }
+    const manifest = { version: 1, compiler, pe: {}, demand: { size: pack.length, sha256: compiler } };
+    const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const originalFetch = globalThis.fetch;
+    const originalCompile = WebAssembly.compile;
+    const originalModule = WebAssembly.Module;
+    const gates: (() => void)[] = [];
+    let active = 0, peak = 0, syncCompiles = 0;
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    globalThis.fetch = (async (input: URL) => input.pathname.endsWith("/index.json")
+        ? Response.json(manifest) : new Response(pack)) as typeof fetch;
+    WebAssembly.compile = (async (bytes: BufferSource) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise<void>(resolve => gates.push(resolve));
+        active--;
+        return originalCompile(bytes);
+    }) as typeof WebAssembly.compile;
+    WebAssembly.Module = new Proxy(originalModule, {
+        construct(target, args) { syncCompiles++; return Reflect.construct(target, args); },
+    });
+    const release = async () => {
+        for (let i = 0; i < 100 && !gates.length; i++) await Bun.sleep(2);
+        const before = server.stats.demandCompiled;
+        gates.shift()?.();
+        for (let i = 0; i < 100 && server.stats.demandCompiled === before; i++) await Bun.sleep(2);
+    };
+    const server = new WwtWarmPackage("/game/wwt", compiler);
+    try {
+        await server.ready;
+        for (let i = 0; i < 100 && (server.stats.demandPending || server.stats.errors < 1); i++) await Bun.sleep(5);
+        expect(server.stats.demandPrepared).toBe(4);
+        expect(server.stats.errors).toBe(1);
+        expect(server.lookupDemand(0x30000, codes[0], [], 0, 0)).toBeUndefined();
+
+        await release();
+        expect(server.stats.demandCompiled).toBe(1);
+        expect(server.lookupDemand(0x20000, codes[0], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+
+        expect(server.lookupDemand(0x20200, codes[2], [], 0, 0)).toBeUndefined();
+        expect(server.stats.demandNotReady).toBe(1);
+        await release();
+        await release();
+        expect(server.stats.demandCompiled).toBe(3);
+        expect(server.lookupDemand(0x20300, codes[3], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.lookupDemand(0x20100, codes[1], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.lookupDemand(0x20200, codes[2], [], 0, 0)).toBeUndefined();
+        await release();
+        expect(server.stats.demandCompiled).toBe(4);
+        expect(server.lookupDemand(0x20200, codes[2], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(peak).toBe(1);
+        expect(syncCompiles).toBe(0);
+    } finally {
+        server.close();
+        while (gates.length) gates.shift()!();
+        WebAssembly.compile = originalCompile;
+        WebAssembly.Module = originalModule;
         globalThis.fetch = originalFetch;
         if (location) Object.defineProperty(globalThis, "location", location);
         else Reflect.deleteProperty(globalThis, "location");
