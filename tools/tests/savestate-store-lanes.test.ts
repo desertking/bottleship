@@ -136,6 +136,21 @@ describe("savestate store lanes", () => {
 describe("packed chunk store", () => {
     const packsOf = (dir: MemoryPackDir) => [...dir.files.keys()].filter(n => n.endsWith(".pack"));
 
+    test("compresses large saves and reads the same chunks from a reopened store", async () => {
+        const dir = new MemoryPackDir();
+        const store = await PackedChunkStore.open(dir);
+        const originals = await chunks(128);
+        const pending = new Map(originals);
+        const sizes = await writeRamChunks(pending, store);
+        expect(pending.size).toBe(0);
+        expect(sizes.size).toBe(originals.size);
+        const reopened = await PackedChunkStore.open(dir);
+        for (const [hash, bytes] of originals) {
+            expect(await reopened.size(hash)).toBe(sizes.get(hash)!);
+            expect(Buffer.from(await readChunk(reopened, hash, RAM_CHUNK_SIZE)).equals(Buffer.from(bytes))).toBe(true);
+        }
+    });
+
     test("one save is one pack and one index; has, size and list need no file access; a reopened store reads the same chunks", async () => {
         const dir = new MemoryPackDir();
         const store = await PackedChunkStore.open(dir);
