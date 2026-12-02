@@ -1,14 +1,14 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { framePacer } from "../../src/worker/core/frame-pacer";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { DirectDrawSurfaceObject, type RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
+import { DirectDrawSurfaceObject, gpuHoldsLatest, type RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
 import {
-    DDBLT_WAIT, DDSCAPS_PRIMARYSURFACE, DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN, DDSCL_NORMAL,
+    DDBLT_COLORFILL, DDBLT_WAIT, DDBLTFX_OFFSETS, DDSCAPS_PRIMARYSURFACE, DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN, DDSCL_NORMAL,
 } from "../../src/worker/modules/ddraw/constants";
 import { createSurfaceBltFlipExports } from "../../src/worker/modules/ddraw/surface-blt-flip";
 import { awaitInflightPrefetch, pumpReadbackPrefetch } from "../../src/worker/modules/ddraw/surface-readback-prefetch";
-import { markCpuSyncedFromGpu, setAuthorityGpu } from "../../src/worker/modules/ddraw/surface-sync";
+import { exposeSpriteStorage, markCpuSyncedFromGpu, setAuthorityGpu } from "../../src/worker/modules/ddraw/surface-sync";
 import { runSurfaceTeardownHooks } from "../../src/worker/modules/ddraw/surface-teardown";
 
 function surface(surfacePtr: number, caps: number): RenderSurface {
@@ -143,6 +143,87 @@ test("a full exclusive primary Blt with WAIT commits before parking for a fresh 
         edge.resolve();
         fresh.mockRestore();
         batched.mockRestore();
+        runSurfaceTeardownHooks(source);
+        runSurfaceTeardownHooks(primary);
+    }
+});
+
+test("full XRGB blits keep private primary pixels on the GPU until a CPU consumer", async () => {
+    const mem = new Uint8Array(0x10000);
+    Mem.bind(() => mem);
+    const source = surface(0x3000, 0);
+    const primary = surface(0x4000, DDSCAPS_PRIMARYSURFACE);
+    source.gpuTexture = { format: "bgra8unorm" } as GPUTexture;
+    primary.gpuTexture = { format: "bgra8unorm" } as GPUTexture;
+    primary.spriteBatchEligible = true;
+    const srcCom = 0x5000;
+    const dstCom = 0x6000;
+    const objects = new Map([[srcCom, source], [dstCom, primary]].map(([address, state]) => {
+        const object = Object.create(DirectDrawSurfaceObject.prototype);
+        object.getState = () => state;
+        return [address, object] as const;
+    }));
+    const sync = mock(async (state: RenderSurface) => {
+        mem.fill(0x28, state.surfacePtr, state.surfacePtr + 64);
+        markCpuSyncedFromGpu(state);
+    });
+    const copyGpu = mock(() => {});
+    const present = mock(async () => {});
+    const executor = {
+        copySurfaceBlt: copyGpu,
+        syncSurfaceToMemory: sync,
+        syncSurfaceToMemoryFromScratch: () => false,
+    };
+    const context = {
+        backend: { getDevice: () => ({}) },
+        resourceProvider: { getComObjectByAddress: (address: number) => objects.get(address) },
+        process: { getCurrentMemory: () => mem },
+        surfaces: { primary: dstCom },
+        presenter: { present },
+        cooperative: { flags: DDSCL_NORMAL },
+        gdiSurfaceVisible: false,
+        executor,
+    } as unknown as DDrawContext;
+    const blt = createSurfaceBltFlipExports(context).IDirectDrawSurface7_Blt!;
+    const copy = () => blt({ esp: 0 } as never, mem, [dstCom, 0, srcCom, 0, DDBLT_WAIT, 0]);
+    const frame = spyOn(framePacer, "waitForFrameSlot").mockResolvedValue(undefined);
+    try {
+        setAuthorityGpu(source);
+        expect(await copy()).toBe(0);
+        expect(copyGpu).toHaveBeenCalledTimes(1);
+        expect(sync).not.toHaveBeenCalled();
+        expect(present).toHaveBeenCalledTimes(1);
+        expect(gpuHoldsLatest(primary)).toBe(true);
+        expect(mem[primary.surfacePtr]).toBe(0);
+
+        // A partial CPU fill has to preserve untouched pixels.
+        const rect = 0x7000;
+        const fx = 0x7100;
+        new Int32Array(mem.buffer, rect, 4).set([0, 0, 2, 2]);
+        new DataView(mem.buffer).setUint32(fx + DDBLTFX_OFFSETS.fillColor, 0x12345678, true);
+        expect(await blt({ esp: 0 } as never, mem, [dstCom, rect, 0, 0, DDBLT_COLORFILL, fx])).toBe(0);
+        expect(sync).toHaveBeenCalledTimes(1);
+        expect(sync).toHaveBeenLastCalledWith(primary);
+        expect(mem[primary.surfacePtr]).toBe(0x78);
+        expect(mem[primary.surfacePtr + 8]).toBe(0x28);
+        expect(gpuHoldsLatest(primary)).toBe(false);
+
+        setAuthorityGpu(source);
+        expect(await copy()).toBe(0);
+        expect(gpuHoldsLatest(primary)).toBe(true);
+
+        // Exposing the descriptor materializes pixels and keeps future blits on the CPU.
+        await exposeSpriteStorage(primary, executor, mem);
+        expect(sync).toHaveBeenLastCalledWith(primary);
+        expect(mem[primary.surfacePtr]).toBe(0x28);
+        expect(gpuHoldsLatest(primary)).toBe(false);
+        setAuthorityGpu(source);
+        expect(await copy()).toBe(0);
+        expect(copyGpu).toHaveBeenCalledTimes(2);
+        expect(sync).toHaveBeenLastCalledWith(source);
+        expect(mem[primary.surfacePtr + 8]).toBe(0x28);
+    } finally {
+        frame.mockRestore();
         runSurfaceTeardownHooks(source);
         runSurfaceTeardownHooks(primary);
     }

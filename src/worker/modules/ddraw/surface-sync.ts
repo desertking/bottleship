@@ -1,4 +1,4 @@
-import { DirectDrawSurfaceState, isBitmapTexture, isRenderSurface, type RenderSurface } from "./com-objects";
+import { DirectDrawSurfaceState, gpuHoldsLatest, isBitmapTexture, isRenderSurface, type RenderSurface } from "./com-objects";
 import { registerSurfaceTeardownHook } from "./surface-teardown";
 import { System } from "../../core/system";
 import { Logger, LogCategory, LogLevel } from "../../core/logger";
@@ -1465,10 +1465,14 @@ export function exposeSpriteStorage(
     } | undefined,
     mem: Uint8Array,
 ): Promise<void> | undefined {
-    if (!state.spriteBatchEligible) return;
+    if (!state.spriteBatchEligible && !state.surfacePtrAllocated) return;
+    // Once the first caller starts exposure, later Blts must write guest RAM.
+    // Other descriptor callers still have to wait for the GPU-owned pixels.
     state.spriteBatchEligible = false;
     if (executor && isRenderSurface(state) && state.mode === "CPU" &&
-        surfaceSyncManager.needsCPUSync(state).needed && !executor.syncSurfaceToMemoryFromScratch(state, mem)) {
-        return executor.syncSurfaceToMemory(state);
+        gpuHoldsLatest(state) && !executor.syncSurfaceToMemoryFromScratch(state, mem)) {
+        return executor.syncSurfaceToMemory(state).then(() => {
+            if (gpuHoldsLatest(state)) throw new Error("Unable to synchronize DirectDraw surface for descriptor access");
+        });
     }
 }
