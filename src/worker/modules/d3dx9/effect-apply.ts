@@ -92,6 +92,10 @@ export interface EffectApplyDeps {
 /** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const shaderCaches = new WeakMap<EffectInstance, Map<number, ShaderBinding>>();
 
+export function effectHasMaterializedShaders(inst: EffectInstance): boolean {
+    return (shaderCaches.get(inst)?.size ?? 0) > 0;
+}
+
 /** Lights and material accumulate across a pass and are flushed once; see the file header. */
 interface DeferredState {
     lights: Uint8Array;

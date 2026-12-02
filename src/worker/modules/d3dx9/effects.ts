@@ -24,10 +24,10 @@ import type { HleDispatcher, ThunkImplementation, X86Context } from '../../core/
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { IUnknown } from '../../api/types';
 import { InterfaceDescriptor, ModuleDescriptor } from '../../api/types';
-import { createComObject, devices } from '../d3d9/shared-state';
+import { adoptComObject, createComObject, devices } from '../d3d9/shared-state';
 import { bindSharedParameters } from './effect-pool';
 import { disposeEffectParameters, effectLostDevice, selectEffectTechnique } from './effect-lifetime';
-import { addComRef, registerComFinalizer, releaseComRef } from '../d3d9/com-refs';
+import { addComRef, getComRefCount, registerComFinalizer, releaseComRef, restoreAdoptedComRefCount } from '../d3d9/com-refs';
 import { normalizeGuid, readGuidFromMem } from '../../core/com/typelib/typelib-types';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Marshaler } from '../../core/memory/marshaler';
@@ -84,7 +84,72 @@ import {
     noteSourcePointer,
     retainReturnedObject,
 } from './effect-values';
-import { applyPassStates, resetDeferredState, type EffectApplyDeps } from './effect-apply';
+import { applyPassStates, effectHasMaterializedShaders, resetDeferredState, type EffectApplyDeps } from './effect-apply';
+
+import { registerComVtableOwner } from '../../core/com/com-memory';
+import { CaptureRefusal } from '../../savestate/object-codecs';
+
+type EffectSource = { compiled: Uint8Array | null; path?: string };
+
+interface EffectCreation {
+    source: EffectSource;
+    devicePtr: number;
+    poolPtr: number;
+    skipConstants: string[];
+}
+
+// @participant(d3dx9)
+const effectCreations = new Map<number, EffectCreation>();
+
+export function ownsSavedEffect(ptr: number): boolean {
+    return effectCreations.has(ptr);
+}
+
+function installEffectFinalizer(ptr: number): void {
+    registerComFinalizer(ptr, () => {
+        const inst = getEffectInstance(ptr);
+        if (inst) disposeEffectParameters(inst);
+        releaseEffectInstance(ptr);
+        effectCreations.delete(ptr);
+    });
+}
+
+function* effectParameters(params: readonly EffectParameter[]): Generator<EffectParameter> {
+    for (const param of params) {
+        yield param;
+        yield* effectParameters(param.members);
+        yield* effectParameters(param.elementsList ?? []);
+    }
+}
+
+function modelAnnotations(model: EffectModel): EffectAnnotation[] {
+    return [
+        ...Array.from(effectParameters(model.parameters)).flatMap(p => p.annotations),
+        ...model.techniques.flatMap(t => [...t.annotations, ...t.passes.flatMap(p => p.annotations)]),
+    ];
+}
+
+interface SavedEffect extends EffectCreation {
+    ptr: number;
+    count: number;
+    modelState: {
+        technique: number;
+        annotations: number[];
+        parameters: Array<{ value: Uint8Array; objectPtr: number }>;
+        shaderBytes: Array<[number, number]>;
+    } | null;
+}
+
+export interface SavedEffects {
+    vtable: VTableInfo | null;
+    strings: Array<[string, number]>;
+    effects: SavedEffect[];
+}
+
+export interface EffectSavestate {
+    capture(): SavedEffects;
+    restore(saved: SavedEffects): void;
+}
 
 const D3DERR_INVALIDCALL = 0x8876086c;
 
@@ -225,7 +290,7 @@ const IID_IUNKNOWN = '00000000-0000-0000-c000-000000000046';
 /** ID3DXEffect derives from ID3DXBaseEffect, so a QI for the base must succeed too. */
 const IID_ID3DXBASEEFFECT = '017c18ac-103f-4417-8c51-6bf6ef1e56be';
 
-/** @refuse(savestate capture refuses after D3DX object or shader API use) */
+// @participant(d3dx9)
 let effectVtable: VTableInfo | null = null;
 /** @transient(diagnostics only) */
 let dumpSeq = 0;
@@ -240,7 +305,10 @@ function ensureEffectVtable(process: Process): number {
     return effectVtable?.address ?? 0;
 }
 
-export function createEffectExports(process: Process): Record<string, ThunkImplementation> {
+export function createEffectExports(
+    process: Process,
+    setSavestate?: (hooks: EffectSavestate) => void,
+): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     // COM, not a placeholder: an effect is refcounted like every other object we publish, and
@@ -281,7 +349,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
     // title whose effect we failed to read behaves exactly as it did before.
 
     /** A guest-visible copy of a model string; D3DX hands out pointers the app keeps. */
-    /** @refuse(savestate capture refuses after D3DX object or shader API use) */
+    // @participant(d3dx9)
     const guestStrings = new Map<string, number>();
     const guestString = (text: string): number => {
         const cached = guestStrings.get(text);
@@ -330,7 +398,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
      * a pixel shader" or "unterminated bytecode" on a blob whose own header is perfectly
      * valid, and the pass silently binds shader 0.
      */
-    /** @refuse(savestate capture refuses after D3DX object or shader API use) */
+    // @participant(d3dx9)
     const shaderBytes = new WeakMap<EffectInstance, Map<number, number>>();
     const objectBytesPtr = (inst: EffectInstance, objectIndex: number): number => {
         if (objectIndex < 0) return 0;
@@ -1203,12 +1271,8 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
         return srcLen < 8 || !isCompiledEffect(head);
     };
 
-    const parseSource = (pSrcData: number, srcLen: number): EffectModel | null => {
-        if (!pSrcData || !srcLen) return null;
-        const bytes = Mem.readBytes(pSrcData, srcLen);
-        if (!bytes || bytes.length !== srcLen) return null;
-        return parseBytes(bytes);
-    };
+    const readSource = (pSrcData: number, srcLen: number): Uint8Array | null =>
+        pSrcData && srcLen ? Mem.readBytes(pSrcData, srcLen) : null;
 
     const parseBytes = (bytes: Uint8Array): EffectModel | null => {
         if (!isCompiledEffect(bytes)) {
@@ -1244,17 +1308,23 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
 
     const publishEffect = (
         ppEffect: number,
-        model: EffectModel | null,
+        source: EffectSource,
         devicePtr: number,
         poolPtr = 0,
         skipConstants?: ReadonlySet<string>,
     ): number => {
         if (!ppEffect) return D3DERR_INVALIDCALL;
+        const model = source.compiled ? parseBytes(source.compiled) : null;
 
         const vtableAddr = ensureEffectVtable(process);
         if (!vtableAddr) return D3DERR_INVALIDCALL;
 
         const effectPtr = createComObject(vtableAddr);
+        effectCreations.set(effectPtr, {
+            source: { ...source, compiled: model ? source.compiled!.slice() : null },
+            devicePtr, poolPtr, skipConstants: [...skipConstants ?? []],
+        });
+        installEffectFinalizer(effectPtr);
         if (model) {
             // Shared parameters must be bound to the pool BEFORE the instance is published:
             // an apply that runs against a private copy uploads its zero default, and the
@@ -1264,15 +1334,10 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
                 model, annotations: [], devicePtr, currentTechnique: 0, activePass: -1, poolPtr: poolPtr >>> 0,
                 skipConstants,
             });
-            // The instance outlives nothing: it dies with the COM object the app released,
-            // and its shared parameters leave the pool's groups with it.
-            registerComFinalizer(effectPtr, () => {
-                const inst = getEffectInstance(effectPtr);
-                if (inst) disposeEffectParameters(inst);
-                releaseEffectInstance(effectPtr);
-            });
         }
-        return Mem.writeUint32(ppEffect, effectPtr) ? D3D_OK : D3DERR_INVALIDCALL;
+        if (Mem.writeUint32(ppEffect, effectPtr)) return D3D_OK;
+        releaseComRef(effectPtr);
+        return D3DERR_INVALIDCALL;
     };
 
     // Every D3DXCreateEffect* overload differs only in where ppEffect sits: FromFile*
@@ -1284,7 +1349,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
      */
     const createFromText = (ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, stackCleanup: number,
         src: number, len: number, pDefines: number, pInclude: number, flags: number,
-        _ppEffect: number, ppErrors: number, publish: (model: EffectModel | null) => number) => {
+        _ppEffect: number, ppErrors: number, publish: (source: EffectSource) => number) => {
         if (ppErrors) Mem.writeUint32(ppErrors, 0);
         Logger.log(LogCategory.D3D9, `d3dx9: compiling effect HLSL (${len} bytes) defines=[${describeMacros(pDefines)}]`);
         return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
@@ -1302,10 +1367,10 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
                 // compiles natively. Until that is found, keep the pass-through effect a title
                 // got before rather than failing the create it would have survived.
                 Logger.warn(LogCategory.D3D9, `d3dx9: effect compile failed hr=0x${(out.hr >>> 0).toString(16)} — pass-through effect`);
-                return publish(null);
+                return publish({ compiled: null });
             }
             Logger.log(LogCategory.D3D9, `d3dx9: effect compiled from HLSL (${len} -> ${out.bytes.length} bytes)`);
-            return publish(parseBytes(out.bytes));
+            return publish({ compiled: out.bytes });
         })(), stackCleanup, 'D3DXCreateEffect');
     };
 
@@ -1316,7 +1381,7 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
             return createFromText(ctx, mem, 36, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0, args[4] >>> 0, args[5] >>> 0,
                 args[7] >>> 0, args[8] >>> 0, (model) => publishEffect(args[7] >>> 0, model, args[0] >>> 0, args[6] >>> 0));
         }
-        return publishEffect(args[7] >>> 0, parseSource(args[1] >>> 0, args[2] >>> 0), args[0] >>> 0, args[6] >>> 0);
+        return publishEffect(args[7] >>> 0, { compiled: readSource(args[1] >>> 0, args[2] >>> 0) }, args[0] >>> 0, args[6] >>> 0);
     };
     // ...Ex adds pSkipConstants between pInclude and Flags, so ppEffect moves to index 8.
     exports['D3DXCreateEffectEx'] = (ctx, mem, args) => {
@@ -1328,18 +1393,87 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
         }
         // ...Ex: pPool moves to index 7 with ppEffect at 8.
         return publishEffect(
-            args[8] >>> 0, parseSource(args[1] >>> 0, args[2] >>> 0), args[0] >>> 0, args[7] >>> 0,
+            args[8] >>> 0, { compiled: readSource(args[1] >>> 0, args[2] >>> 0) }, args[0] >>> 0, args[7] >>> 0,
             parseSkipConstants(args[5] >>> 0),
         );
     };
-    // The FromFile* forms would have to read the file themselves; nothing we host reaches
-    // them, so they keep the pass-through behaviour rather than pretend to parse.
-    exports['D3DXCreateEffectFromFileA'] = (_ctx, _mem, args) => publishEffect(args[6] >>> 0, null, args[0] >>> 0, args[5] >>> 0);
-    exports['D3DXCreateEffectFromFileW'] = (_ctx, _mem, args) => publishEffect(args[6] >>> 0, null, args[0] >>> 0, args[5] >>> 0);
-    exports['D3DXCreateEffectFromFileExA'] = (_ctx, _mem, args) =>
-        publishEffect(args[7] >>> 0, null, args[0] >>> 0, args[6] >>> 0, parseSkipConstants(args[4] >>> 0));
-    exports['D3DXCreateEffectFromFileExW'] = (_ctx, _mem, args) =>
-        publishEffect(args[7] >>> 0, null, args[0] >>> 0, args[6] >>> 0, parseSkipConstants(args[4] >>> 0));
+    // File creation currently uses the pass-through implementation. Keep the guest
+    // path as provenance without reopening the file or changing creation semantics.
+    const fromFile = (wide: boolean, ex: boolean): ThunkImplementation => (_ctx, mem, args) => {
+        const ptr = args[1] >>> 0;
+        const path = ptr ? (wide ? Marshaler.readWideString(mem, ptr) : Marshaler.readString(mem, ptr)) : '';
+        return publishEffect(args[ex ? 7 : 6] >>> 0, { compiled: null, path }, args[0] >>> 0,
+            args[ex ? 6 : 5] >>> 0, ex ? parseSkipConstants(args[4] >>> 0) : undefined);
+    };
+    exports['D3DXCreateEffectFromFileA'] = fromFile(false, false);
+    exports['D3DXCreateEffectFromFileW'] = fromFile(true, false);
+    exports['D3DXCreateEffectFromFileExA'] = fromFile(false, true);
+    exports['D3DXCreateEffectFromFileExW'] = fromFile(true, true);
+
+    setSavestate?.({
+        capture: () => ({
+            vtable: effectVtable,
+            strings: [...guestStrings],
+            effects: Array.from(effectCreations, ([ptr, creation]) => {
+                const count = getComRefCount(ptr);
+                const inst = getEffectInstance(ptr);
+                if (!count) throw new CaptureRefusal('d3dx9: effect has no COM reference count');
+                if (inst && (inst.poolPtr || inst.activePass !== -1 || effectHasMaterializedShaders(inst))) {
+                    throw new CaptureRefusal('d3dx9: pooled effects, active passes and materialized effect shaders require additional state');
+                }
+                const annotations = inst ? modelAnnotations(inst.model) : [];
+                return {
+                    ...creation, ptr, count,
+                    modelState: inst ? {
+                        technique: inst.currentTechnique,
+                        annotations: inst.annotations.map(a => annotations.indexOf(a)),
+                        parameters: Array.from(effectParameters(inst.model.parameters),
+                            p => ({ value: p.value.slice(), objectPtr: p.objectPtr })),
+                        shaderBytes: Array.from(shaderBytes.get(inst) ?? []),
+                    } : null,
+                };
+            }),
+        }),
+        restore: saved => {
+            resetEffectState();
+            guestStrings.clear();
+            for (const [text, ptr] of saved.strings) guestStrings.set(text, ptr);
+            effectVtable = saved.vtable;
+            if (effectVtable) registerComVtableOwner(effectVtable.address, effectModuleDescriptor.name, ID3DXEffect.name);
+            for (const { ptr, count, modelState, ...creation } of saved.effects) {
+                if (!effectVtable || Mem.readUint32(ptr) !== effectVtable.address) {
+                    throw new Error('d3dx9: restored effect has an invalid vtable');
+                }
+                adoptComObject(ptr);
+                restoreAdoptedComRefCount(ptr, count);
+                effectCreations.set(ptr, creation);
+                installEffectFinalizer(ptr);
+                if (!modelState) continue;
+                const model = creation.source.compiled && parseBytes(creation.source.compiled);
+                if (!model) throw new Error('d3dx9: cannot reconstruct effect model');
+                const params = Array.from(effectParameters(model.parameters));
+                const annotations = modelAnnotations(model);
+                if (params.length !== modelState.parameters.length ||
+                    params.some((p, i) => p.value.length !== modelState.parameters[i]!.value.length) ||
+                    modelState.annotations.some(i => !annotations[i])) {
+                    throw new Error('d3dx9: restored effect does not match the saved parameter layout');
+                }
+                params.forEach((p, i) => {
+                    const value = modelState.parameters[i]!;
+                    p.value.set(value.value);
+                    p.objectPtr = value.objectPtr;
+                });
+                const inst: EffectInstance = {
+                    model, devicePtr: creation.devicePtr, poolPtr: creation.poolPtr,
+                    currentTechnique: modelState.technique, activePass: -1,
+                    annotations: modelState.annotations.map(i => annotations[i]!),
+                    skipConstants: creation.skipConstants.length ? new Set(creation.skipConstants) : undefined,
+                };
+                registerEffectInstance(ptr, inst);
+                shaderBytes.set(inst, new Map(modelState.shaderBytes));
+            }
+        },
+    });
 
     registerSetterFastPaths(process, exports);
     return exports;
@@ -1376,6 +1510,8 @@ function registerSetterFastPaths(process: Process, exports: Record<string, Thunk
 const loggedSkipLists = new Set<string>();
 
 export function resetEffectState(): void {
+    for (const ptr of effectCreations.keys()) releaseEffectInstance(ptr);
+    effectCreations.clear();
     effectVtable = null;
     warnedNoSaveState = false;
     loggedSkipLists.clear();

@@ -1,0 +1,74 @@
+import { expect, test } from "bun:test";
+import { System } from "../../src/worker/core/system";
+import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
+import { createEffectExports, resetEffectState, type EffectSavestate, type SavedEffects } from "../../src/worker/modules/d3dx9/effects";
+import { handleForParameter } from "../../src/worker/modules/d3dx9/effect-state";
+import type { SaveValue } from "../../src/worker/savestate/value-codec";
+import { capture, freshWorker, makeRig, restoreInto, scopeRigToFile, snapshotRam, throughCodec } from "./helpers/d3d9-savestate-rig";
+import { preserveGlobals } from "./helpers/scoped-globals";
+
+scopeRigToFile();
+preserveGlobals("__noComTrap");
+
+test("file effect COM identity and compiled effect values survive D3D9 and D3DX restore", async () => {
+    (globalThis as { __noComTrap?: boolean }).__noComTrap = true;
+    const rig = await makeRig();
+    const makeEffects = () => {
+        const process = System.getInstance().process!;
+        process.thunkGenerator = new ThunkGenerator();
+        process.thunkGenerator.setBaseAddress(0x200000);
+        let state!: EffectSavestate;
+        const methods = createEffectExports(process, hooks => { state = hooks; });
+        const call = (name: string, ...args: number[]) =>
+            methods[name]!({ esp: 0x2000 } as never, rig.mem, args);
+        return { call, state };
+    };
+    try {
+        const before = makeEffects();
+        rig.mem.set(new TextEncoder().encode("Files\\world.fx\0"), 0x2000);
+        expect(before.call("D3DXCreateEffectFromFileA", rig.devicePtr, 0x2000, 0, 0, 0, 0, 0x2100, 0)).toBe(0);
+        const ptr = rig.u32(0x2100);
+        const vtable = rig.u32(ptr);
+        expect(vtable).toBeGreaterThan(0);
+        expect(before.call("ID3DXEffect_AddRef", ptr)).toBe(2);
+
+        // One compiled float parameter, with an authored default of 1.0.
+        const compiled = new Uint32Array([
+            0xfeff0901, 32,
+            3, 0, 0, 0, 0, 1, 1,
+            0x3f800000,
+            1, 0, 0, 0,
+            0, 28, 0, 0,
+            0, 0,
+        ]);
+        rig.mem.set(new Uint8Array(compiled.buffer), 0x3000);
+        expect(before.call("D3DXCreateEffect", rig.devicePtr, 0x3000, compiled.byteLength, 0, 0, 0, 0, 0x2108, 0)).toBe(0);
+        const compiledPtr = rig.u32(0x2108);
+        const param = handleForParameter(0);
+        expect(before.call("ID3DXEffect_SetFloat", compiledPtr, param, 0x40200000)).toBe(0);
+        rig.mem.fill(0, 0x3000, 0x3000 + compiled.byteLength);
+
+        const d3d9 = await capture(rig);
+        const effects = throughCodec(before.state.capture() as unknown as SaveValue) as unknown as SavedEffects;
+        expect(effects.effects[0]?.source.path).toBe("Files\\world.fx");
+        const ram = snapshotRam(rig);
+        resetEffectState();
+        freshWorker(rig, ram);
+        const after = makeEffects();
+        await restoreInto(rig, d3d9.saved, d3d9.graph);
+        after.state.restore(effects);
+
+        expect(rig.u32(ptr)).toBe(vtable);
+        expect(after.call("ID3DXEffect_Begin", ptr, 0x2104, 0)).toBe(0);
+        expect(rig.u32(0x2104)).toBe(1);
+        expect(after.call("ID3DXEffect_Release", ptr)).toBe(1);
+        expect(after.call("ID3DXEffect_Release", ptr)).toBe(0);
+        expect(after.call("ID3DXEffect_GetFloat", compiledPtr, param, 0x210c)).toBe(0);
+        expect(rig.u32(0x210c)).toBe(0x40200000);
+        expect(after.call("ID3DXEffect_Release", compiledPtr)).toBe(0);
+        expect(after.state.capture().effects).toEqual([]);
+    } finally {
+        resetEffectState();
+        rig.off();
+    }
+});

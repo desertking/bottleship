@@ -10,7 +10,7 @@ import { d3dx9Module } from '../../api/d3dx9.api';
 import { createMathExports } from './math';
 import { createSurfaceExports } from './surfaces';
 import { createTextureExports } from './textures';
-import { createEffectExports, resetEffectState } from './effects';
+import { createEffectExports, resetEffectState, type EffectSavestate, type SavedEffects } from './effects';
 import { createBufferExports, resetD3DXBuffers } from './buffer';
 import { createFontExports, resetD3DXFonts } from './font';
 import { createEffectPoolExports, resetEffectPools, resetEffectPoolVtable } from './effect-pool';
@@ -22,7 +22,8 @@ import { resetEffectInstances } from './effect-state';
 import { resetEffectApplyWarnings, resetEffectZeroConstantCensus } from './effect-apply';
 import { resetEffectParamWriteCensus } from './effect-values';
 import { CaptureRefusal } from '../../savestate/object-codecs';
-import { savestateParticipants, savestatesEnabled } from '../../savestate/participant';
+import type { SaveValue } from '../../savestate/value-codec';
+import { savestateParticipants, savestatesEnabled, schemaHash } from '../../savestate/participant';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -44,16 +45,27 @@ function invalidCall(name: string): number {
 export class D3dx9 implements IModule {
     name = 'd3dx9';
     exports: Record<string, ThunkImplementation> = {};
+    private effects?: EffectSavestate;
     private objectApiUsed: string | null = null;
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'd3dx9', version: 1, covers: ['d3dx9'],
+            id: 'd3dx9', version: 2, order: 59, covers: ['d3dx9'],
+            schema: ['vtable', 'strings', 'effects'],
+            migrations: {
+                1: {
+                    schemaHash: schemaHash(null),
+                    migrate: () => ({ vtable: null, strings: [], effects: [] }),
+                },
+            },
             capture: () => {
                 if (this.objectApiUsed) throw new CaptureRefusal(`d3dx9: object state may be live after ${this.objectApiUsed}`);
-                return null;
+                return (this.effects?.capture() ?? { vtable: null, strings: [], effects: [] }) as unknown as SaveValue;
             },
-            restore: () => { this.objectApiUsed = null; },
+            restore: saved => {
+                this.effects?.restore(saved as unknown as SavedEffects);
+                this.objectApiUsed = null;
+            },
         });
     }
 
@@ -72,8 +84,8 @@ export class D3dx9 implements IModule {
 
         // D3DX texture and surface helpers use the resources saved by D3D9.
         // The object and shader helpers can retain their own host-side state.
+        Object.assign(this.exports, createEffectExports(process, hooks => { this.effects = hooks; }));
         const objectExports = {
-            ...createEffectExports(process),
             ...createBufferExports(process),
             ...createEffectPoolExports(process),
             ...createShaderExports(process),
