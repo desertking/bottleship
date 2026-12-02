@@ -344,8 +344,7 @@ export class Mem {
         const mem = this.ensure(address, 4, "w", "Mem.writeFloat32", "write");
         if (!mem) return false;
         if (this.dataRoutes) { this.dataRoutes.writeFloat(address, value, 4); return true; }
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        view.setFloat32(address, value, true);
+        this.floatView(mem).setFloat32(address, value, true);
         return true;
     }
 

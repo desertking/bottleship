@@ -6,12 +6,6 @@ import { fvfVertexSize } from '../../backends/webgpu/d3d9/shader/fvf-layout';
 import { Mem } from '../../core/memory/mem-accessor';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 
-export function u32AsFloat(value: number): number {
-    const view = new DataView(new ArrayBuffer(4));
-    view.setUint32(0, value >>> 0, true);
-    return view.getFloat32(0, true);
-}
-
 function readMatrix(addr: number): Float32Array | null {
     if (!addr) return null;
     const out = new Float32Array(16);
@@ -32,7 +26,7 @@ function writeMatrix(addr: number, m: Float32Array): boolean {
 }
 
 /** Reinterpret a stack dword as the FLOAT the caller pushed (cdecl passes it by value). */
-function f32FromBits(bits: number): number {
+export function u32AsFloat(bits: number): number {
     f32ScratchU32[0] = bits >>> 0;
     return f32ScratchF32[0]!;
 }
@@ -144,9 +138,9 @@ export function createMathExports(): Record<string, ThunkImplementation> {
     exports['D3DXMatrixScaling'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
         const m = new Float32Array([
-            f32FromBits(args[1]), 0, 0, 0,
-            0, f32FromBits(args[2]), 0, 0,
-            0, 0, f32FromBits(args[3]), 0,
+            u32AsFloat(args[1]), 0, 0, 0,
+            0, u32AsFloat(args[2]), 0, 0,
+            0, 0, u32AsFloat(args[3]), 0,
             0, 0, 0, 1,
         ]);
         return writeMatrix(pOut, m) ? pOut : 0;
@@ -154,7 +148,7 @@ export function createMathExports(): Record<string, ThunkImplementation> {
 
     exports['D3DXMatrixRotationX'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
-        const angle = f32FromBits(args[1]);
+        const angle = u32AsFloat(args[1]);
         const c = Math.cos(angle);
         const s = Math.sin(angle);
         const m = new Float32Array([
@@ -182,7 +176,7 @@ export function createMathExports(): Record<string, ThunkImplementation> {
 
     exports['D3DXMatrixRotationZ'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
-        const angle = f32FromBits(args[1]);
+        const angle = u32AsFloat(args[1]);
         const c = Math.cos(angle);
         const s = Math.sin(angle);
         const m = new Float32Array([
@@ -349,7 +343,7 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         const v2 = readVec3(args[3] >>> 0);
         const v3 = readVec3(args[4] >>> 0);
         // The weight is a FLOAT argument; it arrives as the raw 32-bit pattern in the slot.
-        const s = f32FromBits(args[5] >>> 0);
+        const s = u32AsFloat(args[5] >>> 0);
         if (!pOut || !v0 || !v1 || !v2 || !v3) return 0;
         const s2 = s * s;
         const s3 = s2 * s;

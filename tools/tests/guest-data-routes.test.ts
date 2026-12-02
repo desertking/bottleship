@@ -18,6 +18,24 @@ function fixture() {
 }
 afterEach(() => Mem.bind(() => new Uint8Array()));
 
+it("writes floats through the current RAM view after a subview change and memory growth", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let ram = new Uint8Array(memory.buffer, 0x100, 32);
+    Mem.bind(() => ram);
+    expect(Mem.writeFloat32(1, -0)).toBe(true);
+
+    ram = new Uint8Array(memory.buffer, 0x200, 32);
+    expect(Mem.writeFloat32(1, 1.25)).toBe(true);
+    const beforeGrowth = new DataView(memory.buffer);
+    expect(beforeGrowth.getUint32(0x101, true)).toBe(0x80000000);
+    expect(beforeGrowth.getFloat32(0x201, true)).toBe(1.25);
+
+    memory.grow(1);
+    ram = new Uint8Array(memory.buffer, 0x200, 32);
+    expect(Mem.writeFloat32(1, 2.5)).toBe(true);
+    expect(new DataView(memory.buffer).getFloat32(0x201, true)).toBe(2.5);
+});
+
 describe("opt-in external guest data routes", () => {
     it("shares scalars between VA aliases without touching RAM shadow", () => {
         const f = fixture();
