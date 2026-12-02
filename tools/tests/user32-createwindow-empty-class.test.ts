@@ -9,6 +9,8 @@
  * lobby, which swallowed every click on the chat box.
  */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { createClassExports, resetUser32Classes } from '../../src/worker/modules/user32/class';
+import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { windows } from '../../src/worker/modules/user32/shared-state';
 import { System } from '../../src/worker/core/system';
@@ -55,4 +57,37 @@ test('a drop-down list combobox created at run time keeps its closed height', ()
     const combo = [...windows.values()].find(w => w.controlId === 1026);
     expect(combo).toBeDefined();
     expect(combo!.height).toBeLessThan(40);
+});
+
+test('GetClassInfoW and GetClassInfoExW return the Unicode system class procedure', () => {
+    const system = System.getInstance();
+    const previousProcess = system.process;
+    const ansiProc = 0x20000, wideProc = 0x20010, classInfo = 0x10a00;
+    const view = new DataView(mem.buffer);
+    for (const [i, ch] of [...'Button'].entries()) view.setUint16(CLASS_PTR + i * 2, ch.charCodeAt(0), true);
+    resetUser32Classes();
+    Mem.bind(() => mem);
+    system.process = {
+        dispatcher: {
+            thunkGenerator: {
+                getExportAddress: (name: string) => name === 'user32:defwindowproca' ? ansiProc
+                    : name === 'user32:defwindowprocw' ? wideProc : undefined,
+            },
+        },
+    } as never;
+    try {
+        const classes = createClassExports();
+        expect(classes.GetClassInfoW({} as never, mem, [0, CLASS_PTR, classInfo])).toBe(1);
+        expect(view.getUint32(classInfo + 4, true)).toBe(wideProc);
+        view.setUint32(classInfo, 48, true);
+        expect(classes.GetClassInfoExW({} as never, mem, [0, CLASS_PTR, classInfo])).toBe(1);
+        expect(view.getUint32(classInfo + 8, true)).toBe(wideProc);
+
+        mem.set(new TextEncoder().encode('Button\0'), CLASS_PTR);
+        expect(classes.GetClassInfoA({} as never, mem, [0, CLASS_PTR, classInfo])).toBe(1);
+        expect(view.getUint32(classInfo + 4, true)).toBe(ansiProc);
+    } finally {
+        system.process = previousProcess;
+        resetUser32Classes();
+    }
 });

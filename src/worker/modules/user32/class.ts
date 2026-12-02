@@ -11,7 +11,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { getWindowByHandle } from './shared-state';
 import { encodeAnsi } from '../codepage-utils';
-import { getBuiltinSystemClass, getDefDlgProcAddress, getDefWindowProcAddress, resetDefWindowProcCache } from './system-classes';
+import { getBuiltinSystemClass, getDefDlgProcAddress, getDefWindowProcAddress, getDefWindowProcWAddress, resetDefWindowProcCache } from './system-classes';
 import { getSystemCursorHandle, IDC_ARROW } from './system-cursors';
 import { pickDefined, type FieldPolicy } from '../../savestate/participant';
 
@@ -459,7 +459,7 @@ export function createClassExports(): Record<string, ThunkImplementation> {
         if (lpWndClass && lpWndClass + 40 <= mem.length) {
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             view.setUint32(lpWndClass, classInfo.style ?? 0, true);
-            view.setUint32(lpWndClass + 4, classInfo.lpfnWndProc ?? 0, true);
+            view.setUint32(lpWndClass + 4, unicodeClassProc(classInfo), true);
             view.setInt32(lpWndClass + 8, classInfo.cbClsExtra ?? 0, true);
             view.setInt32(lpWndClass + 12, classInfo.cbWndExtra ?? 0, true);
             view.setUint32(lpWndClass + 16, classInfo.hInstance ?? hInstance, true);
@@ -548,7 +548,7 @@ export function createClassExports(): Record<string, ThunkImplementation> {
             }
             Mem.writeUint32(lpWndClassEx + 0, cbSize || 48); // cbSize
             Mem.writeUint32(lpWndClassEx + 4, (classInfo.style ?? 0) >>> 0);
-            Mem.writeUint32(lpWndClassEx + 8, (classInfo.lpfnWndProc ?? 0) >>> 0);
+            Mem.writeUint32(lpWndClassEx + 8, unicodeClassProc(classInfo) >>> 0);
             Mem.writeUint32(lpWndClassEx + 12, (classInfo.cbClsExtra ?? 0) >>> 0);
             Mem.writeUint32(lpWndClassEx + 16, (classInfo.cbWndExtra ?? 0) >>> 0);
             Mem.writeUint32(lpWndClassEx + 20, (classInfo.hInstance ?? hInstance) >>> 0);
@@ -923,6 +923,14 @@ export function getWindowClassByName(name: string) {
         return SYSTEM_CLASS_STUB;
     }
     return undefined;
+}
+
+function unicodeClassProc(info: User32ClassInfo): number {
+    const proc = info.lpfnWndProc ?? 0;
+    if (info.isBuiltinSystemClass && proc && proc === getDefWindowProcAddress()) {
+        return getDefWindowProcWAddress() || proc;
+    }
+    return proc;
 }
 
 export interface User32ClassInfo {
