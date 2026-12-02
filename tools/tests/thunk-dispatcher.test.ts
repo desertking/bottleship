@@ -5,13 +5,14 @@
 // async-park atomicization. These are CHARACTERIZATION tests: they
 // assert what the code does TODAY. Pin first, slice second.
 
-import { afterEach, beforeEach, describe, it, expect } from 'bun:test';
+import { afterEach, beforeEach, describe, it, expect, spyOn } from 'bun:test';
 import { CallbackManager } from '../../src/worker/core/thunking/callback-manager';
 import { cpuViewsForBuffer } from '../../src/worker/core/cpu/cpu-views';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { Logger } from '../../src/worker/core/logger';
 import { stubRegistry } from '../../src/worker/core/diagnostics/stub-registry';
 import { preemptionManager } from '../../src/worker/core/cpu/preemption-manager';
+import { hypercallDataManager } from '../../src/worker/core/cpu/hypercall-data';
 import { System } from '../../src/worker/core/system';
 import { ThunkBoundaryKind } from '../../src/worker/core/scheduler/types';
 import { TimeService } from '../../src/worker/runtime/time';
@@ -1060,6 +1061,23 @@ describe('ThunkDispatcher - implementation-lookup miss cache', () => {
             const advanced = thunks(10, 2);
             expect(advanced).toBeGreaterThan(15);
             expect(advanced).toBeLessThan(200);
+        });
+
+        it('publishes the wall-paced clock without sampling a virtual-time deficit', () => {
+            const dispatcher = mkDispatcher();
+            const wallClock = new TimeService();
+            dispatcher.cachedTimeService = wallClock;
+            const sampleWall = spyOn(wallClock, 'wallMs');
+            const refreshPage = spyOn(hypercallDataManager, 'refreshTimeAfterThunk').mockImplementation(() => {});
+            const cpu = {};
+            try {
+                dispatcher.refreshTimeAfterSyncThunk(cpu);
+                expect(sampleWall).not.toHaveBeenCalled();
+                expect(refreshPage).toHaveBeenCalledWith(cpu);
+            } finally {
+                sampleWall.mockRestore();
+                refreshPage.mockRestore();
+            }
         });
     });
 

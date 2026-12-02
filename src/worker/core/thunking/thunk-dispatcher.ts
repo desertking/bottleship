@@ -3115,8 +3115,11 @@ export class ThunkDispatcher {
 
     private refreshTimeAfterSyncThunk(cpu: any): void {
         const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());
-        const deficit = ts.wallMs() - ts.nowMs();
-        if (deficit > 0.5) ts.advanceVirtualTime(Math.min(deficit, 16));
+        // A wall-paced clock already advances during the thunk.
+        if (ts.isVirtualTimeActive()) {
+            const deficit = ts.wallMs() - ts.nowMs();
+            if (deficit > 0.5) ts.advanceVirtualTime(Math.min(deficit, 16));
+        }
         // Keep clocks served by the WASM hypercall page in step with JS thunks.
         hypercallDataManager.refreshTimeAfterThunk(cpu);
     }
