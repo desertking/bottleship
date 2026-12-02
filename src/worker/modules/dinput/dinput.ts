@@ -1871,10 +1871,10 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice2A_Escape"] = () => DIERR_UNSUPPORTED;
         this.exports["IDirectInputDevice2A_SendDeviceData"] = () => DIERR_UNSUPPORTED;
 
-        // IDirectInputDevice2A_Poll - specifically log this as it's a hot path
-        this.exports["IDirectInputDevice2A_Poll"] = (ctx, mem, args) => {
+        this.exports["IDirectInputDevice2A_Poll"] = (_ctx, _mem, args) => {
             const device = this.getDevice(args[0]);
             if (device?.inputLost) return DIERR_INPUTLOST;
+            if (device && !device.acquired) return DIERR_NOTACQUIRED;
             return DI_OK;
         };
 
