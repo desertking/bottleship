@@ -99,7 +99,43 @@ export async function noteBootIdentity(input: {
     // Existing snapshots carry their own thunk table. Walk backwards through
     // releases that added static exports and retain each intermediate layout.
     let legacyMprImports = input.legacyMprImports;
+    const beforeCompatibilityExports = [
+        'd3dx9:d3dxloadsurfacefromfileinmemory', 'd3dx9:d3dxloadsurfacefromfilea',
+        'd3dx9:d3dxloadsurfacefromfilew', 'd3dx9:d3dxplanenormalize',
+        'd3dx9:d3dxmatrixscaling', 'd3dx9:d3dxmatrixrotationx',
+        'd3dx9:d3dxmatrixrotationz', 'd3dx9:d3dxmatrixrotationquaternion',
+        'd3dx9:d3dxvec3transformnormal', 'd3dx9:d3dxgetfvfvertexsize',
+        'dbghelp:imagervatova',
+        'gdiplus:gdipcreatebitmapfromstream', 'gdiplus:gdipcreatebitmapfromstreamicm',
+        'gdiplus:gdiploadimagefromstream', 'gdiplus:gdiploadimagefromstreamicm',
+        'gdiplus:gdipdrawimagerecti', 'gdiplus:gdipdrawimagerectrecti',
+        'gdiplus:gdipcreatefontfamilyfromname', 'gdiplus:gdipgetgenericfontfamilysansserif',
+        'gdiplus:gdipgetgenericfontfamilyserif', 'gdiplus:gdipgetgenericfontfamilymonospace',
+        'gdiplus:gdipgetfamilyname', 'gdiplus:gdipclonefontfamily',
+        'gdiplus:gdipdeletefontfamily', 'gdiplus:gdipisstyleavailable',
+        'gdiplus:gdipgetemheight', 'gdiplus:gdipgetcellascent',
+        'gdiplus:gdipgetcelldescent', 'gdiplus:gdipgetlinespacing',
+        'gdiplus:gdipcreatefont', 'gdiplus:gdipclonefont',
+        'gdiplus:gdipdeletefont', 'gdiplus:gdipgetfamily',
+        'gdiplus:gdipgetfontsize', 'gdiplus:gdipgetfontstyle',
+        'gdiplus:gdipgetfontunit', 'gdiplus:gdipgetfontheight',
+        'gdiplus:gdipgetfontheightgivendpi', 'gdiplus:gdipcreatefromhdc',
+        'gdiplus:gdipcreatefromhwnd', 'gdiplus:gdipgetdpix',
+        'gdiplus:gdipgetdpiy', 'gdiplus:gdipgetlogfontw',
+        'kernel32:k32enumprocessmodules', 'kernel32:k32enumprocessmodulesex',
+        'kernelbase:k32enumprocessmodules', 'kernelbase:k32enumprocessmodulesex',
+        'msvcrt:wcstok_s', 'msvcrt:_lock_file',
+        'msvcrt:_unlock_file',
+        'user32:getprocesswindowstation', 'user32:getuserobjectinformationa',
+        'user32:getuserobjectinformationw',
+        'mscoree:_corexemain', 'mscoree:corbindtoruntimeex',
+        'powrprof:callntpowerinformation',
+        'uiautomationcore:uiareturnrawelementprovider',
+    ];
+    const addedModules = new Set(['msftedit', 'powrprof', 'uiautomationcore']);
+    const previousModules = modules.filter(name => !addedModules.has(name.toLowerCase().replace(/\.dll$/, '')));
     for (const exports of [
+        beforeCompatibilityExports,
         ['gdi32:getcharwidthi', 'gdi32:getcharabcwidthsi', 'gdi32:getcharacterplacementw', 'winmm:mmioopenw'],
         ['gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex', 'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream'],
     ]) {
@@ -108,7 +144,9 @@ export async function noteBootIdentity(input: {
         const priorMprImports = new Map<number, readonly string[]>();
         let removed = 0;
         for (const [id, name] of thunks) {
-            if (firstExports.delete(name.toLowerCase())) removed++;
+            const [dll, fn] = name.toLowerCase().split(':', 2);
+            const key = resolveThunkedDllAlias(dll!) === 'd3dx9' ? `d3dx9:${fn}` : name.toLowerCase();
+            if (firstExports.delete(key)) removed++;
             else previous.push([id - removed, name]);
             const imports = legacyMprImports?.get(id);
             if (imports) {
@@ -116,7 +154,9 @@ export async function noteBootIdentity(input: {
                 priorMprImports.set(previousId, [...(priorMprImports.get(previousId) ?? []), ...imports]);
             }
         }
-        if (!removed) continue;
+        const moduleCount = modules.length;
+        if (exports === beforeCompatibilityExports) modules = previousModules;
+        if (!removed && moduleCount === modules.length) continue;
         thunks = previous;
         legacyMprImports = priorMprImports;
         await addLegacyLayout({ thunks, modules });

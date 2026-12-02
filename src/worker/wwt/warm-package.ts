@@ -14,6 +14,7 @@ const MAX_RECORDS = 262144;
 const RECORDING_BUFFER_BYTES = 1024 * 1024;
 const DEMAND_COMPILE_JOBS = 4;
 const DEMAND_COMPILE_BYTES = 8 * 1024 * 1024;
+const DEMAND_READ_SLICE_MS = 4;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const EMPTY_KNOWN_HASH = sha256HexSync(new Uint8Array());
@@ -77,11 +78,19 @@ function validateManifest(value: WarmManifest, compilerHash: string): boolean {
 }
 
 class PackageReader {
-    private chunk: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+    private chunk = new Uint8Array(0);
     private at = 0;
-    constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
+    constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>) {}
 
-    async exact(length: number): Promise<Uint8Array<ArrayBuffer>> {
+    exact(length: number): Uint8Array<ArrayBuffer> | Promise<Uint8Array<ArrayBuffer>> {
+        const end = this.at + length;
+        if (end > this.chunk.length) return this.readAcrossChunks(length);
+        const bytes = this.chunk.subarray(this.at, end);
+        this.at = end;
+        return bytes;
+    }
+
+    private async readAcrossChunks(length: number): Promise<Uint8Array<ArrayBuffer>> {
         const bytes = new Uint8Array(length);
         let offset = 0;
         while (offset < length) {
@@ -264,16 +273,28 @@ export class WwtWarmPackage {
             reader = await openFile(new URL("demand-" + spec.sha256 + extension, root), signal, spec, this.measure);
             let remaining = spec.size;
             let records = 0;
+            let sliceEnd = performance.now() + DEMAND_READ_SLICE_MS;
             while (remaining) {
+                if (performance.now() >= sliceEnd) {
+                    // A chain of immediately resolved stream reads can starve
+                    // the emulator's timer and message tasks on this worker.
+                    await new Promise<void>(resolve => setTimeout(resolve, 0));
+                    if (signal.aborted) return;
+                    sliceEnd = performance.now() + DEMAND_READ_SLICE_MS;
+                }
                 if (++records > MAX_RECORDS || remaining < 8) throw new Error("Invalid WWT demand pack");
-                const sizes = new DataView((await reader.exact(8)).buffer);
+                const rawSizes = reader.exact(8);
+                const sizeBytes = rawSizes instanceof Uint8Array ? rawSizes : await rawSizes;
+                const sizes = new DataView(sizeBytes.buffer, sizeBytes.byteOffset, sizeBytes.byteLength);
                 const headerSize = sizes.getUint32(0, true);
                 const wasmSize = sizes.getUint32(4, true);
                 remaining -= 8 + headerSize + wasmSize;
                 if (!headerSize || headerSize > MAX_HEADER || !wasmSize || wasmSize > MAX_MODULE || remaining < 0) {
                     throw new Error("Invalid WWT demand record size");
                 }
-                const record = JSON.parse(decoder.decode(await reader.exact(headerSize))) as DemandRecord & {
+                const rawHeader = reader.exact(headerSize);
+                const header = rawHeader instanceof Uint8Array ? rawHeader : await rawHeader;
+                const record = JSON.parse(decoder.decode(header)) as DemandRecord & {
                     known?: unknown;
                     knownAliases?: unknown;
                 };
