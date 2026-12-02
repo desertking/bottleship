@@ -1,3 +1,4 @@
+import { GL_TEXTURE_GEN_S } from "./constants";
 import type { CaptureContext, FieldPolicy, RestoreContext } from "../../savestate/participant";
 import { stateKeys } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
@@ -5,7 +6,7 @@ import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext,
+    CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext, createTextureUnit,
     type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
@@ -159,10 +160,6 @@ export const OPENGL_CONTEXT_FIELDS = {
     lineStipplePattern: "save",
     polygonOffsetFactor: "save",
     polygonOffsetUnits: "save",
-    texGenS: "save",
-    texGenT: "save",
-    texGenR: "save",
-    texGenQ: "save",
 } as const satisfies Record<keyof OpenGLContext, FieldPolicy>;
 
 export const GL_TEXTURE_FIELDS = {
@@ -181,6 +178,8 @@ export const GL_TEXTURE_FIELDS = {
 
 export const GL_TEXTURE_UNIT_FIELDS = {
     enabled2d: "save",
+    texGenMask: "save",
+    texGen: "save",
     boundTexture: "save",
     texEnvMode: "save",
     envColor: "save",
@@ -433,15 +432,11 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
     textureStack: record(GL_MATRIX_STACK_FIELDS),
     lights: listOf(record(GL_LIGHT_FIELDS)),
-    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
+    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)) })),
     vertexArray: record(GL_ARRAY_POINTER_FIELDS),
     normalArray: record(GL_ARRAY_POINTER_FIELDS),
     colorArray: record(GL_ARRAY_POINTER_FIELDS),
     texCoordArrays: listOf(record(GL_ARRAY_POINTER_FIELDS)),
-    texGenS: record(GL_TEXGEN_FIELDS),
-    texGenT: record(GL_TEXGEN_FIELDS),
-    texGenR: record(GL_TEXGEN_FIELDS),
-    texGenQ: record(GL_TEXGEN_FIELDS),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
     textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels })),
     displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
@@ -577,6 +572,27 @@ function restoreCva(saved: SaveValue): GLCvaState {
         mvp: new Float32Array(16),
         mvpValid: false,
     };
+}
+
+/** Older snapshots stored shared TexGen state and generated coordinates for unit zero. */
+export function migrateOpenGLTexGen(saved: SaveValue): SaveValue {
+    const state = saved as unknown as OpenGLSavedState;
+    const context = { ...state.context };
+    const units = context.textureUnits as Array<Record<string, SaveValue>>;
+    const flags = new Set(context.enableFlags as number[]);
+    const keys = ["texGenS", "texGenT", "texGenR", "texGenQ"];
+    const legacy = keys.map(key => context[key]);
+    let mask = 0;
+    for (let coord = 0; coord < keys.length; coord++) {
+        delete context[keys[coord]];
+        if (flags.delete(GL_TEXTURE_GEN_S + coord)) mask |= 1 << coord;
+    }
+    context.enableFlags = [...flags];
+    context.textureUnits = [
+        { ...units[0], texGen: legacy, texGenMask: mask },
+        { ...units[1], texGen: createTextureUnit().texGen as unknown as SaveValue, texGenMask: 0 },
+    ];
+    return { ...state, context } as unknown as SaveValue;
 }
 
 export function restoreOpenGL(

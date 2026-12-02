@@ -52,7 +52,7 @@ import {
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
     GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
-    GL_S, GL_T, GL_R, GL_Q,
+    GL_S,
     GL_TEXTURE_GEN_MODE, GL_OBJECT_PLANE, GL_EYE_PLANE,
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP,
     GL_NORMAL_MAP, GL_REFLECTION_MAP,
@@ -156,13 +156,7 @@ function readF32x3(mem: Uint8Array, ptr: number, out: Float32Array): void {
 }
 
 function getTexGenState(ctx: OpenGLContext, coord: number): GLTexGenState | null {
-    switch (coord) {
-        case GL_S: return ctx.texGenS;
-        case GL_T: return ctx.texGenT;
-        case GL_R: return ctx.texGenR;
-        case GL_Q: return ctx.texGenQ;
-        default: return null;
-    }
+    return ctx.textureUnits[ctx.activeTextureUnit].texGen[coord - GL_S] ?? null;
 }
 
 // ---- Known enable caps ----
@@ -472,6 +466,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glEnable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
             if (!outsidePrimitive()) return 0;
+            if (cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q) {
+                ctx.textureUnits[ctx.activeTextureUnit].texGenMask |= 1 << (cap - GL_TEXTURE_GEN_S);
+                return 0;
+            }
             ctx.enableFlags.add(cap);
             if (cap === GL_COLOR_MATERIAL) applyColorMaterial(ctx);
             if (cap === GL_TEXTURE_2D) {
@@ -487,15 +485,15 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glDisable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
             if (!outsidePrimitive()) return 0;
+            if (cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q) {
+                ctx.textureUnits[ctx.activeTextureUnit].texGenMask &= ~(1 << (cap - GL_TEXTURE_GEN_S));
+                return 0;
+            }
             ctx.enableFlags.delete(cap);
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = false;
             }
             return 0;
-        },
-
-        glIsEnabled: (_c, _m, args) => {
-            return ctx.enableFlags.has(args[0] >>> 0) ? 1 : 0;
         },
 
         // Depth

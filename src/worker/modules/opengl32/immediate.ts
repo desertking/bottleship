@@ -1,7 +1,7 @@
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
-    CMD_I32, CMD_F32,
+    CMD_I32, CMD_F32, hasTexGen,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
     CI_SHADE_MODEL, CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
@@ -18,7 +18,6 @@ import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_OPERATION, GL_FILL, GL_POLYGON_OFFSET_FILL,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
 } from "./constants";
 import { selectDraw } from "./selection";
@@ -243,9 +242,7 @@ function computeTexGenCoordFlat(
 }
 
 export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number): void {
-    const genS = ctx.enableFlags.has(GL_TEXTURE_GEN_S);
-    const genT = ctx.enableFlags.has(GL_TEXTURE_GEN_T);
-    if (!genS && !genT) return;
+    if (!hasTexGen(ctx)) return;
 
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
 
@@ -266,8 +263,16 @@ export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: n
         const nlen = Math.sqrt(enx*enx + eny*eny + enz*enz);
         if (nlen > 1e-8) { enx /= nlen; eny /= nlen; enz /= nlen; }
 
-        if (genS) buf[b+11] = computeTexGenCoordFlat(ctx.texGenS.mode, ctx.texGenS.objectPlane, ctx.texGenS.eyePlane, 0, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz);
-        if (genT) buf[b+12] = computeTexGenCoordFlat(ctx.texGenT.mode, ctx.texGenT.objectPlane, ctx.texGenT.eyePlane, 1, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz);
+        for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
+            const { texGenMask, texGen } = ctx.textureUnits[unit];
+            for (let coord = 0; coord < 2; coord++) {
+                if ((texGenMask & (1 << coord)) === 0) continue;
+                const { mode, objectPlane, eyePlane } = texGen[coord];
+                buf[b + 11 + 2 * unit + coord] = computeTexGenCoordFlat(
+                    mode, objectPlane, eyePlane, coord, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz,
+                );
+            }
+        }
     }
 }
 
@@ -506,11 +511,7 @@ export function emitArenaDraw(
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
-    if (!preTransformed) {
-        if (ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T)) {
-            applyTexGenFlat(ctx, arena.data, base, count);
-        }
-    }
+    if (!preTransformed) applyTexGenFlat(ctx, arena.data, base, count);
     const gpuLighting = !preTransformed && ctx.renderMode === GL_RENDER &&
         queueGpuLighting(ctx, arena.data, base, count, mode);
     if (!gpuLighting) {

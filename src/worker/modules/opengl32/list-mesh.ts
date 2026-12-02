@@ -1,10 +1,10 @@
 import type { GLArrayPointer, GLDisplayList, OpenGLContext } from "./context";
 import {
-    CMD_F32, CMD_I32, CI_VERT_COUNT, CI_VERT_OFFSET, DF_GPU_LIGHTING, DF_LIST_MESH,
+    CMD_F32, CMD_I32, hasTexGen, CI_VERT_COUNT, CI_VERT_OFFSET, DF_GPU_LIGHTING, DF_LIST_MESH,
     GLDrawCommandType, MAX_LIST_MESH_BYTES, VERT_FLOATS,
 } from "./context";
 import {
-    GL_FILL, GL_NORMAL_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
+    GL_FILL, GL_NORMAL_ARRAY, GL_TEXTURE_COORD_ARRAY,
     GL_TRIANGLES, GL_VERTEX_ARRAY,
 } from "./constants";
 import { createArrayExports } from "./arrays";
@@ -88,7 +88,7 @@ export function compileListMesh(ctx: OpenGLContext, list: GLDisplayList, budget:
 export function drawListMesh(ctx: OpenGLContext, mesh: ListMesh): boolean {
     if (ctx.immediateMode || ctx.polygonModeFront !== GL_FILL ||
         ctx.clientActiveTextureUnit !== 0 || ctx.cva.active || ctx.colorArray.enabled || ctx.texCoordArrays[1].enabled ||
-        ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T) ||
+        hasTexGen(ctx) ||
         !ctx.executor?.supportsGpuLighting()) return false;
 
     const state = queueListLighting(ctx);

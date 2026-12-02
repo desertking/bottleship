@@ -358,6 +358,8 @@ export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 
 export interface GLTextureUnit {
     enabled2d: boolean;
+    texGenMask: number;
+    texGen: GLTexGenState[];
     boundTexture: number; // texture name (0 = the default texture object)
     texEnvMode: number;
     /** GL_TEXTURE_ENV_COLOR — the GL_CONSTANT combiner argument. */
@@ -374,6 +376,11 @@ export interface GLTextureUnit {
     alphaScale: number;    // GL_ALPHA_SCALE
 }
 
+/** Only S and T are consumed by the two-dimensional texture draw path. */
+export function hasTexGen(ctx: OpenGLContext): boolean {
+    return ((ctx.textureUnits[0].texGenMask | ctx.textureUnits[1].texGenMask) & 3) !== 0;
+}
+
 /** Storage key for whatever this unit has bound, the default object included. */
 export function boundTextureStorageId(unit: GLTextureUnit): number {
     return unit.boundTexture === 0 ? DEFAULT_TEXTURE_STORAGE_ID : unit.boundTexture;
@@ -382,6 +389,13 @@ export function boundTextureStorageId(unit: GLTextureUnit): number {
 export function createTextureUnit(): GLTextureUnit {
     return {
         enabled2d: false,
+        texGenMask: 0,
+        texGen: [
+            createTexGenState([1, 0, 0, 0]),
+            createTexGenState([0, 1, 0, 0]),
+            createTexGenState([0, 0, 0, 0]),
+            createTexGenState([0, 0, 0, 0]),
+        ],
         boundTexture: 0,
         texEnvMode: GL_MODULATE,
         envColor: new Float32Array([0, 0, 0, 0]),
@@ -818,11 +832,6 @@ export interface OpenGLContext {
     polygonOffsetFactor: number;
     polygonOffsetUnits: number;
 
-    // TexGen
-    texGenS: GLTexGenState;
-    texGenT: GLTexGenState;
-    texGenR: GLTexGenState;
-    texGenQ: GLTexGenState;
 }
 
 function copyMaterialColor(target: Float32Array, color: ArrayLike<number>): void {
@@ -1099,11 +1108,6 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         polygonOffsetFactor: 0,
         polygonOffsetUnits: 0,
-
-        texGenS: createTexGenState([1, 0, 0, 0]),
-        texGenT: createTexGenState([0, 1, 0, 0]),
-        texGenR: createTexGenState([0, 0, 0, 0]),
-        texGenQ: createTexGenState([0, 0, 0, 0]),
     };
 
     return ctx;
