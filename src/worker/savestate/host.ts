@@ -3,6 +3,7 @@ import { System } from '../core/system';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { restoreBootExceptionHandler } from '../core/bootloader';
 import { WwtEmulator } from '../wwt/emulator';
+import { urlmonFallbackExports } from '../api/urlmon-fallback';
 import { Logger, LogCategory } from '../core/logger';
 import { OpfsPackDir, PackedChunkStore, sha256Hex } from './chunk-store';
 import { inLanes, STORE_LANES, validateRamManifest, writeRamChunks } from './ram';
@@ -142,6 +143,7 @@ export async function noteBootIdentity(input: {
         return resolveThunkedDllAlias(dll!) === 'd3dx9' ? `d3dx9:${fn}` : name.toLowerCase();
     };
     const swabExports = ['msvcr90:_swab', 'msvcrt:_swab'];
+    const urlmonExports = urlmonFallbackExports.map(({ name }) => `urlmon:${name.toLowerCase()}`);
     function withoutExports(source: BootLayout['thunks'], exports: ReadonlySet<string>): BootLayout['thunks'] {
         const kept: Array<[number, string]> = [];
         let removed = 0;
@@ -154,13 +156,14 @@ export async function noteBootIdentity(input: {
     // Older D3DX compatibility builds already had the mesh and OEM helpers,
     // before the font/MMIO and CLR-host changes were combined with them.
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
-        !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports]);
+        !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports, ...urlmonExports]);
     const previousD3dxThunks = withoutExports(thunks, beforeClrHost);
     if (previousD3dxThunks.some(([, name]) => exportKey(name).startsWith('d3dx9:') &&
         beforeCompatibilityExports.includes(exportKey(name)))) {
         await addLegacyLayout({ thunks: previousD3dxThunks, modules: previousModules });
     }
     for (const exports of [
+        urlmonExports,
         beforeCompatibilityExports,
         fontAndMmioExports,
         swabExports,
