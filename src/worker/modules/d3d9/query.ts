@@ -516,18 +516,21 @@ function remoteReadyOnShip(query: QueryRecord): boolean {
 const reportedRemoteQueryErrors = new Set<string>();
 function remoteGetData(query: QueryRecord, queryPtr: number, pData: number, count: number, flags: number): number {
     const remote = query.remote!;
-    // One ship per generation: the guest spins on GetData(FLUSH), and everything the END fences
-    // was recorded before it.
+    let result = remote.result(query.remoteToken);
+    // A measured result proves the worker already submitted this generation. FLUSH
+    // still reaches the worker for a pending query and for submission-only fences.
     if ((flags & D3DGETDATA_FLUSH) !== 0 && !query.remoteFlushed) {
         query.remoteFlushed = true;
-        remote.flush(queryPtr, query.remoteToken);
+        if (result?.state !== 'ready' || result.value === undefined) {
+            remote.flush(queryPtr, query.remoteToken);
+            result = remote.result(query.remoteToken);
+        }
     }
     if (remoteReadyOnShip(query)) {
         remote.noteShipReadyAnswered();
         if (count === 0) return D3D_OK;
         return writeQueryData(pData, count, issuedQueryValue(query)) ? D3D_OK : D3DERR_INVALIDCALL;
     }
-    const result = remote.result(query.remoteToken);
     if (!result) return S_FALSE;
     remote.noteAnswered();
     if (query.type === D3DQUERYTYPE_OCCLUSION || query.type === D3DQUERYTYPE_TIMESTAMP) {
