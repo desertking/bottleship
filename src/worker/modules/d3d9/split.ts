@@ -135,6 +135,11 @@ const TRANSFORMS: Record<string, Transform> = {
         ["setVertexShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
     setPixelShaderConstantF: (_f, [start, ptr, n, mem]) =>
         ["setPixelShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
+    // The array already owns the constants; the legacy third argument can be the entire guest RAM.
+    setVertexShaderConstantFFromArray: (_f, [start, data]) =>
+        ["setVertexShaderConstantFFromArray", [start, data]],
+    setPixelShaderConstantFFromArray: (_f, [start, data]) =>
+        ["setPixelShaderConstantFFromArray", [start, data]],
     setVertexShaderConstantI: (_f, [start, ptr, n, mem]) =>
         ["setVertexShaderConstantIFromArray", [start, i32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
     setPixelShaderConstantI: (_f, [start, ptr, n, mem]) =>
