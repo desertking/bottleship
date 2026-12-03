@@ -33,7 +33,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { Marshaler } from '../../core/memory/marshaler';
 import { D3D_OK } from '../d3d9/resource-registry';
 import { isCompiledEffect, parseCompiledEffect, STATE_PIXEL_SHADER, STATE_VERTEX_SHADER } from './effect-parser';
-import { compileEffectSource } from './compile-shader';
+import { compileEffectSource, loadShaderFile } from './compile-shader';
 import { runGuestRoutine, type GuestRoutine } from '../../core/thunking/guest-routine';
 import {
     annotationHandle,
@@ -1340,38 +1340,39 @@ export function createEffectExports(
         return D3DERR_INVALIDCALL;
     };
 
-    // Every D3DXCreateEffect* overload differs only in where ppEffect sits: FromFile*
-    // drops SrcDataLen, and the Ex overloads add pSkipConstants after pInclude.
     /**
-     * HLSL text is compiled to fx_2_0 first, as d3dx9 does, through the guest's d3dcompiler.
-     * The compiler's messages go to ppCompilationErrors; a failed or unavailable compile keeps
-     * the pass-through effect this create always returned for source text.
+     * Compile source through the guest's d3dcompiler. Keep the existing pass-through
+     * behavior when the guest compiler or its output is unavailable.
      */
-    const createFromText = (ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, stackCleanup: number,
+    const compileFromText = function* (
         src: number, len: number, pDefines: number, pInclude: number, flags: number,
-        _ppEffect: number, ppErrors: number, publish: (source: EffectSource) => number) => {
-        if (ppErrors) Mem.writeUint32(ppErrors, 0);
+        ppErrors: number, publish: (source: EffectSource) => number,
+    ): GuestRoutine {
         Logger.log(LogCategory.D3D9, `d3dx9: compiling effect HLSL (${len} bytes) defines=[${describeMacros(pDefines)}]`);
-        return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
-            const out = yield* compileEffectSource(process, src, len, pDefines, pInclude, flags);
-            if (out.errors) {
-                if (ppErrors) Mem.writeUint32(ppErrors, out.errors);
-                else {
-                    const release = Mem.readUint32((Mem.readUint32(out.errors) ?? 0) + 8) ?? 0;
-                    if (release) yield { fn: release, args: [out.errors], tag: 'ID3DBlob::Release' };
-                }
+        const out = yield* compileEffectSource(process, src, len, pDefines, pInclude, flags);
+        if (out.errors) {
+            if (ppErrors) Mem.writeUint32(ppErrors, out.errors);
+            else {
+                const release = Mem.readUint32((Mem.readUint32(out.errors) ?? 0) + 8) ?? 0;
+                if (release) yield { fn: release, args: [out.errors], tag: 'ID3DBlob::Release' };
             }
-            if (!out.bytes) {
-                // d3dcompiler's shader back end still aborts under emulation (E_OUTOFMEMORY with
-                // no message, right after its per-compile HeapCreate) although the same source
-                // compiles natively. Until that is found, keep the pass-through effect a title
-                // got before rather than failing the create it would have survived.
-                Logger.warn(LogCategory.D3D9, `d3dx9: effect compile failed hr=0x${(out.hr >>> 0).toString(16)} — pass-through effect`);
-                return publish({ compiled: null });
-            }
-            Logger.log(LogCategory.D3D9, `d3dx9: effect compiled from HLSL (${len} -> ${out.bytes.length} bytes)`);
-            return publish({ compiled: out.bytes });
-        })(), stackCleanup, 'D3DXCreateEffect');
+        }
+        if (!out.bytes) {
+            Logger.warn(LogCategory.D3D9, `d3dx9: effect compile failed hr=0x${(out.hr >>> 0).toString(16)} — pass-through effect`);
+            return publish({ compiled: null });
+        }
+        Logger.log(LogCategory.D3D9, `d3dx9: effect compiled from HLSL (${len} -> ${out.bytes.length} bytes)`);
+        return publish({ compiled: out.bytes });
+    };
+
+    const createFromText = (
+        ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, stackCleanup: number,
+        src: number, len: number, pDefines: number, pInclude: number, flags: number,
+        ppErrors: number, publish: (source: EffectSource) => number,
+    ) => {
+        if (ppErrors) Mem.writeUint32(ppErrors, 0);
+        return runGuestRoutine(ctx, mem, compileFromText(src, len, pDefines, pInclude, flags, ppErrors, publish),
+            stackCleanup, 'D3DXCreateEffect');
     };
 
     exports['D3DXCreateEffect'] = (ctx, mem, args) => {
@@ -1379,7 +1380,7 @@ export function createEffectExports(
         // D3DXCreateEffect(pDevice, pSrcData, len, pDefines, pInclude, Flags, pPool, ppEffect, ppCompilationErrors)
         if (isSourceText(args[1] >>> 0, args[2] >>> 0)) {
             return createFromText(ctx, mem, 36, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0, args[4] >>> 0, args[5] >>> 0,
-                args[7] >>> 0, args[8] >>> 0, (model) => publishEffect(args[7] >>> 0, model, args[0] >>> 0, args[6] >>> 0));
+                args[8] >>> 0, (model) => publishEffect(args[7] >>> 0, model, args[0] >>> 0, args[6] >>> 0));
         }
         return publishEffect(args[7] >>> 0, { compiled: readSource(args[1] >>> 0, args[2] >>> 0) }, args[0] >>> 0, args[6] >>> 0);
     };
@@ -1388,7 +1389,7 @@ export function createEffectExports(
         noteSource(args[1] >>> 0, args[2] >>> 0);
         if (isSourceText(args[1] >>> 0, args[2] >>> 0)) {
             return createFromText(ctx, mem, 40, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0, args[4] >>> 0, args[6] >>> 0,
-                args[8] >>> 0, args[9] >>> 0, (model) => publishEffect(args[8] >>> 0, model, args[0] >>> 0, args[7] >>> 0,
+                args[9] >>> 0, (model) => publishEffect(args[8] >>> 0, model, args[0] >>> 0, args[7] >>> 0,
                     parseSkipConstants(args[5] >>> 0)));
         }
         // ...Ex: pPool moves to index 7 with ppEffect at 8.
@@ -1397,13 +1398,34 @@ export function createEffectExports(
             parseSkipConstants(args[5] >>> 0),
         );
     };
-    // File creation currently uses the pass-through implementation. Keep the guest
-    // path as provenance without reopening the file or changing creation semantics.
-    const fromFile = (wide: boolean, ex: boolean): ThunkImplementation => (_ctx, mem, args) => {
-        const ptr = args[1] >>> 0;
-        const path = ptr ? (wide ? Marshaler.readWideString(mem, ptr) : Marshaler.readString(mem, ptr)) : '';
-        return publishEffect(args[ex ? 7 : 6] >>> 0, { compiled: null, path }, args[0] >>> 0,
-            args[ex ? 6 : 5] >>> 0, ex ? parseSkipConstants(args[4] >>> 0) : undefined);
+    const fromFile = (wide: boolean, ex: boolean): ThunkImplementation => (ctx, mem, args) => {
+        const [device, pathPtr, defines, include] = args.map(arg => arg >>> 0);
+        const flagIndex = ex ? 5 : 4;
+        const flags = args[flagIndex] >>> 0;
+        const pool = args[flagIndex + 1] >>> 0;
+        const ppEffect = args[flagIndex + 2] >>> 0;
+        const ppErrors = args[flagIndex + 3] >>> 0;
+        if (!device || !pathPtr || !ppEffect) return D3DERR_INVALIDCALL;
+        if (ppErrors) Mem.writeUint32(ppErrors, 0);
+        const path = wide ? Marshaler.readWideString(mem, pathPtr) : Marshaler.readString(mem, pathPtr);
+        const skip = ex ? parseSkipConstants(args[4] >>> 0) : undefined;
+        const publish = (source: EffectSource) => publishEffect(ppEffect, { ...source, path }, device, pool, skip);
+        return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
+            const loaded = yield* loadShaderFile(process, pathPtr, wide);
+            if (typeof loaded === 'number') {
+                Logger.warn(LogCategory.D3D9, `d3dx9: could not read effect ${JSON.stringify(path)} (0x${(loaded >>> 0).toString(16)})`);
+                return publish({ compiled: null });
+            }
+            try {
+                const { src, len } = loaded;
+                if (isSourceText(src, len)) {
+                    return yield* compileFromText(src, len, defines, include, flags, ppErrors, publish);
+                }
+                return publish({ compiled: readSource(src, len) });
+            } finally {
+                loaded.release();
+            }
+        })(), ex ? 36 : 32, 'D3DXCreateEffectFromFile');
     };
     exports['D3DXCreateEffectFromFileA'] = fromFile(false, false);
     exports['D3DXCreateEffectFromFileW'] = fromFile(true, false);

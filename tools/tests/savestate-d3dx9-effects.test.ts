@@ -10,7 +10,7 @@ import { capture, freshWorker, makeRig, restoreInto, scopeRigToFile, snapshotRam
 import { preserveGlobals } from "./helpers/scoped-globals";
 
 scopeRigToFile();
-preserveGlobals("__noComTrap");
+preserveGlobals("__noComTrap", "__noImageIatBinding");
 
 test("file effect COM identity and compiled effect values survive D3D9 and D3DX restore", async () => {
     (globalThis as { __noComTrap?: boolean }).__noComTrap = true;
@@ -27,8 +27,9 @@ test("file effect COM identity and compiled effect values survive D3D9 and D3DX 
     };
     try {
         const before = makeEffects();
-        rig.mem.set(new TextEncoder().encode("Files\\world.fx\0"), 0x2000);
-        expect(before.call("D3DXCreateEffectFromFileA", rig.devicePtr, 0x2000, 0, 0, 0, 0, 0x2100, 0)).toBe(0);
+        // Old snapshots contain a file path and a pass-through effect. Seed that state
+        // independently of the current file-loading path.
+        expect(before.call("D3DXCreateEffect", rig.devicePtr, 0, 0, 0, 0, 0, 0, 0x2100, 0)).toBe(0);
         const ptr = rig.u32(0x2100);
         const vtable = rig.u32(ptr);
         expect(vtable).toBeGreaterThan(0);
@@ -51,8 +52,9 @@ test("file effect COM identity and compiled effect values survive D3D9 and D3DX 
         rig.mem.fill(0, 0x3000, 0x3000 + compiled.byteLength);
 
         const d3d9 = await capture(rig);
-        const effects = throughCodec(before.state.capture() as unknown as SaveValue) as unknown as SavedEffects;
-        expect(effects.effects[0]?.source.path).toBe("Files\\world.fx");
+        const legacyEffects = before.state.capture();
+        legacyEffects.effects[0]!.source.path = "Files\\world.fx";
+        const effects = throughCodec(legacyEffects as unknown as SaveValue) as unknown as SavedEffects;
         const ram = snapshotRam(rig);
         resetEffectState();
         freshWorker(rig, ram);
@@ -69,6 +71,71 @@ test("file effect COM identity and compiled effect values survive D3D9 and D3DX 
         expect(rig.u32(0x210c)).toBe(0x40200000);
         expect(after.call("ID3DXEffect_Release", compiledPtr)).toBe(0);
         expect(after.state.capture().effects).toEqual([]);
+    } finally {
+        resetEffectState();
+        rig.off();
+    }
+});
+
+test("D3DXCreateEffectFromFileExW reads a compiled effect and closes its guest file", async () => {
+    (globalThis as { __noComTrap?: boolean }).__noComTrap = true;
+    (globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding = true;
+    const rig = await makeRig();
+    const system = System.getInstance();
+    const process = system.process!;
+    const stack = 0x2000, path = 0x3000, output = 0x3100;
+    const bytes = new Uint8Array(new Uint32Array([
+        0xfeff0901, 32, 3, 0, 0, 0, 0, 1, 1, 0x3f800000,
+        1, 0, 0, 0, 0, 28, 0, 0, 0, 0,
+    ]).buffer);
+    const api: Record<string, number> = {
+        "kernel32:CreateFileW": 0x1100, "kernel32:GetFileSize": 0x1110,
+        "kernel32:ReadFile": 0x1120, "kernel32:CloseHandle": 0x1130,
+    };
+    type GuestInvocation = { fn: number; args: number[]; complete: (result: number) => number | null };
+    const calls: GuestInvocation[] = [];
+    process.thunkGenerator = new ThunkGenerator();
+    process.thunkGenerator.setBaseAddress(0x200000);
+    Object.assign(process, {
+        addressSpace: { validateRange: (ptr: number, len: number) => ptr > 0 && ptr + len <= rig.mem.length },
+        dispatcher: {
+            thunkGenerator: { getExportAddress: (name: string) => api[name] },
+            applyPendingRegistrations() {},
+            callbackManager: {
+                invokeCallback(fn: number, args: number[], ...rest: unknown[]) {
+                    const options = rest.at(-1) as { directThunkReturn: GuestInvocation };
+                    calls.push({ fn, args, complete: options.directThunkReturn.complete });
+                    return { callbackId: calls.length };
+                },
+            },
+        },
+    });
+    try {
+        const view = new DataView(rig.mem.buffer);
+        view.setUint32(stack, 0x1000, true);
+        for (const [i, char] of [..."world.fx"].entries()) view.setUint16(path + i * 2, char.charCodeAt(0), true);
+        view.setUint32(output + 4, 0xdeadbeef, true);
+        const methods = createEffectExports(process);
+        const call = (name: string, ...args: number[]) =>
+            methods[name]!({ esp: stack } as never, rig.mem, args);
+        expect(call("D3DXCreateEffectFromFileExW", rig.devicePtr, path, 0, 0, 0, 0, 0, output, output + 4))
+            .toMatchObject({ suspendedForCallback: true, stackCleanup: 36 });
+        expect(calls[0]).toMatchObject({ fn: api["kernel32:CreateFileW"], args: [path, 0x80000000, 1, 0, 3, 0x80, 0] });
+        expect(calls[0]!.complete(0x44)).toBeNull();
+        expect(calls[1]).toMatchObject({ fn: api["kernel32:GetFileSize"], args: [0x44, 0] });
+        expect(calls[1]!.complete(bytes.length)).toBeNull();
+        const read = calls[2]!;
+        expect(read.fn).toBe(api["kernel32:ReadFile"]!);
+        rig.mem.set(bytes, read.args[1]!);
+        view.setUint32(read.args[3]!, bytes.length, true);
+        expect(read.complete(1)).toBeNull();
+        expect(calls[3]).toMatchObject({ fn: api["kernel32:CloseHandle"], args: [0x44] });
+        expect(calls[3]!.complete(1)).toBe(0);
+        const effect = rig.u32(output);
+        expect(rig.u32(output + 4)).toBe(0);
+        expect(call("ID3DXEffect_GetFloat", effect, handleForParameter(0), output + 8)).toBe(0);
+        expect(rig.u32(output + 8)).toBe(0x3f800000);
+        expect(call("ID3DXEffect_Release", effect)).toBe(0);
     } finally {
         resetEffectState();
         rig.off();

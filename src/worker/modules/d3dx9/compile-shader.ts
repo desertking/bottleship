@@ -23,7 +23,6 @@ const OPEN_EXISTING = 3;
 const FILE_SHARE_READ = 1;
 const FILE_ATTRIBUTE_NORMAL = 0x80;
 const INVALID_HANDLE_VALUE = 0xffffffff;
-const INVALID_FILE_SIZE = 0xffffffff;
 const D3DERR_INVALIDCALL = 0x8876086c;
 
 /** The compiler d3dx9_43 binds to (d3dx9_42 used d3dcompiler_42). */
@@ -232,6 +231,42 @@ export function* compileEffectSource(process: Process, src: number, len: number,
     }
 }
 
+type SourceLoad = Generator<GuestCall, { src: number; len: number; release: () => void } | number, number>;
+
+/** Read through kernel32 so relative paths use the guest's current directory. */
+export function* loadShaderFile(process: Process, path: number, wide: boolean): SourceLoad {
+    const kernel32 = (name: string) => resolveHleExportAddress(process.dispatcher, 'kernel32', name);
+    const handle = (yield {
+        fn: kernel32(wide ? 'CreateFileW' : 'CreateFileA'),
+        args: [path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0],
+        tag: 'CreateFile',
+    }) >>> 0;
+    if (handle === INVALID_HANDLE_VALUE || handle === 0) return HRESULT_FILE_NOT_FOUND;
+
+    let buffer = 0;
+    try {
+        let size: number;
+        try {
+            size = (yield { fn: kernel32('GetFileSize'), args: [handle, 0], tag: 'GetFileSize' }) >>> 0;
+            if (size === 0 || size >= 0x80000000) return E_FAIL;
+            buffer = process.memory.alloc(size + 8, 'HEAP', 'rw') >>> 0;
+            if (!buffer) return E_FAIL;
+            const readOut = buffer + size + 4;
+            Mem.writeUint32(readOut, 0);
+            const ok = yield { fn: kernel32('ReadFile'), args: [handle, buffer, size, readOut, 0], tag: 'ReadFile' };
+            if (ok !== 1 || Mem.readUint32(readOut) !== size) return E_FAIL;
+            Mem.writeUint8(buffer + size, 0);
+        } finally {
+            yield { fn: kernel32('CloseHandle'), args: [handle], tag: 'CloseHandle' };
+        }
+        const src = buffer;
+        buffer = 0;
+        return { src, len: size, release: () => process.memory.free(src) };
+    } finally {
+        if (buffer) process.memory.free(buffer);
+    }
+}
+
 export function createCompileShaderExports(process: Process): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
@@ -276,7 +311,6 @@ export function createCompileShaderExports(process: Process): Record<string, Thu
     //
     // D3DXMACRO/D3D_SHADER_MACRO and ID3DXInclude/ID3DInclude share their layouts, and
     // ID3DBlob is ID3DXBuffer's vtable, so everything passes through unconverted.
-    type SourceLoad = Generator<GuestCall, { src: number; len: number; release: () => void } | number, number>;
     const compile = (ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, args: number[],
         stackCleanup: number, load?: () => SourceLoad): ReturnType<ThunkImplementation> => {
         let release: (() => void) | undefined;
@@ -363,38 +397,8 @@ export function createCompileShaderExports(process: Process): Record<string, Thu
     const compileFromFile = (ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, args: number[], wide: boolean) => {
         const [pSrcFile, pDefines, pInclude, pFunctionName, pProfile, flags, ppShader, ppErrorMsgs, ppConstantTable] =
             args.map((a) => a >>> 0);
-        const dispatcher = process.dispatcher;
-        const kernel32 = (name: string) => resolveHleExportAddress(dispatcher, 'kernel32', name);
-        const load = function* (): SourceLoad {
-            const handle = (yield {
-                fn: kernel32(wide ? 'CreateFileW' : 'CreateFileA'),
-                args: [pSrcFile, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0],
-                tag: 'CreateFile',
-            }) >>> 0;
-            if (handle === INVALID_HANDLE_VALUE || handle === 0) return HRESULT_FILE_NOT_FOUND;
-            let buffer = 0;
-            try {
-                const size = (yield { fn: kernel32('GetFileSize'), args: [handle, 0], tag: 'GetFileSize' }) >>> 0;
-                if (size === 0 || size === INVALID_FILE_SIZE) return E_FAIL;
-                buffer = process.memory.alloc(size + 8, 'HEAP', 'rw') >>> 0;
-                if (!buffer) return E_FAIL;
-                const ok = yield { fn: kernel32('ReadFile'), args: [handle, buffer, size, buffer + size + 4, 0], tag: 'ReadFile' };
-                const read = Mem.readUint32(buffer + size + 4) ?? 0;
-                if (!ok || read !== size) {
-                    process.memory.free(buffer);
-                    return E_FAIL;
-                }
-                Mem.writeUint8(buffer + size, 0);
-                const owned = buffer;
-                buffer = 0;
-                return { src: owned, len: size, release: () => process.memory.free(owned) };
-            } finally {
-                if (buffer) process.memory.free(buffer);
-                yield { fn: kernel32('CloseHandle'), args: [handle], tag: 'CloseHandle' };
-            }
-        };
         return compile(ctx, mem, [pSrcFile, 0, pDefines, pInclude, pFunctionName, pProfile, flags,
-            ppShader, ppErrorMsgs, ppConstantTable], 36, load);
+            ppShader, ppErrorMsgs, ppConstantTable], 36, () => loadShaderFile(process, pSrcFile, wide));
     };
 
     exports['D3DXCompileShaderFromFileA'] = (ctx, mem, args) => compileFromFile(ctx, mem, args, false);
