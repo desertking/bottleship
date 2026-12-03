@@ -5,7 +5,7 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import type { WarmPackageStats } from "./warm-package";
 
-export const WWT_ABI11_SHA256 = "49bdfec964575c989e9e4f4f459c87be695efb8f46c67d9e47b3fdeb50780611";
+export const WWT_ABI11_SHA256 = "ba5883c40edb38e54edf53922d6e5ef7506216c1bd2f155d08466d4c33f8875b";
 const WWT_COMPACT_ABI11_SHA256 = "e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac";
 const WWT_INDIRECT_CACHE_ABI11_SHA256 = "af5a3cef6e50d4b23878cb7994d67ec4b84c1ce3f46231f31170424083e52b55";
 const WWT_CODE_PAGE_BITS_ABI11_SHA256 = "77cf32333f3e8cd50c981e2be4bd159c8a8ad1348f8256be50945671bb0d7b48";

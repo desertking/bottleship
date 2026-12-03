@@ -86,7 +86,7 @@ def main():
         # Separately pinned experiment builds keep their original patch stack.
         if not any((args.late_bound_pe, args.compact_x87_compare, args.indirect_cache,
                     args.code_page_bits, args.combined_split)):
-            patches = patches + [ROOT / "abi11-x87-dot-rounding.patch", ROOT / "abi11-sse-trunc.patch"]
+            patches = patches + [ROOT / "abi11-x87-dot-rounding.patch", ROOT / "abi11-sse-trunc.patch", ROOT / "abi11-x87-relaxed-slot-writes.patch"]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:

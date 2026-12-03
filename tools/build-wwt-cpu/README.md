@@ -21,7 +21,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `49bdfec964575c989e9e4f4f459c87be695efb8f46c67d9e47b3fdeb50780611`.
+The shipped fast compiler SHA-256 is `ba5883c40edb38e54edf53922d6e5ef7506216c1bd2f155d08466d4c33f8875b`.
 
 Set `__wwtCompactX87Compare=true` before launch to try the compact status-bit
 lowering for relaxed x87 comparisons in ABI 11. Demand and PE translations
@@ -39,6 +39,11 @@ its own cache and package identity.
 The default ABI 11 compiler reuses a stable x87 precision check within
 a block. For relaxed products and sums with a known binary32 operand grid,
 it omits the binary64 subnormal check while preserving each rounding point.
+Within a relaxed x87 block, the compiler skips repeated writes of zero to
+an already invalid extended slot and repeated invalidation of the exact
+integer shadow. FXCH still exchanges raw shadow values. Slots are tracked
+relative to the block's initial TOP, and state updates remain visible at
+faults and exits.
 SSE float-to-integer conversions use typed scalar loads and Wasm truncation.
 Packed conversions repair positive overflow and unordered results with a
 SIMD bit selection. The new digest identifies matching Demand and PE
