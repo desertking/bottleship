@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { D3dx9 } from "../../src/worker/modules/d3dx9";
@@ -142,7 +143,7 @@ test("D3DXCreateEffectFromFileExW reads a compiled effect and closes its guest f
     }
 });
 
-test("a shader assembly buffer with public references survives D3DX restore", async () => {
+test("shader assembly buffers and constant table handles survive D3DX restore", async () => {
     (globalThis as { __noComTrap?: boolean }).__noComTrap = true;
     const rig = await makeRig();
     const makeD3dx = () => {
@@ -171,6 +172,18 @@ test("a shader assembly buffer with public references survives D3DX restore", as
 
         // A compiler call that publishes no constant table keeps the buffer saveable.
         expect(instance.call("D3DXCompileShader", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)).toBe(0x8876086c);
+        const fixture = JSON.parse(readFileSync(new URL("./fixtures/ctab-sample.vs_3_0.json", import.meta.url), "utf-8"));
+        const shader = new Uint32Array(fixture.bytecode.split(",").map(Number));
+        rig.mem.set(new Uint8Array(shader.buffer), 0x3000);
+        expect(instance.call("D3DXGetShaderConstantTable", 0x3000, 0x2110)).toBe(0);
+        const table = rig.u32(0x2110);
+        const handle = instance.call("ID3DXConstantTable_GetConstant", table, 0, 0) as number;
+        const tableBuffer = instance.call("ID3DXConstantTable_GetBufferPointer", table);
+        expect(handle).toBeGreaterThan(0);
+        expect(instance.call("ID3DXConstantTable_GetConstantDesc", table, handle, 0x2200, 0)).toBe(0);
+        const descriptor = rig.mem.slice(0x2200, 0x2230);
+        expect(instance.call("ID3DXConstantTable_AddRef", table)).toBe(2);
+
         const d3d9 = await capture(rig);
         const d3dx = throughCodec(await instance.participant.capture({} as never));
         const ram = snapshotRam(rig);
@@ -180,6 +193,14 @@ test("a shader assembly buffer with public references survives D3DX restore", as
         instance = makeD3dx();
         await restoreInto(rig, d3d9.saved, d3d9.graph);
         await instance.participant.restore(d3dx, {} as never);
+
+        expect(instance.call("ID3DXConstantTable_GetConstant", table, 0, 0)).toBe(handle);
+        expect(instance.call("ID3DXConstantTable_GetBufferPointer", table)).toBe(tableBuffer);
+        expect(instance.call("ID3DXConstantTable_GetConstantDesc", table, handle, 0x2300, 0)).toBe(0);
+        expect(rig.mem.slice(0x2300, 0x2330)).toEqual(descriptor);
+        expect(instance.call("ID3DXConstantTable_Release", table)).toBe(1);
+        expect(instance.call("ID3DXConstantTable_Release", table)).toBe(0);
+        expect(instance.call("ID3DXConstantTable_GetBufferPointer", table)).toBe(0);
 
         expect(instance.call("ID3DXBuffer_GetBufferPointer", ptr)).toBe(payload);
         expect(instance.call("ID3DXBuffer_GetBufferSize", ptr)).toBe(size);

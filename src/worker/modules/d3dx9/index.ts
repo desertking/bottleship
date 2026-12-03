@@ -16,7 +16,7 @@ import { createFontExports, resetD3DXFonts } from './font';
 import { createEffectPoolExports, resetEffectPools, resetEffectPoolVtable } from './effect-pool';
 import { createShaderExports, resetShaderAsmState } from './shaders';
 import { captureD3DXCompiler, createCompileShaderExports, resetCompileShaderState, restoreD3DXCompiler, type SavedD3DXCompiler } from './compile-shader';
-import { createConstantTableExports, hasD3DXConstantTableState, resetD3DXConstantTables } from './constant-table';
+import { createConstantTableExports, captureD3DXConstantTables, restoreD3DXConstantTables, type SavedD3DXConstantTables, resetD3DXConstantTables } from './constant-table';
 import { createTextureRequirementExports } from './texture-requirements';
 import { resetEffectInstances } from './effect-state';
 import { resetEffectApplyWarnings, resetEffectZeroConstantCensus } from './effect-apply';
@@ -28,10 +28,12 @@ import { savestateParticipants, savestatesEnabled, schemaHash } from '../../save
 interface SavedD3dx9 extends SavedEffects {
     buffers: SavedD3DXBuffers;
     compiler: SavedD3DXCompiler | null;
+    constantTables: SavedD3DXConstantTables;
 }
 
 const effectSchema = ['vtable', 'strings', 'effects'];
 const bufferSchema = [...effectSchema, 'buffers'];
+const compilerSchema = [...bufferSchema, 'compiler'];
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -59,8 +61,8 @@ export class D3dx9 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'd3dx9', version: 4, order: 59, covers: ['d3dx9'],
-            schema: [...bufferSchema, 'compiler'],
+            id: 'd3dx9', version: 5, order: 59, covers: ['d3dx9'],
+            schema: [...compilerSchema, 'constantTables'],
             migrations: {
                 1: {
                     schemaHash: schemaHash(null),
@@ -70,6 +72,10 @@ export class D3dx9 implements IModule {
                     schemaHash: schemaHash(effectSchema),
                     migrate: value => ({ ...value as unknown as SavedEffects, buffers: { vtable: null, entries: [] } }) as unknown as SaveValue,
                 },
+                4: {
+                    schemaHash: schemaHash(compilerSchema),
+                    migrate: value => ({ ...value as Record<string, SaveValue>, constantTables: { vtable: null, entries: [] } }),
+                },
                 3: {
                     schemaHash: schemaHash(bufferSchema),
                     migrate: value => ({ ...value as Record<string, SaveValue>, compiler: null }),
@@ -77,17 +83,20 @@ export class D3dx9 implements IModule {
             },
             capture: () => {
                 if (this.objectApiUsed) throw new CaptureRefusal(`d3dx9: object state may be live after ${this.objectApiUsed}`);
-                if (hasD3DXConstantTableState()) throw new CaptureRefusal('d3dx9: constant table state has no snapshot codec');
                 return {
                     ...(this.effects?.capture() ?? { vtable: null, strings: [], effects: [] }),
                     buffers: captureD3DXBuffers(),
                     compiler: captureD3DXCompiler(),
+                    constantTables: captureD3DXConstantTables(),
                 } as unknown as SaveValue;
             },
             restore: saved => {
                 const state = saved as unknown as SavedD3dx9;
                 this.effects?.restore(state);
-                if (this.process) restoreD3DXBuffers(this.process, state.buffers);
+                if (this.process) {
+                    restoreD3DXBuffers(this.process, state.buffers);
+                    restoreD3DXConstantTables(this.process, state.constantTables);
+                }
                 restoreD3DXCompiler(state.compiler);
                 this.objectApiUsed = null;
             },
@@ -110,15 +119,10 @@ export class D3dx9 implements IModule {
 
         Object.assign(this.exports, createEffectExports(process, hooks => { this.effects = hooks; }));
         Object.assign(this.exports, createBufferExports(process), createCompileShaderExports(process));
-        const {
-            D3DXAssembleShader, D3DXDisassembleShader, D3DXGetShaderInputSemantics, ...constantTableShaders
-        } = createShaderExports(process);
-        Object.assign(this.exports, { D3DXAssembleShader, D3DXDisassembleShader, D3DXGetShaderInputSemantics });
+        Object.assign(this.exports, createShaderExports(process), createConstantTableExports());
         // These helpers can retain object state that lacks a snapshot codec.
         const objectExports = {
             ...createEffectPoolExports(process),
-            ...constantTableShaders,
-            ...createConstantTableExports(),
             ...createFontExports(process),
         };
         for (const [name, handler] of Object.entries(objectExports)) {
