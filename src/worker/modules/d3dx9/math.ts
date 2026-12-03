@@ -96,8 +96,11 @@ export function createMathExports(dispatcher?: FastPathRegistrar): Record<string
     };
 
     // The synchronous multiply reads both inputs before it writes, including aliased outputs.
+    // @transient(scratch overwritten on every matrix multiply)
     const multiplyLeft = new Float32Array(16);
+    // @transient(scratch overwritten on every matrix multiply)
     const multiplyRight = new Float32Array(16);
+    // @transient(scratch overwritten on every matrix multiply)
     const multiplyResult = new Float32Array(16);
     exports['D3DXMatrixMultiply'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
