@@ -1,3 +1,4 @@
+import { CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, specialFolderPath } from "../runtime/filesystem/special-folders";
 import { MemoryAllocationError } from './memory/allocation-error';
 
 import { ThunkDispatcher, type DeferredWrite } from './thunking/thunk-dispatcher';
@@ -1374,8 +1375,12 @@ export class Process {
     applyOsEnvironment(): void {
         if (EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT) {
             this.environment.set("OS", "Windows_NT");
+            this.environment.set("APPDATA", specialFolderPath(CSIDL_APPDATA)!);
+            this.environment.set("LOCALAPPDATA", specialFolderPath(CSIDL_LOCAL_APPDATA)!);
         } else {
             this.environment.delete("OS");
+            this.environment.delete("APPDATA");
+            this.environment.delete("LOCALAPPDATA");
         }
     }
 
