@@ -36,11 +36,14 @@ Set `__wwtCodePageBits=true` before launch to try the ABI 11 page-bit
 store check. Build its provider with `--code-page-bits`. This compiler uses
 its own cache and package identity.
 
-Build with `--sse-conversions` to write `wwt_abi11_sse_conversions.wasm`.
-This variant uses typed scalar loads and Wasm truncation for float-to-integer
-conversions. Packed conversions repair out-of-range and unordered results
-with a SIMD bit selection. Use the variant's compiler digest when building
-matching Demand and PE packages.
+The default ABI 11 compiler reuses a stable x87 precision check within
+a block. For relaxed products and sums with a known binary32 operand grid,
+it omits the binary64 subnormal check while preserving each rounding point.
+SSE float-to-integer conversions use typed scalar loads and Wasm truncation.
+Packed conversions repair positive overflow and unordered results with a
+SIMD bit selection. The new digest identifies matching Demand and PE
+packages. The separately pinned experiment builds keep their original
+compiler patch stack.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
