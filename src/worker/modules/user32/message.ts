@@ -12,7 +12,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { TimeService } from '../../runtime/time';
 import { TimerKind } from '../../core/scheduler/types';
-import { setTimerHandler } from '../../core/scheduler/timer-wheel';
+import { replaceTimerHandler } from '../../core/scheduler/timer-wheel';
 import { savestateParticipants, savestatesEnabled, stateKeys, pickDefined, type FieldPolicy } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
@@ -132,6 +132,13 @@ export function invokeGuestWndProcSync(
         skipStackCheck: true,
         preserveCallbackReturnAddress: reusedFrame,
     };
+}
+
+function finishSubclassedControlPaint(hwnd: number, mem: Uint8Array): void {
+    const control = windows.get(hwnd);
+    if (!control || control.guestValidatedPaint || !hasPendingUpdate(hwnd)) return;
+    clearWindowUpdate(hwnd);
+    handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
 }
 
 type CallbackManager = NonNullable<NonNullable<System['process']>['dispatcher']>['callbackManager'];
@@ -516,7 +523,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         );
     }
 
-    setTimerHandler(TimerKind.USER32_TIMER, (hWnd, timerId, wheelId) => {
+    // The timer registry belongs to these exports. Rebuilding USER32 must replace
+    // the old closure so a due timer can find the state that scheduled it.
+    replaceTimerHandler(TimerKind.USER32_TIMER, (hWnd, timerId, wheelId) => {
         const system = System.getInstance();
         const state = timers.get(timerKey(hWnd, timerId));
         if (system.isExiting || !state || state.wheelTimerId !== wheelId) return;
@@ -1682,11 +1691,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         // Finalize a deferred-destroy window only after its wndProc has
                         // processed WM_NCDESTROY (MFC OnNcDestroy → detach).
                         if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
-                        if (subclassedPaint && hasPendingUpdate(hwnd)) {
-                            const control = windows.get(hwnd);
-                            clearWindowUpdate(hwnd);
-                            if (control) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
-                        }
+                        if (subclassedPaint) finishSubclassedControlPaint(hwnd, mem);
                         return wndRet >>> 0;
                     },
                 );
@@ -1917,7 +1922,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     return buttonCheckStates.get(hWnd) ?? 0;
                 default: {
                     // Listbox/Combobox/Static messages: route through handleSystemControlMessage
-                    if ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174) || (msg >= 0x0180 && msg <= 0x01A0)) {
+                    if ((!allowGuestDispatch || !targetWindow.wndProcSubclassed)
+                        && ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174)
+                            || (msg >= 0x0180 && msg <= 0x01A0))) {
                         return handleSystemControlMessage(targetWindow, msg, wParam, lParam, mem);
                     }
                     break;

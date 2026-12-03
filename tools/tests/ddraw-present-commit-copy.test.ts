@@ -119,6 +119,30 @@ describe("presenter: an implicit present draws the pixels of its commit point", 
         expect(drawn[0]!.shown).toEqual(all(0x33));
     });
 
+    test("the last committed image reaches the next refresh during a subsequent lock", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        const surface = primarySurface() as DirectDrawSurfaceState & { activeLeaseId?: number };
+        fill(0x11);
+        void presenter.present(surface, guest, commit);
+        surface.activeLeaseId = 7;
+        fill(0x22, 0, SIZE / 2);
+        expect(presenter.hasPendingCommit(surface)).toBe(true);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn.map(frame => frame.shown)).toEqual([all(0x11)]);
+        expect(presenter.hasPendingCommit(surface)).toBe(false);
+    });
+
+    test("new commits do not postpone the backstop when refresh events stop", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        const surface = primarySurface();
+        for (let frame = 1; frame <= 5; frame++) {
+            fill(frame);
+            void presenter.present(surface, guest, commit);
+            await clock.advance(10);
+        }
+        expect(drawn.map(frame => frame.shown)).toEqual([all(5)]);
+    });
+
     test("a Flip, then one committed update per frame: 30 Flips and 30 updates are drawn, each update as committed", async () => {
         const { presenter, drawn, clock } = presenterWithDrawLog();
         const s = primarySurface();
@@ -433,9 +457,9 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
         ["X1R5G5B5 (deferred upload)", { bpp: 16, flags: 0x40, rMask: 0x7c00, gMask: 0x03e0, bMask: 0x001f, aMask: 0 }],
     ] as const;
 
-    function drawSurface(name: string, format: Record<string, number>): any {
+    function drawSurface(name: string, format: Record<string, number>, gpuOnly = false): any {
         const s = primarySurface({
-            format, mode: "CPU", version: 2, lastUploadVersion: 1, everLocked: true, caps: 0x200,
+            format, mode: gpuOnly ? "GPU_ONLY" : "CPU", version: 2, lastUploadVersion: 1, everLocked: !gpuOnly, caps: 0x200,
             gpuTexture: { width: PITCH / 2, height: HEIGHT, destroy: () => {} }, gpuTextureView: {},
             gpuTextureFormat: name.startsWith("X1R5G5B5") ? "bgra8unorm" : "rgba8unorm",
             paletteEntries: new Uint32Array(256),
@@ -444,9 +468,9 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
         return s;
     }
 
-    async function upload(name: string, format: Record<string, number>, committed: number | null, atDraw: number): Promise<number[]> {
+    async function upload(name: string, format: Record<string, number>, committed: number | null, atDraw: number, gpuOnly = false): Promise<number[]> {
         uploaded = [];
-        const s = drawSurface(name, format);
+        const s = drawSurface(name, format, gpuOnly);
         const p = presenter();
         let copy: Uint8Array | null = null;
         if (committed !== null) {
@@ -469,4 +493,10 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
             expect(fromCopy).toEqual(live41);
         });
     }
+    test("a GPU_ONLY primary uploads newer CPU pixels at present time without a subsequent draw", async () => {
+        const [name, format] = cases[2];
+        const expected = await upload(name, format, null, 0x41);
+        const gpuOnly = await upload(name, format, null, 0x41, true);
+        expect(gpuOnly).toEqual(expected);
+    });
 });
