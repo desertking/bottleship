@@ -136,7 +136,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly allocatedL2 = new Map<number, number>();
     private readonly lookupEpoch?: WebAssembly.Global<"i32">;
     private readonly jumpAliases = new Map<number, number>();
-    private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases === true;
+    private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases !== false;
     private readonly wideDemandSuperblocks =
         (globalThis as { __wwtWideDemandSuperblocks?: boolean }).__wwtWideDemandSuperblocks === true;
     private readonly demandSuperblocks = this.wideDemandSuperblocks ||
