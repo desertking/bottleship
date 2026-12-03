@@ -60,8 +60,9 @@ interface CompilerBinding {
     missing: boolean;
 }
 
+/** @participant(d3dx9) */
 const binding: CompilerBinding = { d3dCompile: 0, missing: false };
-/** @refuse(savestate capture refuses after D3DX object or shader API use) */
+/** @participant(d3dx9) */
 const profileStrings = new Map<string, number>();
 /** @transient(diagnostics only) */
 let warnedLegacy = false;
@@ -71,6 +72,22 @@ export function resetCompileShaderState(): void {
     binding.missing = false;
     profileStrings.clear();
     warnedLegacy = false;
+}
+
+export interface SavedD3DXCompiler {
+    binding: CompilerBinding;
+    profiles: [string, number][];
+}
+
+export function captureD3DXCompiler(): SavedD3DXCompiler {
+    return { binding: { ...binding }, profiles: [...profileStrings] };
+}
+
+export function restoreD3DXCompiler(saved: SavedD3DXCompiler | null): void {
+    resetCompileShaderState();
+    if (!saved) return;
+    Object.assign(binding, saved.binding);
+    for (const [profile, ptr] of saved.profiles) profileStrings.set(profile, ptr);
 }
 
 const failed = (hr: number): boolean => (hr & 0x80000000) !== 0;

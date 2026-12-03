@@ -680,6 +680,10 @@ export function createConstantTableExports(): Record<string, ThunkImplementation
     return exports;
 }
 
+export function hasD3DXConstantTableState(): boolean {
+    return tableVtable !== null || tables.size !== 0;
+}
+
 export function resetD3DXConstantTables(): void {
     for (const objPtr of tables.keys()) forgetComObject(objPtr);
     tables.clear();

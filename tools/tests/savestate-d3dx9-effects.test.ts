@@ -102,6 +102,8 @@ test("a shader assembly buffer with public references survives D3DX restore", as
         expect(size).toBeGreaterThan(0);
         expect(instance.call("ID3DXBuffer_AddRef", ptr)).toBe(2);
 
+        // A compiler call that publishes no constant table keeps the buffer saveable.
+        expect(instance.call("D3DXCompileShader", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)).toBe(0x8876086c);
         const d3d9 = await capture(rig);
         const d3dx = throughCodec(await instance.participant.capture({} as never));
         const ram = snapshotRam(rig);
