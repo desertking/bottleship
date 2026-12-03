@@ -7,21 +7,20 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { overlapsThunkReturn, type FastPathRegistrar, type ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 
 function readMatrix(addr: number, out = new Float32Array(16)): Float32Array | null {
-    if (!addr) return null;
-    for (let i = 0; i < 16; i++) {
-        const v = Mem.readFloat32(addr + i * 4);
-        if (v === null) return null;
-        out[i] = v;
-    }
-    return out;
+    return addr && Mem.readFloat32Into(addr, 16, out) ? out : null;
 }
+
+/** @transient(synchronous scratch storage) */
+const matrixWriteBytes = new Uint8Array(64);
+/** @transient(synchronous scratch storage) */
+const matrixWriteView = new DataView(matrixWriteBytes.buffer);
 
 function writeMatrix(addr: number, m: Float32Array): boolean {
     if (!addr) return false;
     for (let i = 0; i < 16; i++) {
-        if (!Mem.writeFloat32(addr + i * 4, m[i])) return false;
+        matrixWriteView.setFloat32(i * 4, m[i], true);
     }
-    return true;
+    return Mem.writeBytes(addr, matrixWriteBytes) === matrixWriteBytes.length;
 }
 
 /** Reinterpret a stack dword as the FLOAT the caller pushed (cdecl passes it by value). */
