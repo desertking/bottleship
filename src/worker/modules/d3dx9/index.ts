@@ -7,6 +7,7 @@ import { Process } from '../../core/process';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { d3dx9Module } from '../../api/d3dx9.api';
+import { d3d9SplitFlush } from '../d3d9/split';
 import { createMathExports } from './math';
 import { createSurfaceExports } from './surfaces';
 import { createTextureExports } from './textures';
@@ -93,6 +94,9 @@ export class D3dx9 implements IModule {
             restore: saved => {
                 const state = saved as unknown as SavedD3dx9;
                 this.effects?.restore(state);
+                // The dispatcher participant clears pending WBUF records later in the restore.
+                // Submit the recreated shader objects before it restores the saved queue state.
+                d3d9SplitFlush();
                 if (this.process) {
                     restoreD3DXBuffers(this.process, state.buffers);
                     restoreD3DXConstantTables(this.process, state.constantTables);

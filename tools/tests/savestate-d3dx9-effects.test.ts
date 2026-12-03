@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
+import { devices } from "../../src/worker/modules/d3d9/shared-state";
 import { D3dx9 } from "../../src/worker/modules/d3dx9";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
@@ -8,6 +9,7 @@ import { createEffectExports, resetEffectState, type EffectSavestate, type Saved
 import { handleForParameter } from "../../src/worker/modules/d3dx9/effect-state";
 import type { SaveValue } from "../../src/worker/savestate/value-codec";
 import { capture, freshWorker, makeRig, restoreInto, scopeRigToFile, snapshotRam, throughCodec } from "./helpers/d3d9-savestate-rig";
+import { VS_TOKENS } from "./helpers/d3d9-savestate-scene";
 import { preserveGlobals } from "./helpers/scoped-globals";
 
 scopeRigToFile();
@@ -219,6 +221,30 @@ test("shader assembly buffers and constant table handles survive D3DX restore", 
     } finally {
         instance.off();
         instance.d3dx.reset();
+        rig.off();
+    }
+});
+
+test("the D3DX restore participant submits effect shaders to the D3D9 twin before returning", async () => {
+    const rig = await makeRig({ split: true });
+    const module = new D3dx9();
+    const off = module.registerSavestate();
+    try {
+        const participant = savestateParticipants.all().find(item => item.id === "d3dx9")!;
+        const saved = await participant.capture({} as never);
+        const device = devices.get(rig.devicePtr)!;
+        const twin = device.renderTwin!;
+        const shader = new Uint32Array(VS_TOKENS);
+        Object.assign(module, { effects: { restore: () => {
+            const created = device.createVertexShaderFromTokens(shader);
+            expect(created.hr).toBe(0);
+            device.setVertexShader(created.handle);
+        } } });
+
+        await participant.restore(saved, {} as never);
+        expect(twin.getActiveVsShader()).not.toBeNull();
+    } finally {
+        off();
         rig.off();
     }
 });
