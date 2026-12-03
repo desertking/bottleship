@@ -33,6 +33,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { Marshaler } from '../../core/memory/marshaler';
 import { D3D_OK } from '../d3d9/resource-registry';
 import { isCompiledEffect, parseCompiledEffect, STATE_PIXEL_SHADER, STATE_VERTEX_SHADER } from './effect-parser';
+import { EffectStateClass, effectStateInfo } from './effect-state-table';
 import { compileEffectSource, loadShaderFile } from './compile-shader';
 import { runGuestRoutine, type GuestRoutine } from '../../core/thunking/guest-routine';
 import {
@@ -101,6 +102,40 @@ interface EffectCreation {
 // @participant(d3dx9)
 const effectCreations = new Map<number, EffectCreation>();
 
+interface SavedEffectShaderBinding {
+    handle: number;
+    comPtr: number;
+}
+
+interface SavedEffectDeviceState {
+    vertex?: SavedEffectShaderBinding;
+    pixel?: SavedEffectShaderBinding;
+    renderStates: Map<number, number>;
+}
+
+const D3DXFX_DONOTSAVESTATE = 1;
+const D3DXFX_DONOTSAVESHADERSTATE = 4;
+
+/** @transient(savestate capture refuses effects with an open saved-state scope) */
+const savedDeviceState = new WeakMap<EffectInstance, SavedEffectDeviceState>();
+
+function finishDeviceState(inst: EffectInstance, apply: boolean): void {
+    const saved = savedDeviceState.get(inst);
+    if (!saved) return;
+    savedDeviceState.delete(inst);
+    const device = apply ? devices.get(inst.devicePtr) : undefined;
+    try {
+        if (saved.vertex) device?.setVertexShader(saved.vertex.handle, saved.vertex.comPtr);
+        if (saved.pixel) device?.setPixelShader(saved.pixel.handle, saved.pixel.comPtr);
+        if (device) {
+            for (const [state, value] of saved.renderStates) device.setRenderState(state, value);
+        }
+    } finally {
+        if (saved.vertex?.comPtr) releaseComRef(saved.vertex.comPtr);
+        if (saved.pixel?.comPtr) releaseComRef(saved.pixel.comPtr);
+    }
+}
+
 export function ownsSavedEffect(ptr: number): boolean {
     return effectCreations.has(ptr);
 }
@@ -108,7 +143,10 @@ export function ownsSavedEffect(ptr: number): boolean {
 function installEffectFinalizer(ptr: number): void {
     registerComFinalizer(ptr, () => {
         const inst = getEffectInstance(ptr);
-        if (inst) disposeEffectParameters(inst);
+        if (inst) {
+            finishDeviceState(inst, false);
+            disposeEffectParameters(inst);
+        }
         releaseEffectInstance(ptr);
         effectCreations.delete(ptr);
     });
@@ -1136,12 +1174,30 @@ export function createEffectExports(
         }
         const technique = inst.model.techniques[inst.currentTechnique];
         if (!technique) return D3DERR_INVALIDCALL;
-        // D3DXFX_DONOTSAVESTATE. We save nothing either way yet, so an app that expects its
-        // own device state back after End gets the last pass's instead. ONCE: Begin runs every
-        // frame, and the symptom (a later draw with a stale shader bound) lands far from here.
-        if (!(flags & 1) && !warnedNoSaveState) {
+        if (savedDeviceState.has(inst)) return D3DERR_INVALIDCALL;
+        const device = devices.get(inst.devicePtr);
+        if (device && !(flags & D3DXFX_DONOTSAVESTATE)) {
+            const saved: SavedEffectDeviceState = { renderStates: new Map() };
+            const saveShaders = !(flags & D3DXFX_DONOTSAVESHADERSTATE);
+            for (const pass of technique.passes) {
+                for (const assignment of pass.assignments) {
+                    const state = effectStateInfo(assignment.state);
+                    if (state?.cls === EffectStateClass.RenderState && !saved.renderStates.has(state.op)) {
+                        saved.renderStates.set(state.op, device.getRenderState(state.op));
+                    } else if (saveShaders && state?.cls === EffectStateClass.VertexShader && !saved.vertex) {
+                        saved.vertex = { handle: device.getVertexShader(), comPtr: device.getVertexShaderComPtr() };
+                        if (saved.vertex.comPtr) addComRef(saved.vertex.comPtr);
+                    } else if (saveShaders && state?.cls === EffectStateClass.PixelShader && !saved.pixel) {
+                        saved.pixel = { handle: device.getPixelShader(), comPtr: device.getPixelShaderComPtr() };
+                        if (saved.pixel.comPtr) addComRef(saved.pixel.comPtr);
+                    }
+                }
+            }
+            if (saved.vertex || saved.pixel || saved.renderStates.size) savedDeviceState.set(inst, saved);
+        }
+        if (!(flags & D3DXFX_DONOTSAVESTATE) && !warnedNoSaveState) {
             warnedNoSaveState = true;
-            Logger.warn(LogCategory.D3D9, 'd3dx9: Begin without DONOTSAVESTATE — device state is not saved or restored');
+            Logger.warn(LogCategory.D3D9, 'd3dx9: Begin/End saves shader bindings and render states; other effect state is not saved');
         }
         inst.activePass = -1;
         if (pPasses) Mem.writeUint32(pPasses, technique.passes.length);
@@ -1188,7 +1244,10 @@ export function createEffectExports(
 
     exports['ID3DXEffect_End'] = (_ctx, _mem, args) => {
         const inst = instanceOf(args[0]);
-        if (inst) inst.activePass = -1;
+        if (inst) {
+            inst.activePass = -1;
+            finishDeviceState(inst, true);
+        }
         return D3D_OK;
     };
 
@@ -1445,8 +1504,8 @@ export function createEffectExports(
                 const count = getComRefCount(ptr);
                 const inst = getEffectInstance(ptr);
                 if (!count) throw new CaptureRefusal('d3dx9: effect has no COM reference count');
-                if (inst && (inst.poolPtr || inst.activePass !== -1)) {
-                    throw new CaptureRefusal('d3dx9: pooled effects and active passes require additional state');
+                if (inst && (inst.poolPtr || inst.activePass !== -1 || savedDeviceState.has(inst))) {
+                    throw new CaptureRefusal('d3dx9: pooled effects and active techniques require additional state');
                 }
                 const device = inst && devices.get(inst.devicePtr);
                 const annotations = inst ? modelAnnotations(inst.model) : [];
@@ -1544,7 +1603,11 @@ function registerSetterFastPaths(process: Process, exports: Record<string, Thunk
 const loggedSkipLists = new Set<string>();
 
 export function resetEffectState(): void {
-    for (const ptr of effectCreations.keys()) releaseEffectInstance(ptr);
+    for (const ptr of effectCreations.keys()) {
+        const inst = getEffectInstance(ptr);
+        if (inst) finishDeviceState(inst, false);
+        releaseEffectInstance(ptr);
+    }
     effectCreations.clear();
     effectVtable = null;
     warnedNoSaveState = false;
