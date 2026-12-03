@@ -1,5 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import type { FastPathImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { createMathExports } from "../../src/worker/modules/d3dx9/math";
 
 let mem: Uint8Array;
@@ -105,4 +106,30 @@ test("FVF vertex size includes a blended position and per-stage coordinate sizes
     expect(size(0x10)).toBe(12);
     expect(size(0x000e | 0x1000 | 0x10 | 0x40 | 0x200 | 0x10000 | 0xc0000)).toBe(64);
     expect(size(0x4002)).toBe(16);
+});
+
+test("the matrix fast path supports output aliasing and declines writes across the return address", () => {
+    const stack = 0x800;
+    const right = 0x300;
+    const translation = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, -2, 5, 1];
+    const scale = [2, 0, 0, 0, 0, 4, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1];
+    const handlers = new Map<string, FastPathImplementation>();
+    createMathExports({
+        registerFastPath(dll, name, handler) {
+            expect(dll).toBe("d3dx9");
+            handlers.set(name, handler);
+        },
+    });
+    const fastMultiply = handlers.get("D3DXMatrixMultiply")!;
+    const words = new Uint32Array(mem.buffer);
+    translation.forEach((value, i) => view.setFloat32(OUT + i * 4, value, true));
+    scale.forEach((value, i) => view.setFloat32(right + i * 4, value, true));
+    [0x10000, OUT, OUT, right].forEach((value, i) => view.setUint32(stack + i * 4, value, true));
+
+    expect(fastMultiply(stack, view, mem, words, null)).toBe(OUT);
+    expect(matrix()).toEqual([2, 0, 0, 0, 0, 4, 0, 0, 0, 0, 3, 0, 6, -8, 15, 1]);
+
+    view.setUint32(stack + 4, stack - 32, true);
+    expect(fastMultiply(stack, view, mem, words, null)).toBeNull();
+    expect(view.getUint32(stack, true)).toBe(0x10000);
 });

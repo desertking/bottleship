@@ -77,7 +77,7 @@ export class D3dx9 implements IModule {
         this.exports['D3DXDebugMute'] = debugMute;
         this.exports['D3DXCheckVersion'] = () => 1;
 
-        Object.assign(this.exports, createMathExports());
+        Object.assign(this.exports, createMathExports(process.dispatcher));
         Object.assign(this.exports, createSurfaceExports());
         Object.assign(this.exports, createTextureExports());
         Object.assign(this.exports, createTextureRequirementExports());

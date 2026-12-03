@@ -4,11 +4,10 @@
 
 import { fvfVertexSize } from '../../backends/webgpu/d3d9/shader/fvf-layout';
 import { Mem } from '../../core/memory/mem-accessor';
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type FastPathRegistrar, type ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 
-function readMatrix(addr: number): Float32Array | null {
+function readMatrix(addr: number, out = new Float32Array(16)): Float32Array | null {
     if (!addr) return null;
-    const out = new Float32Array(16);
     for (let i = 0; i < 16; i++) {
         const v = Mem.readFloat32(addr + i * 4);
         if (v === null) return null;
@@ -60,8 +59,7 @@ function writeVec3(addr: number, x: number, y: number, z: number): boolean {
         && Mem.writeFloat32(addr + 8, z);
 }
 
-function multiplyMatrices(a: Float32Array, b: Float32Array): Float32Array {
-    const out = new Float32Array(16);
+function multiplyMatrices(a: Float32Array, b: Float32Array, out = new Float32Array(16)): Float32Array {
     for (let row = 0; row < 4; row++) {
         for (let col = 0; col < 4; col++) {
             let sum = 0;
@@ -84,7 +82,7 @@ function transposeMatrix(matrix: Float32Array): Float32Array {
     return out;
 }
 
-export function createMathExports(): Record<string, ThunkImplementation> {
+export function createMathExports(dispatcher?: FastPathRegistrar): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     exports['D3DXMatrixIdentity'] = (_ctx, _mem, args) => {
@@ -98,12 +96,16 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         return writeMatrix(pOut, m) ? pOut : 0;
     };
 
+    // The synchronous multiply reads both inputs before it writes, including aliased outputs.
+    const multiplyLeft = new Float32Array(16);
+    const multiplyRight = new Float32Array(16);
+    const multiplyResult = new Float32Array(16);
     exports['D3DXMatrixMultiply'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
-        const m1 = readMatrix(args[1] >>> 0);
-        const m2 = readMatrix(args[2] >>> 0);
+        const m1 = readMatrix(args[1] >>> 0, multiplyLeft);
+        const m2 = readMatrix(args[2] >>> 0, multiplyRight);
         if (!m1 || !m2) return 0;
-        return writeMatrix(pOut, multiplyMatrices(m1, m2)) ? pOut : 0;
+        return writeMatrix(pOut, multiplyMatrices(m1, m2, multiplyResult)) ? pOut : 0;
     };
 
     exports['D3DXMatrixTranspose'] = (_ctx, _mem, args) => {
@@ -456,5 +458,28 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         return pOut;
     };
 
+    if (dispatcher?.registerFastPath) {
+        const matrixCalls = [
+            ['D3DXMatrixMultiply', 3],
+            ['D3DXMatrixTranslation', 4],
+            ['D3DXMatrixScaling', 4],
+            ['D3DXMatrixRotationX', 2],
+            ['D3DXMatrixRotationY', 2],
+            ['D3DXMatrixRotationZ', 2],
+        ] as const;
+        for (const [name, argCount] of matrixCalls) {
+            const call = exports[name]!;
+            const args = new Array<number>(argCount).fill(0);
+            const context = { esp: 0 } as Parameters<ThunkImplementation>[0];
+            dispatcher.registerFastPath('d3dx9', name, (esp, view, memory) => {
+                if (esp < 0 || esp + 4 + argCount * 4 > view.byteLength) return null;
+                const output = view.getUint32(esp + 4, true);
+                if (overlapsThunkReturn(esp, output, 16 * 4)) return null;
+                for (let i = 0; i < argCount; i++) args[i] = view.getUint32(esp + 4 + i * 4, true);
+                context.esp = esp;
+                return call(context, memory, args) as number;
+            }, { trivial: true });
+        }
+    }
     return exports;
 }
