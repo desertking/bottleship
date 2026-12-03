@@ -67,7 +67,7 @@ function readiness(): Readiness {
         graphicsCaptureBlocker: d3d9SavestateBlocker,
         pendingOverlayWrites: () => system.fileSystem.pendingOverlayWrites(),
         liveChildProcesses: liveChildProcessCount,
-        videoSessions: () => videoEngine.activeSessionCount(),
+        videoSessions: () => videoEngine.unsavedSessionCount(),
     });
 }
 
@@ -88,7 +88,7 @@ function haltIo(): HaltIo {
 function permanentBlockers(): string[] {
     const out: string[] = [];
     if (liveChildProcessCount() > 0) out.push('a child process is running');
-    if (videoEngine.activeSessionCount() > 0) out.push('a video is playing');
+    if (videoEngine.unsavedSessionCount() > 0) out.push('a video is playing');
     return out;
 }
 
