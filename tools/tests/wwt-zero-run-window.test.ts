@@ -71,8 +71,8 @@ test("fast demand translation limits dynamic code and invalidates straddling ins
 });
 
 test.each([
-    { override: undefined, pool: "busy", bounded: true },
-    { override: undefined, pool: "idle", bounded: true },
+    { override: undefined, pool: "busy", bounded: false },
+    { override: undefined, pool: "idle", bounded: false },
     { override: false, pool: "busy", bounded: false },
     { override: true, pool: "busy", bounded: true },
     { override: undefined, pool: "unavailable", bounded: false },

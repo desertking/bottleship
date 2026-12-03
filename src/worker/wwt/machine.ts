@@ -147,7 +147,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly demandSuperblocks = this.wideDemandSuperblocks ||
         (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
     private readonly splitDemandBudget =
-        (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget ?? !this.demandSuperblocks;
+        (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
     private aliasDepth = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
