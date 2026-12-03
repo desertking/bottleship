@@ -145,6 +145,17 @@ describe('the edits a D3D8→D3D9 wrapper makes between the two calls', () => {
         const foreign = '; a legacy comment\r\n\tVS_1_1\r\n\tMOV oPos, v0\t// trailing\r\n';
         expect(hex(assembleShader(foreign))).toEqual(hex(canonical));
     });
+
+    test('space- and tab-separated instructions preserve the native tokens', () => {
+        for (const name of ['ps_1_4_phases', 'ps_1_1_coissue', 'vs_2_0_loop']) {
+            const fixture = byName(name);
+            const compact = fixture.asm!.split('\n')
+                .map(line => line.replace(/\/\/.*$/, '').trim())
+                .filter(Boolean)
+                .join(' \t ');
+            expect(hex(assembleShader(compact))).toEqual(fixture.tokens);
+        }
+    });
 });
 
 describe('legacy pixel shader syntax accepted by D3DX9_33', () => {

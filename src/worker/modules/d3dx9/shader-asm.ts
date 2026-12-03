@@ -519,6 +519,26 @@ export function disassembleShader(tokens: Uint32Array): string {
 
 interface SourceLine { line: number; text: string }
 
+const INSTRUCTION_START = /(?:^|\s)(?:\+\s*)?([a-z][a-z0-9_]*)(?=\s|$)/gi;
+
+/** D3DX permits instruction separators made of spaces or tabs. Keep the
+ * physical line for diagnostics and leave operand whitespace untouched. */
+function* instructionStatements(lines: readonly SourceLine[]): Generator<SourceLine> {
+    for (const { line, text } of lines) {
+        let start = 0;
+        for (const match of text.matchAll(INSTRUCTION_START)) {
+            const name = match[1].toLowerCase().split('_', 1)[0];
+            if (!Object.hasOwn(OPCODE_BY_NAME, name) && !Object.hasOwn(COMPARISON_OPCODE, name)
+                && name !== 'dcl' && name !== 'end' && name !== 'texldp' && name !== 'texldb') continue;
+            const before = text.slice(start, match.index).trim();
+            if (before) yield { line, text: before };
+            start = match.index;
+        }
+        const last = text.slice(start).trim();
+        if (last) yield { line, text: last };
+    }
+}
+
 /**
  * Strip `//`, `;` and `/* … *​/` comments while preserving line numbers, so an
  * error can point at the guest's own line.
@@ -868,12 +888,16 @@ export function assembleShader(source: string): Uint32Array {
             directive.line);
     }
 
-    const ctx = parseVersion(lines[0].text, lines[0].line);
+    const header = lines[0];
+    const version = /^\S+/.exec(header.text.trimStart())![0];
+    const ctx = parseVersion(version, header.line);
+    const versionEnd = header.text.indexOf(version) + version.length;
+    lines[0] = { line: header.line, text: header.text.slice(versionEnd) };
     const tokens: number[] = [
         (((ctx.isPixelShader ? 0xFFFF : 0xFFFE) << 16) | (ctx.major << 8) | ctx.minor) >>> 0,
     ];
 
-    for (const entry of lines.slice(1)) {
+    for (const entry of instructionStatements(lines)) {
         const line = entry.line;
         let text = entry.text.trim();
         let coissue = false;
