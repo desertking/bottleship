@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--compact-x87-compare", action="store_true")
     parser.add_argument("--indirect-cache", action="store_true")
     parser.add_argument("--code-page-bits", action="store_true")
+    parser.add_argument("--sse-conversions", action="store_true")
     parser.add_argument("--combined-split", action="store_true")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="use an existing cargo-vendor directory")
@@ -83,6 +84,8 @@ def main():
             patches = patches + [ROOT / "abi11-indirect-cache.patch"]
         if args.code_page_bits:
             patches = patches + [ROOT / "abi11-code-page-bits.patch"]
+        if args.sse_conversions:
+            patches = patches + [ROOT / "abi11-sse-trunc.patch"]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:
@@ -100,6 +103,8 @@ def main():
             name += "_ic"
         if args.code_page_bits:
             name += "_page_bits"
+        if args.sse_conversions:
+            name += "_sse_conversions"
         dest = args.output / (name + ".wasm")
         shutil.copyfile(artifact, dest)
         print(f"BottleShip ABI11 SHA-256 {sha256(dest)}  {dest}", flush=True)

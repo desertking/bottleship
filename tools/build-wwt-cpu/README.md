@@ -36,6 +36,12 @@ Set `__wwtCodePageBits=true` before launch to try the ABI 11 page-bit
 store check. Build its provider with `--code-page-bits`. This compiler uses
 its own cache and package identity.
 
+Build with `--sse-conversions` to write `wwt_abi11_sse_conversions.wasm`.
+This variant uses typed scalar loads and Wasm truncation for float-to-integer
+conversions. Packed conversions repair out-of-range and unordered results
+with a SIMD bit selection. Use the variant's compiler digest when building
+matching Demand and PE packages.
+
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
 To rebuild the protected compiler, initialize the v86 submodule and install Python 3, Git, Clang and Rust with the `wasm32-unknown-unknown` target. Use the GitHub source archive of Glavin001/WebWindows at `5c845c1b45659cfb5ed00a0da5d3870025c022f3`. The script verifies the archive checksum, applies the BottleShip changes in a temporary directory and uses the locked Cargo dependencies.
