@@ -84,7 +84,7 @@ import {
     noteSourcePointer,
     retainReturnedObject,
 } from './effect-values';
-import { applyPassStates, effectHasMaterializedShaders, resetDeferredState, type EffectApplyDeps } from './effect-apply';
+import { applyPassStates, captureEffectShaders, resetDeferredState, restoreEffectShaders, type EffectApplyDeps, type SavedEffectShader } from './effect-apply';
 
 import { registerComVtableOwner } from '../../core/com/com-memory';
 import { CaptureRefusal } from '../../savestate/object-codecs';
@@ -137,6 +137,7 @@ interface SavedEffect extends EffectCreation {
         annotations: number[];
         parameters: Array<{ value: Uint8Array; objectPtr: number }>;
         shaderBytes: Array<[number, number]>;
+        shaders?: SavedEffectShader[];
     } | null;
 }
 
@@ -1440,9 +1441,10 @@ export function createEffectExports(
                 const count = getComRefCount(ptr);
                 const inst = getEffectInstance(ptr);
                 if (!count) throw new CaptureRefusal('d3dx9: effect has no COM reference count');
-                if (inst && (inst.poolPtr || inst.activePass !== -1 || effectHasMaterializedShaders(inst))) {
-                    throw new CaptureRefusal('d3dx9: pooled effects, active passes and materialized effect shaders require additional state');
+                if (inst && (inst.poolPtr || inst.activePass !== -1)) {
+                    throw new CaptureRefusal('d3dx9: pooled effects and active passes require additional state');
                 }
+                const device = inst && devices.get(inst.devicePtr);
                 const annotations = inst ? modelAnnotations(inst.model) : [];
                 return {
                     ...creation, ptr, count,
@@ -1452,6 +1454,7 @@ export function createEffectExports(
                         parameters: Array.from(effectParameters(inst.model.parameters),
                             p => ({ value: p.value.slice(), objectPtr: p.objectPtr })),
                         shaderBytes: Array.from(shaderBytes.get(inst) ?? []),
+                        shaders: device ? captureEffectShaders(inst, device) : [],
                     } : null,
                 };
             }),
@@ -1493,6 +1496,11 @@ export function createEffectExports(
                 };
                 registerEffectInstance(ptr, inst);
                 shaderBytes.set(inst, new Map(modelState.shaderBytes));
+                if (modelState.shaders?.length) {
+                    const deps = applyDepsFor(inst, process.getCurrentMemory());
+                    if (!deps) throw new Error('d3dx9: restored effect is missing its device');
+                    restoreEffectShaders(deps, inst, modelState.shaders);
+                }
             }
         },
     });
