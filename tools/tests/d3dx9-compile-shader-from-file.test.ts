@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { CallbackManager } from "../../src/worker/core/thunking/callback-manager";
-import { createCompileShaderExports, resetCompileShaderState } from "../../src/worker/modules/d3dx9/compile-shader";
+import { compileEffectSource, createCompileShaderExports, resetCompileShaderState } from "../../src/worker/modules/d3dx9/compile-shader";
 
 const system = System.getInstance();
 const saved = { process: system.process, scheduler: system.scheduler, isExiting: system.isExiting };
@@ -100,4 +100,46 @@ test("a missing file fails with HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) and clo
     finish(p.id, 0xffffffff);
     expect(cpu.reg32[0] >>> 0).toBe(0x80070002);
     expect(manager.getPendingCount()).toBe(0);
+});
+
+test("an effect compiler diagnostic in shared RAM permits a compatibility retry", () => {
+    mem = new Uint8Array(new SharedArrayBuffer(mem.length));
+    const blob = 0x3300, vtable = 0x3400, diagnostic = 0x3500;
+    const release = 0x1170, getPointer = 0x1180, getSize = 0x1190;
+    const bytes = new TextEncoder().encode("Compiler diagnostic\0");
+    mem.set(bytes, diagnostic);
+    Mem.writeUint32(blob, vtable);
+    Mem.writeUint32(vtable + 8, release);
+    Mem.writeUint32(vtable + 12, getPointer);
+    Mem.writeUint32(vtable + 16, getSize);
+
+    const decode = TextDecoder.prototype.decode;
+    TextDecoder.prototype.decode = function (input, options) {
+        if (ArrayBuffer.isView(input) && input.buffer instanceof SharedArrayBuffer) {
+            throw new TypeError("TextDecoder cannot decode shared guest RAM");
+        }
+        return decode.call(this, input, options);
+    };
+    const routine = compileEffectSource(system.process!, PATH, SOURCE.length, 0, 0, 0);
+    const step = (value: number, fn: number) => {
+        const nextCall = routine.next(value);
+        if (nextCall.done) throw new Error(`expected guest callback at ${fn.toString(16)}`);
+        expect(nextCall.value.fn).toBe(fn);
+        return nextCall.value.args;
+    };
+    try {
+        step(0, API["kernel32:LoadLibraryA"]!);
+        step(0x7000000, API["kernel32:GetProcAddress"]!);
+        const first = step(D3DCOMPILE, D3DCOMPILE);
+        expect(first[7]).toBe(0);
+        Mem.writeUint32(first[10]!, blob);
+        step(0x80004005, getPointer);
+        step(diagnostic, getSize);
+        expect(step(bytes.length, release)).toEqual([blob]);
+        expect(step(0, D3DCOMPILE)[7]).toBe(1 << 12);
+        expect(routine.next(0x80004005)).toEqual({ done: true, value: { hr: 0x80004005, errors: 0 } });
+    } finally {
+        TextDecoder.prototype.decode = decode;
+        routine.return({ hr: 0x80004005, errors: 0 });
+    }
 });
