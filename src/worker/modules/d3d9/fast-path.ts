@@ -36,6 +36,7 @@ import type { AddressSpace } from '../../core/memory/address-space';
 import { devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay } from './shared-state';
 import { d3d9StreamRingEnabled } from './stream-ring';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
+import { D3D9_FFP_STAGE_COUNT } from '../../backends/webgpu/d3d9/d3d9-state-tracker';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
 import { readComRefGuestWord } from './com-refs';
 import { tryFastGetData } from './query';
@@ -438,6 +439,17 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const device = devices.lookup(view.getUint32(esp + 4, true));
         if (device) device.setTextureStageState(view.getUint32(esp + 8, true), view.getUint32(esp + 12, true), view.getUint32(esp + 16, true));
         return D3D_OK;
+    }, { trivial: true });
+
+    // The dispatcher drains queued setters before the getter. Use the normal memory
+    // writer so the out parameter still follows guest permissions and write tracking.
+    dispatcher.registerFastPath('d3d9', dev('GetTextureStageState'), (esp: number, view: DataView): number => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const stage = view.getUint32(esp + 8, true);
+        const out = view.getUint32(esp + 16, true);
+        if (!device || !out || stage >= D3D9_FFP_STAGE_COUNT) return D3DERR_INVALIDCALL;
+        const type = view.getUint32(esp + 12, true);
+        return Mem.writeUint32(out, device.getTextureStageState(stage, type)) ? D3D_OK : D3DERR_INVALIDCALL;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetMaterial(thisPtr, pMaterial)
