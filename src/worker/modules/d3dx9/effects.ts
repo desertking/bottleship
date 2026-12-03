@@ -153,6 +153,7 @@ export interface EffectSavestate {
 }
 
 const D3DERR_INVALIDCALL = 0x8876086c;
+const D3DXERR_INVALIDDATA = 0x88760b59;
 
 /** Filled by createEffectExports; read by the harness `effectConstants` verb. */
 /** @transient(diagnostics only) */
@@ -1313,9 +1314,11 @@ export function createEffectExports(
         devicePtr: number,
         poolPtr = 0,
         skipConstants?: ReadonlySet<string>,
+        requireCompiledModel = false,
     ): number => {
         if (!ppEffect) return D3DERR_INVALIDCALL;
         const model = source.compiled ? parseBytes(source.compiled) : null;
+        if (requireCompiledModel && !model) return D3DXERR_INVALIDDATA;
 
         const vtableAddr = ensureEffectVtable(process);
         if (!vtableAddr) return D3DERR_INVALIDCALL;
@@ -1348,6 +1351,7 @@ export function createEffectExports(
     const compileFromText = function* (
         src: number, len: number, pDefines: number, pInclude: number, flags: number,
         ppErrors: number, publish: (source: EffectSource) => number,
+        onFailure = (_hr: number) => publish({ compiled: null }),
     ): GuestRoutine {
         Logger.log(LogCategory.D3D9, `d3dx9: compiling effect HLSL (${len} bytes) defines=[${describeMacros(pDefines)}]`);
         const out = yield* compileEffectSource(process, src, len, pDefines, pInclude, flags);
@@ -1359,8 +1363,8 @@ export function createEffectExports(
             }
         }
         if (!out.bytes) {
-            Logger.warn(LogCategory.D3D9, `d3dx9: effect compile failed hr=0x${(out.hr >>> 0).toString(16)} — pass-through effect`);
-            return publish({ compiled: null });
+            Logger.warn(LogCategory.D3D9, `d3dx9: effect compile failed hr=0x${(out.hr >>> 0).toString(16)}`);
+            return onFailure(out.hr);
         }
         Logger.log(LogCategory.D3D9, `d3dx9: effect compiled from HLSL (${len} -> ${out.bytes.length} bytes)`);
         return publish({ compiled: out.bytes });
@@ -1406,21 +1410,21 @@ export function createEffectExports(
         const pool = args[flagIndex + 1] >>> 0;
         const ppEffect = args[flagIndex + 2] >>> 0;
         const ppErrors = args[flagIndex + 3] >>> 0;
-        if (!device || !pathPtr || !ppEffect) return D3DERR_INVALIDCALL;
+        if (!device || !pathPtr || !ppEffect || !Mem.writeUint32(ppEffect, 0)) return D3DERR_INVALIDCALL;
         if (ppErrors) Mem.writeUint32(ppErrors, 0);
         const path = wide ? Marshaler.readWideString(mem, pathPtr) : Marshaler.readString(mem, pathPtr);
         const skip = ex ? parseSkipConstants(args[4] >>> 0) : undefined;
-        const publish = (source: EffectSource) => publishEffect(ppEffect, { ...source, path }, device, pool, skip);
+        const publish = (source: EffectSource) => publishEffect(ppEffect, { ...source, path }, device, pool, skip, true);
         return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
             const loaded = yield* loadShaderFile(process, pathPtr, wide);
             if (typeof loaded === 'number') {
                 Logger.warn(LogCategory.D3D9, `d3dx9: could not read effect ${JSON.stringify(path)} (0x${(loaded >>> 0).toString(16)})`);
-                return publish({ compiled: null });
+                return D3DXERR_INVALIDDATA;
             }
             try {
                 const { src, len } = loaded;
                 if (isSourceText(src, len)) {
-                    return yield* compileFromText(src, len, defines, include, flags, ppErrors, publish);
+                    return yield* compileFromText(src, len, defines, include, flags, ppErrors, publish, hr => hr);
                 }
                 return publish({ compiled: readSource(src, len) });
             } finally {

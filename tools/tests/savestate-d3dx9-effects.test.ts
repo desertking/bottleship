@@ -137,6 +137,14 @@ test("D3DXCreateEffectFromFileExW reads a compiled effect and closes its guest f
         expect(call("ID3DXEffect_GetFloat", effect, handleForParameter(0), output + 8)).toBe(0);
         expect(rig.u32(output + 8)).toBe(0x3f800000);
         expect(call("ID3DXEffect_Release", effect)).toBe(0);
+
+        view.setUint32(output, 0xdeadbeef, true);
+        view.setUint32(output + 4, 0xdeadbeef, true);
+        expect(call("D3DXCreateEffectFromFileExW", rig.devicePtr, path, 0, 0, 0, 0, 0, output, output + 4))
+            .toMatchObject({ suspendedForCallback: true, stackCleanup: 36 });
+        expect(calls[4]!.complete(0xffffffff)).toBe(0x88760b59);
+        expect(rig.u32(output)).toBe(0);
+        expect(rig.u32(output + 4)).toBe(0);
     } finally {
         resetEffectState();
         rig.off();
