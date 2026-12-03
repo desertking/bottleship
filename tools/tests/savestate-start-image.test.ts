@@ -320,6 +320,26 @@ describe('binding policy', () => {
         expect(keys).toContain(previousKey);
     });
 
+    it('finds images from before the D3DX shader semantics export shifted thunk IDs', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const layout = (names: string[]) => ({
+            thunks: names.map((name, i): [number, string] => [10 + i, name]),
+            modules: ['d3dx9', 'gdi32', 'user32'],
+        });
+        const beforeStartup = ['d3dx9:D3DXMatrixIdentity', 'gdi32:GetDeviceCaps'];
+        const beforeSemantics = [...beforeStartup, 'user32:CharUpperBuffW'];
+        const current = await noteBootIdentity({ ...input, layout: layout([
+            beforeStartup[0], 'd3dx9_43:D3DXGetShaderInputSemantics', ...beforeSemantics.slice(1),
+        ]) });
+        const keys = await startImageKeys({ ...KEY, ...current }, current.legacyLayouts);
+        for (const names of [beforeSemantics, beforeStartup]) {
+            const previous = await noteBootIdentity({ ...input, layout: layout(names) });
+            const [, legacyKey] = await startImageKeys({ ...KEY, ...previous }, []);
+            expect(current.legacyLayouts).toContain(previous.bootLayout);
+            expect(keys).toContain(legacyKey);
+        }
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];

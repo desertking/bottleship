@@ -143,6 +143,7 @@ export async function noteBootIdentity(input: {
         const [dll, fn] = name.toLowerCase().split(':', 2);
         return resolveThunkedDllAlias(dll!) === 'd3dx9' ? `d3dx9:${fn}` : name.toLowerCase();
     };
+    const shaderSemanticsExports = ['d3dx9:d3dxgetshaderinputsemantics'];
     const startupExports = [
         'user32:charupperbuffw', 'user32:charlowerbuffw', 'msvcrt:_setjmp', 'msvcr90:_setjmp', 'oleaut32:oabuildversion',
     ];
@@ -162,13 +163,14 @@ export async function noteBootIdentity(input: {
     // before the font/MMIO and CLR-host changes were combined with them.
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
         !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports,
-        ...urlmonExports, ...transposeExports, ...startupExports]);
+        ...urlmonExports, ...transposeExports, ...startupExports, ...shaderSemanticsExports]);
     const previousD3dxThunks = withoutExports(thunks, beforeClrHost);
     if (previousD3dxThunks.some(([, name]) => exportKey(name).startsWith('d3dx9:') &&
         beforeCompatibilityExports.includes(exportKey(name)))) {
         await addLegacyLayout({ thunks: previousD3dxThunks, modules: previousModules });
     }
     for (const exports of [
+        shaderSemanticsExports,
         startupExports,
         transposeExports,
         urlmonExports,
