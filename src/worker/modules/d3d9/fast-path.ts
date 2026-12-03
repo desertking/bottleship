@@ -36,7 +36,7 @@ import type { AddressSpace } from '../../core/memory/address-space';
 import { devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay } from './shared-state';
 import { d3d9StreamRingEnabled } from './stream-ring';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
-import { D3D9_FFP_STAGE_COUNT } from '../../backends/webgpu/d3d9/d3d9-state-tracker';
+import { D3D9_FFP_STAGE_COUNT, isD3D9TextureStage } from '../../backends/webgpu/d3d9/d3d9-state-tracker';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
 import { readComRefGuestWord } from './com-refs';
 import { tryFastGetData } from './query';
@@ -265,6 +265,14 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         return device.setRenderState(state, view.getUint32(esp + 12, true));
     }, { trivial: true });
 
+    dispatcher.registerFastPath('d3d9', dev('GetRenderState'), (esp: number, view: DataView): number => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const out = view.getUint32(esp + 12, true);
+        if (!device || !out) return D3DERR_INVALIDCALL;
+        const state = view.getUint32(esp + 8, true);
+        return Mem.writeUint32(out, device.getRenderState(state)) ? D3D_OK : D3DERR_INVALIDCALL;
+    }, { trivial: true });
+
     // IDirect3DDevice9_SetTransform(thisPtr, State, pMatrix)
     // CAPTURE-AT-CALL (not WBUF): pMatrix is guest scratch memory and may be reused
     // before the next OUT trap drains the write-buffer.
@@ -372,6 +380,15 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const meta = resolveVertexShaderComPtr(pShader);
         if (meta) device.setVertexShader(meta.internalHandle, pShader);
         return D3D_OK;
+    }, { trivial: true });
+
+    dispatcher.registerFastPath('d3d9', dev('GetSamplerState'), (esp: number, view: DataView): number => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const sampler = view.getUint32(esp + 8, true);
+        const out = view.getUint32(esp + 16, true);
+        if (!device || !out || !isD3D9TextureStage(sampler)) return D3DERR_INVALIDCALL;
+        const type = view.getUint32(esp + 12, true);
+        return Mem.writeUint32(out, device.getSamplerState(sampler, type)) ? D3D_OK : D3DERR_INVALIDCALL;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetPixelShader(thisPtr, pShader)
