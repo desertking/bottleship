@@ -91,8 +91,19 @@ class PackageReader {
         return bytes;
     }
 
+    skip(length: number): void | Promise<void> {
+        const end = this.at + length;
+        if (end > this.chunk.length) return this.consumeAcrossChunks(length);
+        this.at = end;
+    }
+
     private async readAcrossChunks(length: number): Promise<Uint8Array<ArrayBuffer>> {
         const bytes = new Uint8Array(length);
+        await this.consumeAcrossChunks(length, bytes);
+        return bytes;
+    }
+
+    private async consumeAcrossChunks(length: number, bytes?: Uint8Array): Promise<void> {
         let offset = 0;
         while (offset < length) {
             if (this.at === this.chunk.length) {
@@ -101,12 +112,11 @@ class PackageReader {
                 this.chunk = part.value;
                 this.at = 0;
             }
-            const part = this.chunk.subarray(this.at, this.at + length - offset);
-            bytes.set(part, offset);
-            offset += part.length;
-            this.at += part.length;
+            const count = Math.min(this.chunk.length - this.at, length - offset);
+            if (bytes) bytes.set(this.chunk.subarray(this.at, this.at + count), offset);
+            offset += count;
+            this.at += count;
         }
-        return bytes;
     }
 
     async end(): Promise<boolean> {
@@ -185,7 +195,8 @@ export class WwtWarmPackage {
     private demandStarted = false;
 
     constructor(root: string | undefined, compilerHash: string, private readonly measureDownloads = false, deferDemand = false,
-        private readonly compileDemand: (bytes: Uint8Array<ArrayBuffer>) => Promise<WebAssembly.Module> = bytes => WebAssembly.compile(bytes)) {
+        private readonly compileDemand: (bytes: Uint8Array<ArrayBuffer>) => Promise<WebAssembly.Module> = bytes => WebAssembly.compile(bytes),
+        private readonly demandRamFlags?: number) {
         this.demandAllowed = !deferDemand;
         if (!root) return;
         let base: URL;
@@ -329,6 +340,13 @@ export class WwtWarmPackage {
                 if (known === undefined) throw new Error("Invalid WWT demand entries");
                 const aliases = record.knownAliases ?? [];
                 if (!Array.isArray(aliases) || !aliases.every(hash)) throw new Error("Invalid WWT demand aliases");
+                // The upper bits encode the fixed guest address-space limit. Other bits,
+                // including MMIO mode, can change independently and remain in the cache key.
+                if (this.demandRamFlags !== undefined && (record.flags >>> 16) !== this.demandRamFlags) {
+                    const skipped = reader.skip(wasmSize);
+                    if (skipped) await skipped;
+                    continue;
+                }
                 while (pending.length && (pending.length >= DEMAND_VERIFY_JOBS
                     || pendingBytes + wasmSize > DEMAND_VERIFY_BYTES)) {
                     const next = pending.shift()!;

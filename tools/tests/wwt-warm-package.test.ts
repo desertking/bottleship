@@ -374,3 +374,49 @@ test("bounded warm demand compiles ahead only after an exact cache match", async
         else Reflect.deleteProperty(globalThis, "location");
     }
 });
+
+test("demand prewarming only compiles records for this guest RAM limit", async () => {
+    const compiler = "b".repeat(64);
+    const code = Uint8Array.of(0x90);
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const base = 0x20000;
+    const ram = 832;
+    const flags = [1536 << 16, ram << 16, (ram << 16) | 2];
+    const header = {
+        kind: "demand", length: code.length, opt: 0, code: await sha256Hex(code),
+        knownHash: await sha256Hex(new Uint8Array()), sha256: await sha256Hex(wasm),
+    };
+    const frames = flags.map((flags, index) => frame({ ...header, flags, address: base + index }, wasm));
+    const pack = Uint8Array.from(frames.flatMap(record => [...record]));
+    const manifest = { version: 1, compiler, pe: {}, demand: { size: pack.length, sha256: compiler } };
+    const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const originalFetch = globalThis.fetch;
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    const boundary = frames[0].length - 4;
+    globalThis.fetch = (async (input: URL) => input.pathname.endsWith("/index.json")
+        ? Response.json(manifest) : new Response(new ReadableStream({
+            start(controller) {
+                controller.enqueue(pack.subarray(0, boundary));
+                controller.enqueue(pack.subarray(boundary));
+                controller.close();
+            },
+        }))) as typeof fetch;
+    const server = new WwtWarmPackage("/game/wwt", compiler, false, false, undefined, ram);
+    try {
+        await server.ready;
+        for (let i = 0; i < 100 && (server.stats.demandPending || server.stats.demandCompiled < 2); i++) {
+            await Bun.sleep(5);
+        }
+        expect(server.stats.demandPrepared).toBe(2);
+        expect(server.stats.demandCompiled).toBe(2);
+        expect(server.stats.errors).toBe(0);
+        expect(server.lookupDemand(base, code, [], flags[0], 0)).toBeUndefined();
+        expect(server.lookupDemand(base + 1, code, [], flags[1], 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.lookupDemand(base + 2, code, [], flags[2], 0)).toBeInstanceOf(WebAssembly.Module);
+    } finally {
+        server.close();
+        globalThis.fetch = originalFetch;
+        if (location) Object.defineProperty(globalThis, "location", location);
+        else Reflect.deleteProperty(globalThis, "location");
+    }
+});
