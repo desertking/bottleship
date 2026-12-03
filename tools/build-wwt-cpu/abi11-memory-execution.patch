@@ -900,10 +900,10 @@ index eb5589d..3f5e8f0 100644
                          Some(e) => {
                              let v = emit_expr(f, &mut out, &e, inst.eip);
 diff --git a/crates/wwt/tests/regressions.rs b/crates/wwt/tests/regressions.rs
-index 8d32b75..b5b2e57 100644
+index 8d32b75..eff0c5e 100644
 --- a/crates/wwt/tests/regressions.rs
 +++ b/crates/wwt/tests/regressions.rs
-@@ -86,13 +86,15 @@ fn native_try() {
+@@ -86,13 +86,16 @@ fn native_try() {
  }
  
  #[test]
@@ -915,9 +915,10 @@ index 8d32b75..b5b2e57 100644
          let cfg = wwt::Config::fast().with_mode(mode);
 -        for (first, expects_helper) in [(0x39, false), (0x85, true)] {
 -            let code = [first, 0xdb, 0xf3, 0xa6, 0x0f, 0x94, 0xc0, 0x9c, 0x5a, 0xc3];
-+        // CMP + CMPS and TEST + CMPS agree on the zero test, while
-+        // TEST + CMPS still needs to distinguish their carry formulas.
-+        for (first, setcc, expects_helper) in [(0x39, 0x94, false), (0x85, 0x94, false), (0x85, 0x92, true)] {
++        // CMP + CMPS and TEST + CMPS share a zero test. For carry, i386
++        // selects the two formulas inline and x64 uses its condition helper.
++        for (first, setcc) in [(0x39, 0x94), (0x85, 0x94), (0x85, 0x92)] {
++            let expects_helper = setcc == 0x92 && mode == wwt::ir::Mode::X64;
 +            let code = [first, 0xdb, 0xf3, 0xa6, 0x0f, setcc, 0xc0, 0x9c, 0x5a, 0xc3];
              let (f, unsupported) = translate_snippet(&code, 0x401000, &cfg);
              assert!(unsupported.is_empty(), "{unsupported:?}");
