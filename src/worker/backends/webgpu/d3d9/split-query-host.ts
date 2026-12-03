@@ -37,7 +37,6 @@ interface HostQuery {
     gpuMode: boolean;
     /** The generation the front waits for (0: none). */
     token: number;
-    posted: boolean;
 }
 
 export interface SplitQueryHostCounters {
@@ -63,6 +62,7 @@ function managerNeedsRebegin(manager: D3D9QueryManager | null, id: number): bool
 
 export class SplitQueryHost {
     private readonly queries = new Map<number, HostQuery>();
+    private readonly pending = new Map<number, HostQuery>();
     private ready: SplitQueryResult[] = [];
     readonly counters: SplitQueryHostCounters = {
         created: 0, ends: 0, flushes: 0, posted: 0, unknown: 0, rearmFailed: 0, endsByType: {},
@@ -85,9 +85,10 @@ export class SplitQueryHost {
     private create(ptr: number, type: number): void {
         const stale = this.queries.get(ptr);
         if (stale) stale.manager?.release(ptr, stale.record);
+        this.pending.delete(ptr);
         const q: HostQuery = {
             type, record: { type, begun: false, issued: false, issueSerial: 0 },
-            manager: null, gpuMode: false, token: 0, posted: false,
+            manager: null, gpuMode: false, token: 0,
         };
         this.queries.set(ptr, q);
         this.counters.created++;
@@ -121,6 +122,7 @@ export class SplitQueryHost {
         const q = this.lookup(ptr);
         if (!q) return;
         const manager = this.bind(ptr, q);
+        this.pending.delete(ptr);
         q.token = 0;
         if (q.type !== D3DQUERYTYPE_OCCLUSION && q.type !== D3DQUERYTYPE_TIMESTAMPDISJOINT) return;
         // A refused re-arm leaves the query in its old state; the END that follows tries again.
@@ -141,22 +143,21 @@ export class SplitQueryHost {
         this.counters.ends++;
         this.counters.endsByType[q.type] = (this.counters.endsByType[q.type] ?? 0) + 1;
         q.token = token;
-        q.posted = false;
         if (!manager) {
-            this.post(q, { token, state: "unavailable", reason: "no-device" });
+            this.post(ptr, q, { token, state: "unavailable", reason: "no-device" });
             return;
         }
         if (q.type === D3DQUERYTYPE_OCCLUSION && !q.record.begun) {
             // END without BEGIN is an implicit zero-width interval; WebGPU still wants a pair.
             if ((q.record.issued || managerNeedsRebegin(manager, ptr)) && !this.rearm(ptr, q, manager)) {
-                this.post(q, { token, state: "unavailable", reason: "query-rearm-failed" });
+                this.post(ptr, q, { token, state: "unavailable", reason: "query-rearm-failed" });
                 return;
             }
             this.device.recordQueryBegin(ptr);
         } else if (q.type === D3DQUERYTYPE_OCCLUSION && managerNeedsRebegin(manager, ptr)) {
             // BEGIN was submitted in an earlier command buffer: a fresh local pair.
             if (!this.rearm(ptr, q, manager)) {
-                this.post(q, { token, state: "unavailable", reason: "query-rearm-failed" });
+                this.post(ptr, q, { token, state: "unavailable", reason: "query-rearm-failed" });
                 return;
             }
             q.record.begun = false;
@@ -168,6 +169,10 @@ export class SplitQueryHost {
         q.record.issueSerial = needsSubmission(q.type) ? serial + 1 : serial;
         if (q.type === D3DQUERYTYPE_OCCLUSION) this.device.recordQueryEnd(ptr);
         else if (q.type === D3DQUERYTYPE_TIMESTAMP && q.gpuMode) this.device.recordQueryTimestamp(ptr);
+        if (q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP) {
+            if (token) this.pending.set(ptr, q);
+            else this.pending.delete(ptr);
+        }
     }
 
     /** Submit recorded work so a poll before Present can start its GPU readback. */
@@ -184,31 +189,27 @@ export class SplitQueryHost {
         this.device.releaseQueryCommands?.(ptr);
         q.manager?.release(ptr, q.record);
         this.queries.delete(ptr);
+        this.pending.delete(ptr);
     }
 
-    private post(q: HostQuery, result: SplitQueryResult): void {
-        q.posted = true;
+    private post(ptr: number, q: HostQuery, result: SplitQueryResult): void {
+        this.pending.delete(ptr);
         if (q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP) this.ready.push(result);
     }
 
     /** Every generation that became answerable since the last call, each exactly once. */
     collect(): SplitQueryResult[] {
-        for (const [ptr, q] of this.queries) {
-            if (!q.token || q.posted) continue;
+        for (const [ptr, q] of this.pending) {
             const manager = q.manager;
             if (!manager || manager.isDeviceLost()) {
-                this.post(q, { token: q.token, state: "unavailable", reason: manager?.getDeviceLossReason() ?? "no-device" });
+                this.post(ptr, q, { token: q.token, state: "unavailable", reason: manager?.getDeviceLossReason() ?? "no-device" });
                 continue;
             }
             if (q.record.issueSerial > manager.getSubmittedSerial()) continue;
-            if (q.type !== D3DQUERYTYPE_OCCLUSION && q.type !== D3DQUERYTYPE_TIMESTAMP) {
-                this.post(q, { token: q.token, state: "ready" });
-                continue;
-            }
             const gpu = manager.poll(ptr);
             if (!q.gpuMode) {
                 // No query set behind it: query.ts answers NOTAVAILABLE rather than a made-up count.
-                this.post(q, {
+                this.post(ptr, q, {
                     token: q.token, state: "fallback",
                     reason: gpu.state === "fallback" || gpu.state === "unavailable" ? gpu.reason : "not-gpu",
                 });
@@ -216,18 +217,18 @@ export class SplitQueryHost {
             }
             if (gpu.state === "pending") continue;
             if (gpu.state === "ready") {
-                this.post(q, {
+                this.post(ptr, q, {
                     token: q.token, state: "ready", value: gpu.value,
                     ...(gpu.sampleScale === undefined ? {} : { sampleScale: gpu.sampleScale }),
                     ...(gpu.sampleScaleMixed ? { sampleScaleMixed: true } : {}),
                 });
             } else if (gpu.state === "fallback") {
-                this.post(q, {
+                this.post(ptr, q, {
                     token: q.token, state: "fallback", reason: gpu.reason,
                     ...(gpu.value === undefined ? {} : { value: gpu.value }),
                 });
             } else {
-                this.post(q, { token: q.token, state: "unavailable", reason: gpu.reason });
+                this.post(ptr, q, { token: q.token, state: "unavailable", reason: gpu.reason });
             }
         }
         const out = this.ready;
