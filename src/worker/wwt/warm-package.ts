@@ -255,6 +255,10 @@ export class WwtWarmPackage {
         });
     }
 
+    get hasPeArtifacts(): boolean {
+        return this.manifest !== undefined && Object.keys(this.manifest.pe).length > 0;
+    }
+
     profile(digest: string): readonly number[] {
         return this.manifest?.profile?.[digest] ?? [];
     }

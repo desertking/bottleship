@@ -572,7 +572,7 @@ export class PELoader {
         const cpu = v86?.cpu ?? v86?.v86?.cpu;
         if (!cpu?.registerCodeRange) return;
         this.registerWwtExecutableRanges(cpu, baseAddress, imageSize, sections);
-        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile);
+        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile, false, true);
     }
 
     private registerWwtExecutableRanges(

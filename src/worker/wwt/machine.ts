@@ -182,6 +182,8 @@ export class BottleShipMachine implements WwtMachine {
         for (const run of this.latePePending.splice(0)) run();
     }
 
+    physxActive(): boolean { return this.physx?.stats.active ?? false; }
+    hasWarmPeArtifacts(): boolean { return this.warmPackage?.hasPeArtifacts ?? false; }
     warmProfile(digest: string): readonly number[] { return this.warmPackage?.profile(digest) ?? []; }
     warmStats() { return this.warmPackage && { ...this.warmPackage.stats }; }
     closeWarmRecording() { return this.warmRecorder?.close(); }

@@ -304,7 +304,8 @@ export class WwtCpu {
     }
 
     private peAotGeneration = 0;
-    private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array }>;
+    private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array; fromLoader: boolean }>;
+    private peImageQueue = Promise.resolve();
     private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
     private readonly untranslatable = new Set<number>();
     private inlineReturn = true;
@@ -372,6 +373,8 @@ export class WwtCpu {
 
     reset(): void {
         this.peAotGeneration++;
+        this.peImageQueue = Promise.resolve();
+        this.deferredPeImages = undefined;
         this.machine.hotBlocks?.clearImages();
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
@@ -678,15 +681,38 @@ export class WwtCpu {
         const images = this.deferredPeImages;
         this.deferredPeImages = undefined;
         if (!useBootImages || !images) return;
-        for (const { name, base, size, file } of images) await this.registerPeImage(name, base, size, file);
+        for (const { name, base, size, file, fromLoader } of images) {
+            await this.registerPeImage(name, base, size, file, false, fromLoader);
+        }
     }
 
-    async registerPeImage(name: string, base: number, size: number, file: Uint8Array, cacheOnly = false): Promise<void> {
+    async registerPeImage(name: string, base: number, size: number, file: Uint8Array, cacheOnly = false, fromLoader = false): Promise<void> {
         if (!this.peImages.some(range => range.base === base && range.end === base + size)) this.peImages.push({ name, base, end: base + size });
         if (this.deferredPeImages) {
-            this.deferredPeImages.push({ name, base, size, file });
+            this.deferredPeImages.push({ name, base, size, file, fromLoader });
             return;
         }
+        const flags = globalThis as { __wwtOpcodeAabb?: boolean; __wwtPhysx?: unknown };
+        // A demand-only boot can run while the local PE cache is checked and compiled.
+        // Preserve the early installation path for portable PE and the PhysX scan.
+        if (fromLoader && this.machine.wallClock && typeof Worker !== "undefined"
+            && this.machine instanceof BottleShipMachine && !this.machine.hasWarmPeArtifacts()
+            && !this.machine.physxActive() && !flags.__wwtPhysx && !flags.__wwtOpcodeAabb
+            && (globalThis as { __wwtPeAot?: boolean }).__wwtPeAot !== false && !this.machine.hotBlocks) {
+            const generation = this.peAotGeneration;
+            this.peImageQueue = this.peImageQueue.then(async () => {
+                await new Promise<void>(resolve => setTimeout(resolve, 0));
+                if (this.peAotGeneration === generation) {
+                    await this.preparePeImage(name, base, size, file, cacheOnly, true);
+                }
+            });
+            return;
+        }
+        await this.preparePeImage(name, base, size, file, cacheOnly);
+    }
+
+    private async preparePeImage(name: string, base: number, size: number, file: Uint8Array,
+        cacheOnly: boolean, background = false): Promise<void> {
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -731,7 +757,7 @@ export class WwtCpu {
                 this.profileRecorder.watch(digest, base, ranges);
             }
             if (learnOnly) return;
-            const publish = cacheOnly ? undefined : this.beginPeAot?.(name);
+            const publish = cacheOnly || background ? undefined : this.beginPeAot?.(name);
             if (publish) {
                 onStatus = status => {
                     if (this.peAotGeneration === generation) publish(status);
