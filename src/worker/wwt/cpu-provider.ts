@@ -8,6 +8,7 @@ import type { WarmPackageStats } from "./warm-package";
 export const WWT_ABI11_SHA256 = "ba5883c40edb38e54edf53922d6e5ef7506216c1bd2f155d08466d4c33f8875b";
 const WWT_COMPACT_ABI11_SHA256 = "e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac";
 const WWT_INDIRECT_CACHE_ABI11_SHA256 = "af5a3cef6e50d4b23878cb7994d67ec4b84c1ce3f46231f31170424083e52b55";
+export const WWT_MEMORY_ABI11_SHA256 = "78c051066d8dd03dee8f907af1dec8d5ea05cf836105d3e5bf61ab2094173656";
 const WWT_CODE_PAGE_BITS_ABI11_SHA256 = "77cf32333f3e8cd50c981e2be4bd159c8a8ad1348f8256be50945671bb0d7b48";
 
 const WWT_R_PACKAGE_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
@@ -97,16 +98,19 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
     const relaxedX87 = fast && (globalThis as { __x87Strict?: boolean }).__x87Strict !== true;
     const useWarmCompiler = fast && warmCompiler === "4b9e181e";
     const experiments = globalThis as {
-        __wwtCodePageBits?: boolean; __wwtIndirectCache?: boolean; __wwtCompactX87Compare?: boolean;
+        __wwtCodePageBits?: boolean; __wwtIndirectCache?: boolean; __wwtCompactX87Compare?: boolean; __wwtMemoryExecution?: boolean;
     };
     const codePageBits = fast && !useWarmCompiler && experiments.__wwtCodePageBits === true;
     const indirectCache = fast && !useWarmCompiler && !codePageBits && experiments.__wwtIndirectCache === true;
     const compactX87Compare = relaxedX87 && !useWarmCompiler && !codePageBits && !indirectCache &&
         experiments.__wwtCompactX87Compare === true;
+    const memoryExecution = fast && !useWarmCompiler && !codePageBits && !indirectCache && !compactX87Compare &&
+        experiments.__wwtMemoryExecution === true;
     const [abi11File, abi11Digest] = useWarmCompiler ? ["wwt_abi11_4b9e181e.wasm", WWT_R_PACKAGE_SHA256]
         : codePageBits ? ["wwt_abi11_page_bits.wasm", WWT_CODE_PAGE_BITS_ABI11_SHA256]
         : indirectCache ? ["wwt_abi11_ic.wasm", WWT_INDIRECT_CACHE_ABI11_SHA256]
         : compactX87Compare ? ["wwt_abi11_compact.wasm", WWT_COMPACT_ABI11_SHA256]
+        : memoryExecution ? ["wwt_abi11_memory.wasm", WWT_MEMORY_ABI11_SHA256]
         : ["wwt_abi11.wasm", WWT_ABI11_SHA256];
     const compiler = await WwtCompiler.load(prefix + (fast ? abi11File : "wwt_wasm.wasm"),
         fast || mode === true, inlinePageWalk, relaxedX87, compactX87Compare);

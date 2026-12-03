@@ -108,6 +108,11 @@ export class BottleShipMachine implements WwtMachine {
     setOpcodeAabb(binding: OpcodeAabbBinding): void {
         if (this.disposed || this.opcodeAabb?.stats.active) return;
         this.opcodeAabb = binding;
+        // The bulk-write guard must see the binding's source pages even
+        // before any translated routine starts on them.
+        if (this.compiler.codePageBits) {
+            for (const page of binding.pages) this.markCodePage(page);
+        }
         const slot = this.lookup(binding.pc);
         if (slot > 1) this.wrapEntry(slot, binding.run);
     }
@@ -370,6 +375,9 @@ export class BottleShipMachine implements WwtMachine {
         for (const page of binding.pages) {
             if (page >= first && page < end) {
                 binding.stats.active = false;
+                if (this.compiler.codePageBits) {
+                    for (const watched of binding.pages) this.clearUnusedCodePage(watched);
+                }
                 return;
             }
         }
@@ -446,6 +454,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private clearUnusedCodePage(page: number): void {
         if (this.demandBySource.has(page) || this.linkedPeBySource.has(page) ||
+            (this.compiler.codePageBits && this.opcodeAabb?.stats.active && this.opcodeAabb.pages.has(page)) ||
             [...(this.entriesByPage.get(page) ?? [])].some(pc => this.jumpAliases.has(pc))) return;
         this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
         if (this.compiler.codePageBits) {

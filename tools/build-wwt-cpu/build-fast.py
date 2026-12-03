@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--compact-x87-compare", action="store_true")
     parser.add_argument("--indirect-cache", action="store_true")
     parser.add_argument("--code-page-bits", action="store_true")
+    parser.add_argument("--memory-execution", action="store_true")
     parser.add_argument("--combined-split", action="store_true")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="use an existing cargo-vendor directory")
@@ -39,6 +40,8 @@ def main():
 
     if sha256(args.archive) != SHA256:
         parser.error(f"archive checksum mismatch for {REVISION}")
+    if args.memory_execution and (args.indirect_cache or args.compact_x87_compare or args.late_bound_pe or args.combined_split or args.code_page_bits):
+        parser.error("--memory-execution includes the page-bit compiler and builds a standalone provider")
     if args.code_page_bits and (args.indirect_cache or args.compact_x87_compare or args.late_bound_pe or args.combined_split):
         parser.error("--code-page-bits builds the standalone page-bit compiler")
     if args.indirect_cache and (args.compact_x87_compare or args.late_bound_pe or args.combined_split):
@@ -81,12 +84,17 @@ def main():
         patches = PATCHES + [ROOT / "abi11-x87-compact-compare.patch"] if args.compact_x87_compare else PATCHES
         if args.indirect_cache:
             patches = patches + [ROOT / "abi11-indirect-cache.patch"]
-        if args.code_page_bits:
+        if args.code_page_bits or args.memory_execution:
             patches = patches + [ROOT / "abi11-code-page-bits.patch"]
-        # Separately pinned experiment builds keep their original patch stack.
+        if args.memory_execution:
+            patches = patches + [ROOT / "abi11-memory-execution.patch"]
         if not any((args.late_bound_pe, args.compact_x87_compare, args.indirect_cache,
                     args.code_page_bits, args.combined_split)):
-            patches = patches + [ROOT / "abi11-x87-dot-rounding.patch", ROOT / "abi11-sse-trunc.patch", ROOT / "abi11-x87-relaxed-slot-writes.patch"]
+            patches = patches + [ROOT / name for name in (
+                "abi11-x87-dot-rounding.patch",
+                "abi11-sse-trunc.patch",
+                "abi11-x87-relaxed-slot-writes.patch",
+            )]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:
@@ -104,6 +112,8 @@ def main():
             name += "_ic"
         if args.code_page_bits:
             name += "_page_bits"
+        if args.memory_execution:
+            name += "_memory"
         dest = args.output / (name + ".wasm")
         shutil.copyfile(artifact, dest)
         print(f"BottleShip ABI11 SHA-256 {sha256(dest)}  {dest}", flush=True)
