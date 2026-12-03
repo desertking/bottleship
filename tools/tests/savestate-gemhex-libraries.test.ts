@@ -16,12 +16,20 @@ test('D3DX allows a save after utility calls and refuses unsaved object state', 
     const participant = savestateParticipants.all().find(p => p.id === 'd3dx9')!;
     const unregister = module.registerSavestate();
     try {
+        const empty = {
+            vtable: null, strings: [], effects: [],
+            buffers: { vtable: null, entries: [] },
+            compiler: { binding: { d3dCompile: 0, missing: false }, profiles: [] },
+            constantTables: { vtable: null, entries: [] },
+        };
         expect(module.exports.D3DXCheckVersion(ctx, memory, [])).toBe(1);
-        expect(participant.capture(newObjectGraph())).toEqual({ vtable: null, strings: [], effects: [] });
+        expect(participant.capture(newObjectGraph())).toEqual(empty);
         expect(module.exports.D3DXCreateBuffer(ctx, memory, [16, 0])).toBe(0x80004003);
+        expect(participant.capture(newObjectGraph())).toEqual(empty);
+        expect(module.exports.D3DXCreateEffectPool(ctx, memory, [0])).toBe(0x8876086c);
         expect(() => participant.capture(newObjectGraph())).toThrow(CaptureRefusal);
         module.reset();
-        expect(participant.capture(newObjectGraph())).toEqual({ vtable: null, strings: [], effects: [] });
+        expect(participant.capture(newObjectGraph())).toEqual(empty);
     } finally {
         unregister();
         flags.__savestates = previous;
