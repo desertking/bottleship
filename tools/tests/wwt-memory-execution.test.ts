@@ -42,6 +42,7 @@ async function runCases(file: string, opt: number) {
             [0x85, 0xc9, 0x74, 0x04, 0x39, 0xd8, 0xeb, 0x02, 0x85, 0xc0,
                 0x0f, 0x94, 0xc2, 0x48, 0x40, 0x83, 0xd3, 0x00, 0x9c, 0x5e, 0xc3],
             [0x50, 0x53, 0x51, 0x83, 0xc4, 0x0c, 0xc3], // push eax, ebx, ecx; add esp, 12; ret
+            [0xf3, 0x66, 0xab, 0xc3], // rep stosw
         ];
         for (const [i, bytes] of code.entries()) {
             const pc = entry + 0x100 * i;
@@ -79,7 +80,13 @@ async function runCases(file: string, opt: number) {
             [2, source + 9, 16, 0, 0x400], // backwards overlap
             [2, 0, 0, 0, 0], // count zero must not touch the null page
             [3, 0x64ffb, 32, 0x7d7d7d7d, 1], // byte-equivalent STOSD, two pages
-            [3, 0x64ffb, 32, 0x12345678, 1], // dword pattern uses scalar order
+            [3, 0x64ffb, 9, 0x12345678, 1], // dword pattern crosses a page and has a scalar tail
+            [3, 0x6400b, 3, 0x12345678, 1], // smaller than one vector
+            [3, 0x64083, 32, 0x12345678, 0x401], // backward fill
+            [3, 0x64001, 1024, 0x12345678, 1], // maximum vector-fill length
+            [3, 0x64001, 1025, 0x12345678, 1], // scalar fallback
+            [7, 0x64ffb, 17, 0x12345678, 1], // word pattern uses only the low 16 bits
+            [7, 0, 0, 0x12345678, 1],
             [4, 0x64003, 32, 0x78, 1],
             [4, 0x64101, 0x1001, 0x78, 1], // more than two pages may be involved
         ] as const) {
@@ -102,6 +109,12 @@ async function runCases(file: string, opt: number) {
         expect(invoke(target, targetRegs)[0]).toBe(19);
         results.push([...memory.slice(target, target + 16)]);
 
+        // A nonuniform fill starts on the preceding page and invalidates
+        // the translated entry page. Evaluate at least one full vector.
+        invoke(entry + 0x300, [0x66906690, 8, 0, 0, stack, 0, 0, target - 3]);
+        expect(machine.lookup(target)).toBe(0);
+        results.push([...memory.slice(target - 4, target + 30)]);
+
         for (const eax of [0, 1, 0x7fffffff, 0x80000000, 0xffffffff]) {
             for (const ecx of [0, 1]) {
                 results.push(invoke(entry + 0x500, [eax, ecx, 0x12345678, 1, stack, 0, 0, 0]));
@@ -116,6 +129,48 @@ async function runCases(file: string, opt: number) {
 for (const opt of [0, 1]) {
     test(`memory execution preserves registers, EFLAGS and guest bytes at Opt ${opt}`, async () => {
         expect(await runCases(optimized, opt)).toEqual(await runCases(baseline, opt));
+    });
+}
+
+async function repStosFault(file: string, opt: number) {
+    const compiler = await provider(file);
+    const machine = new BottleShipMachine(compiler, ram);
+    await machine.init();
+    try {
+        const a = machine.abi.cpu;
+        const cpu = machine.newCpu();
+        const words = new Uint32Array(machine.memory.buffer);
+        const set = (offset: number, value: number) => { words[(cpu + offset) >>> 2] = value; };
+        const code = Uint8Array.of(0xf3, 0xab, 0xc3); // REP STOSD; RET
+        machine.guestBytes.set(code, entry);
+        machine.loadModuleSync(compiler.translate(code, entry, [], ram, false, opt,
+            false, false, [], true), "rep-stosd-fault");
+        set(a.GPR, 0x12345678);
+        set(a.GPR + 4, 9);
+        set(a.GPR + 16, stack);
+        set(a.GPR + 28, ram - 19);
+        set(a.FR, 0x8d5);
+        set(a.PREEMPT_AT, 0x70000000);
+        const faults: number[][] = [];
+        machine.onFault = (_cpu, code, pc, info) => {
+            faults.push([code, pc, info]);
+            return machine.stopAddress;
+        };
+        expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+        expect(faults).toEqual([[machine.abi.fault.ACCESS_VIOLATION_WRITE, entry, ram - 15]]);
+        expect(words[(cpu + a.GPR + 4) >>> 2]).toBe(8);
+        expect(words[(cpu + a.GPR + 28) >>> 2]).toBe(ram - 15);
+        expect(machine.eflags(cpu)).toBe(0x8d7);
+        expect([...machine.guestBytes.slice(ram - 19, ram - 11)]).toEqual([0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0]);
+    } finally {
+        machine.dispose();
+    }
+}
+
+for (const opt of [0, 1]) {
+    test(`REP STOSD retains exact fault progress at Opt ${opt}`, async () => {
+        await repStosFault(baseline, opt);
+        await repStosFault(optimized, opt);
     });
 }
 
@@ -182,6 +237,62 @@ async function conditionResults(file: string) {
 test("all i386 conditions consume the same lazy flag tuples at an independent entry", async () => {
     expect(await conditionResults(optimized)).toEqual(await conditionResults(baseline));
 });
+
+async function mergedConditionResults(file: string, opt: number) {
+    const compiler = await provider(file);
+    const machine = new BottleShipMachine(compiler, ram);
+    await machine.init();
+    try {
+        const {GPR, FK, FR, PREEMPT_AT} = machine.abi.cpu;
+        const cpu = machine.newCpu();
+        const words = new Uint32Array(machine.memory.buffer);
+        const set = (offset: number, value: number) => { words[(cpu + offset) >>> 2] = value; };
+        const results: number[] = [];
+        for (const [width, prefix, cmp, testOp] of [
+            [8, [], 0x38, 0x84],
+            [16, [0x66], 0x39, 0x85],
+            [32, [], 0x39, 0x85],
+        ] as const) {
+            for (let cc = 0; cc < 16; ++cc) {
+                // TEST ECX selects CMP EAX, EDX or TEST EAX, EDX. Both
+                // lazy-state definitions reach the same SETcc instruction.
+                const pc = entry + 0x400 * width + 0x20 * cc;
+                const code = Uint8Array.of(0x85, 0xc9, 0x74, 4 + prefix.length,
+                    ...prefix, cmp, 0xd0, 0xeb, 2 + prefix.length,
+                    ...prefix, testOp, 0xd0, 0x0f, 0x90 + cc, 0xc3, 0xc3);
+                machine.guestBytes.set(code, pc);
+                machine.loadModuleSync(compiler.translate(code, pc, [], ram, false, opt), `cmp-test-${width}-${cc}`);
+                const sign = 2 ** (width - 1);
+                for (const lhs of [0, 1, sign - 1, sign, 2 * sign - 1]) {
+                    for (const rhs of [0, 1, sign, 2 * sign - 1]) {
+                        for (const select of [0, 1]) {
+                            set(GPR, lhs);
+                            set(GPR + 4, select);
+                            set(GPR + 8, rhs);
+                            set(GPR + 12, 0x76543210);
+                            set(GPR + 16, stack);
+                            set(FK, 0);
+                            set(FR, 3);
+                            set(PREEMPT_AT, 0x70000000);
+                            words[stack >>> 2] = machine.stopAddress;
+                            expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+                            results.push(words[(cpu + GPR + 12) >>> 2], machine.eflags(cpu));
+                        }
+                    }
+                }
+            }
+        }
+        return results;
+    } finally {
+        machine.dispose();
+    }
+}
+
+for (const opt of [0, 1]) {
+    test(`merged CMP/TEST preserves all conditions and full flags at Opt ${opt}`, async () => {
+        expect(await mergedConditionResults(optimized, opt)).toEqual(await mergedConditionResults(baseline, opt));
+    });
+}
 
 test("REP STOSD keeps the remaining count when the byte length would wrap", async () => {
     const compiler = await provider(optimized);

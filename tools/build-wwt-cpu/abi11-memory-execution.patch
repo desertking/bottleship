@@ -1,5 +1,54 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 54dc1d2..f4f43a1 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -40,6 +40,10 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     cfg.codegen.smc_checks = sc;
+     cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
+     cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
++    cfg.codegen.guest_limit = guest_limit(flags);
++    if mc && cfg.lift.smc_deopt && flags & (FLAG_X64 | FLAG_MEM64) == 0 {
++        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
++    }
+     cfg.lift.relaxed_x87 = flags & FLAG_STRICT_X87 == 0;
+     let mode = if flags & FLAG_X64 != 0 {
+         wwt::ir::Mode::X64
+@@ -103,7 +107,7 @@ pub unsafe extern "C" fn wwt_translate(
+     } else {
+         std::slice::from_raw_parts(known, n_known).to_vec()
+     };
+-    let mut cfg = apply_flags(
++    let cfg = apply_flags(
+         if opt_level == 0 {
+             wwt::Config::fast()
+         } else {
+@@ -111,7 +115,6 @@ pub unsafe extern "C" fn wwt_translate(
+         },
+         flags,
+     );
+-    cfg.codegen.guest_limit = guest_limit(flags);
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),
+@@ -176,7 +179,7 @@ unsafe fn translate_pe_impl(
+     } else {
+         std::slice::from_raw_parts(profile, n_profile).to_vec()
+     };
+-    let mut cfg = apply_flags(
++    let cfg = apply_flags(
+         if opt_level == 0 {
+             wwt::Config::fast()
+         } else {
+@@ -184,7 +187,6 @@ unsafe fn translate_pe_impl(
+         },
+         flags,
+     );
+-    cfg.codegen.guest_limit = guest_limit(flags);
+     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
+         return result(vec![]);
+     };
 diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
-index f6458c4..2a05346 100644
+index f6458c4..201b73e 100644
 --- a/crates/wwt/src/codegen.rs
 +++ b/crates/wwt/src/codegen.rs
 @@ -11,6 +11,9 @@
@@ -131,6 +180,8 @@ index f6458c4..2a05346 100644
 +            }
 +        };
 +        let start = self.tmp_i32b;
++        self.code_writable();
++        self.emit(W::If(BlockType::Result(ValType::I32)));
 +        self.emit(W::LocalGet(self.local_of[group.addr as usize]));
 +        self.emit(W::I32Const(group.offset as i32));
 +        self.emit(W::I32Add);
@@ -144,8 +195,6 @@ index f6458c4..2a05346 100644
 +        // Out-of-range accesses must retain the original behavior.
 +        self.emit(W::I32Const(1));
 +        self.emit(W::Else);
-+        self.code_writable();
-+        self.emit(W::If(BlockType::Result(ValType::I32)));
 +        self.store_map_byte(start);
 +        self.emit(W::LocalGet(start));
 +        self.emit(W::I32Const(group.span as i32 - 1));
@@ -155,9 +204,9 @@ index f6458c4..2a05346 100644
 +        self.emit(W::I32Or);
 +        self.emit(W::I32Const(store_map::CODE as i32));
 +        self.emit(W::I32And);
++        self.emit(W::End);
 +        self.emit(W::Else);
 +        self.emit(W::I32Const(0));
-+        self.emit(W::End);
 +        self.emit(W::End);
 +        self.emit(W::LocalSet(local));
 +        self.active_smc_group = Some(local);
@@ -178,7 +227,7 @@ index f6458c4..2a05346 100644
          let local = match self.smc_store_i32 {
              Some(local) => local,
              None => {
-@@ -2342,8 +2427,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2342,7 +2427,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
          if mem.space == Space::Native {
              return;
          }
@@ -189,24 +238,80 @@ index f6458c4..2a05346 100644
 +            self.code_writable();
 +        }
          self.emit(W::If(BlockType::Empty));
-+        if self.active_smc_group.is_some() {
-+            self.code_writable();
-+            self.emit(W::If(BlockType::Empty));
-+        }
          let at = self.tmp_i32b;
          let addr = self.addr_local(addr);
-         self.emit(W::LocalGet(addr));
-@@ -2411,6 +2504,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
-         }
-         self.emit(W::End);
-         self.emit(W::End);
-+        if self.active_smc_group.is_some() {
-+            self.emit(W::End);
-+        }
+@@ -2752,6 +2841,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.check_code_write_range(*dst, *len);
+                 }
+             }
++            Op::MemFillPattern { dst, val, len, size } => self.fill_pattern(*dst, *val, *len, *size),
+             Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
+             Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
+             Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
+@@ -2935,6 +3025,62 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         deferred
      }
  
-     /// Pushes `cpu.CODE_WRITABLE`.
-@@ -2990,6 +3086,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
++    /// The lifter proved that this forward fill covers 16..=4096 valid
++    /// bytes. Store vectors followed by the remaining whole elements.
++    fn fill_pattern(&mut self, dst: V, val: V, len: V, size: u8) {
++        let cursor = self.tmp_i32b;
++        let vectors_end = self.tmp_i32;
++        let end = self.tmp_map;
++        let pattern = self.new_local(ValType::V128);
++        self.get(dst);
++        self.emit(W::LocalSet(cursor));
++        self.get(dst);
++        self.get(len);
++        self.emit(W::I32Add);
++        self.emit(W::LocalSet(end));
++        self.get(dst);
++        self.get(len);
++        self.emit(W::I32Const(-16));
++        self.emit(W::I32And);
++        self.emit(W::I32Add);
++        self.emit(W::LocalSet(vectors_end));
++
++        self.get(val);
++        self.emit(if size == 2 { W::I16x8Splat } else { W::I32x4Splat });
++        self.emit(W::LocalSet(pattern));
++        self.emit(W::Loop(BlockType::Empty));
++        self.emit(W::LocalGet(cursor));
++        self.emit(W::LocalGet(pattern));
++        self.emit(W::V128Store(memarg(0, 0)));
++        self.fill_next(cursor, vectors_end, 16);
++        self.emit(W::End);
++
++        self.emit(W::LocalGet(cursor));
++        self.emit(W::LocalGet(end));
++        self.emit(W::I32Ne);
++        self.emit(W::If(BlockType::Empty));
++        self.emit(W::Loop(BlockType::Empty));
++        self.emit(W::LocalGet(cursor));
++        self.get(val);
++        self.emit(if size == 2 { W::I32Store16(memarg(0, 0)) } else { W::I32Store(memarg(0, 0)) });
++        self.fill_next(cursor, end, size);
++        self.emit(W::End);
++        self.emit(W::End);
++        if self.m.cfg.smc_checks {
++            self.check_code_write_range(dst, len);
++        }
++    }
++
++    fn fill_next(&mut self, cursor: u32, end: u32, step: u8) {
++        self.emit(W::LocalGet(cursor));
++        self.emit(W::I32Const(i32::from(step)));
++        self.emit(W::I32Add);
++        self.emit(W::LocalTee(cursor));
++        self.emit(W::LocalGet(end));
++        self.emit(W::I32Ne);
++        self.emit(W::BrIf(0));
++    }
++
+     /// Checks that [addr, addr+len) lies in the guest region.
+     fn check_range(&mut self, addr: V, len: V, write: bool, dirty: StateMask, eip: u64) {
+         if self.f.ty(addr) == Ty::I64 || self.mem64() {
+@@ -2990,6 +3136,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
          if let Some(pending) = self.smc_pending {
              self.code_writable();
              self.emit(W::If(BlockType::Empty));
@@ -238,7 +343,7 @@ index f6458c4..2a05346 100644
              self.emit(W::LocalGet(pending));
              self.emit(W::LocalGet(0));
              self.emit(W::I32Const(fault::SMC_CHECK as i32));
-@@ -2999,6 +3120,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2999,6 +3170,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
              self.emit(W::I32Or);
              self.emit(W::LocalSet(pending));
              self.emit(W::End);
@@ -246,7 +351,7 @@ index f6458c4..2a05346 100644
              return;
          }
          // if (code_writable) for (p = addr & ~0xfff; p < addr + len; p += 0x1000) check(p)
-@@ -3451,8 +3573,100 @@ fn emit_e(out: &mut Vec<W<'static>>, e: &E, map: [u32; 4]) {
+@@ -3451,8 +3623,100 @@ fn emit_e(out: &mut Vec<W<'static>>, e: &E, map: [u32; 4]) {
      }
  }
  
@@ -348,7 +453,7 @@ index f6458c4..2a05346 100644
      let mut out: Vec<W<'static>> = vec![];
      let mut locals: Vec<ValType> = vec![];
      match h {
-@@ -3488,29 +3702,13 @@ fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
+@@ -3488,29 +3752,13 @@ fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
              out.push(W::I32And);
          }
          Helper::EvalCond => {
@@ -526,11 +631,105 @@ index 0000000..8f982b6
 +    finish(&mut pending, &mut groups);
 +    groups
 +}
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 9a1c321..6b33d1b 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -775,6 +775,13 @@ pub enum Op {
+         val: V,
+         len: V,
+     },
++    /// Repeats a little-endian word or dword over a range checked by the lifter.
++    MemFillPattern {
++        dst: V,
++        val: V,
++        len: V,
++        size: u8,
++    },
+     /// Reads a condition from the current flag state. Lowered away by the
+     /// flag pass before optimization.
+     Cond(Cc),
+@@ -829,7 +836,7 @@ impl Op {
+                 ..
+             } => vec![*addr, *expected, *new],
+             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
+-            Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
++            Op::MemFill { dst, val, len } | Op::MemFillPattern { dst, val, len, .. } => vec![*dst, *val, *len],
+             Op::CallHelper(_, args) => args.clone(),
+             Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+@@ -856,7 +863,7 @@ impl Op {
+                 ..
+             } => vec![addr, expected, new],
+             Op::MemCopy { dst, src, len } => vec![dst, src, len],
+-            Op::MemFill { dst, val, len } => vec![dst, val, len],
++            Op::MemFill { dst, val, len } | Op::MemFillPattern { dst, val, len, .. } => vec![dst, val, len],
+             Op::CallHelper(_, args) => args.iter_mut().collect(),
+             Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+@@ -875,6 +882,7 @@ impl Op {
+             | Op::AtomicCmpxchg { .. }
+             | Op::MemCopy { .. }
+             | Op::MemFill { .. }
++            | Op::MemFillPattern { .. }
+             | Op::X87(..)
+             | Op::SmcBarrier(_)
+             | Op::FaultIf { .. } => true,
+@@ -1362,6 +1370,13 @@ impl fmt::Display for Op {
+                 VName(*val),
+                 VName(*len)
+             ),
++            Op::MemFillPattern { dst, val, len, size } => write!(
++                f,
++                "memfill_pattern.{size} {}, {}, {}",
++                VName(*dst),
++                VName(*val),
++                VName(*len)
++            ),
+             Op::Cond(cc) => write!(f, "cond.{}", cc.name()),
+             Op::Eflags => write!(f, "eflags"),
+             Op::X87(op, args, binary64) => write!(f, "x87 {op:#x} {args:?} {binary64:?}"),
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
-index e487c47..2e79b7a 100644
+index e487c47..d9596f2 100644
 --- a/crates/wwt/src/lift.rs
 +++ b/crates/wwt/src/lift.rs
-@@ -978,8 +978,13 @@ impl<'a> Lifter<'a> {
+@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
+ 
+ use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
+ 
+-use crate::abi::{fault, flags as fl};
++use crate::abi::{addr::NULL_LIMIT, fault, flags as fl};
+ use crate::discover::{CodeSource, Discovery};
+ use crate::ir::*;
+ 
+@@ -62,6 +62,9 @@ const CPUID1_ECX: u32 = 0;
+ const CPUID_80000001_ECX: u32 = 0;
+ /// Leaf 7 EBX is not reported (the highest basic leaf is 1): no BMI1 (TZCNT, bit 3).
+ const CPUID7_EBX: u32 = 0;
++// A short REP fill touches at most two guest pages.
++const REP_FILL_MAX_BYTES: u32 = 4096;
++
+ const HAS_LZCNT: bool = CPUID_80000001_ECX & (1 << 5) != 0;
+ const HAS_TZCNT: bool = CPUID7_EBX & (1 << 3) != 0;
+ 
+@@ -98,6 +101,8 @@ pub struct LiftConfig {
+     /// operands its kind does not use included, so that the old state is
+     /// visibly dead (see `translate::prove_flags_abi`).
+     pub define_all_flags: bool,
++    /// Fixed flat-memory limit for safely vectorizing short REP STOSW/STOSD.
++    pub rep_fill_limit: Option<u32>,
+ }
+ 
+ impl Default for LiftConfig {
+@@ -113,6 +118,7 @@ impl Default for LiftConfig {
+             mem64: false,
+             abi: CallAbi::default(),
+             define_all_flags: false,
++            rep_fill_limit: None,
+         }
+     }
+ }
+@@ -978,8 +984,13 @@ impl<'a> Lifter<'a> {
          self.emit_to(FK, Op::Const(fl::kind(op, w) as u64));
          let o = self.flag_op(res);
          self.emit_to(FR, o);
@@ -546,7 +745,16 @@ index e487c47..2e79b7a 100644
          match b {
              Some(b) => {
                  let o = self.flag_op(b);
-@@ -3398,6 +3403,14 @@ impl<'a> Lifter<'a> {
+@@ -1199,7 +1210,7 @@ impl<'a> Lifter<'a> {
+                 let writes = |inst: &Inst| match inst.op {
+                     Op::Store { mem, .. } | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
+                     | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
+-                    Op::MemCopy { .. } | Op::MemFill { .. } => true,
++                    Op::MemCopy { .. } | Op::MemFill { .. } | Op::MemFillPattern { .. } => true,
+                     _ => false,
+                 };
+                 if self.f.blocks[before].insts[before_ops..].iter().any(writes)
+@@ -3398,12 +3409,30 @@ impl<'a> Lifter<'a> {
                  let same = self.wop(BinOp::I32Eq, w, rep_, v);
                  self.bin(BinOp::I32And, fwd, same)
              };
@@ -558,10 +766,27 @@ index e487c47..2e79b7a 100644
 +            } else {
 +                ok
 +            };
++            let pattern_limit = self.cfg.rep_fill_limit.filter(|&limit| {
++                !self.x64() && !self.cfg.strict_ordering
++                    && limit > NULL_LIMIT + 16 + REP_FILL_MAX_BYTES
++                    && matches!(m, M::Stosw | M::Stosd)
++            });
++            let other = if pattern_limit.is_some() { self.new_block() } else { body };
              let fast = self.new_block();
              self.terminate(Term::Branch {
                  cond: ok,
-@@ -3456,7 +3469,14 @@ impl<'a> Lifter<'a> {
+                 t: fast,
+-                f: body,
++                f: other,
+             });
++            if let Some(limit) = pattern_limit {
++                self.switch_to(other);
++                self.rep_fill_pattern(size, len, limit, fwd, body, done);
++            }
+             self.switch_to(fast);
+             if matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq) {
+                 self.effect(Op::MemCopy {
+@@ -3456,13 +3485,47 @@ impl<'a> Lifter<'a> {
              self.switch_to(back);
              self.terminate(Term::Jump(body));
          } else {
@@ -577,11 +802,44 @@ index e487c47..2e79b7a 100644
          }
          let _ = w;
          self.switch_to(done);
+         true
+     }
+ 
++    fn rep_fill_pattern(
++        &mut self, size: u32, len: V, limit: u32, forward: V, scalar: BlockId, done: BlockId,
++    ) {
++        // Check the count before using the shifted length. Leave small and
++        // long ranges, backward fills, and possible faults on the scalar
++        // path, where EDI and ECX retain their precise partial progress.
++        let min = 16 / size;
++        let count = self.bini(BinOp::I32Sub, ECX, min);
++        let short = self.bini(BinOp::I32LeU, count, REP_FILL_MAX_BYTES / size - min);
++        let start = self.bini(BinOp::I32Sub, EDI, NULL_LIMIT);
++        // Preserve the scalar path's existing 16-byte guest-limit margin.
++        let last = self.c32(limit - NULL_LIMIT - 16);
++        let last = self.bin(BinOp::I32Sub, last, len);
++        let in_ram = self.bin(BinOp::I32LeU, start, last);
++        let allowed = self.bin(BinOp::I32And, short, forward);
++        let allowed = self.bin(BinOp::I32And, allowed, in_ram);
++        let fill = self.new_block();
++        self.terminate(Term::Branch { cond: allowed, t: fill, f: scalar });
++        self.switch_to(fill);
++        let val = self.r32(EAX);
++        self.effect(Op::MemFillPattern { dst: EDI, val, len, size: size as u8 });
++        let end = self.bin(BinOp::I32Add, EDI, len);
++        self.set_gpr(EDI, end);
++        self.emit_to(ECX, Op::Const(0));
++        self.terminate(Term::Jump(done));
++    }
++
+     fn implicit_addr(&mut self, reg: Register, segment: Register) -> V {
+         let mut addr = self.read_reg(reg);
+         if self.x64() {
 diff --git a/crates/wwt/src/opt.rs b/crates/wwt/src/opt.rs
-index eb5589d..8016099 100644
+index eb5589d..3f5e8f0 100644
 --- a/crates/wwt/src/opt.rs
 +++ b/crates/wwt/src/opt.rs
-@@ -101,7 +101,24 @@ pub fn lower_flags(f: &mut Function) {
+@@ -101,10 +101,58 @@ pub fn lower_flags(f: &mut Function) {
                          Kind::Either(a, b) => {
                              let first = fix(flags::cond(*cc, a), a);
                              let second = fix(flags::cond(*cc, b), b);
@@ -607,6 +865,40 @@ index eb5589d..8016099 100644
                          }
                          _ => None,
                      };
++                    if let Kind::Either(a, b) = k {
++                        let kinds = (fl::op_of(a), fl::op_of(b));
++                        // CMP and TEST commonly meet at a condition. Both
++                        // formulas are pure and only use the requested flags.
++                        if e.is_none() && !x64
++                            && matches!(kinds, (fl::SUB, fl::LOGIC) | (fl::LOGIC, fl::SUB))
++                        {
++                            let t = emit_expr(f, &mut out, &flags::cond(*cc, a), inst.eip);
++                            let f_val = emit_expr(f, &mut out, &flags::cond(*cc, b), inst.eip);
++                            let expected = f.new_vreg(Ty::I32);
++                            let cond = f.new_vreg(Ty::I32);
++                            out.extend([
++                                Inst {
++                                    dst: Some(expected),
++                                    op: Op::Const(u64::from(a)),
++                                    eip: inst.eip,
++                                },
++                                Inst {
++                                    dst: Some(cond),
++                                    op: Op::Bin(BinOp::I32Eq, FK, expected),
++                                    eip: inst.eip,
++                                },
++                                Inst {
++                                    dst: Some(dst),
++                                    op: Op::Select { cond, t, f: f_val },
++                                    eip: inst.eip,
++                                },
++                            ]);
++                            continue;
++                        }
++                    }
+                     match e {
+                         Some(e) => {
+                             let v = emit_expr(f, &mut out, &e, inst.eip);
 diff --git a/crates/wwt/tests/regressions.rs b/crates/wwt/tests/regressions.rs
 index 8d32b75..b5b2e57 100644
 --- a/crates/wwt/tests/regressions.rs
