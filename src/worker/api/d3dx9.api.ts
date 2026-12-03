@@ -117,5 +117,6 @@ export const d3dx9Module: ModuleDescriptor = {
         makeFunc("D3DXCheckTextureRequirements", 7, { onUnimplemented: "hresult" }),
         makeFunc("D3DXCheckCubeTextureRequirements", 6, { onUnimplemented: "hresult" }),
         makeFunc("D3DXCheckVolumeTextureRequirements", 8, { onUnimplemented: "hresult" }),
+        makeFunc("D3DXGetShaderInputSemantics", 3, { onUnimplemented: "hresult" }),
     ],
 };
