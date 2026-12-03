@@ -608,7 +608,7 @@ export class PELoader {
             try {
                 const file = m.isExecutable ? executable : m.imageBytes ?? await this.readImageFile(m.path);
                 const name = m.isExecutable ? System.getInstance().executableName : `${normalizeDllBaseName(m.path)}.dll`;
-                if (file) await cpu.registerPeImage(name, m.baseAddress, m.size, file, true);
+                if (file) await cpu.registerPeImage(name, m.baseAddress, m.size, file, true, true);
             } catch (error) {
                 Logger.warn(LogCategory.SYSTEM, `[WWT AOT] ${m.name}: ${String(error)}`);
             }

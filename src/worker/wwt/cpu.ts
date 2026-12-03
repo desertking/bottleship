@@ -28,6 +28,7 @@ const EFLAGS_DIRECTION = 0x400;
 const SLICE_MS = 5;
 const SYNC_LEAF_TIMEOUT_MS = 50;
 const DEFAULT_SLICE_BUDGET = 500_003;
+const PE_AOT_WITHOUT_PRESENT_DELAY_MS = 120_000;
 const FPU_STACK_EMPTY = 816;
 const FPU_STACK_TOP = 1032;
 const FPU_CONTROL = 1036;
@@ -306,6 +307,8 @@ export class WwtCpu {
     private peAotGeneration = 0;
     private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array; fromLoader: boolean }>;
     private peImageQueue = Promise.resolve();
+    private peAotCanStart = false;
+    private pendingPeAotStart?: { ready: Promise<void>; release: () => void; timer: ReturnType<typeof setTimeout> };
     private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
     private readonly untranslatable = new Set<number>();
     private inlineReturn = true;
@@ -373,6 +376,8 @@ export class WwtCpu {
 
     reset(): void {
         this.peAotGeneration++;
+        this.startBackgroundPeAot();
+        this.peAotCanStart = false;
         this.peImageQueue = Promise.resolve();
         this.deferredPeImages = undefined;
         this.machine.hotBlocks?.clearImages();
@@ -686,6 +691,28 @@ export class WwtCpu {
         }
     }
 
+    startBackgroundPeAot(): void {
+        this.peAotCanStart = true;
+        const pending = this.pendingPeAotStart;
+        if (pending) {
+            clearTimeout(pending.timer);
+            pending.release();
+            this.pendingPeAotStart = undefined;
+        }
+    }
+
+    private waitForBackgroundPeAot(): Promise<void> {
+        if (this.peAotCanStart) return Promise.resolve();
+        if (!this.pendingPeAotStart) {
+            // Console programs and other guests without a presenter can still warm the cache.
+            let release!: () => void;
+            const ready = new Promise<void>(resolve => { release = resolve; });
+            const timer = setTimeout(() => this.startBackgroundPeAot(), PE_AOT_WITHOUT_PRESENT_DELAY_MS);
+            this.pendingPeAotStart = { ready, release, timer };
+        }
+        return this.pendingPeAotStart.ready;
+    }
+
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array, cacheOnly = false, fromLoader = false): Promise<void> {
         if (!this.peImages.some(range => range.base === base && range.end === base + size)) this.peImages.push({ name, base, end: base + size });
         if (this.deferredPeImages) {
@@ -693,14 +720,16 @@ export class WwtCpu {
             return;
         }
         const flags = globalThis as { __wwtOpcodeAabb?: boolean; __wwtPhysx?: unknown };
-        // A demand-only boot can run while the local PE cache is checked and compiled.
+        // Let a demand-only boot reach its first frame before competing for CPU with local PE AOT.
         // Preserve the early installation path for portable PE and the PhysX scan.
         if (fromLoader && this.machine.wallClock && typeof Worker !== "undefined"
             && this.machine instanceof BottleShipMachine && !this.machine.hasWarmPeArtifacts()
             && !this.machine.physxActive() && !flags.__wwtPhysx && !flags.__wwtOpcodeAabb
             && (globalThis as { __wwtPeAot?: boolean }).__wwtPeAot !== false && !this.machine.hotBlocks) {
             const generation = this.peAotGeneration;
+            const ready = this.waitForBackgroundPeAot();
             this.peImageQueue = this.peImageQueue.then(async () => {
+                await ready;
                 await new Promise<void>(resolve => setTimeout(resolve, 0));
                 if (this.peAotGeneration === generation) {
                     await this.preparePeImage(name, base, size, file, cacheOnly, true);

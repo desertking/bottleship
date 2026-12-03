@@ -3212,7 +3212,10 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       system.services.render.onFirstPresent(() => {
         bootMark("first-present");
         const engine = system.process?.v86;
-        if (engine instanceof WwtEmulator) engine.cpu.startWarmDemand();
+        if (engine instanceof WwtEmulator) {
+          engine.cpu.startWarmDemand();
+          engine.cpu.startBackgroundPeAot();
+        }
         setBootOverlayActive(false);
         (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.markFirstFrame();
         (globalThis as { __wgbBlockCache?: { setProfilePhase(phase: string): void } }).__wgbBlockCache?.setProfilePhase("gameplay");
