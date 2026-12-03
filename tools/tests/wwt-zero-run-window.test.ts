@@ -75,6 +75,7 @@ test.each([
     { override: undefined, pool: "idle", bounded: false },
     { override: false, pool: "busy", bounded: false },
     { override: true, pool: "busy", bounded: true },
+    { override: true, pool: "idle", bounded: true },
     { override: undefined, pool: "unavailable", bounded: false },
 ])("a demand miss uses the selected foreground policy: %j", async ({ override, pool, bounded }) => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
@@ -126,7 +127,7 @@ test.each([
         expect(call(CODE)).toBe(42);
         expect(foreground).toEqual(bounded ? [[1024, 0]] : [[4096, 1]]);
         expect(machine.translationStats.bundledCallRegions).toBe(bounded ? 0 : 1);
-        expect(submitted).toEqual(pool === "idle" ? [CODE] : []);
+        expect(submitted).toEqual(bounded && pool === "idle" ? [CODE] : []);
     } finally {
         machine.dispose();
     }
