@@ -1,4 +1,4 @@
-import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig, startImageFirst } from "../deployment-config";
+import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig, startImageFirst, wwtDeploymentRam } from "../deployment-config";
 import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { physxMode } from "./wwt/physx";
@@ -2065,8 +2065,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       }
     }
 
+    const deployment = await deploymentConfig;
     const requestedRam = bundle.manifest.emulator?.memory?.ram;
-    const configuredRam = requestedRam === undefined ? EMU_MEMORY_SIZE : EmulatorConfig.getInstance().validateRam(requestedRam);
+    const manifestRam = requestedRam === undefined ? EMU_MEMORY_SIZE : EmulatorConfig.getInstance().validateRam(requestedRam);
+    const configuredRam = system.process?.v86 instanceof WwtEmulator ? wwtDeploymentRam(manifestRam, deployment) : manifestRam;
     const bundleRam = preparedBoot?.legacyImageRam ?? configuredRam;
     if (await switchWwtRuntime(wwtModeFor(bundle.manifest), () => {
       bootsInThisWorker--;
@@ -2078,7 +2080,6 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
     // closed and re-rooted so game B never sees game A's files (#5 isolation). Registry persistence
     // (below) keys by this same gameId.
-    const deployment = await deploymentConfig;
     const gameBase = gameBaseUrl();
     const warmUrl = payload.wwtWarm ?? (deployment.wwtWarm && gameBase
       ? new URL(deployment.wwtWarm, gameBase).href : undefined);
@@ -3015,6 +3016,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
       hostJitMode !== "off" && (globalThis as { __wwtStagedStart?: boolean }).__wwtStagedStart === true;
     if (staged) cpuBackend = "v86";
     const wwt = cpuBackend === "wwt";
+    if (wwt && pendingBundle && preparedPendingBundle?.legacyImageRam === undefined) {
+      ramSize = wwtDeploymentRam(ramSize, await peekDeploymentConfig());
+    }
     const createWwtRuntime = async () => {
       const { createWwtCpu } = await import("./wwt/cpu");
       const cpu = await createWwtCpu({

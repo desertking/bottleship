@@ -37,6 +37,8 @@ export interface DeploymentConfig {
     spielerpakete?: boolean;
     wwtPhysx?: "off" | "filter" | "bounds" | "shape" | "scan";
     wwtAot?: "off";
+    /** Minimum guest RAM in MiB for WWT, including room for the DirectDraw surface pool. */
+    wwtMinimumRamMiB?: number;
     /** Worker flags set before the game boots, as names (true) or a name→value map. */
     workerFlags?: string[] | Record<string, unknown>;
 }
@@ -50,6 +52,14 @@ export function deploymentWorkerFlags(config: DeploymentConfig): Array<[string, 
         entries.push(...Object.entries(flags).filter(([name]) => /^__\w+$/.test(name)));
     }
     return entries;
+}
+
+export function wwtDeploymentRam(configuredBytes: number, deployment: DeploymentConfig | null): number {
+    const minimumMiB = deployment?.wwtMinimumRamMiB;
+    if (typeof minimumMiB !== "number" || !Number.isInteger(minimumMiB) || minimumMiB < 1 || minimumMiB > 2048) {
+        return configuredBytes;
+    }
+    return Math.max(configuredBytes, minimumMiB * 1024 * 1024);
 }
 
 export function startImageFirst(deployment: DeploymentConfig, skipStartImage: boolean, boots: number): boolean {
