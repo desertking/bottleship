@@ -86,8 +86,6 @@ def main():
             patches = patches + [ROOT / "abi11-indirect-cache.patch"]
         if args.code_page_bits or args.memory_execution:
             patches = patches + [ROOT / "abi11-code-page-bits.patch"]
-        if args.memory_execution:
-            patches = patches + [ROOT / "abi11-memory-execution.patch"]
         if not any((args.late_bound_pe, args.compact_x87_compare, args.indirect_cache,
                     args.code_page_bits, args.combined_split)):
             patches = patches + [ROOT / name for name in (
@@ -95,6 +93,8 @@ def main():
                 "abi11-sse-trunc.patch",
                 "abi11-x87-relaxed-slot-writes.patch",
             )]
+        if args.memory_execution:
+            patches = patches + [ROOT / "abi11-memory-execution.patch"]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:

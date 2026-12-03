@@ -48,7 +48,7 @@ index 54dc1d2..f4f43a1 100644
          return result(vec![]);
      };
 diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
-index f6458c4..201b73e 100644
+index ce6bb46..0bf1979 100644
 --- a/crates/wwt/src/codegen.rs
 +++ b/crates/wwt/src/codegen.rs
 @@ -11,6 +11,9 @@
@@ -121,7 +121,7 @@ index f6458c4..201b73e 100644
      tmp_i64: u32,
      tmp_i64b: u32,
      x87_locals: Option<x87::Locals>,
-@@ -825,6 +840,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -830,6 +845,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
              tmp_map: 0,
              tmp_i32b: 0,
              smc_store_i32: None,
@@ -130,9 +130,9 @@ index f6458c4..201b73e 100644
              tmp_i64: 0,
              tmp_i64b: 0,
              x87_locals: None,
-@@ -1902,7 +1919,25 @@ impl<'g, 'a> FnGen<'g, 'a> {
-         self.alias.clear();
+@@ -1912,7 +1929,25 @@ impl<'g, 'a> FnGen<'g, 'a> {
          self.cur_block = b;
+         self.x87_prepare_block(blk);
          let deferred = self.stackify(blk);
 +        let groups = if self.smc_pending.is_some() && self.m.cfg.mem_checks
 +            && self.m.cfg.guest_limit.is_some_and(|limit| limit > NULL_LIMIT + 64)
@@ -156,7 +156,7 @@ index f6458c4..201b73e 100644
              if deferred[k] {
                  self.pending
                      .push((inst.dst.unwrap(), inst.clone(), trace[k]));
-@@ -1942,6 +1977,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -1952,6 +1987,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                  }
              }
          }
@@ -164,7 +164,7 @@ index f6458c4..201b73e 100644
      }
  
      /// Upper bounds of single-definition temporaries (see `max_of`), in
-@@ -2302,6 +2338,50 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2312,6 +2348,50 @@ impl<'g, 'a> FnGen<'g, 'a> {
          self.emit(W::End);
      }
  
@@ -215,7 +215,7 @@ index f6458c4..201b73e 100644
      /// Notify the host only for a store that touches a page with code.
      fn check_smc_store(&mut self, addr: V, mem: &Mem) {
          self.check_smc_write(addr, mem, None);
-@@ -2316,6 +2396,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2326,6 +2406,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
              !matches!(mem.size, 1 | 2 | 4) {
              return None;
          }
@@ -227,7 +227,7 @@ index f6458c4..201b73e 100644
          let local = match self.smc_store_i32 {
              Some(local) => local,
              None => {
-@@ -2342,7 +2427,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2352,7 +2437,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
          if mem.space == Space::Native {
              return;
          }
@@ -240,7 +240,7 @@ index f6458c4..201b73e 100644
          self.emit(W::If(BlockType::Empty));
          let at = self.tmp_i32b;
          let addr = self.addr_local(addr);
-@@ -2752,6 +2841,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2762,6 +2851,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                      self.check_code_write_range(*dst, *len);
                  }
              }
@@ -248,7 +248,7 @@ index f6458c4..201b73e 100644
              Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
              Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
              Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
-@@ -2935,6 +3025,62 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2946,6 +3036,62 @@ impl<'g, 'a> FnGen<'g, 'a> {
          deferred
      }
  
@@ -311,7 +311,7 @@ index f6458c4..201b73e 100644
      /// Checks that [addr, addr+len) lies in the guest region.
      fn check_range(&mut self, addr: V, len: V, write: bool, dirty: StateMask, eip: u64) {
          if self.f.ty(addr) == Ty::I64 || self.mem64() {
-@@ -2990,6 +3136,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -3001,6 +3147,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
          if let Some(pending) = self.smc_pending {
              self.code_writable();
              self.emit(W::If(BlockType::Empty));
@@ -343,7 +343,7 @@ index f6458c4..201b73e 100644
              self.emit(W::LocalGet(pending));
              self.emit(W::LocalGet(0));
              self.emit(W::I32Const(fault::SMC_CHECK as i32));
-@@ -2999,6 +3170,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -3010,6 +3181,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
              self.emit(W::I32Or);
              self.emit(W::LocalSet(pending));
              self.emit(W::End);
@@ -351,7 +351,7 @@ index f6458c4..201b73e 100644
              return;
          }
          // if (code_writable) for (p = addr & ~0xfff; p < addr + len; p += 0x1000) check(p)
-@@ -3451,8 +3623,100 @@ fn emit_e(out: &mut Vec<W<'static>>, e: &E, map: [u32; 4]) {
+@@ -3463,8 +3635,100 @@ fn emit_e(out: &mut Vec<W<'static>>, e: &E, map: [u32; 4]) {
      }
  }
  
@@ -453,7 +453,7 @@ index f6458c4..201b73e 100644
      let mut out: Vec<W<'static>> = vec![];
      let mut locals: Vec<ValType> = vec![];
      match h {
-@@ -3488,29 +3752,13 @@ fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
+@@ -3500,29 +3764,13 @@ fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
              out.push(W::I32And);
          }
          Helper::EvalCond => {
@@ -632,10 +632,10 @@ index 0000000..8f982b6
 +    groups
 +}
 diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
-index 9a1c321..6b33d1b 100644
+index e39b527..f711d67 100644
 --- a/crates/wwt/src/ir.rs
 +++ b/crates/wwt/src/ir.rs
-@@ -775,6 +775,13 @@ pub enum Op {
+@@ -776,6 +776,13 @@ pub enum Op {
          val: V,
          len: V,
      },
@@ -649,7 +649,7 @@ index 9a1c321..6b33d1b 100644
      /// Reads a condition from the current flag state. Lowered away by the
      /// flag pass before optimization.
      Cond(Cc),
-@@ -829,7 +836,7 @@ impl Op {
+@@ -830,7 +837,7 @@ impl Op {
                  ..
              } => vec![*addr, *expected, *new],
              Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
@@ -658,7 +658,7 @@ index 9a1c321..6b33d1b 100644
              Op::CallHelper(_, args) => args.clone(),
              Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
              Op::Math { a, b, .. } => vec![*a, *b],
-@@ -856,7 +863,7 @@ impl Op {
+@@ -857,7 +864,7 @@ impl Op {
                  ..
              } => vec![addr, expected, new],
              Op::MemCopy { dst, src, len } => vec![dst, src, len],
@@ -667,7 +667,7 @@ index 9a1c321..6b33d1b 100644
              Op::CallHelper(_, args) => args.iter_mut().collect(),
              Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
              Op::Math { a, b, .. } => vec![a, b],
-@@ -875,6 +882,7 @@ impl Op {
+@@ -876,6 +883,7 @@ impl Op {
              | Op::AtomicCmpxchg { .. }
              | Op::MemCopy { .. }
              | Op::MemFill { .. }
@@ -675,7 +675,7 @@ index 9a1c321..6b33d1b 100644
              | Op::X87(..)
              | Op::SmcBarrier(_)
              | Op::FaultIf { .. } => true,
-@@ -1362,6 +1370,13 @@ impl fmt::Display for Op {
+@@ -1363,6 +1371,13 @@ impl fmt::Display for Op {
                  VName(*val),
                  VName(*len)
              ),
@@ -690,7 +690,7 @@ index 9a1c321..6b33d1b 100644
              Op::Eflags => write!(f, "eflags"),
              Op::X87(op, args, binary64) => write!(f, "x87 {op:#x} {args:?} {binary64:?}"),
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
-index e487c47..d9596f2 100644
+index 2c9fd80..5943450 100644
 --- a/crates/wwt/src/lift.rs
 +++ b/crates/wwt/src/lift.rs
 @@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -729,7 +729,7 @@ index e487c47..d9596f2 100644
          }
      }
  }
-@@ -978,8 +984,13 @@ impl<'a> Lifter<'a> {
+@@ -983,8 +989,13 @@ impl<'a> Lifter<'a> {
          self.emit_to(FK, Op::Const(fl::kind(op, w) as u64));
          let o = self.flag_op(res);
          self.emit_to(FR, o);
@@ -745,7 +745,7 @@ index e487c47..d9596f2 100644
          match b {
              Some(b) => {
                  let o = self.flag_op(b);
-@@ -1199,7 +1210,7 @@ impl<'a> Lifter<'a> {
+@@ -1204,7 +1215,7 @@ impl<'a> Lifter<'a> {
                  let writes = |inst: &Inst| match inst.op {
                      Op::Store { mem, .. } | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
                      | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
@@ -754,7 +754,7 @@ index e487c47..d9596f2 100644
                      _ => false,
                  };
                  if self.f.blocks[before].insts[before_ops..].iter().any(writes)
-@@ -3398,12 +3409,30 @@ impl<'a> Lifter<'a> {
+@@ -3403,12 +3414,30 @@ impl<'a> Lifter<'a> {
                  let same = self.wop(BinOp::I32Eq, w, rep_, v);
                  self.bin(BinOp::I32And, fwd, same)
              };
@@ -786,7 +786,7 @@ index e487c47..d9596f2 100644
              self.switch_to(fast);
              if matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq) {
                  self.effect(Op::MemCopy {
-@@ -3456,13 +3485,47 @@ impl<'a> Lifter<'a> {
+@@ -3461,13 +3490,47 @@ impl<'a> Lifter<'a> {
              self.switch_to(back);
              self.terminate(Term::Jump(body));
          } else {

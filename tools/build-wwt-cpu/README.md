@@ -32,6 +32,11 @@ Set `__wwtIndirectCache=true` before launch to try a last-target cache for
 indirect calls and jumps in ABI 11 demand modules. Build the provider with
 `--indirect-cache`. The provider has its own cache and package identity.
 
+Set `__wwtMemoryExecution=true` before launch to try the memory and flags
+lowering in the ABI 11 provider. Build it with `--memory-execution` to
+include the default floating-point lowerings and the page-bit store check.
+It uses a separate cache and package identity.
+
 Set `__wwtCodePageBits=true` before launch to try the ABI 11 page-bit
 store check. Build its provider with `--code-page-bits`. This compiler uses
 its own cache and package identity.
@@ -47,8 +52,8 @@ faults and exits.
 SSE float-to-integer conversions use typed scalar loads and Wasm truncation.
 Packed conversions repair positive overflow and unordered results with a
 SIMD bit selection. The new digest identifies matching Demand and PE
-packages. The separately pinned experiment builds keep their original
-compiler patch stack.
+packages. The older pinned experiment builds keep their original compiler
+patch stack.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
