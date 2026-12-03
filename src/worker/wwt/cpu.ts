@@ -1,3 +1,4 @@
+import { bindOpcodeAabb } from "./opcode-aabb";
 import { bindPhysx, type PhysxMode, type PhysxModule } from "./physx";
 import { BottleShipMachine } from "./machine";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
@@ -694,13 +695,24 @@ export class WwtCpu {
         const aotEnabled = selector === true || selector === "learn" || selector === "auto"
             || (Array.isArray(selector) && selector.includes(name.toLowerCase()));
         const hot = this.machine.hotBlocks;
-        if (!aotEnabled && !hot) return;
+        const opcodeAabbMachine = (globalThis as { __wwtOpcodeAabb?: boolean }).__wwtOpcodeAabb === true
+            && this.machine instanceof BottleShipMachine && !this.machine.opcodeAabbStats?.active
+            ? this.machine : undefined;
+        if (!aotEnabled && !hot && !opcodeAabbMachine) return;
         if (this.machine.guestOffset || base < 0 || size <= 0 || base + size > this.mem8.length) return;
         const ranges = this.moduleRanges.filter(range => range.start >= base && range.end <= base + size);
         if (ranges.length === 0) return;
         const reportFailure = (error: unknown) => console.warn(`[WWT AOT] ${name}: ${String(error)}`);
         const generation = this.peAotGeneration;
         let onStatus: ((status: PeAotStatus) => void) | undefined;
+        if (opcodeAabbMachine) {
+            try {
+                const binding = await bindOpcodeAabb(opcodeAabbMachine, ranges);
+                if (binding && this.peAotGeneration === generation) opcodeAabbMachine.setOpcodeAabb(binding);
+            } catch (error) {
+                console.warn(`[WWT OPCODE] ${String(error)}`);
+            }
+        }
         try {
             const digest = await sha256Hex(file);
             if (this.peAotGeneration !== generation) return;

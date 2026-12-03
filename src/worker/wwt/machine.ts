@@ -5,6 +5,7 @@ import { compileAbi11Pe, PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
 import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
 import type { PhysxBinding } from "./physx";
+import type { OpcodeAabbBinding } from "./opcode-aabb";
 import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
 import { WwtDemandReuse } from "./demand-reuse";
 import { WwtWallClock } from "./wall-clock";
@@ -100,6 +101,16 @@ export class BottleShipMachine implements WwtMachine {
     private parkExit?: { address: number; publish: (cpu: number, pc: number) => void };
     private entryTrampoline?: WebAssembly.Module;
     private physx?: PhysxBinding;
+    private opcodeAabb?: OpcodeAabbBinding;
+
+    get opcodeAabbStats() { return this.opcodeAabb?.stats; }
+
+    setOpcodeAabb(binding: OpcodeAabbBinding): void {
+        if (this.disposed || this.opcodeAabb?.stats.active) return;
+        this.opcodeAabb = binding;
+        const slot = this.lookup(binding.pc);
+        if (slot > 1) this.wrapEntry(slot, binding.run);
+    }
     private probeEntry?: { pc: number; decide: (cpu: number) => number; dispose: () => void };
     private disposed = false;
 
@@ -307,6 +318,7 @@ export class BottleShipMachine implements WwtMachine {
         this.traps?.clear();
         this.latePePending.length = 0;
         if (this.physx) this.physx.stats.active = false;
+        if (this.opcodeAabb) this.opcodeAabb.stats.active = false;
     }
 
     l1At(page: number): number { return this.words[this.lookupL1 / 4 + page]; }
@@ -339,6 +351,17 @@ export class BottleShipMachine implements WwtMachine {
 
     private invalidatePhysx(first: number, end: number): void {
         const binding = this.physx;
+        if (!binding?.stats.active) return;
+        for (const page of binding.pages) {
+            if (page >= first && page < end) {
+                binding.stats.active = false;
+                return;
+            }
+        }
+    }
+
+    private invalidateOpcodeAabb(first: number, end: number): void {
+        const binding = this.opcodeAabb;
         if (!binding?.stats.active) return;
         for (const page of binding.pages) {
             if (page >= first && page < end) {
@@ -465,6 +488,7 @@ export class BottleShipMachine implements WwtMachine {
         if (!size || start >= this.guestLimit) return false;
         const end = Math.min(this.guestLimit, start + size);
         let invalidated = this.removeJumpAliasesForWrite(start, end);
+        this.invalidateOpcodeAabb(start >>> 12, Math.ceil(end / PAGE));
         for (let page = start >>> 12; page <= (end - 1) >>> 12; page++) {
             const owners = this.demandBySource.get(page);
             if (owners) for (const translation of owners) {
@@ -484,6 +508,7 @@ export class BottleShipMachine implements WwtMachine {
 
     invalidateTranslationPages(first: number, end: number): boolean {
         this.invalidatePhysx(first, end);
+        this.invalidateOpcodeAabb(first, end);
         let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => (pc >>> 12) >= first && (pc >>> 12) < end);
         for (let page = first; page < end && this.linkedPeBySource.size; page++) {
             const dependencies = this.linkedPeBySource.get(page);
@@ -1368,6 +1393,7 @@ export class BottleShipMachine implements WwtMachine {
 
     updateCodePermissions(first: number, end: number): boolean {
         this.invalidatePhysx(first, end);
+        this.invalidateOpcodeAabb(first, end);
         if (!this.wallClock) return false;
         let invalidated = false;
         for (let page = first; page < end; page++) {
@@ -1414,6 +1440,7 @@ export class BottleShipMachine implements WwtMachine {
         this.entriesByPage.get(page)!.add(pc);
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
         if (this.physx?.stats.active) this.wrapPhysxEntry(pc, slot);
+        if (this.opcodeAabb?.stats.active && this.opcodeAabb.pc === pc) this.wrapEntry(slot, this.opcodeAabb.run);
         if (this.probeEntry?.pc === pc) this.wrapEntry(slot, this.probeEntry.decide);
     }
 
