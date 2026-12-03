@@ -11,7 +11,7 @@ import { createMathExports } from './math';
 import { createSurfaceExports } from './surfaces';
 import { createTextureExports } from './textures';
 import { createEffectExports, resetEffectState, type EffectSavestate, type SavedEffects } from './effects';
-import { createBufferExports, resetD3DXBuffers } from './buffer';
+import { captureD3DXBuffers, createBufferExports, resetD3DXBuffers, restoreD3DXBuffers, type SavedD3DXBuffers } from './buffer';
 import { createFontExports, resetD3DXFonts } from './font';
 import { createEffectPoolExports, resetEffectPools, resetEffectPoolVtable } from './effect-pool';
 import { createShaderExports, resetShaderAsmState } from './shaders';
@@ -24,6 +24,12 @@ import { resetEffectParamWriteCensus } from './effect-values';
 import { CaptureRefusal } from '../../savestate/object-codecs';
 import type { SaveValue } from '../../savestate/value-codec';
 import { savestateParticipants, savestatesEnabled, schemaHash } from '../../savestate/participant';
+
+interface SavedD3dx9 extends SavedEffects {
+    buffers: SavedD3DXBuffers;
+}
+
+const effectSchema = ['vtable', 'strings', 'effects'];
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -46,30 +52,41 @@ export class D3dx9 implements IModule {
     name = 'd3dx9';
     exports: Record<string, ThunkImplementation> = {};
     private effects?: EffectSavestate;
+    private process?: Process;
     private objectApiUsed: string | null = null;
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'd3dx9', version: 2, order: 59, covers: ['d3dx9'],
-            schema: ['vtable', 'strings', 'effects'],
+            id: 'd3dx9', version: 3, order: 59, covers: ['d3dx9'],
+            schema: [...effectSchema, 'buffers'],
             migrations: {
                 1: {
                     schemaHash: schemaHash(null),
                     migrate: () => ({ vtable: null, strings: [], effects: [] }),
                 },
+                2: {
+                    schemaHash: schemaHash(effectSchema),
+                    migrate: value => ({ ...value as unknown as SavedEffects, buffers: { vtable: null, entries: [] } }) as unknown as SaveValue,
+                },
             },
             capture: () => {
                 if (this.objectApiUsed) throw new CaptureRefusal(`d3dx9: object state may be live after ${this.objectApiUsed}`);
-                return (this.effects?.capture() ?? { vtable: null, strings: [], effects: [] }) as unknown as SaveValue;
+                return {
+                    ...(this.effects?.capture() ?? { vtable: null, strings: [], effects: [] }),
+                    buffers: captureD3DXBuffers(),
+                } as unknown as SaveValue;
             },
             restore: saved => {
-                this.effects?.restore(saved as unknown as SavedEffects);
+                const state = saved as unknown as SavedD3dx9;
+                this.effects?.restore(state);
+                if (this.process) restoreD3DXBuffers(this.process, state.buffers);
                 this.objectApiUsed = null;
             },
         });
     }
 
     initialize(process: Process): void {
+        this.process = process;
         const saveEnabled = savestatesEnabled();
         if (saveEnabled) this.registerSavestate();
         const debugMute = () => 0;
@@ -82,13 +99,16 @@ export class D3dx9 implements IModule {
         Object.assign(this.exports, createTextureExports());
         Object.assign(this.exports, createTextureRequirementExports());
 
-        // D3DX texture and surface helpers use the resources saved by D3D9.
-        // The object and shader helpers can retain their own host-side state.
         Object.assign(this.exports, createEffectExports(process, hooks => { this.effects = hooks; }));
+        Object.assign(this.exports, createBufferExports(process));
+        const {
+            D3DXAssembleShader, D3DXDisassembleShader, D3DXGetShaderInputSemantics, ...constantTableShaders
+        } = createShaderExports(process);
+        Object.assign(this.exports, { D3DXAssembleShader, D3DXDisassembleShader, D3DXGetShaderInputSemantics });
+        // These helpers can retain object state that lacks a snapshot codec.
         const objectExports = {
-            ...createBufferExports(process),
             ...createEffectPoolExports(process),
-            ...createShaderExports(process),
+            ...constantTableShaders,
             ...createCompileShaderExports(process),
             ...createConstantTableExports(),
             ...createFontExports(process),

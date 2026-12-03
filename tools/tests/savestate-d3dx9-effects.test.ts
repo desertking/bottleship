@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
+import { D3dx9 } from "../../src/worker/modules/d3dx9";
+import { savestateParticipants } from "../../src/worker/savestate/participant";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { createEffectExports, resetEffectState, type EffectSavestate, type SavedEffects } from "../../src/worker/modules/d3dx9/effects";
 import { handleForParameter } from "../../src/worker/modules/d3dx9/effect-state";
@@ -69,6 +71,56 @@ test("file effect COM identity and compiled effect values survive D3D9 and D3DX 
         expect(after.state.capture().effects).toEqual([]);
     } finally {
         resetEffectState();
+        rig.off();
+    }
+});
+
+test("a shader assembly buffer with public references survives D3DX restore", async () => {
+    (globalThis as { __noComTrap?: boolean }).__noComTrap = true;
+    const rig = await makeRig();
+    const makeD3dx = () => {
+        const process = System.getInstance().process!;
+        process.thunkGenerator = new ThunkGenerator();
+        process.thunkGenerator.setBaseAddress(0x200000);
+        const d3dx = new D3dx9();
+        d3dx.initialize(process);
+        const off = d3dx.registerSavestate();
+        const participant = savestateParticipants.all().find(item => item.id === "d3dx9")!;
+        const call = (name: string, ...args: number[]) =>
+            d3dx.exports[name]!({ esp: 0x2000 } as never, rig.mem, args);
+        return { call, d3dx, off, participant };
+    };
+    let instance = makeD3dx();
+    try {
+        const source = new TextEncoder().encode("vs_1_1\nmov oPos, v0");
+        rig.mem.set(source, 0x2000);
+        expect(instance.call("D3DXAssembleShader", 0x2000, source.length, 0, 0, 0, 0x2100, 0)).toBe(0);
+        const ptr = rig.u32(0x2100);
+        const payload = instance.call("ID3DXBuffer_GetBufferPointer", ptr) as number;
+        const size = instance.call("ID3DXBuffer_GetBufferSize", ptr) as number;
+        const bytes = rig.mem.slice(payload, payload + size);
+        expect(size).toBeGreaterThan(0);
+        expect(instance.call("ID3DXBuffer_AddRef", ptr)).toBe(2);
+
+        const d3d9 = await capture(rig);
+        const d3dx = throughCodec(await instance.participant.capture({} as never));
+        const ram = snapshotRam(rig);
+        instance.off();
+        instance.d3dx.reset();
+        freshWorker(rig, ram);
+        instance = makeD3dx();
+        await restoreInto(rig, d3d9.saved, d3d9.graph);
+        await instance.participant.restore(d3dx, {} as never);
+
+        expect(instance.call("ID3DXBuffer_GetBufferPointer", ptr)).toBe(payload);
+        expect(instance.call("ID3DXBuffer_GetBufferSize", ptr)).toBe(size);
+        expect(rig.mem.slice(payload, payload + size)).toEqual(bytes);
+        expect(instance.call("ID3DXBuffer_Release", ptr)).toBe(1);
+        expect(instance.call("ID3DXBuffer_Release", ptr)).toBe(0);
+        expect(instance.call("ID3DXBuffer_GetBufferPointer", ptr)).toBe(0);
+    } finally {
+        instance.off();
+        instance.d3dx.reset();
         rig.off();
     }
 });

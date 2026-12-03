@@ -1,4 +1,5 @@
 import { CaptureRefusal } from "../../savestate/object-codecs";
+import { ownsSavedBuffer } from '../d3dx9/buffer';
 import { ownsSavedEffect } from '../d3dx9/effects';
 import type { FieldPolicy } from "../../savestate/participant";
 import { savestateParticipants, stateKeys } from "../../savestate/participant";
@@ -502,9 +503,9 @@ export function captureD3D9(io: Io): D3D9SavedState {
     for (const [ptr] of validators) claim(ptr);
 
     const refs = captureComRefs();
-    // D3DX adopts its effects after this participant restores the devices and resources.
+    // D3DX adopts its objects after this participant restores the devices and resources.
     // They have public counts only and are never D3D9 device children or binding targets.
-    refs.counts = refs.counts.filter(([ptr]) => !ownsSavedEffect(ptr));
+    refs.counts = refs.counts.filter(([ptr]) => !ownsSavedEffect(ptr) && !ownsSavedBuffer(ptr));
     for (const [ptr] of refs.counts) {
         if (!claimed.has(ptr)) {
             const vtable = names.get((Mem.readUint32(ptr) ?? 0) >>> 0);
