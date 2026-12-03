@@ -70,13 +70,24 @@ test("fast demand translation limits dynamic code and invalidates straddling ins
     }
 });
 
-test.each([[undefined], [true]] as const)("a split demand miss uses the selected foreground policy", async enabled => {
-    const flags = globalThis as { __wwtSplitDemandBudget?: boolean };
-    if (enabled === undefined) delete flags.__wwtSplitDemandBudget;
-    else flags.__wwtSplitDemandBudget = enabled;
+test.each([
+    { override: undefined, pool: "busy", bounded: true },
+    { override: undefined, pool: "idle", bounded: true },
+    { override: false, pool: "busy", bounded: false },
+    { override: true, pool: "busy", bounded: true },
+    { override: undefined, pool: "unavailable", bounded: false },
+])("a demand miss uses the selected foreground policy: %j", async ({ override, pool, bounded }) => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
-    const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
+    const flags = globalThis as { __wwtSplitDemandBudget?: boolean };
+    const previous = flags.__wwtSplitDemandBudget;
+    flags.__wwtSplitDemandBudget = override;
+    let machine: BottleShipMachine;
+    try {
+        machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
+    } finally {
+        flags.__wwtSplitDemandBudget = previous;
+    }
     await machine.init();
     try {
         const cpu = machine.newCpu();
@@ -86,8 +97,13 @@ test.each([[undefined], [true]] as const)("a split demand miss uses the selected
         const callee = CODE + 0x80;
         machine.codeEnd = () => CODE + 0x2000;
         machine.canWriteCode = () => false;
-        // The pool is usable but busy, so the foreground budget still applies.
-        Object.assign(machine, { demandCompiler: { available: true, hasIdleWorker: false, dispose() {} } });
+        const submitted: number[] = [];
+        Object.assign(machine, { demandCompiler: {
+            available: pool !== "unavailable",
+            hasIdleWorker: pool === "idle",
+            submit: ({ address }: { address: number }) => submitted.push(address),
+            dispose() {},
+        } });
         memory.set([0xb8, 41, 0, 0, 0, 0xc3], callee);
         memory.set([0xe8, 0, 0, 0, 0, 0x40, 0xc3], CODE);
         view.setInt32(CODE + 1, callee - (CODE + 5), true);
@@ -99,6 +115,7 @@ test.each([[undefined], [true]] as const)("a split demand miss uses the selected
             return view.getUint32(cpu + GPR, true);
         };
         expect(call(callee)).toBe(41);
+        submitted.length = 0;
 
         const foreground: number[][] = [];
         const translate = compiler.translate.bind(compiler);
@@ -107,8 +124,9 @@ test.each([[undefined], [true]] as const)("a split demand miss uses the selected
             return translate(bytes, ...args);
         };
         expect(call(CODE)).toBe(42);
-        expect(foreground).toEqual(enabled ? [[1024, 0]] : [[4096, 1]]);
-        expect(machine.translationStats.bundledCallRegions).toBe(enabled ? 0 : 1);
+        expect(foreground).toEqual(bounded ? [[1024, 0]] : [[4096, 1]]);
+        expect(machine.translationStats.bundledCallRegions).toBe(bounded ? 0 : 1);
+        expect(submitted).toEqual(pool === "idle" ? [CODE] : []);
     } finally {
         machine.dispose();
     }
