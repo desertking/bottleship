@@ -109,7 +109,7 @@ def main():
             patches = patches + [ROOT / name for name in (
                 "abi11-function-regions.patch", "abi11-unit-stack.patch", "abi11-unit-pic.patch",
                 "abi11-unit-nested-inline.patch", "abi11-unit-selective.patch", "abi11-unit-cache-sites.patch", "abi11-unit-early-filter.patch", "abi11-unit-regular-resume.patch",
-                "abi11-unit-fp-bundle.patch", "abi11-unit-state-stack-cost.patch",
+                "abi11-unit-fp-bundle.patch", "abi11-unit-state-stack-cost.patch", "abi11-analysis-work.patch",
             )]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
