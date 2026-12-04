@@ -1,5 +1,5 @@
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
-index 0cfe365..86a4272 100644
+index 0cfe365..7753b59 100644
 --- a/crates/wwt/src/lift.rs
 +++ b/crates/wwt/src/lift.rs
 @@ -231,11 +231,12 @@ pub fn lift_function(
@@ -60,7 +60,7 @@ index 0cfe365..86a4272 100644
          // Non-x87 instructions can alias the stack (MMX and FXRSTOR) or
          // introduce control flow. Restart forwarding at the next x87 run.
 -        self.x87_stack = [None; 8];
-+        if !i.is_jcc_short_or_near() && !i.is_jmp_short_or_near() {
++        if !matches!(m, M::Test | M::Cmp) && !i.is_jcc_short_or_near() && !i.is_jmp_short_or_near() {
 +            self.x87_stack = [None; 8];
 +        }
          match m {
