@@ -86,6 +86,8 @@ export class BottleShipMachine implements WwtMachine {
     readonly stopAddress;
     readonly yieldAddress;
     private preemptedEntry?: number;
+    private translationGeneration = 0;
+    private runningKernel = false;
     private restartAfterSmc: number | undefined;
     private readonly demandBySource = new Map<number, Set<DemandTranslation>>();
     private hotSmcPage = -1;
@@ -425,12 +427,13 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private resumePreempt(cpu: number, eip: number): number {
+        const generation = this.translationGeneration;
         const wroteCode = this.flushSmc(cpu);
         if (this.onPreempt?.(cpu, eip) ?? true) {
             this.preemptedEntry = eip;
             return 1;
         }
-        if (!wroteCode) return 0;
+        if (!wroteCode && (!this.runningKernel || generation === this.translationGeneration)) return 0;
         this.restartAfterSmc = eip;
         return 1;
     }
@@ -452,6 +455,7 @@ export class BottleShipMachine implements WwtMachine {
             this.hotSmcHits = singlePage ? (page === this.hotSmcPage ? this.hotSmcHits + 1 : 1) : 0;
             this.hotSmcPage = singlePage ? page : -1;
         }
+        const generation = this.translationGeneration;
         const wroteCode = this.flushSmc(cpu);
         if (fault === this.abi.fault.SMC_RESUME) {
             this.restartAfterSmc = eip >>> 0;
@@ -503,6 +507,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private unlinkEntries(addresses: Uint32Array, firstSlot: number): void {
+        this.translationGeneration++;
         for (let i = 0; i < addresses.length; i++) {
             const pc = addresses[i];
             const slot = firstSlot + i;
@@ -985,7 +990,8 @@ export class BottleShipMachine implements WwtMachine {
         const boundaries = [];
         for (let p = begin >>> 12; p <= (end - 1) >>> 12; p++) {
             for (const pc of this.entriesByPage.get(p) ?? []) {
-                if (pc >= begin && pc < end) boundaries.push(pc);
+                if (pc < begin || pc >= end) continue;
+                if (!this.isDemandEntry(pc) || !this.functionUnits?.get(this.lookup(pc))) boundaries.push(pc);
             }
         }
         if (this.probeEntry) boundaries.push(this.probeEntry.pc);
@@ -1690,6 +1696,8 @@ export class BottleShipMachine implements WwtMachine {
     run(cpu: number, eip: number): number {
         const depth = this.abi.cpu.CALL_DEPTH;
         const depthWord = (cpu + depth) >>> 2;
+        const wasRunning = this.runningKernel;
+        this.runningKernel = true;
         const savedDepth = this.wallClock && depth !== undefined ? this.words[depthWord] : undefined;
         try {
             for (;;) {
@@ -1718,6 +1726,7 @@ export class BottleShipMachine implements WwtMachine {
                 eip = resume;
             }
         } finally {
+            this.runningKernel = wasRunning;
             if (savedDepth !== undefined) this.words[depthWord] = savedDepth;
         }
     }

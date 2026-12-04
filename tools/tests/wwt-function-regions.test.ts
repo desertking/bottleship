@@ -160,6 +160,9 @@ test("admitted units chain with private state and exit with the actual RET", asy
 
         prepare();
         expect(invoke(2).slice(0, 2)).toEqual([inner, 1]);
+        expect([...regs].slice(0, 2)).toEqual([10, 4]);
+        prepare();
+        expect(invoke(3).slice(0, 2)).toEqual([inner, 1]);
         expect([...regs].slice(0, 2)).toEqual([11, 3]);
 
         // Revoke the active caller while its callee is in a loop safepoint.
@@ -317,6 +320,63 @@ test("guarded public stack entry keeps its ABI across a rejected window", async 
         run(0x54080);
         expect(machine.lookup(stackCode)).toBe(0);
         expect(machine.translationStats.functionRegions).toBe(1);
+    } finally {
+        machine.dispose();
+    }
+});
+
+test("revoking a published loop target during a bundled call resumes the current generation", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const outer = 0x11000, inner = 0x12000, entry = 0x15000, seed = 0x16000;
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const call = (from: number, to: number) => {
+            memory[from] = 0xe8;
+            view.setInt32(from + 1, to - from - 5, true);
+            memory[from + 5] = 0xc3;
+        };
+        call(seed, inner);
+        call(entry, outer);
+        call(outer, inner);
+        memory.set([0x83, 0xc0, 3, 0xc3], outer + 5);
+        memory.set([0x40, 0x49, 0x75, 0xfc, 0xc3], inner);
+        machine.codeEnd = pc => pc < entry ? 0x13000 : (pc & -4096) + 32;
+        machine.canExecute = pc => (pc >= outer && pc < 0x13000) ||
+            (pc >= entry && pc < entry + 32) || (pc >= seed && pc < seed + 32);
+        machine.canWriteCode = () => false;
+        const cpu = machine.newCpu();
+        const regs = new Uint32Array(memory.buffer, cpu + machine.abi.cpu.GPR, 8);
+        const run = (pc: number) => {
+            regs.set([3, 4, 17, 18, stack, 20, 21, 22]);
+            view.setUint32(stack, machine.stopAddress, true);
+            expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+            expect([...regs].slice(2)).toEqual([17, 18, stack + 4, 20, 21, 22]);
+            return regs[0];
+        };
+        const deadline = cpu + machine.abi.cpu.PREEMPT_AT;
+        view.setUint32(deadline, -1, true);
+        expect(run(seed)).toBe(7);
+        const published = machine.lookup(inner);
+        expect(published).toBeGreaterThan(1);
+        expect(run(entry)).toBe(10);
+        expect(machine.lookup(inner)).toBe(published);
+        expect(machine.lookup(outer)).toBeGreaterThan(1);
+        let callbacks = 0;
+        machine.onPreempt = () => {
+            callbacks++;
+            memory[outer + 7] = 9;
+            machine.invalidateTranslationPages(outer >>> 12, (outer >>> 12) + 1);
+            view.setUint32(deadline, -1, true);
+            return false;
+        };
+        view.setUint32(machine.tickAddr, 10, true);
+        view.setUint32(deadline, 9, true);
+        expect(run(entry)).toBe(16);
+        expect(callbacks).toBe(1);
     } finally {
         machine.dispose();
     }
