@@ -1,0 +1,179 @@
+import { expect, test } from "bun:test";
+import { WWT_FUNCTION_REGIONS_ABI11_SHA256 } from "../../src/worker/wwt/cpu-provider";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { WwtCompiler } from "../../src/worker/wwt/translator";
+
+const ram = 4 << 20;
+const target = 0x20ffa;
+const nextPage = 0x21000;
+const caller = 0x24000;
+const alternate = 0x30000;
+const stack = 0x54080;
+
+async function execute(regions: boolean, mode: "loop" | "indirect" | "fault" | "exception" | "preempt" | "invalidate") {
+    const name = regions ? "wwt_abi11_function_regions.wasm" : "wwt_abi11.wasm";
+    const bytes = await Bun.file(new URL("../../public/wwt-provider/" + name, import.meta.url)).arrayBuffer();
+    const compiler = await WwtCompiler.fromBytes(bytes, true);
+    if (regions) expect(compiler.sourceDigest).toBe(WWT_FUNCTION_REGIONS_ABI11_SHA256);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const cpu = machine.newCpu();
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const { GPR, FK, FR, PREEMPT_AT } = machine.abi.cpu;
+        const registers = new Uint32Array(memory.buffer, cpu + GPR, 8);
+        const state = () => ({
+            registers: [...registers],
+            flags: machine.eflags(cpu),
+            stack: [...memory.slice(stack - 12, stack + 4)],
+        });
+        machine.codeEnd = pc => pc < caller ? nextPage + 0x100 :
+            pc < alternate ? caller + 16 : alternate + 16;
+        machine.canExecute = pc => (pc >= (target & -4096) && pc < nextPage + 0x100) ||
+            (pc >= caller && pc < caller + 16) || (pc >= alternate && pc < alternate + 16);
+        machine.canWriteCode = () => false;
+
+        // CALL backwards, then consume EAX and the callee's flags.
+        memory.set([0xe8, 0, 0, 0, 0, 0x83, 0xd0, 0x07, 0xc3], caller);
+        view.setInt32(caller + 1, target - (caller + 5), true);
+        const side = mode === "fault" ? [0x8b, 0x07] : mode === "exception" ? [0x0f, 0x0b] : [0xff, 0xe6];
+        // TEST EDX,EDX; JZ loop; side exit; ADD EAX,ECX; DEC ECX; JNZ loop; RET.
+        memory.set([0x85, 0xd2, 0x74, 0x02, ...side, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0xc3], target);
+        memory.set([0x8d, 0x40, 0x23, 0xc3], alternate); // LEA EAX,[EAX+35]; RET
+        const enterSide = mode === "indirect" || mode === "fault" || mode === "exception";
+        const prepare = () => {
+            registers.set([5, 6, Number(enterSide), 7, stack, 9, alternate, 0]);
+            view.setUint32(cpu + FK, 0, true);
+            view.setUint32(cpu + FR, 0x8d7, true);
+            view.setUint32(cpu + PREEMPT_AT, mode === "preempt" ? 9 : 11, true);
+            view.setUint32(machine.tickAddr, 10, true);
+            view.setUint32(stack, machine.stopAddress, true);
+        };
+        let resume = 0;
+        let paused: ReturnType<typeof state> | undefined;
+        machine.onPreempt = (_cpu, pc) => {
+            resume = pc;
+            paused = state();
+            return true;
+        };
+        const faults: unknown[] = [];
+        machine.onFault = (_cpu, code, pc, info) => {
+            if (code === machine.abi.fault.SMC_CHECK) return undefined;
+            faults.push({ code, pc, info, ...state() });
+            return machine.stopAddress;
+        };
+        prepare();
+        let end = machine.run(cpu, caller);
+        expect(machine.translationStats.functionRegions).toBe(Number(regions));
+        if (mode === "preempt") {
+            expect(end).toBe(machine.yieldAddress);
+            expect(resume).toBe(nextPage);
+            expect(paused?.registers.slice(0, 2)).toEqual([11, 5]);
+            view.setUint32(cpu + PREEMPT_AT, 11, true);
+            end = machine.run(cpu, resume);
+        }
+        expect(end).toBe(machine.stopAddress);
+        expect(faults).toHaveLength(Number(mode === "fault" || mode === "exception"));
+        const first = state();
+        if (mode === "invalidate") {
+            expect(first.registers[0]).toBe(33);
+            const previous = machine.lookup(target);
+            memory[nextPage + 1] = 0xd0; // ADD EAX,EDX instead of ADD EAX,ECX
+            expect(machine.invalidateTranslationPages(nextPage >>> 12, (nextPage >>> 12) + 1)).toBe(true);
+            expect(machine.lookup(target)).toBe(0);
+            prepare();
+            expect(machine.run(cpu, caller)).toBe(machine.stopAddress);
+            expect(machine.lookup(target)).not.toBe(previous);
+            expect(machine.translationStats.functionRegions).toBe(regions ? 2 : 0);
+            expect(registers[0]).toBe(12);
+        }
+        return { first, final: state(), resume, paused, faults };
+    } finally {
+        machine.dispose();
+    }
+}
+
+for (const mode of ["loop", "indirect", "fault", "exception", "preempt", "invalidate"] as const) {
+    test(`demand function region preserves x86 state on ${mode}`, async () => {
+        expect(await execute(true, mode)).toEqual(await execute(false, mode));
+    });
+}
+
+test("admitted units chain with private state and exit with the actual RET", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const outer = 0x11000, inner = 0x16000, entry = 0x1b000;
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const call = (from: number, to: number) => {
+            memory[from] = 0xe8;
+            view.setInt32(from + 1, to - from - 5, true);
+        };
+        machine.codeEnd = pc => (pc & -4096) + 32;
+        machine.canExecute = pc => pc >= 0x10000 && pc < 0x1c000 && (pc & 4095) < 32;
+        machine.canWriteCode = () => false;
+        call(entry, outer);
+        memory[entry + 5] = 0xc3;
+        memory[outer] = 0xf9; // STC
+        call(outer + 1, inner);
+        memory.set([0x83, 0xd0, 7, 0xc3], outer + 6); // ADC EAX,7; RET
+        memory.set([0x40, 0x49, 0x75, 0xfc, 0xc3], inner); // INC EAX; DEC ECX; JNZ; RET
+
+        const cpu = machine.newCpu();
+        const { GPR, FK, FR, PREEMPT_AT } = machine.abi.cpu;
+        const regs = new Uint32Array(memory.buffer, cpu + GPR, 8);
+        const prepare = () => {
+            regs.set([3, 5, 0, 0, stack, 0, 0, 0]);
+            view.setUint32(cpu + FK, 0, true);
+            view.setUint32(cpu + FR, 2, true);
+            view.setUint32(cpu + PREEMPT_AT, -1, true);
+            view.setUint32(stack, machine.stopAddress, true);
+        };
+        prepare();
+        expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+        expect(regs[0]).toBe(16);
+        expect(machine.translationStats.functionRegions).toBe(2);
+
+        // Call the private entry with a CPU structure that still contains
+        // different GPRs. The private callee must consume and return locals.
+        const unitTable = (machine as unknown as { functionUnits: WebAssembly.Table }).functionUnits;
+        const invoke = () => {
+            const unit = unitTable.get(machine.lookup(outer)) as (...args: number[]) => number[];
+            return unit(cpu, 10, 4, 0, 0, stack, 0, 0, 0, 0, 2, 0, 0, 0, machine.stopAddress, 64, 0);
+        };
+        prepare();
+        const matched = invoke();
+        expect(matched.slice(0, 5)).toEqual([machine.stopAddress | 0, 0, 22, 0, 0]);
+        expect(regs[0]).toBe(3);
+
+        const old = machine.lookup(inner);
+        memory.set([0xc7, 0x04, 0x24, 0, 0, 0, 0, 0xc3], inner); // Overwrite [ESP]; RET
+        view.setUint32(inner + 3, entry + 5, true);
+        expect(machine.invalidateTranslationPages(inner >>> 12, (inner >>> 12) + 1)).toBe(true);
+        expect(unitTable.get(old)).toBeNull();
+        prepare();
+        expect(machine.run(cpu, entry)).toBe(machine.stopAddress); // first miss publishes the new callee
+        expect(regs[0]).toBe(3);
+        prepare();
+        const exited = invoke();
+        expect(exited.slice(0, 2)).toEqual([entry + 5, 1]);
+        expect(regs[0]).toBe(10);
+        expect(regs[4]).toBe(stack);
+    } finally {
+        machine.dispose();
+    }
+});
+
+test("the function provider emits identical ordinary demand modules", async () => {
+    const translate = async (name: string) => {
+        const input = await Bun.file(new URL("../../public/wwt-provider/" + name, import.meta.url)).arrayBuffer();
+        const compiler = await WwtCompiler.fromBytes(input, true);
+        const code = Uint8Array.of(0xe8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3);
+        return compiler.translate(code, 0x20000, [], ram);
+    };
+    expect(await translate("wwt_abi11_function_regions.wasm")).toEqual(await translate("wwt_abi11.wasm"));
+});
