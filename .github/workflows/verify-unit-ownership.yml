@@ -17,6 +17,7 @@ jobs:
         with:
           node-version: 22.14.0
       - run: rustup target add wasm32-unknown-unknown
+      - run: node gen/generate_flag_contracts.js
       - run: make -B build/v86.wasm
       - run: node tests/jit-fn-unit-chain.mjs
       - run: node tests/jit-fn-unit.mjs
