@@ -544,20 +544,21 @@ index 0000000..2d46c50
 +    }
 +}
 diff --git a/crates/wwt/src/discover.rs b/crates/wwt/src/discover.rs
-index 7918f16..c408b15 100644
+index 7918f16..9489d65 100644
 --- a/crates/wwt/src/discover.rs
 +++ b/crates/wwt/src/discover.rs
-@@ -111,6 +111,9 @@ pub struct Discovery {
+@@ -111,6 +111,10 @@ pub struct Discovery {
      /// memory operands, `lea`), filled before tables are read without a
      /// bound: a table ends where code refers to the next thing.
      pub data_refs: HashSet<u64>,
-+    /// Discover one demand function. CALL targets are boundaries, and
-+    /// unknown indirect jumps resume through the runtime.
++    /// Publish one demand entry. Discover a bounded number of direct
++    /// callees for inlining and leave indirect jumps to the dispatcher.
 +    pub(crate) single_function: bool,
++    pub(crate) unit_inline_targets: BTreeSet<u64>,
  }
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-@@ -333,12 +336,21 @@ impl Discovery {
+@@ -333,12 +337,29 @@ impl Discovery {
                      FlowControl::Call => {
                          if let Some(t) = branch_target(&inst, 0) {
                              // `call $+5` is a get-PC idiom, not a call.
@@ -566,8 +567,16 @@ index 7918f16..c408b15 100644
 +                                self.functions.insert(t);
 +                                self.leaders.insert(t);
 +                                let seed = self.seed_kinds.entry(t).or_insert(SeedKind::Call);
-+                                if *seed == SeedKind::Call {
-+                                    self.external.insert(t);
++                                if *seed == SeedKind::Call && !self.external.contains(&t)
++                                    && !self.unit_inline_targets.contains(&t)
++                                {
++                                    const MAX_UNIT_INLINE_TARGETS: usize = 4;
++                                    if self.unit_inline_targets.len() < MAX_UNIT_INLINE_TARGETS && src.is_code(t) {
++                                        self.unit_inline_targets.insert(t);
++                                        push(self, t, true);
++                                    } else {
++                                        self.external.insert(t);
++                                    }
 +                                }
 +                            } else {
 +                                push(self, t, t != next);
@@ -582,7 +591,7 @@ index 7918f16..c408b15 100644
                          // dispatch block reached first through a branch)
                          // waits; see below.
 diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
-index 05a5fa9..db71dba 100644
+index 05a5fa9..effe54c 100644
 --- a/crates/wwt/src/translate.rs
 +++ b/crates/wwt/src/translate.rs
 @@ -459,10 +459,14 @@ pub fn translate_region_with_known(
@@ -600,27 +609,47 @@ index 05a5fa9..db71dba 100644
          }
      }
      for &e in entries {
-@@ -521,7 +525,9 @@ fn translate_discovered_reporting(
+@@ -521,7 +525,10 @@ fn translate_discovered_reporting(
              done.insert(entry);
              // Entries outside the decodable region (calls out of a fast-mode
              // window) are reached through the lookup instead.
 -            if !d.insts.contains_key(&entry) {
 +            if !d.insts.contains_key(&entry)
 +                || d.single_function && !matches!(d.seed_kinds.get(&entry), Some(SeedKind::Profile))
++                    && !d.unit_inline_targets.contains(&entry)
 +            {
                  continue;
              }
              let name = names.get(&entry);
-@@ -556,6 +562,12 @@ fn translate_discovered_reporting(
+@@ -556,6 +563,13 @@ fn translate_discovered_reporting(
              }
          }
      }
-+    if d.single_function
-+        && (funcs.len() != 1
-+            || !funcs[0].blocks.iter().any(|b| matches!(b.term, Term::Ret(_))))
-+    {
-+        anyhow::bail!("no reachable return in demand function");
-+    }
++    let unit_entry = if d.single_function {
++        let root = funcs.iter().find(|f| d.seed_kinds.get(&f.entry) == Some(&SeedKind::Profile)
++            && f.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))));
++        Some(root.ok_or_else(|| anyhow::anyhow!("no reachable return in demand function"))?.entry)
++    } else {
++        None
++    };
      let total = funcs.len();
      if let Some(progress) = &mut progress {
          progress(PePhase::Lift, total, 0);
+@@ -595,6 +609,17 @@ fn translate_discovered_reporting(
+             opt::optimize(&mut funcs[i], cfg.opt_level);
+         }
+     }
++    if let Some(entry) = unit_entry {
++        const MAX_INLINE_UNIT_IR: usize = 150;
++        funcs.retain(|f| f.entry == entry ||
++            f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>() <= MAX_INLINE_UNIT_IR);
++        for i in crate::inline::inline_leaves(&mut funcs) {
++            if funcs[i].entry == entry {
++                opt::optimize(&mut funcs[i], cfg.opt_level);
++            }
++        }
++        funcs.retain(|f| f.entry == entry);
++    }
+     funcs.sort_by_key(|f| f.entry);
+     report.functions = funcs.len();
+     report.unsupported.sort();

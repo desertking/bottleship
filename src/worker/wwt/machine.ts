@@ -117,6 +117,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.compiler.codePageBits) {
             for (const page of binding.pages) this.markCodePage(page);
         }
+        this.revokeFunctionUnitsAt(binding.pc);
         const slot = this.lookup(binding.pc);
         if (slot > 1) this.wrapEntry(slot, binding.run);
     }
@@ -132,6 +133,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.disposed) throw new Error("WWT machine has been disposed");
         if (this.probeEntry || this.parkExit?.address === pc) throw new Error("WWT probe entry is already in use");
         this.probeEntry = { pc, decide, dispose };
+        this.revokeFunctionUnitsAt(pc);
         const slot = this.lookup(pc);
         if (slot > 1) this.wrapEntry(slot, decide);
     }
@@ -510,6 +512,21 @@ export class BottleShipMachine implements WwtMachine {
         }
     }
 
+    private revokeFunctionUnitsAt(address: number): void {
+        if (!this.functionUnits) return;
+        const page = address >>> 12;
+        const owners = this.demandBySource.get(page);
+        if (!owners) return;
+        let revoked = false;
+        for (const owner of owners) {
+            if (!owner.functionRegion ||
+                !owner.source.get(page)!.some(range => range.start <= address && address < range.end)) continue;
+            this.unlinkDemand(owner);
+            revoked = true;
+        }
+        if (revoked) this.publishCodeWritePolicy();
+    }
+
     private clearFunctionAdmissions(first: number, end: number): void {
         if (this.unitAdmission) {
             for (let i = 0; i < this.unitAdmission.length; i++) {
@@ -623,6 +640,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.parkExit) this.invalidateParkEntry(this.parkExit.address);
         const binding = { address, publish };
         this.parkExit = binding;
+        this.revokeFunctionUnitsAt(address);
         const slot = this.lookup(address);
         if (slot > 1) this.wrapParkEntry(address, slot);
         return () => {

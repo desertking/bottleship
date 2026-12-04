@@ -128,3 +128,8 @@ RET returns the private state to the caller. A fault, an unresolved
 target, a revoked publication or an unexpected return materializes the
 guest state for ABI 11 dispatch. Back edges also check the existing guest
 preemption deadline.
+
+Up to four direct targets in the read-only source window can be considered
+by the existing leaf inliner. Inlined instructions share their caller's
+source dependencies. Publishing a probe at a covered address revokes the
+unit and makes the probe an external entry in subsequent units.

@@ -200,3 +200,56 @@ test("the function provider emits identical ordinary demand modules", async () =
     };
     expect(await translate("wwt_abi11_function_regions.wasm")).toEqual(await translate("wwt_abi11.wasm"));
 });
+
+test("an inlined leaf shares its caller's source dependencies", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const outer = 0x11000, inner = 0x12000, entry = 0x15000;
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const call = (from: number, to: number) => {
+            memory[from] = 0xe8;
+            view.setInt32(from + 1, to - from - 5, true);
+            memory[from + 5] = 0xc3;
+        };
+        call(entry, outer);
+        call(outer, inner);
+        memory.set([0x83, 0xc0, 7, 0xc3], inner); // ADD EAX,7; RET
+        machine.codeEnd = pc => pc < entry ? 0x13000 : entry + 16;
+        machine.canExecute = pc => (pc >= outer && pc < 0x13000) || (pc >= entry && pc < entry + 16);
+        machine.canWriteCode = () => false;
+        const cpu = machine.newCpu();
+        const regs = new Uint32Array(memory.buffer, cpu + machine.abi.cpu.GPR, 8);
+        const run = () => {
+            regs[0] = 3;
+            regs[4] = stack;
+            view.setUint32(stack, machine.stopAddress, true);
+            expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+            return regs[0];
+        };
+        expect(run()).toBe(10);
+        expect(machine.translationStats.functionRegions).toBe(1);
+        expect(machine.lookup(inner)).toBe(0);
+        const owner = machine.lookup(outer);
+
+        memory[inner + 2] = 11;
+        expect(machine.invalidateTranslationPages(inner >>> 12, (inner >>> 12) + 1)).toBe(true);
+        expect(machine.lookup(outer)).toBe(0);
+        expect(run()).toBe(14);
+        expect(machine.lookup(outer)).not.toBe(owner);
+
+        let observed = 0;
+        machine.setProbeEntry(inner, () => { observed++; return 0; }, () => {});
+        expect(machine.lookup(outer)).toBe(0);
+        // Clear admission as a fresh code generation would. The new
+        // unit must keep the probe PC as an external boundary.
+        machine.invalidateTranslationPages(outer >>> 12, (outer >>> 12) + 1);
+        expect(run()).toBe(14);
+        expect(observed).toBe(1);
+    } finally {
+        machine.dispose();
+    }
+});
