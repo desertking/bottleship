@@ -12,25 +12,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: desertking/v86
-          ref: d0b39dbc8896ed64ed683ebe98a9908de0cb32c5
-      - uses: actions/checkout@v4
-        with:
-          repository: desertking/v86
-          ref: 3e9fd9e6ea9951e6db248dd74b5b4ed529ff52cc
-          path: control
+          ref: c5f768014c01ce129524ea2cc1f341e48e40dbb2
       - uses: actions/setup-node@v4
         with:
           node-version: 22.14.0
       - run: rustup target add wasm32-unknown-unknown
       - run: rustc --edition=2021 --test tests/rust/fn-unit-lifetime.rs -o /tmp/unit-lifetime && /tmp/unit-lifetime
       - run: node gen/generate_flag_contracts.js
-      - run: make -B build/v86.wasm
+      - run: cp build/v86.wasm /tmp/committed.wasm && sha256sum /tmp/committed.wasm
+      - run: make -B build/v86.wasm && sha256sum build/v86.wasm
+      - name: Committed and rebuilt v86.wasm are byte-identical
+        run: cmp /tmp/committed.wasm build/v86.wasm && echo "76912e302cedfc846942c8805cad211165fdecfdb3fb4b0bbf30b4e39ef66ba4  build/v86.wasm" | sha256sum -c
       - uses: actions/upload-artifact@v4
         with:
           name: v86
           path: build/v86.wasm
-      - name: Run existing aggregate control with the original published pair
+      - name: Isolated F.self control
+        run: node tests/jit-fn-unit-self.mjs
+      - name: F.self mutations must fail (1 no invalidation, 4 resume after exit, 8 no active-write exit)
+        run: |
+          for m in 1 4 8; do
+            if node tests/jit-fn-unit-self.mjs --mutation=$m > /tmp/m$m.log 2>&1; then echo "mutation $m passed"; cat /tmp/m$m.log; exit 1; fi
+            echo "mutation $m failed as required:"; grep FAIL /tmp/m$m.log | head -3
+          done
+      - name: Native chain suite
+        run: node tests/jit-fn-unit-chain.mjs
+      - name: Existing aggregate fixture (informational)
         continue-on-error: true
-        run: cd control && node tests/jit-fn-unit.mjs
-      - run: node tests/jit-fn-unit-chain.mjs
-      - run: node tests/jit-fn-unit.mjs
+        run: node tests/jit-fn-unit.mjs
