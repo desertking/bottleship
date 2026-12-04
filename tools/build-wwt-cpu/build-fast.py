@@ -101,7 +101,7 @@ def main():
         if args.memory_execution:
             patches = patches + [ROOT / "abi11-memory-execution.patch"]
         if args.function_regions:
-            patches = patches + [ROOT / "abi11-function-regions.patch"]
+            patches = patches + [ROOT / "abi11-function-regions.patch", ROOT / "abi11-unit-nested-inline.patch"]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:

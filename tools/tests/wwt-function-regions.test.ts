@@ -201,13 +201,14 @@ test("the function provider emits identical ordinary demand modules", async () =
     expect(await translate("wwt_abi11_function_regions.wasm")).toEqual(await translate("wwt_abi11.wasm"));
 });
 
-test("an inlined leaf shares its caller's source dependencies", async () => {
+test("nested inline calls preserve RET targets and share source dependencies", async () => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
     const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
     try {
         await machine.init();
-        const outer = 0x11000, inner = 0x12000, entry = 0x15000;
+        const outer = 0x11000, wrapper = 0x12000, inner = 0x13000, entry = 0x15000;
+        const redirect = 0x16000;
         const memory = new Uint8Array(machine.memory.buffer);
         const view = new DataView(memory.buffer);
         const call = (from: number, to: number) => {
@@ -216,10 +217,12 @@ test("an inlined leaf shares its caller's source dependencies", async () => {
             memory[from + 5] = 0xc3;
         };
         call(entry, outer);
-        call(outer, inner);
+        call(outer, wrapper);
+        call(wrapper, inner);
         memory.set([0x83, 0xc0, 7, 0xc3], inner); // ADD EAX,7; RET
-        machine.codeEnd = pc => pc < entry ? 0x13000 : entry + 16;
-        machine.canExecute = pc => (pc >= outer && pc < 0x13000) || (pc >= entry && pc < entry + 16);
+        machine.codeEnd = pc => pc < entry ? 0x14000 : (pc & -4096) + 16;
+        machine.canExecute = pc => (pc >= outer && pc < 0x14000) ||
+            (pc >= entry && pc < entry + 16) || (pc >= redirect && pc < redirect + 16);
         machine.canWriteCode = () => false;
         const cpu = machine.newCpu();
         const regs = new Uint32Array(memory.buffer, cpu + machine.abi.cpu.GPR, 8);
@@ -232,6 +235,7 @@ test("an inlined leaf shares its caller's source dependencies", async () => {
         };
         expect(run()).toBe(10);
         expect(machine.translationStats.functionRegions).toBe(1);
+        expect(machine.lookup(wrapper)).toBe(0);
         expect(machine.lookup(inner)).toBe(0);
         const owner = machine.lookup(outer);
 
@@ -240,6 +244,18 @@ test("an inlined leaf shares its caller's source dependencies", async () => {
         expect(machine.lookup(outer)).toBe(0);
         expect(run()).toBe(14);
         expect(machine.lookup(outer)).not.toBe(owner);
+
+        // Replace the inner return word. The redirect discards the wrapper's
+        // pending return and continues from the outer caller.
+        memory.set([0xc7, 0x04, 0x24, 0, 0, 0, 0, 0xc3], inner + 3);
+        view.setUint32(inner + 6, redirect, true);
+        memory.set([0x83, 0xc4, 4, 0x83, 0xc0, 40, 0xc3], redirect);
+        expect(machine.invalidateTranslationPages(inner >>> 12, (inner >>> 12) + 1)).toBe(true);
+        expect(run()).toBe(54);
+
+        memory[inner + 3] = 0xc3;
+        expect(machine.invalidateTranslationPages(inner >>> 12, (inner >>> 12) + 1)).toBe(true);
+        expect(run()).toBe(14);
 
         let observed = 0;
         machine.setProbeEntry(inner, () => { observed++; return 0; }, () => {});
