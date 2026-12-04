@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: desertking/v86
-          ref: 09ab2a63e3577da5e14962d7eede6facdd17d34e
+          ref: d0b39dbc8896ed64ed683ebe98a9908de0cb32c5
       - uses: actions/setup-node@v4
         with:
           node-version: 22.14.0
@@ -20,9 +20,9 @@ jobs:
       - run: rustc --edition=2021 --test tests/rust/fn-unit-lifetime.rs -o /tmp/unit-lifetime && /tmp/unit-lifetime
       - run: node gen/generate_flag_contracts.js
       - run: make -B build/v86.wasm
-      - run: node tests/jit-fn-unit-chain.mjs
-      - run: node tests/jit-fn-unit.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: v86
           path: build/v86.wasm
+      - run: node tests/jit-fn-unit-chain.mjs
+      - run: node tests/jit-fn-unit.mjs
