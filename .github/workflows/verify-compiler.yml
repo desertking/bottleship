@@ -13,10 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - candidate: rep-fill
-            revision: 2281f19492682e1412cabb4c0a93c12b490b3a11
-          - candidate: x87-edges
-            revision: c07f5b73aa18a104b70c0bd554922fd1ca885972
+          - candidate: cvtt
+            revision: 84b84ea10ac1c67e50b42b3e95519417024a5481
     steps:
       - uses: actions/checkout@v4
         with:
