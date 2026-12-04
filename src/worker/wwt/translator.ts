@@ -9,6 +9,7 @@ const FLAG_SMC_DEOPT = 1 << 10;
 const FLAG_STAGED_RELAXED_X87 = 1 << 12;
 const FLAG_GUEST_OFFSET = 1 << 13;
 const FLAG_SHARED_STAGED_HELPERS = 1 << 14;
+const FLAG_FUNCTION_REGION = 1 << 15;
 const FLAG_MEM_TRAPS = 1 << 4;
 const FLAG_STRICT_X87 = 1 << 11;
 // ABI 11 uses bit 12 for compare lowering. ABI 12 uses it for the staged x87 mode.
@@ -74,6 +75,7 @@ interface TranslatorExports {
     wwt_x87_eval?(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): bigint;
     wwt_x87_result?(): number;
     wwt_abi(): number;
+    wwt_function_regions_version?(): number;
     wwt_indirect_cache?(): void;
     wwt_code_page_bits?(): void;
     wwt_guest_offset_version?(): number;
@@ -93,6 +95,7 @@ export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
     readonly codePageBits: boolean;
+    readonly supportsFunctionRegions: boolean;
     get supportsIndirectCache(): boolean { return typeof this.wasm.wwt_indirect_cache === "function"; }
     readonly cacheId: string;
     private wasm: TranslatorExports;
@@ -106,6 +109,7 @@ export class WwtCompiler {
         private readonly inlinePageWalk: boolean, readonly sourceDigest: string, readonly relaxedX87: boolean,
         private readonly peProgress?: PeProgressSink, variantCacheId?: string, readonly compactX87Compare = false) {
         this.wasm = this.instantiate();
+        this.supportsFunctionRegions = this.wasm.wwt_function_regions_version?.() === 1;
         this.codePageBits = typeof this.wasm.wwt_code_page_bits === "function";
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
         this.cacheId = this.abi.version === 11 ? variantCacheId ?? sourceDigest : sourceDigest;
@@ -119,13 +123,13 @@ export class WwtCompiler {
         return compiler;
     }
 
-    static async load(url: string, flatRam = false, inlinePageWalk = false, relaxedX87 = false, compactX87Compare = false): Promise<WwtCompiler> {
+    static async load(url: string, flatRam = false, inlinePageWalk = false, relaxedX87 = false, compactX87Compare = false, ordinaryProviderDigest?: string): Promise<WwtCompiler> {
         const response = await fetch(url);
         if (!response.ok) throw new Error(`WWT CPU compiler: HTTP ${response.status} at ${url}`);
-        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk, relaxedX87, compactX87Compare);
+        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk, relaxedX87, compactX87Compare, ordinaryProviderDigest);
     }
 
-    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false, relaxedX87 = false, compactX87Compare = false): Promise<WwtCompiler> {
+    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false, relaxedX87 = false, compactX87Compare = false, ordinaryProviderDigest?: string): Promise<WwtCompiler> {
         const [module, digest] = await Promise.all([
             WebAssembly.compile(bytes), crypto.subtle.digest("SHA-256", bytes),
         ]);
@@ -134,8 +138,9 @@ export class WwtCompiler {
         const sourceDigest = hex(digest);
         // A pretranslated package must use the same lowering switches as demand translation.
         const variant = `${compactX87Compare ? "x87-compact-compare:" : ""}${relaxedX87 ? "" : "x87-strict:"}`;
+        const codeDigest = ordinaryProviderDigest ?? sourceDigest;
         const variantCacheId = variant ? hex(await crypto.subtle.digest(
-            "SHA-256", new TextEncoder().encode(variant + sourceDigest))) : undefined;
+            "SHA-256", new TextEncoder().encode(variant + codeDigest))) : codeDigest;
         return new WwtCompiler(module, flatRam, inlinePageWalk, sourceDigest, relaxedX87, undefined, variantCacheId, compactX87Compare);
     }
 
@@ -178,7 +183,7 @@ export class WwtCompiler {
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
         guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false,
-        callEntries: number[] = [], explicitMemoryChecks = false): Uint8Array<ArrayBuffer> {
+        callEntries: number[] = [], explicitMemoryChecks = false, functionEntry?: number): Uint8Array<ArrayBuffer> {
         if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
             throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
         }
@@ -192,7 +197,7 @@ export class WwtCompiler {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             const base = BigInt(address);
-            args.setBigUint64(0, base, true);
+            args.setBigUint64(0, BigInt(functionEntry ?? address), true);
             // The ABI uses u64 entries. Known x86 addresses only occupy the low word.
             const furtherEntries = callEntries.length ? [...callEntries, ...known] : known;
             for (let index = 0; index < furtherEntries.length; index++) {
@@ -203,7 +208,8 @@ export class WwtCompiler {
             const baseFlags = this.flags(guestLimit, guestMmio);
             const flags = (callEntries.length || explicitMemoryChecks ? baseFlags & ~FLAG_MEM_TRAPS : baseFlags) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
                 | (relocatedRam && this.relaxedX87 ? FLAG_STAGED_RELAXED_X87 : 0)
-                | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0);
+                | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0)
+                | (functionEntry === undefined ? 0 : FLAG_FUNCTION_REGION);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, base, entries, entryCount,
                 entries + entryCount * 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);

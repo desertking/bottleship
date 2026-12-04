@@ -54,6 +54,7 @@ function wwtCpuAssets(): Plugin {
         path.join(bundled, "wwt_abi11_ic.wasm"),
         path.join(bundled, "wwt_abi11_page_bits.wasm"),
         path.join(bundled, "wwt_abi11_memory.wasm"),
+        path.join(bundled, "wwt_abi11_function_regions.wasm"),
         path.join(bundled, "wwt_abi11_pe_compact.wasm"),
         path.join(process.env.BS_WWT_PROVIDER_DIR ?? bundled, "wwt_wasm.wasm"),
       ];

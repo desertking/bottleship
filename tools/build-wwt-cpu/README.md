@@ -113,3 +113,18 @@ The [binary64 operand patch](abi11-x87-binary64-operands.patch) forwards exact o
 The [binary32 load and multiply patch](abi11-x87-f32-load-product.patch) encodes FLD m32 using the promoted operand bits directly. A product of two finite binary32 operands fits exactly in binary64. The compiler reuses that fact for operand checks, precision flags and rounding while keeping the extended fallback at the binary32 exponent boundaries.
 
 The [fast FPATAN evaluator](wwt-x87-atan.h) reduces ordinary finite operands to a shorter binary128 series. The original evaluator handles special operands, small ratios and results near an extended-precision rounding boundary.
+
+Set `__wwtFunctionRegions=true` before launch to try demand function regions.
+Build the isolated ABI 11 provider using `--function-regions`. The WWT miss
+path checks for a committed direct CALL at the return address and bounds
+the initial analysis. It follows the callee's direct branches and loops.
+Ordinary demand modules and their cache identity are shared with the
+standard provider.
+
+The public entry has the ABI 11 dispatcher type. Direct calls between
+published units pass the eight integer registers, the five lazy-flag
+values and the remaining budget through a private Wasm table. A matching
+RET returns the private state to the caller. A fault, an unresolved
+target, a revoked publication or an unexpected return materializes the
+guest state for ABI 11 dispatch. Back edges also check the existing guest
+preemption deadline.
