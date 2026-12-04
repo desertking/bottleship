@@ -53,6 +53,7 @@ export class BottleShipMachine implements WwtMachine {
     readonly table = new WebAssembly.Table({initial: 2, element: "anyfunc"});
     readonly stopAddress;
     readonly yieldAddress;
+    private preemptedEntry?: number;
     private restartAfterSmc: number | undefined;
     private hotSmcPage = -1;
     private hotSmcHits = 0;
@@ -192,7 +193,10 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumePreempt(cpu: number, eip: number): number {
         const wroteCode = this.flushSmc(cpu);
-        if (this.onPreempt?.(cpu, eip) ?? true) return 1;
+        if (this.onPreempt?.(cpu, eip) ?? true) {
+            this.preemptedEntry = eip;
+            return 1;
+        }
         if (!wroteCode) return 0;
         this.restartAfterSmc = eip;
         return 1;
@@ -434,12 +438,34 @@ export class BottleShipMachine implements WwtMachine {
         }
         const start = performance.now();
         let wasm: Uint8Array<ArrayBuffer>;
+        let base = address;
+        if (this.preemptedEntry === address) {
+            this.preemptedEntry = undefined;
+            const page = address >>> 12;
+            const pageEnd = (page + 1) * PAGE;
+            if (this.abi.version === 11 && !this.isWritableCodePage(page)
+                && (!this.parkExit || this.parkExit.address >>> 12 !== page) && this.bytes[address] === 0xe8
+                && address + 5 <= Math.min(end, pageEnd)) {
+                const relative = new DataView(this.bytes.buffer, this.bytes.byteOffset + address + 1, 4).getInt32(0, true);
+                const target = (address + 5 + relative) >>> 0;
+                if (target < address && address - target <= 1024 && target >>> 12 === page
+                    && this.lookup(target) && this.canExecute?.(target) && this.codeEnd?.(target) === codeEnd) {
+                    base = target;
+                    end = Math.min(end, pageEnd);
+                    known = known.filter(pc => pc < end);
+                }
+            }
+        }
         for (;;) {
             try {
-                wasm = this.compiler.translate(this.bytes.subarray(address, end), address, known,
-                    this.guestLimit, this.guestMmio, this.regionOpt);
+                wasm = this.compiler.translate(this.bytes.subarray(base, end), address, known,
+                    this.guestLimit, this.guestMmio, this.regionOpt, base);
                 break;
             } catch (error) {
+                if (base !== address) {
+                    base = address;
+                    continue;
+                }
                 if (!(error instanceof WwtTranslationStackOverflow)) throw error;
                 // Bound the compiler's recursive CFG walk. The shortest retry
                 // still has room to decode a complete x86 instruction.
