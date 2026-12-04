@@ -163,7 +163,7 @@ index 26f0f05..f3c1d1f 100644
              Op::Eflags => write!(f, "eflags"),
              Op::RoundPc { single, value } => {
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
-index 0cfe365..f4f553a 100644
+index 0cfe365..64269b6 100644
 --- a/crates/wwt/src/lift.rs
 +++ b/crates/wwt/src/lift.rs
 @@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -191,14 +191,14 @@ index 0cfe365..f4f553a 100644
      /// Emit null-region/guest-limit checks on accesses the translator cannot
      /// prove valid.
      pub mem_checks: bool,
-@@ -100,6 +102,7 @@ pub struct LiftConfig {
- 
+@@ -101,6 +103,7 @@ pub struct LiftConfig {
  impl Default for LiftConfig {
      fn default() -> Self {
-+            rep_fill_limit: None,
          LiftConfig {
++            rep_fill_limit: None,
              mem_checks: true,
              smc_checks: true,
+             strict_ordering: false,
 @@ -3342,12 +3345,30 @@ impl<'a> Lifter<'a> {
                  let same = self.wop(BinOp::I32Eq, w, rep_, v);
                  self.bin(BinOp::I32And, fwd, same)
