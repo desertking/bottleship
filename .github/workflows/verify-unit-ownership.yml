@@ -1,0 +1,26 @@
+name: Verify function unit lifetime
+on:
+  push:
+    branches: [ci/verify-abi11-preparation]
+    paths: [.github/workflows/verify-unit-ownership.yml]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: desertking/v86
+          ref: 23d81111ee38d96b66c29de1140cb21c20e78f8d
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+      - run: rustup target add wasm32-unknown-unknown
+      - run: make -B build/v86.wasm
+      - run: node tests/jit-fn-unit-chain.mjs
+      - run: node tests/jit-fn-unit.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v86
+          path: build/v86.wasm
