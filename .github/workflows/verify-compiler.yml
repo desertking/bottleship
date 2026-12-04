@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - ci/verify-abi11-preparation
+    paths: [.github/workflows/verify-compiler.yml]
 permissions:
   contents: read
 jobs:

@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: desertking/v86
-          ref: 80de3b28593e07dafda2232b32779ef307398c58
+          ref: 09ab2a63e3577da5e14962d7eede6facdd17d34e
       - uses: actions/setup-node@v4
         with:
           node-version: 22.14.0
