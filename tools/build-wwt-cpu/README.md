@@ -21,7 +21,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `ba5883c40edb38e54edf53922d6e5ef7506216c1bd2f155d08466d4c33f8875b`.
+The shipped fast compiler SHA-256 is `959d6bb10f39b97a8f30db0522dc75e14720094c16400edd9dab03ccb1fc5c9d`.
 
 Set `__wwtCompactX87Compare=true` before launch to try the compact status-bit
 lowering for relaxed x87 comparisons in ABI 11. Demand and PE translations
@@ -48,12 +48,34 @@ Within a relaxed x87 block, the compiler skips repeated writes of zero to
 an already invalid extended slot and repeated invalidation of the exact
 integer shadow. FXCH still exchanges raw shadow values. Slots are tracked
 relative to the block's initial TOP, and state updates remain visible at
-faults and exits.
+faults and exits. Absolute reads within fixed flat guest RAM can keep x87
+writes pending until the next observer. The default binary64 path also keeps its values in
+floating-point registers when the 24-bit precision adjustment is inactive.
+The rounding instructions reuse the block's control bits until the control
+word or MXCSR is written. The integer conversion itself handles truncation
+in the toward-zero mode. Directed SSE rounding also honors MXCSR's
+denormals-are-zero mode. Branches after an x87 status transfer through
+`FNSTSW AX` and `SAHF` can consume the floating-point predicates directly.
 SSE float-to-integer conversions use typed scalar loads and Wasm truncation.
 Packed conversions repair positive overflow and unordered results with a
 SIMD bit selection. The new digest identifies matching Demand and PE
 packages. The older pinned experiment builds keep their original compiler
 patch stack.
+
+The default fast compiler can carry relaxed x87 slots through forward edges
+with one predecessor. Joins, loop headers, calls and external exits retain
+the normal publication path.
+Common casts that temporarily set the x87 control word favor the
+toward-zero path after checking the actual loaded control word.
+SSE rounding and DAZ bits are reused until an MXCSR write or block exit.
+
+When the browser validates signed relaxed SIMD truncation, CVTT to i32
+repairs NaN and positive overflow before the Wasm conversion. Other hosts
+use the saturating lowering. A block with repeated affine CVTT accesses
+can check guest bounds and destination code pages once. The existing
+sequence handles every rejected range and still reports its own faults
+and code writes. Demand and PE translation keys include the capability flags. Offline warm
+packages keep the portable flags and the default compiler ID.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 

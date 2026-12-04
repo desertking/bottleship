@@ -93,6 +93,11 @@ def main():
                 "abi11-sse-trunc.patch",
                 "abi11-x87-relaxed-slot-writes.patch",
             )]
+            if not args.memory_execution:
+                patches = patches + [
+                    ROOT / "abi11-fp-rounding-stack.patch",
+                    ROOT / "abi11-fp-carry.patch",
+                ]
         if args.memory_execution:
             patches = patches + [ROOT / "abi11-memory-execution.patch"]
         for patch in patches:

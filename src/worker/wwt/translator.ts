@@ -1,5 +1,7 @@
 import type { WwtAbi } from "./cpu-provider";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
+// Bit 5 selects SIMD CVTT in ABI 11 and guest MMIO in ABI 12.
+const FLAG_SIMD_CVTT = 1 << 5;
 const FLAG_GUEST_MMIO = 1 << 5;
 const FLAG_FLAT_RAM = 1 << 6;
 const FLAG_PAGE_LOCAL_PE = 1 << 7;
@@ -62,6 +64,19 @@ function canMapWasmTrap(): boolean {
     return supportsTrapOffsets = false;
 }
 
+// @transient(host Wasm feature, shared by compiler instances)
+let supportsSimdCvtt: boolean | undefined;
+function canUseSimdCvtt(module: WebAssembly.Module): boolean {
+    if (!WebAssembly.Module.exports(module).some(({ name }) => name === "wwt_simd_cvtt")) return false;
+    // (func (param v128) (result v128) local.get 0
+    //     i32x4.relaxed_trunc_f32x4_s i32x4.relaxed_trunc_f64x2_s_zero)
+    return supportsSimdCvtt ??= WebAssembly.validate(Uint8Array.of(
+        0, 97, 115, 109, 1, 0, 0, 0,
+        1, 6, 1, 0x60, 1, 0x7b, 1, 0x7b, 3, 2, 1, 0,
+        10, 12, 1, 10, 0, 0x20, 0, 0xfd, 0x81, 0x02, 0xfd, 0x83, 0x02, 0x0b,
+    ));
+}
+
 type TranslatePe = (file: number, length: number, profile: number, profileCount: number,
     optLevel: number, flags: number) => number;
 type PeProgressSink = (phase: number, completed: number, total: number) => void;
@@ -93,6 +108,7 @@ export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
     readonly codePageBits: boolean;
+    private readonly simdCvtt: boolean;
     get supportsIndirectCache(): boolean { return typeof this.wasm.wwt_indirect_cache === "function"; }
     readonly cacheId: string;
     private wasm: TranslatorExports;
@@ -110,6 +126,7 @@ export class WwtCompiler {
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
         this.cacheId = this.abi.version === 11 ? variantCacheId ?? sourceDigest : sourceDigest;
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
+        this.simdCvtt = this.abi.version === 11 && canUseSimdCvtt(module);
     }
 
     static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink,
@@ -144,11 +161,17 @@ export class WwtCompiler {
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
             return fixedLimit | (this.relaxedX87 ? 0 : FLAG_STRICT_X87) | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+                | (this.simdCvtt ? FLAG_SIMD_CVTT : 0)
                 | (this.abi.fault.SMC_CHECK !== undefined ? FLAG_SMC_DEOPT : 0) | (this.compactX87Compare ? FLAG_COMPACT_X87_COMPARE : 0);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
             | (this.abi.fault.SMC_RESUME !== undefined ? FLAG_SMC_DEOPT : 0);
+    }
+
+    /** Offline warm packages use standard SIMD, even on a relaxed SIMD host. */
+    portableFlags(flags: number): number {
+        return this.abi.version === 11 ? (flags & ~FLAG_SIMD_CVTT) >>> 0 : flags;
     }
 
     private bindX87Functions(exports: TranslatorExports, functions: WebAssembly.Table): void {

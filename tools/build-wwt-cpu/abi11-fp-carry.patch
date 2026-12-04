@@ -1,0 +1,982 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 7a6c768..1d48bc6 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -26,6 +26,10 @@ const FLAG_NO_SMC_CHECKS: u32 = 2;
+ const FLAG_X64: u32 = 4;
+ const FLAG_MEM64: u32 = 8;
+ const FLAG_MEM_TRAPS: u32 = 16;
++const FLAG_SIMD_CVTT: u32 = 1 << 5;
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wwt_simd_cvtt() {}
+ const FLAG_SMC_DEOPT: u32 = 1 << 10;
+ const FLAG_STRICT_X87: u32 = 1 << 11;
+ 
+@@ -41,6 +45,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
+     cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
+     cfg.lift.relaxed_x87 = flags & FLAG_STRICT_X87 == 0;
++    cfg.lift.simd_cvtt = flags & FLAG_SIMD_CVTT != 0;
+     let mode = if flags & FLAG_X64 != 0 {
+         wwt::ir::Mode::X64
+     } else {
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index dd91b5a..4fa7bbc 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -14,6 +14,8 @@
+ #[path = "codegen/x87.rs"]
+ mod x87;
+ 
++mod cvtt_window;
++
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+ 
+@@ -760,6 +762,7 @@ struct FnGen<'g, 'a> {
+     x87_pc24_local: Option<u32>,
+     x87_pc24_cached: bool,
+     x87_cw_stable: bool,
++    cvtt_window: bool,
+     /// Scratch address in the memory's address type.
+     tmp_ma: u32,
+     label_local: u32,
+@@ -837,6 +840,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             x87_pc24_local: None,
+             x87_pc24_cached: false,
+             x87_cw_stable: false,
++            cvtt_window: false,
+             tmp_ma: 0,
+             label_local: 0,
+             lifted: n,
+@@ -1905,13 +1909,95 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     // ---- Instructions ----------------------------------------------------------
+ 
+     fn block_body(&mut self, b: BlockId) {
++        let blk = &self.f.blocks[b as usize];
++        if let Some(windows) = self.cvtt_windows(blk) {
++            let scope = (self.facts_tree.len(), self.alias_tree.len());
++            self.emit_cvtt_window(&windows);
++            self.emit(W::If(BlockType::Empty));
++            self.cvtt_window = true;
++            self.block_body_inner(b, false);
++            self.cvtt_window = false;
++            self.facts_tree.truncate(scope.0);
++            self.alias_tree.truncate(scope.1);
++            self.emit(W::Else);
++            self.block_body_inner(b, false);
++            self.facts_tree.truncate(scope.0);
++            self.alias_tree.truncate(scope.1);
++            self.emit(W::End);
++        } else {
++            self.block_body_inner(b, true);
++        }
++    }
++
++    fn cvtt_windows(&self, block: &Block) -> Option<Vec<cvtt_window::Window>> {
++        if self.smc_pending.is_none() || !self.m.cfg.mem_checks
++            || self.m.cfg.guest_limit? < NULL_LIMIT + 4096
++        {
++            return None;
++        }
++        cvtt_window::find(self.f, block)
++    }
++
++    fn emit_cvtt_window_address(&mut self, base: Option<V>, offset: u32) {
++        if let Some(base) = base {
++            self.get(base);
++            if offset != 0 {
++                self.emit(W::I32Const(offset as i32));
++                self.emit(W::I32Add);
++            }
++        } else {
++            self.emit(W::I32Const(offset as i32));
++        }
++    }
++
++    /// Check only addresses and code ownership. A failure falls through to the
++    /// regular block before any x86 instruction has taken effect.
++    fn emit_cvtt_window(&mut self, windows: &[cvtt_window::Window]) {
++        let result = self.tmp_map;
++        let addr = self.tmp_i32b;
++        let limit = self.m.cfg.guest_limit.unwrap();
++        self.emit(W::I32Const(0));
++        self.emit(W::LocalSet(result));
++        self.emit(W::Block(BlockType::Empty));
++        self.emit(W::LocalGet(self.smc_pending.unwrap()));
++        self.emit(W::BrIf(0));
++        for window in windows {
++            let (start, span) = window.bounds();
++            self.emit_cvtt_window_address(window.base, start);
++            self.emit(W::I32Const(NULL_LIMIT as i32));
++            self.emit(W::I32Sub);
++            self.emit(W::I32Const((limit - NULL_LIMIT - span) as i32));
++            self.emit(W::I32GtU);
++            self.emit(W::BrIf(0));
++            if let Some((start, span)) = window.write_bounds() {
++                self.emit_cvtt_window_address(window.base, start);
++                self.emit(W::LocalSet(addr));
++                self.store_map_byte(addr);
++                self.emit(W::LocalGet(addr));
++                self.emit(W::I32Const(span as i32 - 1));
++                self.emit(W::I32Add);
++                self.emit(W::LocalSet(addr));
++                self.store_map_byte(addr);
++                self.emit(W::I32Or);
++                self.emit(W::I32Const(store_map::CODE as i32));
++                self.emit(W::I32And);
++                self.emit(W::BrIf(0));
++            }
++        }
++        self.emit(W::I32Const(1));
++        self.emit(W::LocalSet(result));
++        self.emit(W::End);
++        self.emit(W::LocalGet(result));
++    }
++
++    fn block_body_inner(&mut self, b: BlockId, defer_condition: bool) {
+         let blk = &self.f.blocks[b as usize];
+         let trace = opt::dirty_trace(blk, self.a.dirty_in[b as usize]);
+         self.facts_local.clear();
+         self.alias.clear();
+         self.cur_block = b;
+         self.x87_prepare_block(blk);
+-        let deferred = self.stackify(blk);
++        let deferred = self.stackify(blk, defer_condition);
+         for (k, inst) in blk.insts.iter().enumerate() {
+             if deferred[k] {
+                 self.pending
+@@ -2512,6 +2598,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.get(*cond);
+                 self.emit(W::Select);
+             }
++            Op::Load { addr, mem } if self.cvtt_window && mem.space == Space::Guest => {
++                self.get(*addr);
++                self.emit(load_instr(ty.unwrap(), mem, false));
++            }
++            Op::Store { addr, val, mem } if self.cvtt_window && mem.space == Space::Guest => {
++                self.get(*addr);
++                self.get(*val);
++                self.emit(store_instr(self.f.ty(*val), mem, false));
++            }
++            Op::SmcBarrier(_) if self.cvtt_window => {}
+             Op::Load { addr, mem }
+                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
+             {
+@@ -2750,8 +2846,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+             Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
+             Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
+-            Op::RoundIntegral { value, mode, mxcsr, packed_f32, defer_truncation } =>
+-                self.round_integral(*value, *mode, *mxcsr, *packed_f32, *defer_truncation, ty.unwrap()),
++            Op::RoundIntegral { value, mode, daz, packed_f32, defer_truncation, trunc_first } =>
++                self.round_integral(*value, *mode, *daz, *packed_f32, *defer_truncation, *trunc_first, ty.unwrap()),
+             Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
+                 // `select` evaluates all operands. Keep binary64 conversion
+                 // in the fallback branch when the register already has F80 data.
+@@ -2887,7 +2983,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     }
+ 
+     /// Marks the instructions of a block that are emitted at their use.
+-    fn stackify(&self, blk: &Block) -> Vec<bool> {
++    fn stackify(&self, blk: &Block, defer_condition: bool) -> Vec<bool> {
+         let n = blk.insts.len();
+         let mut deferred = vec![false; n];
+         let one_use = |v: V| {
+@@ -2920,8 +3016,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+             cursor
+         }
+-        if let Term::Branch { cond, .. } = blk.term {
+-            claim(blk, &mut deferred, &one_use, &[cond], true, n);
++        if defer_condition {
++            if let Term::Branch { cond, .. } = blk.term {
++                claim(blk, &mut deferred, &one_use, &[cond], true, n);
++            }
+         }
+         for c in (0..n).rev() {
+             if deferred[c] {
+@@ -3296,8 +3394,10 @@ fn vun_instr(op: VUn) -> W<'static> {
+         F64x2Trunc => W::F64x2Trunc,
+         F32x4ConvertI32x4S => W::F32x4ConvertI32x4S,
+         I32x4TruncSatF32x4S => W::I32x4TruncSatF32x4S,
++        I32x4RelaxedTruncF32x4S => W::I32x4RelaxedTruncF32x4S,
+         F64x2ConvertLowI32x4S => W::F64x2ConvertLowI32x4S,
+         I32x4TruncSatF64x2SZero => W::I32x4TruncSatF64x2SZero,
++        I32x4RelaxedTruncF64x2SZero => W::I32x4RelaxedTruncF64x2SZero,
+         F32x4DemoteF64x2Zero => W::F32x4DemoteF64x2Zero,
+         F64x2PromoteLowF32x4 => W::F64x2PromoteLowF32x4,
+         I16x8ExtAddPairwiseI8x16U => W::I16x8ExtAddPairwiseI8x16U,
+diff --git a/crates/wwt/src/codegen/cvtt_window.rs b/crates/wwt/src/codegen/cvtt_window.rs
+new file mode 100644
+index 0000000..5ea3c60
+--- /dev/null
++++ b/crates/wwt/src/codegen/cvtt_window.rs
+@@ -0,0 +1,161 @@
++//! Guard the affine source and destination ranges of a conversion block.
++
++use std::collections::HashMap;
++
++use crate::ir::{BinOp, Block, Function, Helper, Mode, Op, Space, Ty, VUn, VecOp, EAX, EDI, V};
++
++const PAGE_SIZE: i32 = 4096;
++
++#[derive(Clone, Copy)]
++struct Address {
++    base: Option<V>,
++    offset: u32,
++}
++
++impl Address {
++    fn add(self, offset: u32) -> Self {
++        Self {
++            offset: self.offset.wrapping_add(offset),
++            ..self
++        }
++    }
++}
++
++pub(super) struct Window {
++    pub base: Option<V>,
++    origin: u32,
++    start: i32,
++    end: i32,
++    writes: Option<(i32, i32)>,
++}
++
++impl Window {
++    fn include(&mut self, offset: u32, size: u8, write: bool) -> Option<()> {
++        let start = offset.wrapping_sub(self.origin) as i32;
++        if !(-PAGE_SIZE..=PAGE_SIZE).contains(&start) {
++            return None;
++        }
++        let end = start + i32::from(size);
++        self.start = self.start.min(start);
++        self.end = self.end.max(end);
++        if self.end - self.start > PAGE_SIZE {
++            return None;
++        }
++        if write {
++            self.writes = Some(match self.writes {
++                Some((lo, hi)) => (lo.min(start), hi.max(end)),
++                None => (start, end),
++            });
++        }
++        Some(())
++    }
++
++    pub(super) fn bounds(&self) -> (u32, u32) {
++        (
++            self.origin.wrapping_add(self.start as u32),
++            (self.end - self.start) as u32,
++        )
++    }
++
++    pub(super) fn write_bounds(&self) -> Option<(u32, u32)> {
++        self.writes
++            .map(|(lo, hi)| (self.origin.wrapping_add(lo as u32), (hi - lo) as u32))
++    }
++}
++
++pub(super) fn find(function: &Function, block: &Block) -> Option<Vec<Window>> {
++    if function.mode != Mode::X86
++        || function.mem64
++        || block
++            .insts
++            .iter()
++            .filter(|inst| {
++                matches!(
++                    inst.op,
++                    Op::Vec(
++                        VecOp::Un(VUn::I32x4RelaxedTruncF32x4S | VUn::I32x4RelaxedTruncF64x2SZero),
++                        _
++                    )
++                )
++            })
++            .take(4)
++            .count()
++            != 4
++    {
++        return None;
++    }
++
++    let mut addresses = HashMap::new();
++    let mut windows: Vec<Window> = Vec::new();
++    let mut accesses = 0;
++    for inst in &block.insts {
++        let address = |v| {
++            addresses.get(&v).copied().unwrap_or_else(|| {
++                (EAX..=EDI).contains(&v).then_some(Address {
++                    base: Some(v),
++                    offset: 0,
++                })
++            })
++        };
++        match inst.op {
++            Op::Load { addr, mem } | Op::Store { addr, mem, .. } => {
++                if mem.space != Space::Guest || mem.atomic || mem.offset != 0 || mem.size == 0 {
++                    return None;
++                }
++                let addr = address(addr)?.add(mem.offset);
++                let write = matches!(inst.op, Op::Store { .. });
++                let index = windows.iter().position(|window| window.base == addr.base);
++                let window = if let Some(index) = index {
++                    &mut windows[index]
++                } else {
++                    windows.push(Window {
++                        base: addr.base,
++                        origin: addr.offset,
++                        start: 0,
++                        end: 0,
++                        writes: None,
++                    });
++                    windows.last_mut().unwrap()
++                };
++                window.include(addr.offset, mem.size, write)?;
++                accesses += 1;
++            }
++            Op::Const(_)
++            | Op::Copy(_)
++            | Op::Un(..)
++            | Op::Select { .. }
++            | Op::Vec(..)
++            | Op::FaultIf { .. }
++            | Op::CallHelper(Helper::EvalCond | Helper::Eflags, _)
++            | Op::SmcBarrier(_) => {}
++            Op::Bin(op, ..) if !op.can_trap() => {}
++            _ => return None,
++        }
++        if let Some(dst) = inst.dst.filter(|&dst| function.ty(dst) == Ty::I32) {
++            let value = match inst.op {
++                Op::Const(n) => Some(Address {
++                    base: None,
++                    offset: n as u32,
++                }),
++                Op::Copy(v) => address(v),
++                Op::Bin(BinOp::I32Add, a, b) => {
++                    let a = address(a);
++                    let b = address(b);
++                    match (a, b) {
++                        (Some(a), Some(b)) if a.base.is_none() => Some(b.add(a.offset)),
++                        (Some(a), Some(b)) if b.base.is_none() => Some(a.add(b.offset)),
++                        _ => None,
++                    }
++                }
++                Op::Bin(BinOp::I32Sub, a, b) => address(a)
++                    .zip(address(b))
++                    .and_then(|(a, b)| b.base.is_none().then(|| a.add(b.offset.wrapping_neg()))),
++                _ => None,
++            };
++            addresses.insert(dst, value);
++        }
++    }
++
++    // Only duplicate a block when the entry guards replace repeated checks.
++    (accesses >= windows.len() * 4 && (1..=4).contains(&windows.len())).then_some(windows)
++}
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index 95bf097..80b05c6 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -178,7 +178,7 @@ impl FnGen<'_, '_> {
+         self.emit(W::End);
+     }
+ 
+-    pub(super) fn round_integral(&mut self, value: V, mode: V, mxcsr: Option<V>, packed_f32: bool, defer_truncation: bool, ty: Ty) {
++    pub(super) fn round_integral(&mut self, value: V, mode: V, daz: Option<V>, packed_f32: bool, defer_truncation: bool, trunc_first: bool, ty: Ty) {
+         let ops = match ty {
+             Ty::F32 => [W::F32Nearest, W::F32Floor, W::F32Ceil, W::F32Trunc],
+             Ty::F64 => [W::F64Nearest, W::F64Floor, W::F64Ceil, W::F64Trunc],
+@@ -187,6 +187,25 @@ impl FnGen<'_, '_> {
+             _ => unreachable!("rounding an integer"),
+         };
+         let result = BlockType::Result(val_type(ty));
++        if trunc_first {
++            // The common cast path feeds the original float to FIST's
++            // conversion. Check the actual loaded control word.
++            self.get(mode);
++            self.x87_emit([W::I32Const(3), W::I32Eq, W::If(result)]);
++            self.get(value);
++            self.emit(W::Else);
++            self.get(mode);
++            self.x87_emit([W::If(result)]);
++            self.get(mode);
++            self.x87_emit([W::I32Const(1), W::I32Eq, W::If(result)]);
++            self.get(value);
++            self.x87_emit([ops[1].clone(), W::Else]);
++            self.get(value);
++            self.x87_emit([ops[2].clone(), W::End, W::Else]);
++            self.get(value);
++            self.x87_emit([ops[0].clone(), W::End, W::End]);
++            return;
++        }
+         self.get(mode);
+         // Nearest-even is the reset mode. Execute one rounding operation even
+         // when the guest changes the direction between consecutive conversions.
+@@ -194,8 +213,8 @@ impl FnGen<'_, '_> {
+         for (index, op) in [(1, ops[1].clone()), (2, ops[2].clone())] {
+             self.get(mode);
+             self.x87_emit([W::I32Const(index), W::I32Eq, W::If(result)]);
+-            if let Some(mxcsr) = mxcsr {
+-                self.sse_round_input(value, mxcsr, packed_f32, ty);
++            if let Some(daz) = daz {
++                self.sse_round_input(value, daz, packed_f32, ty);
+             } else {
+                 self.get(value);
+             }
+@@ -214,7 +233,7 @@ impl FnGen<'_, '_> {
+ 
+     // Denormals-as-zero only changes integer output for directed rounding.
+     // Nearest-even and truncation already map every subnormal to zero.
+-    fn sse_round_input(&mut self, value: V, mxcsr: V, packed_f32: bool, ty: Ty) {
++    fn sse_round_input(&mut self, value: V, daz: V, packed_f32: bool, ty: Ty) {
+         let (zero, abs, minimum, lt, select) = match ty {
+             Ty::F32 => (W::F32Const(0.0.into()), W::F32Abs,
+                 W::F32Const(f32::MIN_POSITIVE.into()), W::F32Lt, W::Select),
+@@ -228,8 +247,8 @@ impl FnGen<'_, '_> {
+                 W::F64x2Lt, W::V128Bitselect),
+             _ => unreachable!("rounding an integer"),
+         };
+-        self.get(mxcsr);
+-        self.x87_emit([W::I32Const(1 << 6), W::I32And, W::If(BlockType::Result(val_type(ty))), zero]);
++        self.get(daz);
++        self.x87_emit([W::If(BlockType::Result(val_type(ty))), zero]);
+         self.get(value);
+         self.get(value);
+         self.x87_emit([abs, minimum, lt, select, W::Else]);
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index f018870..f469b2f 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -685,8 +685,10 @@ pub enum VUn {
+     F64x2Trunc,
+     F32x4ConvertI32x4S,
+     I32x4TruncSatF32x4S,
++    I32x4RelaxedTruncF32x4S,
+     F64x2ConvertLowI32x4S,
+     I32x4TruncSatF64x2SZero,
++    I32x4RelaxedTruncF64x2SZero,
+     F32x4DemoteF64x2Zero,
+     F64x2PromoteLowF32x4,
+     I16x8ExtAddPairwiseI8x16U,
+@@ -792,9 +794,10 @@ pub enum Op {
+     RoundIntegral {
+         value: V,
+         mode: V,
+-        mxcsr: Option<V>,
++        daz: Option<V>,
+         packed_f32: bool,
+         defer_truncation: bool,
++        trunc_first: bool,
+     },
+     /// Host math function on f64 values.
+     Math {
+@@ -844,7 +847,7 @@ impl Op {
+             Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::X87Round24 { value, cw } => vec![*value, *cw],
+-            Op::RoundIntegral { value, mode, mxcsr, .. } => [*value, *mode].into_iter().chain(*mxcsr).collect(),
++            Op::RoundIntegral { value, mode, daz, .. } => [*value, *mode].into_iter().chain(*daz).collect(),
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+         }
+@@ -872,7 +875,7 @@ impl Op {
+             Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::X87Round24 { value, cw } => vec![value, cw],
+-            Op::RoundIntegral { value, mode, mxcsr, .. } => [value, mode].into_iter().chain(mxcsr.iter_mut()).collect(),
++            Op::RoundIntegral { value, mode, daz, .. } => [value, mode].into_iter().chain(daz.iter_mut()).collect(),
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+         }
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 1126d02..9969df5 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -84,6 +84,8 @@ pub struct LiftConfig {
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
+     pub relaxed_x87: bool,
++    /// The host can validate and execute WebAssembly relaxed SIMD.
++    pub simd_cvtt: bool,
+     /// Fixed flat-memory limit used by this ABI-11 translation.
+     pub flat_guest_limit: Option<u32>,
+     /// Make every guest memory access atomic (strict memory ordering).
+@@ -109,6 +111,7 @@ impl Default for LiftConfig {
+             smc_checks: true,
+             smc_deopt: false,
+             relaxed_x87: false,
++            simd_cvtt: false,
+             flat_guest_limit: None,
+             strict_ordering: false,
+             max_blocks: 4000,
+@@ -170,13 +173,17 @@ struct Lifter<'a> {
+     fpu_hi_zero: u8,
+     fpu_i64_invalid: u8,
+     relaxed_stack: fpu::RelaxedStack,
++    // These are indexed by the original x86 blocks, excluding synthetic IR blocks.
++    x87_carry_from: Vec<Option<BlockId>>,
++    x87_carry_in: Vec<Option<Box<fpu::StackCarry>>>,
+     // Predicates from a compare followed by FNSTSW AX and SAHF in this block.
+-    fpu_compare: Option<(u64, V, V)>,
+-    fpu_status_ax: Option<(u64, V, V)>,
+-    fpu_sahf: Option<(V, V)>,
++    fpu_compare: Option<(u64, fpu::ComparePredicates)>,
++    fpu_status_ax: Option<(u64, V, fpu::ComparePredicates)>,
++    fpu_sahf: Option<fpu::ComparePredicates>,
+     // Rounding controls stay valid across conversions in the same IR block.
+     fpu_round_mode: Option<(BlockId, V)>,
+-    sse_round_mode: Option<(BlockId, V)>,
++    sse_round_control: Option<(BlockId, V, V)>,
++    x87_trunc_cast: bool,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+ }
+@@ -259,6 +266,9 @@ pub fn lift_function(
+     let mut seen: BTreeMap<u64, ()> = BTreeMap::new();
+     let mut work = VecDeque::from([entry]);
+     let mut extra = vec![];
++    let carry_x87 = cfg.relaxed_x87 && cfg.flat_guest_limit.is_some()
++        && !cfg.mem64 && cfg.mode == Mode::X86;
++    let mut successors = Vec::new();
+     while let Some(b) = work.pop_front() {
+         if seen.contains_key(&b) {
+             continue;
+@@ -277,8 +287,10 @@ pub fn lift_function(
+         }
+         seen.insert(b, ());
+         order.push(b);
+-        for s in x86_successors(src, disc, b) {
+-            work.push_back(s);
++        let edges = x86_successors(src, disc, b);
++        work.extend(edges.iter().copied());
++        if carry_x87 {
++            successors.push(edges);
+         }
+     }
+     let mut f = Function::new_in(entry, cfg.mode, cfg.mem64);
+@@ -288,6 +300,23 @@ pub fn lift_function(
+         let id = f.new_block(b);
+         blocks.insert(b, id);
+     }
++    let mut x87_carry_from = vec![None; successors.len()];
++    let mut has_join = vec![false; successors.len()];
++    for (from, targets) in successors.into_iter().enumerate() {
++        for target in targets {
++            let Some(&to) = blocks.get(&target) else { continue };
++            let to = to as usize;
++            let previous = x87_carry_from[to].replace(from as BlockId);
++            has_join[to] |= previous.is_some_and(|p| p as usize != from);
++        }
++    }
++    for (block, from) in x87_carry_from.iter_mut().enumerate() {
++        // Only a private forward edge can carry temporary locals. A join or
++        // loop header must be able to reload state after an external exit.
++        if has_join[block] || from.is_some_and(|p| p as usize >= block) {
++            *from = None;
++        }
++    }
+     let mut l = Lifter {
+         f,
+         cur: 0,
+@@ -310,11 +339,14 @@ pub fn lift_function(
+         fpu_hi_zero: 0,
+         fpu_i64_invalid: 0,
+         relaxed_stack: fpu::RelaxedStack::default(),
++        x87_carry_in: vec![None; x87_carry_from.len()],
++        x87_carry_from,
+         fpu_compare: None,
+         fpu_status_ax: None,
+         fpu_sahf: None,
+         fpu_round_mode: None,
+-        sse_round_mode: None,
++        sse_round_control: None,
++        x87_trunc_cast: false,
+         unsupported: vec![],
+         extra_entries: vec![],
+     };
+@@ -415,7 +447,7 @@ impl<'a> Lifter<'a> {
+         match dst {
+             FK => self.fpu_sahf = None,
+             FPU_CW => self.fpu_round_mode = None,
+-            MXCSR => self.sse_round_mode = None,
++            MXCSR => self.sse_round_control = None,
+             _ => {}
+         }
+         if dst == FPU_TOP {
+@@ -447,19 +479,33 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn round_integral(&mut self, value: V, sse: bool, packed_f32: bool, defer_truncation: bool) -> V {
+-        let cached = if sse { self.sse_round_mode } else { self.fpu_round_mode };
+-        let mode = if let Some((_, mode)) = cached.filter(|(block, _)| *block == self.cur) {
+-            mode
++        let (mode, daz) = if sse {
++            let (mode, daz) = match self.sse_round_control {
++                Some((block, mode, daz)) if block == self.cur => (mode, daz),
++                _ => {
++                    let mode = self.bini(BinOp::I32ShrU, MXCSR, 13);
++                    let mode = self.bini(BinOp::I32And, mode, 3);
++                    let daz = self.bini(BinOp::I32And, MXCSR, 1 << 6);
++                    self.sse_round_control = Some((self.cur, mode, daz));
++                    (mode, daz)
++                }
++            };
++            (mode, Some(daz))
+         } else {
+-            let (control, shift) = if sse { (MXCSR, 13) } else { (FPU_CW, 10) };
+-            let mode = self.bini(BinOp::I32ShrU, control, shift);
+-            let mode = self.bini(BinOp::I32And, mode, 3);
+-            let cache = if sse { &mut self.sse_round_mode } else { &mut self.fpu_round_mode };
+-            *cache = Some((self.cur, mode));
+-            mode
++            let mode = match self.fpu_round_mode {
++                Some((block, mode)) if block == self.cur => mode,
++                _ => {
++                    let mode = self.bini(BinOp::I32ShrU, FPU_CW, 10);
++                    let mode = self.bini(BinOp::I32And, mode, 3);
++                    self.fpu_round_mode = Some((self.cur, mode));
++                    mode
++                }
++            };
++            (mode, None)
+         };
+         self.emit(self.f.ty(value), Op::RoundIntegral {
+-            value, mode, mxcsr: sse.then_some(MXCSR), packed_f32, defer_truncation,
++            value, mode, daz, packed_f32, defer_truncation,
++            trunc_first: !sse && defer_truncation && self.x87_trunc_cast,
+         })
+     }
+ 
+@@ -1157,7 +1203,9 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn terminate(&mut self, t: Term) {
+-        self.flush_relaxed_stack();
++        if !self.carry_relaxed_stack(&t) {
++            self.flush_relaxed_stack();
++        }
+         self.f.blocks[self.cur as usize].term = t;
+     }
+ 
+@@ -1242,6 +1290,9 @@ impl<'a> Lifter<'a> {
+         self.fpu_top = None;
+         self.fpu_tag = None;
+         self.relaxed_stack = fpu::RelaxedStack::default();
++        if let Some(carry) = self.x87_carry_in.get_mut(self.cur as usize).and_then(Option::take) {
++            self.restore_relaxed_stack(*carry);
++        }
+         self.fpu_compare = None;
+         self.fpu_status_ax = None;
+         self.fpu_sahf = None;
+@@ -1254,8 +1305,11 @@ impl<'a> Lifter<'a> {
+             });
+             return;
+         }
+-        for i in &insts {
++        for (index, i) in insts.iter().enumerate() {
+             self.eip = i.ip();
++            self.x87_trunc_cast = self.cfg.relaxed_x87
++                && matches!(i.mnemonic(), Mnemonic::Fist | Mnemonic::Fistp)
++                && fpu::temporary_truncation(&insts[..index]);
+             self.next = i.next_ip();
+             if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp) {
+                 self.fpu_int64 = [None; 8];
+@@ -1534,15 +1588,16 @@ impl<'a> Lifter<'a> {
+                 self.write_reg(Register::AH, e);
+             }
+             M::Sahf => {
+-                let ah = self.read_reg(Register::AH);
++                let status = self.fpu_status_ax.take().filter(|(at, ..)| *at == self.eip);
++                let ah = if let Some((_, word, _)) = status {
++                    self.bini(BinOp::I32ShrU, word, 8)
++                } else {
++                    self.read_reg(Register::AH)
++                };
+                 let ah = self.bini(BinOp::I32And, ah, 0xd5);
+                 let of = self.cond(Cc::O);
+                 self.set_flags(fl::SAHF, 32, ah, of, None, None);
+-                if let Some((at, le, ge)) = self.fpu_status_ax.take() {
+-                    if at == self.eip {
+-                        self.fpu_sahf = Some((le, ge));
+-                    }
+-                }
++                self.fpu_sahf = status.map(|(_, _, predicates)| predicates);
+             }
+             M::Cbw => {
+                 let v = self.read_reg(Register::AL);
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 21b74bd..97f09c5 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -10,6 +10,46 @@ use super::Lifter;
+ use crate::abi::{cpu, flags as fl};
+ use crate::ir::*;
+ 
++/// Recognize the temporary control word built by common inline and CRT casts.
++pub(super) fn temporary_truncation(prefix: &[Instruction]) -> bool {
++    use Mnemonic as M;
++    let [.., update, load] = prefix else { return false };
++    if load.mnemonic() != M::Fldcw {
++        return false;
++    }
++    let same_slot = |other: &Instruction, byte_offset: u64| {
++        load.memory_base() == other.memory_base()
++            && load.memory_index() == other.memory_index()
++            && load.memory_index_scale() == other.memory_index_scale()
++            && load.memory_segment() == other.memory_segment()
++            && load.memory_displacement64().wrapping_add(byte_offset) == other.memory_displacement64()
++    };
++    let sets_truncation = |inst: &Instruction, bits: u64| {
++        inst.mnemonic() == M::Or
++            && matches!(inst.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate16)
++            && inst.immediate(1) & bits == bits
++    };
++    if update.op0_kind() == OpKind::Memory && update.mnemonic() == M::Or {
++        return match update.memory_size().size() {
++            1 => same_slot(update, 1) && sets_truncation(update, 0x0c),
++            2 => same_slot(update, 0) && sets_truncation(update, 0x0c00),
++            _ => false,
++        };
++    }
++    let [.., or, store, _] = prefix else { return false };
++    if store.mnemonic() != M::Mov || store.op0_kind() != OpKind::Memory
++        || store.op1_kind() != OpKind::Register || store.memory_size().size() != 2
++        || or.op0_kind() != OpKind::Register || !same_slot(store, 0)
++    {
++        return false;
++    }
++    let source = store.op1_register();
++    let reg = or.op0_register();
++    (reg == source && sets_truncation(or, 0x0c00))
++        || (matches!(reg, Register::AH | Register::CH | Register::DH | Register::BH)
++            && reg.full_register32() == source.full_register32() && sets_truncation(or, 0x0c))
++}
++
+ pub fn is_fpu(i: &Instruction) -> bool {
+     use iced_x86::CpuidFeature as C;
+     let f = i.cpuid_features();
+@@ -41,6 +81,14 @@ enum X87 {
+     FromInt,
+ }
+ 
++#[derive(Clone, Copy)]
++pub(super) struct ComparePredicates {
++    a: V,
++    b: V,
++    le: V,
++    ge: V,
++}
++
+ #[derive(Clone, Copy)]
+ pub(super) struct Ext {
+     pub lo: V,
+@@ -50,7 +98,7 @@ pub(super) struct Ext {
+ }
+ 
+ /// Writes deferred until the next observer of the architectural x87 state.
+-#[derive(Default)]
++#[derive(Clone, Default)]
+ pub(super) struct RelaxedStack {
+     top: Option<V>,
+     tag: Option<V>,
+@@ -60,6 +108,17 @@ pub(super) struct RelaxedStack {
+     conditions: Vec<(u32, V)>,
+ }
+ 
++/// Slots remain indexed relative to the original TOP across a private edge.
++#[derive(Clone)]
++pub(super) struct StackCarry {
++    stack: RelaxedStack,
++    base: V,
++    displacement: u32,
++    mirrors: [Option<V>; 8],
++    hi_zero: u8,
++    i64_invalid: u8,
++}
++
+ fn sti(r: Register) -> u32 {
+     assert!(
+         r >= Register::ST0 && r <= Register::ST7,
+@@ -69,6 +128,55 @@ fn sti(r: Register) -> u32 {
+ }
+ 
+ impl<'a> Lifter<'a> {
++    pub(super) fn carry_relaxed_stack(&mut self, term: &Term) -> bool {
++        let Some((block, base, displacement)) = self.fpu_top else { return false };
++        if !self.cfg.relaxed_x87 || block != self.cur {
++            return false;
++        }
++        let targets = match *term {
++            Term::Jump(t) => [t, t],
++            Term::Branch { t, f, .. } => [t, f],
++            _ => return false,
++        };
++        // A back edge, external exit, call or alternate entry must see
++        // materialized state. Only transfer when all outgoing edges qualify.
++        if !targets.iter().all(|&target| {
++            self.x87_carry_from.get(target as usize) == Some(&Some(self.cur))
++        }) {
++            return false;
++        }
++        if self.fpu_mirrors.iter().all(Option::is_none) {
++            return false;
++        }
++        let carry = StackCarry {
++            stack: std::mem::take(&mut self.relaxed_stack),
++            base,
++            displacement,
++            mirrors: self.fpu_mirrors,
++            hi_zero: self.fpu_hi_zero,
++            i64_invalid: self.fpu_i64_invalid,
++        };
++        let [first, second] = targets;
++        if first != second {
++            self.x87_carry_in[second as usize] = Some(Box::new(carry.clone()));
++        }
++        self.x87_carry_in[first as usize] = Some(Box::new(carry));
++        true
++    }
++
++    pub(super) fn restore_relaxed_stack(&mut self, carry: StackCarry) {
++        self.fpu_top = Some((self.cur, carry.base, carry.displacement));
++        self.fpu_slots = [None; 8];
++        self.fpu_bits = [None; 8];
++        self.fpu_extended = [None; 8];
++        self.fpu_mirrors = carry.mirrors;
++        self.fpu_addresses = [None; 8];
++        self.fpu_hi_zero = carry.hi_zero;
++        self.fpu_i64_invalid = carry.i64_invalid;
++        self.fpu_tag = carry.stack.tag.map(|tag| (self.cur, tag));
++        self.relaxed_stack = carry.stack;
++    }
++
+     pub(super) fn flush_relaxed_stack(&mut self) {
+         if !self.cfg.relaxed_x87 {
+             return;
+@@ -398,7 +506,7 @@ impl<'a> Lifter<'a> {
+             let le = self.fbin(BinOp::F64Le, a, b);
+             let ge = self.fbin(BinOp::F64Ge, a, b);
+             if status {
+-                self.fpu_compare = Some((self.next, le, ge));
++                self.fpu_compare = Some((self.next, ComparePredicates { a, b, le, ge }));
+             }
+             let ordered = self.bin(BinOp::I32Or, le, ge);
+             let different = self.bin(BinOp::I32Xor, le, ge);
+@@ -427,15 +535,12 @@ impl<'a> Lifter<'a> {
+     /// SAHF copied C0/C2/C3 to CF/PF/ZF. Use the original predicates for
+     /// branches reading those flags, while AX and EFLAGS still write back.
+     pub(super) fn fpu_branch_condition(&mut self, code: Cc) -> Option<V> {
+-        let (le, ge) = self.fpu_sahf?;
++        let ComparePredicates { a, b, le, ge } = self.fpu_sahf?;
+         let (value, invert) = match code {
+             Cc::B | Cc::AE => (ge, code == Cc::B),
+             Cc::E | Cc::NE => (self.bin(BinOp::I32Xor, le, ge), code == Cc::E),
+             Cc::P | Cc::NP => (self.bin(BinOp::I32Or, le, ge), code == Cc::P),
+-            Cc::A | Cc::BE => {
+-                let not_le = self.bini(BinOp::I32Xor, le, 1);
+-                (self.bin(BinOp::I32And, not_le, ge), code == Cc::BE)
+-            }
++            Cc::A | Cc::BE => (self.fbin(BinOp::F64Gt, a, b), code == Cc::BE),
+             _ => return None,
+         };
+         Some(if invert { self.bini(BinOp::I32Xor, value, 1) } else { value })
+@@ -996,9 +1101,9 @@ impl<'a> Lifter<'a> {
+                 let v = self.bin(BinOp::I32Or, sw, top);
+                 if i.op0_kind() == OpKind::Register {
+                     self.write_reg(Register::AX, v);
+-                    if let Some((at, le, ge)) = self.fpu_compare.take() {
++                    if let Some((at, predicates)) = self.fpu_compare.take() {
+                         if at == self.eip {
+-                            self.fpu_status_ax = Some((self.next, le, ge));
++                            self.fpu_status_ax = Some((self.next, v, predicates));
+                         }
+                     }
+                 } else {
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 28cd4db..68212d5 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -679,11 +679,19 @@ impl<'a> Lifter<'a> {
+                 let single = matches!(m, M::Cvttss2si | M::Cvtss2si);
+                 let trunc = matches!(m, M::Cvttss2si | M::Cvttsd2si);
+                 let wide = i.op0_register().size() == 8;
+-                let lane = if single { Lane::F32 } else { Lane::F64 };
+-                let x = self.scalar_src(i, 1, lane);
+-                let r = if trunc { x } else { self.round_integral(x, true, false, true) };
+-                let v = self.scalar_to_int_indefinite(r, wide);
+-                self.write_reg(i.op0_register(), v);
++                if trunc && !wide && self.cfg.simd_cvtt {
++                    // A zero-extending vector load reads exactly m32/m64.
++                    // Register operands already have the desired low lane.
++                    let source = src!(1);
++                    let result = self.simd_cvtt(source, single);
++                    self.vdst(i, result);
++                } else {
++                    let lane = if single { Lane::F32 } else { Lane::F64 };
++                    let x = self.scalar_src(i, 1, lane);
++                    let r = if trunc { x } else { self.round_integral(x, true, false, true) };
++                    let v = self.scalar_to_int_indefinite(r, wide);
++                    self.write_reg(i.op0_register(), v);
++                }
+             }
+             M::Cvtdq2ps => {
+                 let s = src!(1);
+@@ -692,6 +700,11 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtps2dq | M::Cvttps2dq => {
+                 let s = src!(1);
++                if m == M::Cvttps2dq && self.cfg.simd_cvtt {
++                    let r = self.simd_cvtt(s, true);
++                    self.vdst(i, r);
++                    return true;
++                }
+                 let x = if m == M::Cvttps2dq {
+                     s
+                 } else {
+@@ -712,6 +725,11 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtpd2dq | M::Cvttpd2dq => {
+                 let s = src!(1);
++                if m == M::Cvttpd2dq && self.cfg.simd_cvtt {
++                    let r = self.simd_cvtt(s, false);
++                    self.vdst(i, r);
++                    return true;
++                }
+                 let x = if m == M::Cvttpd2dq {
+                     s
+                 } else {
+@@ -1076,6 +1094,22 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     /// Convert a rounded or unrounded scalar with x86's indefinite result.
++    /// The two permitted relaxed results agree on negative overflow.
++    /// Replace positive overflow and unordered lanes before conversion so the
++    /// integer-indefinite result is deterministic on every supported host.
++    fn simd_cvtt(&mut self, input: V, single: bool) -> V {
++        let (limit, indefinite, compare, convert) = if single {
++            (self.splat_f32(2147483648.0), self.splat_f32(-2147483648.0),
++                VBin::F32x4Lt, VUn::I32x4RelaxedTruncF32x4S)
++        } else {
++            (self.splat_f64(2147483648.0), self.splat_f64(-2147483648.0),
++                VBin::F64x2Lt, VUn::I32x4RelaxedTruncF64x2SZero)
++        };
++        let valid = self.vbin(compare, input, limit);
++        let safe = self.vblend(valid, input, indefinite);
++        self.vun(convert, safe)
++    }
++
+     fn scalar_to_int_indefinite(&mut self, value: V, wide: bool) -> V {
+         let single = self.f.ty(value) == Ty::F32;
+         let limit: f64 = if wide {
+@@ -1095,8 +1129,7 @@ impl<'a> Lifter<'a> {
+             (false, true) => UnOp::I64TruncSatF64S,
+         };
+         let hi = self.emit(ty, Op::Const(bits));
+-        // Wasm already saturates negative overflow to the indefinite value.
+-        // This comparison rejects positive overflow and unordered inputs.
++        // Saturation already yields the indefinite value for negative overflow.
+         let ok = self.bin(lt, value, hi);
+         let x = self.un(trunc, value);
+         let ind = if wide {

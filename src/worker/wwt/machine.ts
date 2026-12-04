@@ -881,6 +881,7 @@ export class BottleShipMachine implements WwtMachine {
         const start = performance.now();
         const flags = this.warmPackage || this.warmRecorder || this.hotBlocks
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
+        const portableFlags = this.warmPackage ? this.compiler.portableFlags(flags) : flags;
         let wasm: Uint8Array<ArrayBuffer> | undefined;
         const pool = this.demandCompiler;
         const split = pool?.available && !this.guestMmio &&
@@ -895,9 +896,9 @@ export class BottleShipMachine implements WwtMachine {
             const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
             const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
             let cachedEnd = end;
-            let cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt) : undefined;
+            let cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt, portableFlags) : undefined;
             if (!cached && tryWarm && foreground) {
-                cached = this.warmPackage?.lookupDemand(address, input, inputEntries, flags, this.regionOpt);
+                cached = this.warmPackage?.lookupDemand(address, input, inputEntries, flags, this.regionOpt, portableFlags);
                 cachedEnd = foregroundEnd;
             }
             if (cached) {
@@ -1042,14 +1043,22 @@ export class BottleShipMachine implements WwtMachine {
             return;
         }
         const policy = this.wallClock ? "upstream-linked-v1" : fullImage ? "linked-smc-v2" : "page-local-v2";
-        const modeKey = `${this.compiler.cacheId}/${this.guestLimit}/${this.compiler.flags(this.guestLimit, guestMmio)}/${policy}-opt1`;
+        const flags = this.compiler.flags(this.guestLimit, guestMmio);
+        const modeKeyFor = (modeFlags: number) => `${this.compiler.cacheId}/${this.guestLimit}/${modeFlags}/${policy}-opt1`;
+        const modeKey = modeKeyFor(flags);
         const started = performance.now();
         let translateMs = 0;
         let translated = false;
         const warm = this.warmPackage;
         const recorder = this.warmRecorder;
         const key = warm || recorder ? await peAotKey(file, modeKey) : undefined;
-        const portable = key === undefined ? null : await warm?.pe(key);
+        const warmModeKey = warm ? modeKeyFor(this.compiler.portableFlags(flags)) : modeKey;
+        let warmKey = key;
+        let portable = key === undefined ? null : await warm?.pe(key);
+        if (warm && !portable && warmModeKey !== modeKey) {
+            warmKey = await peAotKey(file, warmModeKey);
+            portable = await warm.pe(warmKey);
+        }
         let portableModule: WebAssembly.Module | undefined;
         if (portable) {
             try { portableModule = await WebAssembly.compile(portable.bytes); }
@@ -1064,7 +1073,7 @@ export class BottleShipMachine implements WwtMachine {
         const binding = this.physx;
         if (binding?.stats.active && binding.stats.mode === "scan" && background && fullImage && [...binding.entries.keys()].every(executable)) {
             if (await this.installPackagedLatePe(binding, file, name, executable, verifyCurrent,
-                fullImage, modeKey, portableModule, cached?.bytes)) {
+                fullImage, warmModeKey, portableModule, cached?.bytes)) {
                 onStatus?.({ phase: "ready", source: "server" });
                 return;
             }
@@ -1105,7 +1114,8 @@ export class BottleShipMachine implements WwtMachine {
         let bytes: Uint8Array<ArrayBuffer>;
         if (plan !== "rebuild") {
             bytes = cached!.bytes;
-            if (key) recorder?.pe(key, cached!.seeds, bytes);
+            const cachedKey = portableModule ? warmKey : key;
+            if (cachedKey) recorder?.pe(cachedKey, cached!.seeds, bytes);
         } else {
             if (background) {
                 onStatus?.({ phase: "fallback", reason: "cold-cache" });

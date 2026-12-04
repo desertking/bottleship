@@ -1,0 +1,737 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index bb29819..7a6c768 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -112,6 +112,7 @@ pub unsafe extern "C" fn wwt_translate(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.lift.flat_guest_limit = cfg.codegen.guest_limit;
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),
+@@ -185,6 +186,7 @@ unsafe fn translate_pe_impl(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.lift.flat_guest_limit = cfg.codegen.guest_limit;
+     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
+         return result(vec![]);
+     };
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index e6643ce..dd91b5a 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2750,6 +2750,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+             Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
+             Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
++            Op::RoundIntegral { value, mode, mxcsr, packed_f32, defer_truncation } =>
++                self.round_integral(*value, *mode, *mxcsr, *packed_f32, *defer_truncation, ty.unwrap()),
+             Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
+                 // `select` evaluates all operands. Keep binary64 conversion
+                 // in the fallback branch when the register already has F80 data.
+@@ -2865,7 +2867,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     fn stack_operands(op: &Op) -> (Vec<V>, bool) {
+         match op {
+             Op::Copy(a) | Op::Un(_, a) => (vec![*a], true),
+-            Op::X87Round24 { value, .. } => (vec![*value], false),
+             Op::Bin(_, a, b) => (vec![*a, *b], true),
+             Op::Select { cond, t, f } => (vec![*t, *f, *cond], true),
+             // The value is read after the address checks.
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index a8dba92..95bf097 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -1,9 +1,9 @@
+ //! Guarded scalar Wasm for the common x87 operations. The architectural result
+ //! is still an extended significand, sign/exponent, and sticky exception bits.
+ 
+-use super::{F_X87, FnGen, memarg};
++use super::{F_X87, FnGen, memarg, val_type};
+ use crate::abi::cpu;
+-use crate::ir::{BinOp, Block, FPU_CW, Op, UnOp, V, X87BinaryInput};
++use crate::ir::{BinOp, Block, FPU_CW, Op, Ty, UnOp, V, X87BinaryInput};
+ use wasm_encoder::{BlockType, Instruction as W, ValType};
+ 
+ const BIAS64: i32 = 16383 - 1023;
+@@ -124,10 +124,10 @@ impl FnGen<'_, '_> {
+         let bits = self.tmp_i64;
+         let shift = self.tmp_i32;
+         let result = BlockType::Result(ValType::I64);
++        self.x87_pc24(cw);
++        self.emit(W::If(BlockType::Result(ValType::F64)));
+         self.get(value);
+         self.x87_emit([W::I64ReinterpretF64, W::LocalSet(bits)]);
+-        self.x87_pc24(cw);
+-        self.emit(W::If(result));
+         self.x87_emit([W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And]);
+         let bounded = self.x87_grid.contains_key(&value);
+         if bounded {
+@@ -149,30 +149,92 @@ impl FnGen<'_, '_> {
+             // Zero rounds to the same signed zero. Preserve NaN bits.
+             self.x87_emit([
+                 W::Else, W::LocalGet(bits), W::End,
+-                W::Else, W::LocalGet(bits), W::End, W::F64ReinterpretI64,
++                W::F64ReinterpretI64,
++            ]);
++        } else {
++            self.x87_emit([
++                W::Else,
++                // Subnormals have fewer than 24 significant bits when
++                // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.
++                W::I32Const(64 - 24),
++                W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
++                W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(shift),
++                W::I32Const(0), W::I32GtS,
++                W::LocalGet(shift), W::I32Const(SHIFT as i32), W::I32LtS,
++                W::I32And, W::If(result),
++                W::LocalGet(bits),
++                W::I64Const(1), W::LocalGet(shift), W::I32Const(1), W::I32Sub,
++                W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
++                W::LocalGet(bits), W::LocalGet(shift), W::I64ExtendI32U, W::I64ShrU,
++                W::I64Const(1), W::I64And, W::I64Add,
++                W::I64Const(-1), W::LocalGet(shift), W::I64ExtendI32U, W::I64Shl, W::I64And,
++                W::Else, W::LocalGet(bits), W::End,
++                W::End,
++                W::F64ReinterpretI64,
+             ]);
+-            return;
+         }
+-        self.x87_emit([
+-            W::Else,
+-            // Subnormals have fewer than 24 significant bits when
+-            // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.
+-            W::I32Const(64 - 24),
+-            W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
+-            W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(shift),
+-            W::I32Const(0), W::I32GtS,
+-            W::LocalGet(shift), W::I32Const(SHIFT as i32), W::I32LtS,
+-            W::I32And, W::If(result),
+-            W::LocalGet(bits),
+-            W::I64Const(1), W::LocalGet(shift), W::I32Const(1), W::I32Sub,
+-            W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
+-            W::LocalGet(bits), W::LocalGet(shift), W::I64ExtendI32U, W::I64ShrU,
+-            W::I64Const(1), W::I64And, W::I64Add,
+-            W::I64Const(-1), W::LocalGet(shift), W::I64ExtendI32U, W::I64Shl, W::I64And,
+-            W::Else, W::LocalGet(bits), W::End,
+-            W::End,
+-            W::Else, W::LocalGet(bits), W::End, W::F64ReinterpretI64,
+-        ]);
++        self.emit(W::Else);
++        self.get(value);
++        self.emit(W::End);
++    }
++
++    pub(super) fn round_integral(&mut self, value: V, mode: V, mxcsr: Option<V>, packed_f32: bool, defer_truncation: bool, ty: Ty) {
++        let ops = match ty {
++            Ty::F32 => [W::F32Nearest, W::F32Floor, W::F32Ceil, W::F32Trunc],
++            Ty::F64 => [W::F64Nearest, W::F64Floor, W::F64Ceil, W::F64Trunc],
++            Ty::V128 if packed_f32 => [W::F32x4Nearest, W::F32x4Floor, W::F32x4Ceil, W::F32x4Trunc],
++            Ty::V128 => [W::F64x2Nearest, W::F64x2Floor, W::F64x2Ceil, W::F64x2Trunc],
++            _ => unreachable!("rounding an integer"),
++        };
++        let result = BlockType::Result(val_type(ty));
++        self.get(mode);
++        // Nearest-even is the reset mode. Execute one rounding operation even
++        // when the guest changes the direction between consecutive conversions.
++        self.emit(W::If(result));
++        for (index, op) in [(1, ops[1].clone()), (2, ops[2].clone())] {
++            self.get(mode);
++            self.x87_emit([W::I32Const(index), W::I32Eq, W::If(result)]);
++            if let Some(mxcsr) = mxcsr {
++                self.sse_round_input(value, mxcsr, packed_f32, ty);
++            } else {
++                self.get(value);
++            }
++            self.emit(op);
++            self.emit(W::Else);
++        }
++        self.get(value);
++        if !defer_truncation {
++            self.emit(ops[3].clone());
++        }
++        self.x87_emit([W::End, W::End, W::Else]);
++        self.get(value);
++        self.emit(ops[0].clone());
++        self.emit(W::End);
++    }
++
++    // Denormals-as-zero only changes integer output for directed rounding.
++    // Nearest-even and truncation already map every subnormal to zero.
++    fn sse_round_input(&mut self, value: V, mxcsr: V, packed_f32: bool, ty: Ty) {
++        let (zero, abs, minimum, lt, select) = match ty {
++            Ty::F32 => (W::F32Const(0.0.into()), W::F32Abs,
++                W::F32Const(f32::MIN_POSITIVE.into()), W::F32Lt, W::Select),
++            Ty::F64 => (W::F64Const(0.0.into()), W::F64Abs,
++                W::F64Const(f64::MIN_POSITIVE.into()), W::F64Lt, W::Select),
++            Ty::V128 if packed_f32 => (W::V128Const(0), W::F32x4Abs,
++                W::V128Const(0x0080_0000_0080_0000_0080_0000_0080_0000),
++                W::F32x4Lt, W::V128Bitselect),
++            Ty::V128 => (W::V128Const(0), W::F64x2Abs,
++                W::V128Const(0x0010_0000_0000_0000_0010_0000_0000_0000),
++                W::F64x2Lt, W::V128Bitselect),
++            _ => unreachable!("rounding an integer"),
++        };
++        self.get(mxcsr);
++        self.x87_emit([W::I32Const(1 << 6), W::I32And, W::If(BlockType::Result(val_type(ty))), zero]);
++        self.get(value);
++        self.get(value);
++        self.x87_emit([abs, minimum, lt, select, W::Else]);
++        self.get(value);
++        self.emit(W::End);
+     }
+ 
+     fn x87_call(&mut self, op: u32, args: &[V]) {
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index e39b527..f018870 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -787,6 +787,15 @@ pub enum Op {
+     X87(u32, Vec<V>, [Option<X87BinaryInput>; 2]),
+     /// Relaxed x87 precision adjustment when CW selects a 24-bit significand.
+     X87Round24 { value: V, cw: V },
++    /// Round by the x86 mode. A following integer conversion can perform
++    /// the truncation itself when the mode is toward zero.
++    RoundIntegral {
++        value: V,
++        mode: V,
++        mxcsr: Option<V>,
++        packed_f32: bool,
++        defer_truncation: bool,
++    },
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -835,6 +844,7 @@ impl Op {
+             Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::X87Round24 { value, cw } => vec![*value, *cw],
++            Op::RoundIntegral { value, mode, mxcsr, .. } => [*value, *mode].into_iter().chain(*mxcsr).collect(),
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+         }
+@@ -862,6 +872,7 @@ impl Op {
+             Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::X87Round24 { value, cw } => vec![value, cw],
++            Op::RoundIntegral { value, mode, mxcsr, .. } => [value, mode].into_iter().chain(mxcsr.iter_mut()).collect(),
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+         }
+@@ -1378,6 +1389,8 @@ impl fmt::Display for Op {
+             }
+             Op::Math { op, a, b } => write!(f, "math.{op:?}({}, {})", VName(*a), VName(*b)),
+             Op::X87Round24 { value, cw } => write!(f, "x87.round24 {}, {}", VName(*value), VName(*cw)),
++            Op::RoundIntegral { value, mode, packed_f32, .. } =>
++                write!(f, "round.integral {}, {}, {packed_f32}", VName(*value), VName(*mode)),
+             Op::Vec(op, args) => {
+                 write!(f, "vec.{op:?}(")?;
+                 for (i, a) in args.iter().enumerate() {
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 2c9fd80..1126d02 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -84,6 +84,8 @@ pub struct LiftConfig {
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
+     pub relaxed_x87: bool,
++    /// Fixed flat-memory limit used by this ABI-11 translation.
++    pub flat_guest_limit: Option<u32>,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -107,6 +109,7 @@ impl Default for LiftConfig {
+             smc_checks: true,
+             smc_deopt: false,
+             relaxed_x87: false,
++            flat_guest_limit: None,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+@@ -158,6 +161,7 @@ struct Lifter<'a> {
+     // Scoped to one IR block; faults and exits still observe the state stores.
+     fpu_top: Option<(BlockId, V, u32)>,
+     fpu_slots: [Option<V>; 8],
++    fpu_bits: [Option<V>; 8],
+     fpu_extended: [Option<fpu::Ext>; 8],
+     fpu_mirrors: [Option<V>; 8],
+     fpu_addresses: [Option<V>; 8],
+@@ -166,6 +170,13 @@ struct Lifter<'a> {
+     fpu_hi_zero: u8,
+     fpu_i64_invalid: u8,
+     relaxed_stack: fpu::RelaxedStack,
++    // Predicates from a compare followed by FNSTSW AX and SAHF in this block.
++    fpu_compare: Option<(u64, V, V)>,
++    fpu_status_ax: Option<(u64, V, V)>,
++    fpu_sahf: Option<(V, V)>,
++    // Rounding controls stay valid across conversions in the same IR block.
++    fpu_round_mode: Option<(BlockId, V)>,
++    sse_round_mode: Option<(BlockId, V)>,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+ }
+@@ -291,6 +302,7 @@ pub fn lift_function(
+         fpu_int64: [None; 8],
+         fpu_top: None,
+         fpu_slots: [None; 8],
++        fpu_bits: [None; 8],
+         fpu_extended: [None; 8],
+         fpu_mirrors: [None; 8],
+         fpu_addresses: [None; 8],
+@@ -298,6 +310,11 @@ pub fn lift_function(
+         fpu_hi_zero: 0,
+         fpu_i64_invalid: 0,
+         relaxed_stack: fpu::RelaxedStack::default(),
++        fpu_compare: None,
++        fpu_status_ax: None,
++        fpu_sahf: None,
++        fpu_round_mode: None,
++        sse_round_mode: None,
+         unsupported: vec![],
+         extra_entries: vec![],
+     };
+@@ -351,7 +368,7 @@ impl<'a> Lifter<'a> {
+     // ---- Emission helpers ------------------------------------------------
+ 
+     fn push_inst(&mut self, dst: Option<V>, op: Op) {
+-        if self.cfg.relaxed_x87 && (op.may_fault()
++        if self.cfg.relaxed_x87 && !self.fixed_flat_load(&op) && (op.may_fault()
+             || matches!(&op, Op::Bin(op, ..) if op.can_trap())
+             || matches!(&op, Op::CallHelper(..) | Op::Math { .. })
+             || matches!(&op, Op::Load { mem, .. } | Op::Store { mem, .. }
+@@ -366,6 +383,28 @@ impl<'a> Lifter<'a> {
+             .push(Inst { dst, op, eip });
+     }
+ 
++    // An absolute read fully inside fixed flat RAM cannot expose pending x87
++    // writes through a fault. Dynamic addresses and all writes keep the
++    // ordinary sync points, including around code invalidation.
++    fn fixed_flat_load(&self, op: &Op) -> bool {
++        let Some(limit) = self.cfg.flat_guest_limit.filter(|_| !self.cfg.mem64) else {
++            return false;
++        };
++        let Op::Load { addr, mem } = op else { return false; };
++        if !matches!(mem.space, Space::Guest | Space::Trusted) || self.f.ty(*addr) != Ty::I32 {
++            return false;
++        }
++        let Some(Inst { dst: Some(dst), op: Op::Const(base), .. }) =
++            self.f.blocks[self.cur as usize].insts.last()
++        else {
++            return false;
++        };
++        let start = u64::from(*base as u32) + u64::from(mem.offset);
++        *dst == *addr
++            && start >= u64::from(crate::abi::addr::NULL_LIMIT)
++            && start + u64::from(mem.size) <= u64::from(limit)
++    }
++
+     fn emit(&mut self, ty: Ty, op: Op) -> V {
+         let v = self.f.new_vreg(ty);
+         self.push_inst(Some(v), op);
+@@ -373,6 +412,12 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn emit_to(&mut self, dst: V, op: Op) {
++        match dst {
++            FK => self.fpu_sahf = None,
++            FPU_CW => self.fpu_round_mode = None,
++            MXCSR => self.sse_round_mode = None,
++            _ => {}
++        }
+         if dst == FPU_TOP {
+             self.flush_relaxed_stack();
+             self.fpu_top = None;
+@@ -401,6 +446,23 @@ impl<'a> Lifter<'a> {
+         self.bin(op, a, b)
+     }
+ 
++    fn round_integral(&mut self, value: V, sse: bool, packed_f32: bool, defer_truncation: bool) -> V {
++        let cached = if sse { self.sse_round_mode } else { self.fpu_round_mode };
++        let mode = if let Some((_, mode)) = cached.filter(|(block, _)| *block == self.cur) {
++            mode
++        } else {
++            let (control, shift) = if sse { (MXCSR, 13) } else { (FPU_CW, 10) };
++            let mode = self.bini(BinOp::I32ShrU, control, shift);
++            let mode = self.bini(BinOp::I32And, mode, 3);
++            let cache = if sse { &mut self.sse_round_mode } else { &mut self.fpu_round_mode };
++            *cache = Some((self.cur, mode));
++            mode
++        };
++        self.emit(self.f.ty(value), Op::RoundIntegral {
++            value, mode, mxcsr: sse.then_some(MXCSR), packed_f32, defer_truncation,
++        })
++    }
++
+     fn un(&mut self, op: UnOp, a: V) -> V {
+         self.emit(op.result_ty(), Op::Un(op, a))
+     }
+@@ -1105,6 +1167,7 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn switch_to(&mut self, b: BlockId) {
++        self.fpu_sahf = None;
+         self.cur = b;
+     }
+ 
+@@ -1179,6 +1242,9 @@ impl<'a> Lifter<'a> {
+         self.fpu_top = None;
+         self.fpu_tag = None;
+         self.relaxed_stack = fpu::RelaxedStack::default();
++        self.fpu_compare = None;
++        self.fpu_status_ax = None;
++        self.fpu_sahf = None;
+         let (insts, fall) = self.disc.block(start);
+         if insts.is_empty() {
+             self.eip = start;
+@@ -1472,6 +1538,11 @@ impl<'a> Lifter<'a> {
+                 let ah = self.bini(BinOp::I32And, ah, 0xd5);
+                 let of = self.cond(Cc::O);
+                 self.set_flags(fl::SAHF, 32, ah, of, None, None);
++                if let Some((at, le, ge)) = self.fpu_status_ax.take() {
++                    if at == self.eip {
++                        self.fpu_sahf = Some((le, ge));
++                    }
++                }
+             }
+             M::Cbw => {
+                 let v = self.read_reg(Register::AL);
+@@ -1642,7 +1713,8 @@ impl<'a> Lifter<'a> {
+             | M::Jno
+             | M::Jp
+             | M::Jnp => {
+-                let c = self.cond(cc_of(i.condition_code()));
++                let cc = cc_of(i.condition_code());
++                let c = self.fpu_branch_condition(cc).unwrap_or_else(|| self.cond(cc));
+                 self.branch(c, branch_target(i, 0).unwrap(), self.next);
+                 return false;
+             }
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index da18b4b..21b74bd 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -390,13 +390,16 @@ impl<'a> Lifter<'a> {
+         Ext { lo, hi, binary64: None }
+     }
+ 
+-    fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool) -> V {
++    fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool, status: bool) -> V {
+         if self.cfg.relaxed_x87 {
+             let a = a.binary64.expect("relaxed x87 operand").value;
+             let b = b.binary64.expect("relaxed x87 operand").value;
+             // Both predicates are false for unordered and true for equality.
+             let le = self.fbin(BinOp::F64Le, a, b);
+             let ge = self.fbin(BinOp::F64Ge, a, b);
++            if status {
++                self.fpu_compare = Some((self.next, le, ge));
++            }
+             let ordered = self.bin(BinOp::I32Or, le, ge);
+             let different = self.bin(BinOp::I32Xor, le, ge);
+             let unordered = self.bini(BinOp::I32Xor, ordered, 1);
+@@ -421,6 +424,23 @@ impl<'a> Lifter<'a> {
+         self.un(UnOp::I32WrapI64, result.lo)
+     }
+ 
++    /// SAHF copied C0/C2/C3 to CF/PF/ZF. Use the original predicates for
++    /// branches reading those flags, while AX and EFLAGS still write back.
++    pub(super) fn fpu_branch_condition(&mut self, code: Cc) -> Option<V> {
++        let (le, ge) = self.fpu_sahf?;
++        let (value, invert) = match code {
++            Cc::B | Cc::AE => (ge, code == Cc::B),
++            Cc::E | Cc::NE => (self.bin(BinOp::I32Xor, le, ge), code == Cc::E),
++            Cc::P | Cc::NP => (self.bin(BinOp::I32Or, le, ge), code == Cc::P),
++            Cc::A | Cc::BE => {
++                let not_le = self.bini(BinOp::I32Xor, le, 1);
++                (self.bin(BinOp::I32And, not_le, ge), code == Cc::BE)
++            }
++            _ => return None,
++        };
++        Some(if invert { self.bini(BinOp::I32Xor, value, 1) } else { value })
++    }
++
+     pub(super) fn fpu_load_tag(&mut self) -> V {
+         if let Some((_, tag)) = self.fpu_tag.filter(|(block, _)| *block == self.cur) {
+             return tag;
+@@ -458,6 +478,7 @@ impl<'a> Lifter<'a> {
+         let base = self.copy(FPU_TOP);
+         self.fpu_top = Some((self.cur, base, 0));
+         self.fpu_slots = [None; 8];
++        self.fpu_bits = [None; 8];
+         self.fpu_extended = [None; 8];
+         self.fpu_mirrors = [None; 8];
+         self.fpu_addresses = [None; 8];
+@@ -500,9 +521,15 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn phys_bit(&mut self, i: u32) -> V {
++        let slot = self.fpu_slot(i);
++        if let Some(bit) = self.fpu_bits[slot] {
++            return bit;
++        }
+         let t = self.fpu_phys(i);
+         let one = self.c32(1);
+-        self.bin(BinOp::I32Shl, one, t)
++        let bit = self.bin(BinOp::I32Shl, one, t);
++        self.fpu_bits[slot] = Some(bit);
++        bit
+     }
+ 
+     fn i64_shadow(&mut self, i: u32) -> V {
+@@ -680,18 +707,7 @@ impl<'a> Lifter<'a> {
+ 
+     /// Rounds according to the control word's rounding mode.
+     pub(super) fn fround(&mut self, v: V) -> V {
+-        let rc = self.bini(BinOp::I32ShrU, FPU_CW, 10);
+-        let rc = self.bini(BinOp::I32And, rc, 3);
+-        let near = self.un(UnOp::F64Nearest, v);
+-        let down = self.un(UnOp::F64Floor, v);
+-        let up = self.un(UnOp::F64Ceil, v);
+-        let zero = self.un(UnOp::F64Trunc, v);
+-        let is1 = self.bini(BinOp::I32Eq, rc, 1);
+-        let is2 = self.bini(BinOp::I32Eq, rc, 2);
+-        let is3 = self.bini(BinOp::I32Eq, rc, 3);
+-        let x = self.select(is3, zero, near);
+-        let x = self.select(is2, up, x);
+-        self.select(is1, down, x)
++        self.round_integral(v, false, false, false)
+     }
+ 
+     /// Stores st(0) to memory as float, double, extended or integer.
+@@ -831,22 +847,36 @@ impl<'a> Lifter<'a> {
+                     return true;
+                 }
+                 MemorySize::Int16 | MemorySize::Int32 | MemorySize::Int64 => {
+-                    let rounded = if i.mnemonic() == Mnemonic::Fisttp {
+-                        self.un(UnOp::F64Trunc, v)
++                    let trunc = i.mnemonic() == Mnemonic::Fisttp;
++                    let rounded = if trunc { v } else { self.round_integral(v, false, false, true) };
++                    let bound = 2f64.powi(size as i32 * 8 - 1);
++                    // Toward zero, accept fractions above minimum - 1.
++                    // In the other modes the value is already integral.
++                    let above = if size != 8 {
++                        let min = self.f64c(-bound - 1.0);
++                        self.fbin(BinOp::F64Gt, rounded, min)
+                     } else {
+-                        self.fround(v)
++                        let min = self.f64c(-bound);
++                        self.fbin(BinOp::F64Ge, rounded, min)
+                     };
+-                    let bound = 2f64.powi(size as i32 * 8 - 1);
+-                    let min = self.f64c(-bound);
+                     let max = self.f64c(bound);
+-                    let above = self.fbin(BinOp::F64Ge, rounded, min);
+                     let below = self.fbin(BinOp::F64Lt, rounded, max);
+                     let valid = self.bin(BinOp::I32And, above, below);
+                     let invalid = self.bini(BinOp::I32Xor, valid, 1);
+-                    let value = self.un(UnOp::I64TruncSatF64S, rounded);
+-                    let indefinite = self.c64(1u64 << (size * 8 - 1));
+-                    let value = self.select(valid, value, indefinite);
+-                    if size == 8 {
++                    let value = if size == 8 {
++                        let value = self.un(UnOp::I64TruncSatF64S, rounded);
++                        let indefinite = self.c64(1u64 << 63);
++                        self.select(below, value, indefinite)
++                    } else {
++                        let value = self.un(UnOp::I32TruncSatF64S, rounded);
++                        let indefinite = self.c32(1u32 << (size * 8 - 1));
++                        // Negative saturation already has the required bits for m32.
++                        self.select(if size == 4 { below } else { valid }, value, indefinite)
++                    };
++                    if size == 8 && {
++                        let slot = self.fpu_slot(0);
++                        self.fpu_i64_invalid & (1 << slot) == 0
++                    } {
+                         let shadow = self.i64_shadow(0);
+                         let mask = self.i64_valid_mask();
+                         let bit = self.phys_bit(0);
+@@ -861,7 +891,7 @@ impl<'a> Lifter<'a> {
+                         self.select(use_shadow, shadow, value)
+                     } else {
+                         self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
+-                        self.un(UnOp::I32WrapI64, value)
++                        value
+                     }
+                 }
+                 _ => return false,
+@@ -929,7 +959,14 @@ impl<'a> Lifter<'a> {
+         }
+         match m {
+             // The 8087/287 mode controls execute as fnop on the 387 and later.
+-            M::Wait | M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
++            M::Wait => {
++                if let Some((at, ..)) = &mut self.fpu_compare {
++                    if *at == self.eip {
++                        *at = self.next;
++                    }
++                }
++            }
++            M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
+             M::Fninit => {
+                 self.relaxed_stack.conditions.clear();
+                 self.emit_to(FPU_CW, Op::Const(0x37f));
+@@ -959,6 +996,11 @@ impl<'a> Lifter<'a> {
+                 let v = self.bin(BinOp::I32Or, sw, top);
+                 if i.op0_kind() == OpKind::Register {
+                     self.write_reg(Register::AX, v);
++                    if let Some((at, le, ge)) = self.fpu_compare.take() {
++                        if at == self.eip {
++                            self.fpu_status_ax = Some((self.next, le, ge));
++                        }
++                    }
+                 } else {
+                     let (a, sp) = self.ea(i);
+                     self.store(a, v, 2, sp);
+@@ -1216,7 +1258,7 @@ impl<'a> Lifter<'a> {
+                         None => bail!(),
+                     }
+                 };
+-                let bits = self.ext_compare(a, b, matches!(m, M::Fucom | M::Fucomp));
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucom | M::Fucomp), true);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+                 if matches!(m, M::Fcomp | M::Fucomp | M::Ficomp) {
+                     self.fpop();
+@@ -1225,7 +1267,7 @@ impl<'a> Lifter<'a> {
+             M::Fcompp | M::Fucompp => {
+                 let a = self.x87_st(0);
+                 let b = self.x87_st(1);
+-                let bits = self.ext_compare(a, b, m == M::Fucompp);
++                let bits = self.ext_compare(a, b, m == M::Fucompp, true);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+                 self.fpop();
+                 self.fpop();
+@@ -1238,13 +1280,13 @@ impl<'a> Lifter<'a> {
+                 } else {
+                     Ext { lo: self.c64(0), hi: self.c32(0), binary64: None }
+                 };
+-                let bits = self.ext_compare(a, zero, false);
++                let bits = self.ext_compare(a, zero, false, true);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+             }
+             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+                 let a = self.x87_st(0);
+                 let b = self.x87_st(sti(i.op1_register()));
+-                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip));
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip), false);
+                 let bits = self.bini(BinOp::I32ShrU, bits, 8);
+                 self.set_flags_explicit(bits);
+                 let zero = self.c32(0);
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 3895cb2..28cd4db 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -681,16 +681,7 @@ impl<'a> Lifter<'a> {
+                 let wide = i.op0_register().size() == 8;
+                 let lane = if single { Lane::F32 } else { Lane::F64 };
+                 let x = self.scalar_src(i, 1, lane);
+-                let r = if trunc {
+-                    x
+-                } else {
+-                    let x = if single {
+-                        self.un(UnOp::F64PromoteF32, x)
+-                    } else {
+-                        x
+-                    };
+-                    self.mxcsr_round(x)
+-                };
++                let r = if trunc { x } else { self.round_integral(x, true, false, true) };
+                 let v = self.scalar_to_int_indefinite(r, wide);
+                 self.write_reg(i.op0_register(), v);
+             }
+@@ -704,7 +695,7 @@ impl<'a> Lifter<'a> {
+                 let x = if m == M::Cvttps2dq {
+                     s
+                 } else {
+-                    self.vround_f32(s)
++                    self.round_integral(s, true, true, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF32x4S, x);
+                 // Lanes out of range (or NaN) become 0x80000000.
+@@ -724,7 +715,7 @@ impl<'a> Lifter<'a> {
+                 let x = if m == M::Cvttpd2dq {
+                     s
+                 } else {
+-                    self.vround_f64(s)
++                    self.round_integral(s, true, false, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF64x2SZero, x);
+                 let hi = self.splat_f64(2147483648.0);
+@@ -767,7 +758,7 @@ impl<'a> Lifter<'a> {
+                 let x = if m == M::Cvttps2pi {
+                     s
+                 } else {
+-                    self.vround_f32(s)
++                    self.round_integral(s, true, true, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF32x4S, x);
+                 let hi = self.splat_f32(2147483648.0);
+@@ -781,7 +772,7 @@ impl<'a> Lifter<'a> {
+                 let x = if m == M::Cvttpd2pi {
+                     s
+                 } else {
+-                    self.vround_f64(s)
++                    self.round_integral(s, true, false, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF64x2SZero, x);
+                 let hi = self.splat_f64(2147483648.0);
+@@ -1084,61 +1075,6 @@ impl<'a> Lifter<'a> {
+         true
+     }
+ 
+-    /// Rounds an f64 by MXCSR's rounding control.
+-    fn mxcsr_round(&mut self, v: V) -> V {
+-        let rc = self.bini(BinOp::I32ShrU, MXCSR, 13);
+-        let rc = self.bini(BinOp::I32And, rc, 3);
+-        let near = self.un(UnOp::F64Nearest, v);
+-        let down = self.un(UnOp::F64Floor, v);
+-        let up = self.un(UnOp::F64Ceil, v);
+-        let zero = self.un(UnOp::F64Trunc, v);
+-        let is1 = self.bini(BinOp::I32Eq, rc, 1);
+-        let is2 = self.bini(BinOp::I32Eq, rc, 2);
+-        let is3 = self.bini(BinOp::I32Eq, rc, 3);
+-        let x = self.select(is3, zero, near);
+-        let x = self.select(is2, up, x);
+-        self.select(is1, down, x)
+-    }
+-
+-    fn vround_by(&mut self, v: V, ops: [VUn; 4]) -> V {
+-        let rc = self.bini(BinOp::I32ShrU, MXCSR, 13);
+-        let rc = self.bini(BinOp::I32And, rc, 3);
+-        let near = self.vun(ops[0], v);
+-        let down = self.vun(ops[1], v);
+-        let up = self.vun(ops[2], v);
+-        let zero = self.vun(ops[3], v);
+-        let is1 = self.bini(BinOp::I32Eq, rc, 1);
+-        let is2 = self.bini(BinOp::I32Eq, rc, 2);
+-        let is3 = self.bini(BinOp::I32Eq, rc, 3);
+-        let x = self.vselect(is3, zero, near);
+-        let x = self.vselect(is2, up, x);
+-        self.vselect(is1, down, x)
+-    }
+-
+-    fn vround_f32(&mut self, v: V) -> V {
+-        self.vround_by(
+-            v,
+-            [
+-                VUn::F32x4Nearest,
+-                VUn::F32x4Floor,
+-                VUn::F32x4Ceil,
+-                VUn::F32x4Trunc,
+-            ],
+-        )
+-    }
+-
+-    fn vround_f64(&mut self, v: V) -> V {
+-        self.vround_by(
+-            v,
+-            [
+-                VUn::F64x2Nearest,
+-                VUn::F64x2Floor,
+-                VUn::F64x2Ceil,
+-                VUn::F64x2Trunc,
+-            ],
+-        )
+-    }
+-
+     /// Convert a rounded or unrounded scalar with x86's indefinite result.
+     fn scalar_to_int_indefinite(&mut self, value: V, wide: bool) -> V {
+         let single = self.f.ty(value) == Ty::F32;

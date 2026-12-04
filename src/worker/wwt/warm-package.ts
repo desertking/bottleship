@@ -395,11 +395,18 @@ export class WwtWarmPackage {
         this.pumpCompile();
     }
 
-    lookupDemand(address: number, code: Uint8Array, known: number[], flags: number, opt: number): WebAssembly.Module | undefined {
+    lookupDemand(address: number, code: Uint8Array, known: number[], flags: number, opt: number,
+        portableFlags = flags): WebAssembly.Module | undefined {
         const contexts = this.demand.get(address);
         if (!contexts) return undefined;
-        const candidates = contexts.get(demandContext({ address, length: code.length, flags, opt }, knownHash(known)));
-        const entry = candidates?.get(sha256HexSync(code));
+        const knownKey = knownHash(known);
+        const context = { address, length: code.length, flags, opt };
+        const candidates = contexts.get(demandContext(context, knownKey));
+        const portable = portableFlags === flags ? undefined
+            : contexts.get(demandContext({ ...context, flags: portableFlags }, knownKey));
+        if (!candidates && !portable) return undefined;
+        const codeKey = sha256HexSync(code);
+        const entry = candidates?.get(codeKey) ?? portable?.get(codeKey);
         if (!entry) return undefined;
         if (!entry.module) {
             this.stats.demandNotReady++;

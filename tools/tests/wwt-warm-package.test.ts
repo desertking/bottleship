@@ -151,7 +151,8 @@ test.each([false, true])("warm demand (bounded=%p) reuses exact Wasm and falls b
     const guestLimit = 4 << 20;
     const address = 0x20000;
     const code = Uint8Array.of(0xb8, 42, 0, 0, 0, 0xc3);
-    const flags = compiler.flags(guestLimit) >>> 0;
+    const liveFlags = compiler.flags(guestLimit) >>> 0;
+    const flags = compiler.portableFlags(liveFlags);
     const demand = compiler.translate(code, address, [], guestLimit, false, 0);
     const known = [address + code.length - 1];
     const legacy = compiler.translate(code, address, known, guestLimit, false, 0);
@@ -201,6 +202,7 @@ test.each([false, true])("warm demand (bounded=%p) reuses exact Wasm and falls b
         expect(await server.pe(await peAotKey(peInput, "other-flags"))).toBeNull();
         for (let i = 0; i < 100 && server.stats.demandCompiled < 2; i++) await Bun.sleep(5);
         expect(server.lookupDemand(address, code, known, flags, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.lookupDemand(address, code, known, liveFlags, 0, flags)).toBeInstanceOf(WebAssembly.Module);
         expect(server.lookupDemand(address, code, [address], flags, 0)).toBe(server.lookupDemand(address, code, [], flags, 0));
         expect(server.lookupDemand(address, code, [address + 2], flags, 0)).toBeUndefined();
         expect(server.lookupDemand(address, code, [], flags + 1, 0)).toBeUndefined();
