@@ -13,6 +13,11 @@ jobs:
         with:
           repository: desertking/v86
           ref: d0b39dbc8896ed64ed683ebe98a9908de0cb32c5
+      - uses: actions/checkout@v4
+        with:
+          repository: desertking/v86
+          ref: 3e9fd9e6ea9951e6db248dd74b5b4ed529ff52cc
+          path: control
       - uses: actions/setup-node@v4
         with:
           node-version: 22.14.0
@@ -24,5 +29,8 @@ jobs:
         with:
           name: v86
           path: build/v86.wasm
+      - name: Run existing aggregate control with the original published pair
+        continue-on-error: true
+        run: cd control && node tests/jit-fn-unit.mjs
       - run: node tests/jit-fn-unit-chain.mjs
       - run: node tests/jit-fn-unit.mjs
