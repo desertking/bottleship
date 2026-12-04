@@ -37,7 +37,7 @@ index 823815c..4d75f6a 100644
 +                    // A stack-only unit must be able to publish at least two
 +                    // distinct guest stack words. One lifted store cannot do that.
 +                    let stores = f.blocks.iter().flat_map(|block| &block.insts)
-+                        .filter(|inst| matches!(inst.op, Op::Store { mem, .. } if mem.space == Space::Guest))
++                        .filter(|inst| matches!(inst.op, Op::Store { mem, .. } if mem.space != Space::Native))
 +                        .take(2).count();
 +                    anyhow::ensure!(stores == 2, "demand function cannot promote two stack words");
 +                }
