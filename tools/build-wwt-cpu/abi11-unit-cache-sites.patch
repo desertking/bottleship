@@ -1,0 +1,80 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 32ba2ac..055c7e1 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -223,7 +223,7 @@ impl<'a> ModuleGen<'a> {
+             names: HashMap::new(),
+             code: None,
+             smc_ranges: None,
+-            indirect_sites: indirect_cache::Sites::new(cfg, funcs),
++            indirect_sites: indirect_cache::Sites::default(),
+         }
+     }
+ 
+@@ -313,6 +313,7 @@ impl<'a> ModuleGen<'a> {
+         meta_json: &str,
+         mut progress: Option<&mut dyn FnMut(usize)>,
+     ) -> Vec<u8> {
++        self.indirect_sites = indirect_cache::Sites::new(self.cfg, funcs, self.code);
+         let mut module = Module::new();
+         let at = self.addr_type();
+         let ct = self.code_type();
+diff --git a/crates/wwt/src/codegen/indirect_cache.rs b/crates/wwt/src/codegen/indirect_cache.rs
+index a75e599..54f0ec7 100644
+--- a/crates/wwt/src/codegen/indirect_cache.rs
++++ b/crates/wwt/src/codegen/indirect_cache.rs
+@@ -1,4 +1,6 @@
+ use super::{CallTarget, CodegenConfig, FnGen, Function, Term, G_ZERO_L2, W};
++use crate::discover::CodeSource;
++use iced_x86::{FlowControl, OpKind, Register};
+ use std::collections::HashMap;
+ use wasm_encoder::{
+     BlockType, ConstExpr, EntityType, GlobalSection, GlobalType, ImportSection, Module, ValType,
+@@ -15,7 +17,7 @@ const MAX_SITES: usize = 256;
+ pub(super) struct Sites(HashMap<(u64, u64), u32>);
+ 
+ impl Sites {
+-    pub(super) fn new(cfg: &CodegenConfig, funcs: &[Function]) -> Self {
++    pub(super) fn new(cfg: &CodegenConfig, funcs: &[Function], code: Option<&dyn CodeSource>) -> Self {
+         let mut sites = Self::default();
+         if !cfg.cache_indirect || cfg.mem64 {
+             return sites;
+@@ -30,7 +32,7 @@ impl Sites {
+                     Term::Call { target: CallTarget::Indirect(_), .. }
+                         | Term::JmpInd(_)
+                         | Term::Switch { .. }
+-                ) {
++                ) && (cfg.function_region || regular_cache_site(code, f, b)) {
+                     let global = FIRST_SITE + GLOBALS_PER_SITE * sites.0.len() as u32;
+                     sites.0.entry((f.entry, b.addr)).or_insert(global);
+                 }
+@@ -73,6 +75,29 @@ impl Sites {
+     }
+ }
+ 
++// The normal L1/L2 lookup stays cheaper for indexed dispatch tables and
++// register-indirect jumps. Prefer vtable/IAT operands with a fixed offset.
++fn regular_cache_site(code: Option<&dyn CodeSource>, f: &Function, b: &crate::ir::Block) -> bool {
++    let Some(code) = code else { return false };
++    let Term::Call { ret, .. } = b.term else { return false };
++    let mut pc = b.addr;
++    // The guest CALL ends exactly at the return address. Decode forward
++    // because variable-length x86 instructions cannot be read backwards.
++    while pc < ret {
++        let Some(instruction) = crate::discover::decode_one_in(code, pc, f.mode) else {
++            return false;
++        };
++        pc = instruction.next_ip();
++        if pc == ret {
++            return instruction.flow_control() == FlowControl::IndirectCall
++                && instruction.op0_kind() == OpKind::Memory
++                && instruction.memory_index() == Register::None
++                && instruction.memory_base() != Register::ESP;
++        }
++    }
++    false
++}
++
+ fn mutable(val_type: ValType) -> GlobalType {
+     GlobalType { val_type, mutable: true, shared: false }
+ }

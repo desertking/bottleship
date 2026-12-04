@@ -114,12 +114,13 @@ The [binary32 load and multiply patch](abi11-x87-f32-load-product.patch) encodes
 
 The [fast FPATAN evaluator](wwt-x87-atan.h) reduces ordinary finite operands to a shorter binary128 series. The original evaluator handles special operands, small ratios and results near an extended-precision rounding boundary.
 
-Set `__wwtFunctionRegions=true` before launch to try demand function regions.
-Build the isolated ABI 11 provider using `--function-regions`. The WWT miss
-path checks for a committed direct CALL at the return address and bounds
-the initial analysis. It follows the callee's direct branches and loops.
-Ordinary demand modules and their cache identity are shared with the
-standard provider.
+Default fast ABI 11 uses the provider built with `--function-regions`.
+At the first miss for a verified direct CALL, a bounded analysis can
+publish a closed inlined call chain or a guarded leaf with promotable
+stack words. The public entry uses the regular ABI 11 calling convention.
+A rejected region uses ordinary demand translation. Indirect CALLs use
+the regular dispatch table and its call-site cache. The provider digest
+identifies the resulting demand translation cache.
 
 The public entry has the ABI 11 dispatcher type. Direct calls between
 published units pass the eight integer registers, the five lazy-flag
