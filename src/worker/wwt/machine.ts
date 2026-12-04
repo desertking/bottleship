@@ -890,7 +890,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private isDemandEntry(pc: number): boolean {
         const owners = this.demandBySource.get(pc >>> 12);
-        if (!owners || pc === this.parkExit?.address) return false;
+        if (!owners || pc === this.parkExit?.address || pc === this.probeEntry?.pc) return false;
         const slot = this.lookup(pc);
         for (const owner of owners) {
             const index = slot - owner.firstSlot;
@@ -899,7 +899,7 @@ export class BottleShipMachine implements WwtMachine {
         return false;
     }
 
-    private admitFunctionRegion(cpu: number, address: number, now: number, observedIndirect: boolean): boolean {
+    private admitFunctionRegion(cpu: number, address: number, now: number): boolean {
         const admissions = this.unitAdmission;
         if (!admissions) return false;
         const index = Math.imul(address ^ (address >>> 12), 0x9e3779b1) >>> 20;
@@ -913,29 +913,27 @@ export class BottleShipMachine implements WwtMachine {
         }
         if (this.unitAdmissionAttempts >= MAX_FUNCTION_ATTEMPTS_PER_SECOND) return false;
 
-        if (!observedIndirect) {
-            const esp = this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2];
-            if (esp < this.abi.null_limit || esp > this.guestLimit - 4) return false;
-            const view = new DataView(this.guestBytes.buffer);
-            const ret = view.getUint32(esp, true);
-            const call = ret - 5;
-            if (call < this.abi.null_limit || ret > this.guestLimit ||
-                (call >>> 12) !== ((ret - 1) >>> 12) ||
-                !this.canExecute?.(call) || !this.canExecute(ret - 1) ||
-                this.guestBytes[call] !== 0xe8 || ((ret + view.getInt32(call + 1, true)) >>> 0) !== address) return false;
-        }
+        const esp = this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2];
+        if (esp < this.abi.null_limit || esp > this.guestLimit - 4) return false;
+        const view = new DataView(this.guestBytes.buffer);
+        const ret = view.getUint32(esp, true);
+        const call = ret - 5;
+        if (call < this.abi.null_limit || ret > this.guestLimit ||
+            (call >>> 12) !== ((ret - 1) >>> 12) ||
+            !this.canExecute?.(call) || !this.canExecute(ret - 1) ||
+            this.guestBytes[call] !== 0xe8 || ((ret + view.getInt32(call + 1, true)) >>> 0) !== address) return false;
 
         admissions[index] = address;
         this.unitAdmissionAttempts++;
         return true;
     }
 
-    private compileFunctionRegion(cpu: number, address: number, codeEnd: number, now: number, opt: number, observedIndirect: boolean):
+    private compileFunctionRegion(cpu: number, address: number, codeEnd: number, now: number, opt: number):
         { wasm: Uint8Array<ArrayBuffer>; built: number } | undefined {
         const page = address >>> 12;
         if (!this.wallClock || this.warmRecorder || this.guestOffset || this.physx?.stats.active ||
             this.guestMmio || codeEnd >= this.guestLimit || this.isWritableCodePage(page) ||
-            !this.admitFunctionRegion(cpu, address, now, observedIndirect)) return;
+            !this.admitFunctionRegion(cpu, address, now)) return;
 
         const park = this.parkExit?.address;
         const canInclude = (first: number, last: number) => first >= this.abi.null_limit &&
@@ -1022,6 +1020,10 @@ export class BottleShipMachine implements WwtMachine {
                 if (pc > address && pc < end) known.push(pc);
             }
         }
+        // A probe that rejected unit admission must also remain a boundary
+        // in the regular demand bundle that replaces it.
+        const probe = this.probeEntry?.pc;
+        if (probe !== undefined && probe > address && probe < end && !known.includes(probe)) known.push(probe);
         const start = performance.now();
         const flags = this.warmPackage || this.warmRecorder || this.hotBlocks
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
@@ -1055,8 +1057,12 @@ export class BottleShipMachine implements WwtMachine {
                     this.warmPackage!.stats.errors++;
                 }
             }
-            if (tryWarm && !(split && this.splitDemandBudget) && this.compiler.supportsFunctionRegions) {
-                const region = this.compileFunctionRegion(cpu, address, codeEnd, start, 1, observedIndirect);
+            // An indirect miss already uses the canonical call-site cache.
+            // Speculating on its target here adds a second translation even
+            // when the target has neither stack slots nor local direct calls.
+            if (tryWarm && !(split && this.splitDemandBudget) &&
+                this.compiler.supportsFunctionRegions && !observedIndirect) {
+                const region = this.compileFunctionRegion(cpu, address, codeEnd, start, 1);
                 if (region) {
                     ({ wasm, built } = region);
                     break;

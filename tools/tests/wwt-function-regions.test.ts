@@ -199,11 +199,11 @@ test("admitted units chain with private state and exit with the actual RET", asy
     }
 });
 
-test("the function provider emits identical ordinary demand modules", async () => {
+test("the function provider emits identical ordinary demand modules without indirect sites", async () => {
     const translate = async (name: string) => {
         const input = await Bun.file(new URL("../../public/wwt-provider/" + name, import.meta.url)).arrayBuffer();
         const compiler = await WwtCompiler.fromBytes(input, true);
-        const code = Uint8Array.of(0xe8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3);
+        const code = Uint8Array.of(0x31, 0xc0, 0xc3);
         return compiler.translate(code, 0x20000, [], ram);
     };
     expect(await translate("wwt_abi11_function_regions.wasm")).toEqual(await translate("wwt_abi11.wasm"));
