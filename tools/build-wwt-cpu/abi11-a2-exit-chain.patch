@@ -1,0 +1,40 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -1307,6 +1307,24 @@
+         }
+     }
+ 
++
++
++    fn chain_direct_exit(&mut self, addr: u32) {
++        self.residue.lookups += 1;
++        self.emit(W::LocalGet(0));
++        self.emit(W::I32Const(addr as i32));
++        self.store_eip();
++        self.emit(W::LocalGet(0));
++        self.emit(W::I32Const(((addr >> 12) << 2) as i32));
++        let base = self.native_table(G_LOOKUP_L1);
++        self.emit(W::I32Load(memarg(base, 2)));
++        self.emit(W::I32Load(memarg((addr & 0xfff) << 2, 2)));
++        self.emit(W::ReturnCallIndirect {
++            type_index: T_FN,
++            table_index: 0,
++        });
++    }
++
+     // ---- Structure -----------------------------------------------------------
+ 
+     fn run(&mut self) {
+@@ -1771,6 +1789,12 @@
+                     Some(fi) => {
+                         self.emit(W::LocalGet(0));
+                         self.emit(W::ReturnCall(fi));
++                    }
++                    None if !self.mem64() && !self.code64()
++                        && self.m.cfg.smc_deopt
++                        && self.m.cfg.guest_limit.is_some_and(|limit| addr < u64::from(limit)) =>
++                    {
++                        self.chain_direct_exit(addr as u32);
+                     }
+                     None => {
+                         self.code_const(addr);

@@ -1,0 +1,271 @@
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -773,7 +773,7 @@
+     Eflags,
+     CallHelper(Helper, Vec<V>),
+     /// Exact extended operands, optionally with their binary64 origins.
+-    X87(u32, Vec<V>, [Option<V>; 2]),
++    X87(u32, Vec<V>, [Option<X87BinaryInput>; 2]),
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -792,6 +792,12 @@
+     },
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct X87BinaryInput {
++    pub value: V,
++    pub from_f32: bool,
++}
++
+ impl Op {
+     /// Registers read by the operation.
+     pub fn uses(&self) -> Vec<V> {
+@@ -813,7 +819,7 @@
+             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
+             Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
+             Op::CallHelper(_, args) => args.clone(),
+-            Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().copied()).collect(),
++            Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+@@ -839,7 +845,7 @@
+             Op::MemCopy { dst, src, len } => vec![dst, src, len],
+             Op::MemFill { dst, val, len } => vec![dst, val, len],
+             Op::CallHelper(_, args) => args.iter_mut().collect(),
+-            Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten()).collect(),
++            Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -46,7 +46,7 @@
+     pub lo: V,
+     pub hi: V,
+     /// Exact binary64 origin available in this block.
+-    pub binary64: Option<V>,
++    pub binary64: Option<X87BinaryInput>,
+ }
+ 
+ fn sti(r: Register) -> u32 {
+@@ -143,10 +143,40 @@
+         });
+     }
+ 
+-    fn ext_from_f64(&mut self, v: V) -> Ext {
+-        let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
+-        let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
+-        Ext { lo, hi, binary64: Some(v) }
++    fn ext_from_f64(&mut self, v: V, from_f32: bool) -> Ext {
++        let (lo, hi) = if from_f32 {
++            // A finite nonzero binary32 promotes to a normal binary64,
++            // including binary32 subnormals. No renormalization is needed.
++            let bits = self.un(UnOp::I64ReinterpretF64, v);
++            let shift = self.c64(52);
++            let upper = self.bin(BinOp::I64ShrU, bits, shift);
++            let upper = self.un(UnOp::I32WrapI64, upper);
++            let exponent = self.bini(BinOp::I32And, upper, 0x7ff);
++            let nonzero = self.bini(BinOp::I32Ne, exponent, 0);
++            let fraction_mask = self.c64((1 << 52) - 1);
++            let fraction = self.bin(BinOp::I64And, bits, fraction_mask);
++            let shift = self.c64(11);
++            let fraction = self.bin(BinOp::I64Shl, fraction, shift);
++            let integer_bit = self.c64(1 << 63);
++            let significand = self.bin(BinOp::I64Or, fraction, integer_bit);
++            let zero = self.c64(0);
++            let lo = self.select(nonzero, significand, zero);
++
++            let special = self.bini(BinOp::I32Eq, exponent, 0x7ff);
++            let bias = self.bini(BinOp::I32Add, exponent, 16383 - 1023);
++            let max_exponent = self.c32(0x7fff);
++            let hi = self.select(special, max_exponent, bias);
++            let zero = self.c32(0);
++            let hi = self.select(nonzero, hi, zero);
++            let sign = self.bini(BinOp::I32ShrU, upper, 11);
++            let sign = self.bini(BinOp::I32Shl, sign, 15);
++            (lo, self.bin(BinOp::I32Or, hi, sign))
++        } else {
++            let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
++            let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
++            (lo, hi)
++        };
++        Ext { lo, hi, binary64: Some(X87BinaryInput { value: v, from_f32 }) }
+     }
+ 
+     pub(super) fn ext_st(&mut self, i: u32) -> Ext {
+@@ -182,7 +212,10 @@
+     }
+ 
+     pub(super) fn set_ext(&mut self, i: u32, ext: Ext) {
+-        let mirror = if let Some(value) = ext.binary64 {
++        let mirror = if let Some(X87BinaryInput { value, from_f32: true }) = ext.binary64 {
++            // Binary32 promotion already produces quiet NaNs.
++            value
++        } else if let Some(X87BinaryInput { value, .. }) = ext.binary64 {
+             // The extended round trip preserves all binary64 bits except
+             // that it quiets signaling NaNs in the architectural mirror.
+             let bits = self.un(UnOp::I64ReinterpretF64, value);
+@@ -219,7 +252,7 @@
+             }
+             OpKind::Memory => {
+                 let f = self.fload_mem(i)?;
+-                Some(self.ext_from_f64(f))
++                Some(self.ext_from_f64(f, i.memory_size() == MemorySize::Float32))
+             }
+             _ => None,
+         }
+@@ -864,11 +897,15 @@
+                 match m {
+                     M::Fchs => {
+                         ext.hi = self.bini(BinOp::I32Xor, ext.hi, 0x8000);
+-                        ext.binary64 = ext.binary64.map(|v| self.un(UnOp::F64Neg, v));
++                        if let Some(input) = &mut ext.binary64 {
++                            input.value = self.un(UnOp::F64Neg, input.value);
++                        }
+                     }
+                     M::Fabs => {
+                         ext.hi = self.bini(BinOp::I32And, ext.hi, 0x7fff);
+-                        ext.binary64 = ext.binary64.map(|v| self.un(UnOp::F64Abs, v));
++                        if let Some(input) = &mut ext.binary64 {
++                            input.value = self.un(UnOp::F64Abs, input.value);
++                        }
+                     }
+                     M::Fsqrt => ext = self.ext_op(X87::Sqrt, ext, ext, 0),
+                     _ => ext = self.ext_op(X87::Round, ext, ext, 0),
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -3,7 +3,7 @@
+ 
+ use super::{F_X87, FnGen, memarg};
+ use crate::abi::cpu;
+-use crate::ir::V;
++use crate::ir::{V, X87BinaryInput};
+ use wasm_encoder::{BlockType, Instruction as W, ValType};
+ 
+ const BIAS64: i32 = 16383 - 1023;
+@@ -22,7 +22,7 @@
+ }
+ 
+ impl FnGen<'_, '_> {
+-    pub(super) fn x87(&mut self, op: u32, args: &[V], binary64: [Option<V>; 2]) {
++    pub(super) fn x87(&mut self, op: u32, args: &[V], binary64: [Option<X87BinaryInput>; 2]) {
+         if !self.mem64() && matches!(op & 255, 0..=3 | 5..=10) {
+             let s = match self.x87_locals {
+                 Some(s) => s,
+@@ -74,8 +74,21 @@
+ 
+     /// Accept canonical signed zero and exactly representable normal values.
+     /// Extended subnormals, unnormals, NaNs and infinities take the original path.
+-    fn x87_operand(&mut self, lo: V, hi: V, binary64: Option<V>, dst: u32) {
+-        if let Some(value) = binary64 {
++    fn x87_operand(&mut self, lo: V, hi: V, binary64: Option<X87BinaryInput>, dst: u32) {
++        if let Some(X87BinaryInput { value, from_f32 }) = binary64 {
++            if from_f32 {
++                // Promoted finite f32 values are normal f64 values or zeros.
++                self.get(value);
++                self.x87_emit([
++                    W::LocalTee(dst),
++                    W::F64Abs,
++                    W::F64Const(f64::INFINITY.into()),
++                    W::F64Lt,
++                    W::I32Eqz,
++                    W::BrIf(0),
++                ]);
++                return;
++            }
+             // Keep the same domain as extended decoding: finite normal
+             // binary64 values or either signed zero.
+             self.get(value);
+@@ -147,7 +160,7 @@
+         ]);
+     }
+ 
+-    fn x87_fast(&mut self, op: u32, args: &[V], binary64: [Option<V>; 2], s: Locals) {
++    fn x87_fast(&mut self, op: u32, args: &[V], binary64: [Option<X87BinaryInput>; 2], s: Locals) {
+         let [_, cw, a_lo, a_hi, b_lo, b_hi, sw] = *args else {
+             unreachable!("x87 operands");
+         };
+@@ -177,7 +190,11 @@
+             self.x87_operand(b_lo, b_hi, binary64[1], s.b);
+         }
+         match kind {
+-            0..=3 | 10 => self.x87_arithmetic(kind, args, s),
++            0..=3 | 10 => {
++                let exact_product = kind == 2 && binary64.iter()
++                    .all(|input| input.is_some_and(|input| input.from_f32));
++                self.x87_arithmetic(kind, args, s, exact_product);
++            }
+             5 | 6 => {
+                 self.x87_status(s, false, false);
+                 self.x87_emit([
+@@ -204,7 +221,7 @@
+         }
+     }
+ 
+-    fn x87_arithmetic(&mut self, kind: u32, args: &[V], s: Locals) {
++    fn x87_arithmetic(&mut self, kind: u32, args: &[V], s: Locals, exact_product: bool) {
+         let cw = args[1];
+         self.emit(W::LocalGet(s.a));
+         if kind != 10 {
+@@ -225,11 +242,14 @@
+ 
+         self.get(cw);
+         self.x87_emit([W::I32Const(0x200), W::I32And, W::If(BlockType::Empty)]);
+-        if kind <= 2 {
++        if kind <= 2 && !exact_product {
+             self.x87_double_inexact(kind, args, s);
+         }
+         self.emit(W::Else);
+-        self.x87_single_round(kind, args, s);
++        if !exact_product {
++            self.x87_check_single_midpoint(kind, s);
++        }
++        self.x87_single_round(kind, args, s, exact_product);
+         self.emit(W::End);
+         self.x87_emit([
+             W::LocalGet(s.result),
+@@ -363,7 +383,7 @@
+         ]);
+     }
+ 
+-    fn x87_single_round(&mut self, kind: u32, args: &[V], s: Locals) {
++    fn x87_check_single_midpoint(&mut self, kind: u32, s: Locals) {
+         // A second rounding only risks changing the result at a binary32
+         // midpoint. For sums, the exact binary64 residual tells us which
+         // side to round to. Other operations use SoftFloat at midpoints.
+@@ -407,6 +427,9 @@
+         } else {
+             self.emit(W::BrIf(1));
+         }
++    }
++
++    fn x87_single_round(&mut self, kind: u32, args: &[V], s: Locals, exact_product: bool) {
+         self.x87_emit([
+             W::LocalGet(s.result),
+             W::F32DemoteF64,
+@@ -434,14 +457,15 @@
+                 W::F64PromoteF32,
+                 W::LocalGet(s.result),
+                 W::F64Ne,
+-                W::LocalTee(s.inexact),
+-                W::I32Eqz,
+-                W::If(BlockType::Empty),
++                W::LocalSet(s.inexact),
+             ]);
+-            // The intermediate can hide an inexact result even when its
+-            // rounded value already fits in binary32.
+-            self.x87_double_inexact(kind, args, s);
+-            self.emit(W::End);
++            if !exact_product {
++                // The intermediate can hide an inexact result even when its
++                // rounded value already fits in binary32.
++                self.x87_emit([W::LocalGet(s.inexact), W::I32Eqz, W::If(BlockType::Empty)]);
++                self.x87_double_inexact(kind, args, s);
++                self.emit(W::End);
++            }
+         }
+         self.x87_emit([
+             W::LocalGet(s.exponent),

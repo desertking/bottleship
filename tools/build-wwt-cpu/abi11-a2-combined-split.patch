@@ -1,0 +1,81 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -38,6 +38,7 @@
+     /// The runtime turns the trap into an access violation at the right
+     /// instruction, with the registers as last written back.
+     pub mem_traps: bool,
++    pub preempt_redispatch: bool,
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
+     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
+@@ -65,6 +66,7 @@
+         CodegenConfig {
+             mem_checks: true,
+             mem_traps: false,
++            preempt_redispatch: false,
+             smc_checks: true,
+             smc_deopt: false,
+             mem64: false,
+@@ -1576,6 +1578,10 @@
+         });
+         self.emit(W::Return);
+         self.emit(W::End);
++        if self.m.cfg.preempt_redispatch {
++            self.code_const(resume);
++            self.emit(W::Return);
++        }
+         self.ctx.pop();
+         self.emit(W::End);
+     }
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -84,6 +84,7 @@
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
+     pub relaxed_x87: bool,
++    pub peel_repe_cmpsb: bool,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -107,6 +108,7 @@
+             smc_checks: true,
+             smc_deopt: false,
+             relaxed_x87: false,
++            peel_repe_cmpsb: false,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+@@ -3426,6 +3428,19 @@
+             self.set_gpr(EDI, d);
+             self.emit_to(ECX, Op::Const(0));
+             self.terminate(Term::Jump(done));
++        } else if self.cfg.peel_repe_cmpsb && m == M::Cmpsb && !repne && !self.x64() {
++            let first = self.new_block();
++            self.terminate(Term::Branch { cond: z, t: done, f: first });
++            self.switch_to(first);
++            self.string_iter(m, size, src_seg, a32);
++            let remaining = self.bini(BinOp::I32Sub, ECX, 1);
++            self.set_gpr(ECX, remaining);
++            let matched = self.new_block();
++            let equal = self.cond(Cc::E);
++            self.terminate(Term::Branch { cond: equal, t: matched, f: done });
++            self.switch_to(matched);
++            let nz = self.bini(BinOp::I32Ne, remaining, 0);
++            self.terminate(Term::Branch { cond: nz, t: body, f: done });
+         } else {
+             self.terminate(Term::Branch {
+                 cond: z,
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -112,6 +112,8 @@
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.codegen.preempt_redispatch = true;
++    cfg.lift.peel_repe_cmpsb = true;
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),

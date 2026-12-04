@@ -1,0 +1,139 @@
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index e487c47..2c9fd80 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -162,6 +162,9 @@ struct Lifter<'a> {
+     fpu_mirrors: [Option<V>; 8],
+     fpu_addresses: [Option<V>; 8],
+     fpu_tag: Option<(BlockId, V)>,
++    // Physical slots relative to the first TOP in the block.
++    fpu_hi_zero: u8,
++    fpu_i64_invalid: u8,
+     relaxed_stack: fpu::RelaxedStack,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+@@ -292,6 +295,8 @@ pub fn lift_function(
+         fpu_mirrors: [None; 8],
+         fpu_addresses: [None; 8],
+         fpu_tag: None,
++        fpu_hi_zero: 0,
++        fpu_i64_invalid: 0,
+         relaxed_stack: fpu::RelaxedStack::default(),
+         unsupported: vec![],
+         extra_entries: vec![],
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 11c4c9e..da18b4b 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -82,10 +82,16 @@ impl<'a> Lifter<'a> {
+         if let Some(tag) = pending.tag {
+             self.store_native(tag, 1, cpu::FPU_TAG);
+         }
+-        for (addr, hi, value) in pending.mirror.into_iter().flatten() {
+-            self.effect(Op::Store { addr, val: value, mem: Mem::native(8, cpu::FPU_ST) });
+-            let zero = self.c32(0);
+-            self.effect(Op::Store { addr: hi, val: zero, mem: Mem::native(4, cpu::FPU_EXT_HI) });
++        for (slot, write) in pending.mirror.into_iter().enumerate() {
++            if let Some((addr, hi, value)) = write {
++                self.effect(Op::Store { addr, val: value, mem: Mem::native(8, cpu::FPU_ST) });
++                let bit = 1 << slot;
++                if self.fpu_hi_zero & bit == 0 {
++                    let zero = self.c32(0);
++                    self.effect(Op::Store { addr: hi, val: zero, mem: Mem::native(4, cpu::FPU_EXT_HI) });
++                    self.fpu_hi_zero |= bit;
++                }
++            }
+         }
+         for (addr, value) in pending.shadow.into_iter().flatten() {
+             self.effect(Op::Store { addr, val: value, mem: Mem::native(8, cpu::FPU_I64) });
+@@ -179,6 +185,7 @@ impl<'a> Lifter<'a> {
+     fn save_ext(&mut self, i: u32, ext: Ext) {
+         let slot = self.fpu_slot(i);
+         self.fpu_extended[slot] = Some(ext);
++        self.fpu_hi_zero &= !(1 << slot);
+         let lo_addr = self.st_addr(i);
+         let hi_addr = self.ext_hi_addr(i);
+         let hi = self.bini(BinOp::I32Or, ext.hi, 0x1_0000);
+@@ -454,6 +461,8 @@ impl<'a> Lifter<'a> {
+         self.fpu_extended = [None; 8];
+         self.fpu_mirrors = [None; 8];
+         self.fpu_addresses = [None; 8];
++        self.fpu_hi_zero = 0;
++        self.fpu_i64_invalid = 0;
+         (base, 0)
+     }
+ 
+@@ -539,6 +548,16 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn set_i64_valid(&mut self, i: u32, set: bool) {
++        if self.cfg.relaxed_x87 {
++            let bit = 1 << self.fpu_slot(i);
++            if set {
++                self.fpu_i64_invalid &= !bit;
++            } else if self.fpu_i64_invalid & bit != 0 {
++                return;
++            } else {
++                self.fpu_i64_invalid |= bit;
++            }
++        }
+         let bit = self.phys_bit(i);
+         let mask = self.i64_valid_mask();
+         let n = if set {
+@@ -1057,21 +1076,27 @@ impl<'a> Lifter<'a> {
+                 let b = self.st(j);
+                 let xa = self.i64_shadow(0);
+                 let xb = self.i64_shadow(j);
+-                let mask = self.i64_valid_mask();
+-                let ba = self.phys_bit(0);
+-                let bb = self.phys_bit(j);
+-                let both = self.bin(BinOp::I32Or, ba, bb);
+-                let va = self.bin(BinOp::I32And, mask, ba);
+-                let va = self.bini(BinOp::I32Ne, va, 0);
+-                let vb = self.bin(BinOp::I32And, mask, bb);
+-                let vb = self.bini(BinOp::I32Ne, vb, 0);
+-                let zero = self.c32(0);
+-                let na = self.select(vb, ba, zero);
+-                let nb = self.select(va, bb, zero);
+-                let keep = self.bini(BinOp::I32Xor, both, 0xff);
+-                let rest = self.bin(BinOp::I32And, mask, keep);
+-                let rest = self.bin(BinOp::I32Or, rest, na);
+-                let rest = self.bin(BinOp::I32Or, rest, nb);
++                let slot_a = self.fpu_slot(0);
++                let slot_b = self.fpu_slot(j);
++                let slots = (1 << slot_a) | (1 << slot_b);
++                let invalid = self.fpu_i64_invalid;
++                let valid = (!self.cfg.relaxed_x87 || invalid & slots != slots).then(|| {
++                    let mask = self.i64_valid_mask();
++                    let ba = self.phys_bit(0);
++                    let bb = self.phys_bit(j);
++                    let both = self.bin(BinOp::I32Or, ba, bb);
++                    let va = self.bin(BinOp::I32And, mask, ba);
++                    let va = self.bini(BinOp::I32Ne, va, 0);
++                    let vb = self.bin(BinOp::I32And, mask, bb);
++                    let vb = self.bini(BinOp::I32Ne, vb, 0);
++                    let zero = self.c32(0);
++                    let na = self.select(vb, ba, zero);
++                    let nb = self.select(va, bb, zero);
++                    let keep = self.bini(BinOp::I32Xor, both, 0xff);
++                    let rest = self.bin(BinOp::I32And, mask, keep);
++                    let rest = self.bin(BinOp::I32Or, rest, na);
++                    self.bin(BinOp::I32Or, rest, nb)
++                });
+                 if self.cfg.relaxed_x87 {
+                     self.set_st(0, b);
+                     self.set_st(j, a);
+@@ -1085,7 +1110,12 @@ impl<'a> Lifter<'a> {
+                 }
+                 self.set_i64_shadow(0, xb);
+                 self.set_i64_shadow(j, xa);
+-                self.store_i64_valid(rest);
++                if let Some(mask) = valid {
++                    self.store_i64_valid(mask);
++                    let a = ((invalid >> slot_a) & 1) << slot_b;
++                    let b = ((invalid >> slot_b) & 1) << slot_a;
++                    self.fpu_i64_invalid = (invalid & !slots) | a | b;
++                }
+                 self.fpu_int64.swap(0, j as usize);
+                 // Both registers become valid (exchanging with an empty
+                 // register would raise a stack fault).

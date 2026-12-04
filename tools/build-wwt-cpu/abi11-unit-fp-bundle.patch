@@ -1,0 +1,1864 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index ef24ed5..2da8082 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -26,6 +26,10 @@ const FLAG_NO_SMC_CHECKS: u32 = 2;
+ const FLAG_X64: u32 = 4;
+ const FLAG_MEM64: u32 = 8;
+ const FLAG_MEM_TRAPS: u32 = 16;
++const FLAG_SIMD_CVTT: u32 = 1 << 5;
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wwt_simd_cvtt() {}
+ const FLAG_SMC_DEOPT: u32 = 1 << 10;
+ const FLAG_STRICT_X87: u32 = 1 << 11;
+ const FLAG_SELECTIVE_FUNCTION_REGION: u32 = 1 << 13;
+@@ -48,6 +52,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
+     cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
+     cfg.lift.relaxed_x87 = flags & FLAG_STRICT_X87 == 0;
++    cfg.lift.simd_cvtt = flags & FLAG_SIMD_CVTT != 0;
+     let mode = if flags & FLAG_X64 != 0 {
+         wwt::ir::Mode::X64
+     } else {
+@@ -119,6 +124,7 @@ pub unsafe extern "C" fn wwt_translate(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.lift.flat_guest_limit = cfg.codegen.guest_limit;
+     if flags & FLAG_FUNCTION_REGION != 0 {
+         if cfg.mode() != wwt::ir::Mode::X86 || cfg.codegen.mem64 || !cfg.codegen.smc_deopt
+             || !cfg.codegen.mem_checks || !cfg.codegen.smc_checks
+@@ -211,6 +217,7 @@ unsafe fn translate_pe_impl(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.lift.flat_guest_limit = cfg.codegen.guest_limit;
+     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
+         return result(vec![]);
+     };
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 551c637..7aed6fa 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -17,6 +17,8 @@ mod indirect_cache;
+ #[path = "codegen/x87.rs"]
+ mod x87;
+ 
++mod cvtt_window;
++
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+ 
+@@ -177,6 +179,8 @@ pub struct ModuleGen<'a> {
+     /// `wwt.traps`.
+     code: Option<&'a dyn CodeSource>,
+     smc_ranges: Option<Vec<u8>>,
++    unit_root: Option<u64>,
++    bounded_units: std::collections::BTreeSet<u64>,
+     indirect_sites: indirect_cache::Sites,
+ }
+ 
+@@ -215,8 +219,27 @@ impl<'a> ModuleGen<'a> {
+             }
+         }
+         let code64 = cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64);
++        // Acyclic, module-local chains add a statically bounded number of
++        // Wasm frames. Unknown or recursive chains keep the entry guard.
++        let mut bounded_units = std::collections::BTreeSet::new();
++        if cfg.function_region {
++            loop {
++                let previous = bounded_units.len();
++                for f in funcs {
++                    if f.blocks.iter().all(|block| match &block.term {
++                        Term::Call { target: CallTarget::Direct(addr), .. } => bounded_units.contains(addr),
++                        Term::Call { .. } => false,
++                        _ => true,
++                    }) {
++                        bounded_units.insert(f.entry);
++                    }
++                }
++                if previous == bounded_units.len() { break; }
++            }
++        }
+         ModuleGen {
+             cfg,
++            bounded_units,
+             func_index,
+             code64,
+             helpers,
+@@ -225,6 +248,7 @@ impl<'a> ModuleGen<'a> {
+             names: HashMap::new(),
+             code: None,
+             smc_ranges: None,
++            unit_root: funcs.first().filter(|_| cfg.function_region).map(|f| f.entry),
+             indirect_sites: indirect_cache::Sites::default(),
+         }
+     }
+@@ -480,7 +504,7 @@ impl<'a> ModuleGen<'a> {
+         self.indirect_sites.import(&mut imp);
+         module.section(&imp);
+ 
+-        let stack_window = if self.cfg.function_region && self.cfg.mem_checks
++        let stack_window = if funcs.len() == 1 && self.cfg.function_region && self.cfg.mem_checks
+             && self.cfg.smc_checks && self.cfg.smc_deopt && !self.cfg.mem64
+             && self.cfg.guest_limit.is_some_and(|limit| limit > NULL_LIMIT + 512)
+         {
+@@ -496,12 +520,12 @@ impl<'a> ModuleGen<'a> {
+         for &t in &helper_type_idx {
+             fsec.function(t);
+         }
+-        for _ in funcs {
++        let public_count = if self.cfg.function_region { 1 } else { funcs.len() };
++        for _ in 0..public_count {
+             fsec.function(T_FN);
+         }
+         if self.cfg.function_region {
+-            debug_assert_eq!(funcs.len(), 1);
+-            fsec.function(unit_type);
++            for _ in funcs { fsec.function(unit_type); }
+             if stack_window.is_some() {
+                 fsec.function(unit_type);
+                 fsec.function(unit_type);
+@@ -511,12 +535,15 @@ impl<'a> ModuleGen<'a> {
+             fsec.function(T_FN);
+             fsec.function(T_FN);
+         }
++        let adapter_index = public_count as u32 + funcs.len() as u32
++            + 2 * u32::from(stack_window.is_some()) + 2 * u32::from(public_stack);
++        if self.cfg.function_region { fsec.function(unit_type); }
+         module.section(&fsec);
+         self.indirect_sites.declare(&mut module);
+ 
+         // Element segment placing translated functions at table_base.
+         let mut elems = ElementSection::new();
+-        let idxs: Vec<u32> = (0..funcs.len() as u32)
++        let idxs: Vec<u32> = (0..public_count as u32)
+             .map(|i| self.translated_func_index(i))
+             .collect();
+         if !idxs.is_empty() {
+@@ -534,7 +561,7 @@ impl<'a> ModuleGen<'a> {
+             self.helper_func_index(Helper::Eflags),
+         );
+         if self.cfg.function_region {
+-            exports.export("function_unit", ExportKind::Func, self.translated_func_index(1));
++            exports.export("function_unit", ExportKind::Func, self.translated_func_index(adapter_index));
+         }
+         module.section(&exports);
+ 
+@@ -560,7 +587,7 @@ impl<'a> ModuleGen<'a> {
+                 code.function(&window.public_entry(
+                     self.cfg.guest_limit.unwrap(), self.translated_func_index(4), self.translated_func_index(5),
+                 ));
+-            } else if self.cfg.selective_function_region
++            } else if funcs.len() == 1 && self.cfg.selective_function_region
+                 || (self.cfg.cache_indirect && matches!(f.blocks.as_slice(), [b] if matches!(b.term, Term::Ret(_))))
+             {
+                 // A caller which fell back to the public ABI can enter a leaf
+@@ -570,7 +597,7 @@ impl<'a> ModuleGen<'a> {
+                 code.function(&body);
+             } else {
+                 code.function(&function_unit::wrapper(
+-                    self.translated_func_index(1), self.cfg.guest_limit.unwrap(),
++                    self.translated_func_index(1),
+                 ));
+             }
+         }
+@@ -610,9 +637,12 @@ impl<'a> ModuleGen<'a> {
+                 code.function(&fast);
+             }
+         }
++        if self.cfg.function_region {
++            code.function(&function_unit::table_entry(self.translated_func_index(1)));
++        }
+         // The entries start after the section's id, size and count.
+         let count = (self.helpers.len() + funcs.len()) as u32
+-            + u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some())
++            + 2 * u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some())
+             + 2 * u32::from(public_stack);
+         let entries = module.len()
+             + 1
+@@ -626,15 +656,16 @@ impl<'a> ModuleGen<'a> {
+         for (i, h) in self.helpers.iter().enumerate() {
+             fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
+         }
++        if self.cfg.function_region {
++            fnames.append(self.translated_func_index(0), &format!("x86_{:x}", funcs[0].entry));
++        }
+         for (i, f) in funcs.iter().enumerate() {
+             let name = match self.names.get(&f.entry) {
+                 Some(n) => format!("{n}@{:x}", f.entry),
++                None if self.cfg.function_region => format!("x86_unit_{:x}", f.entry),
+                 None => format!("x86_{:x}", f.entry),
+             };
+-            fnames.append(self.translated_func_index(i as u32), &name);
+-        }
+-        if self.cfg.function_region {
+-            fnames.append(self.translated_func_index(1), &format!("x86_unit_{:x}", funcs[0].entry));
++            fnames.append(self.translated_func_index(i as u32 + u32::from(self.cfg.function_region)), &name);
+         }
+         if stack_window.is_some() {
+             fnames.append(self.translated_func_index(2), &format!("x86_unit_fallback_{:x}", funcs[0].entry));
+@@ -650,8 +681,8 @@ impl<'a> ModuleGen<'a> {
+ 
+         // Function address map and metadata.
+         let mut map = Vec::with_capacity(4 + funcs.len() * 8);
+-        map.extend_from_slice(&(funcs.len() as u32).to_le_bytes());
+-        for f in funcs {
++        map.extend_from_slice(&(public_count as u32).to_le_bytes());
++        for f in &funcs[..public_count] {
+             if self.code64 {
+                 map.extend_from_slice(&f.entry.to_le_bytes());
+             } else {
+@@ -888,6 +919,7 @@ struct FnGen<'g, 'a> {
+     x87_pc24_local: Option<u32>,
+     x87_pc24_cached: bool,
+     x87_cw_stable: bool,
++    cvtt_window: bool,
+     /// Scratch address in the memory's address type.
+     tmp_ma: u32,
+     label_local: u32,
+@@ -966,6 +998,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             x87_pc24_local: None,
+             x87_pc24_cached: false,
+             x87_cw_stable: false,
++            cvtt_window: false,
+             tmp_ma: 0,
+             label_local: 0,
+             lifted: n,
+@@ -1580,6 +1613,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+         }
+         self.compute_max_of(&order);
++        // The root charges entry to the bundle. An internal acyclic
++        // subtree cannot re-enter it; loops still poll at their heads.
++        if self.unit_type.is_some() && (self.m.unit_root == Some(self.f.entry)
++            || !self.m.bounded_units.contains(&self.f.entry)) {
++            self.unit_enter();
++        }
+         // Entry: load live state.
+         let live = self.a.state_live_in(0) & ALL_STATE;
+         let live = if self.unit_type.is_some() { live & !function_unit::STATE_MASK } else { live };
+@@ -2093,13 +2132,95 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     // ---- Instructions ----------------------------------------------------------
+ 
+     fn block_body(&mut self, b: BlockId) {
++        let blk = &self.f.blocks[b as usize];
++        if let Some(windows) = self.cvtt_windows(blk) {
++            let scope = (self.facts_tree.len(), self.alias_tree.len());
++            self.emit_cvtt_window(&windows);
++            self.emit(W::If(BlockType::Empty));
++            self.cvtt_window = true;
++            self.block_body_inner(b, false);
++            self.cvtt_window = false;
++            self.facts_tree.truncate(scope.0);
++            self.alias_tree.truncate(scope.1);
++            self.emit(W::Else);
++            self.block_body_inner(b, false);
++            self.facts_tree.truncate(scope.0);
++            self.alias_tree.truncate(scope.1);
++            self.emit(W::End);
++        } else {
++            self.block_body_inner(b, true);
++        }
++    }
++
++    fn cvtt_windows(&self, block: &Block) -> Option<Vec<cvtt_window::Window>> {
++        if self.smc_pending.is_none() || !self.m.cfg.mem_checks
++            || self.m.cfg.guest_limit? < NULL_LIMIT + 4096
++        {
++            return None;
++        }
++        cvtt_window::find(self.f, block)
++    }
++
++    fn emit_cvtt_window_address(&mut self, base: Option<V>, offset: u32) {
++        if let Some(base) = base {
++            self.get(base);
++            if offset != 0 {
++                self.emit(W::I32Const(offset as i32));
++                self.emit(W::I32Add);
++            }
++        } else {
++            self.emit(W::I32Const(offset as i32));
++        }
++    }
++
++    /// Check only addresses and code ownership. A failure falls through to the
++    /// regular block before any x86 instruction has taken effect.
++    fn emit_cvtt_window(&mut self, windows: &[cvtt_window::Window]) {
++        let result = self.tmp_map;
++        let addr = self.tmp_i32b;
++        let limit = self.m.cfg.guest_limit.unwrap();
++        self.emit(W::I32Const(0));
++        self.emit(W::LocalSet(result));
++        self.emit(W::Block(BlockType::Empty));
++        self.emit(W::LocalGet(self.smc_pending.unwrap()));
++        self.emit(W::BrIf(0));
++        for window in windows {
++            let (start, span) = window.bounds();
++            self.emit_cvtt_window_address(window.base, start);
++            self.emit(W::I32Const(NULL_LIMIT as i32));
++            self.emit(W::I32Sub);
++            self.emit(W::I32Const((limit - NULL_LIMIT - span) as i32));
++            self.emit(W::I32GtU);
++            self.emit(W::BrIf(0));
++            if let Some((start, span)) = window.write_bounds() {
++                self.emit_cvtt_window_address(window.base, start);
++                self.emit(W::LocalSet(addr));
++                self.store_map_byte(addr);
++                self.emit(W::LocalGet(addr));
++                self.emit(W::I32Const(span as i32 - 1));
++                self.emit(W::I32Add);
++                self.emit(W::LocalSet(addr));
++                self.store_map_byte(addr);
++                self.emit(W::I32Or);
++                self.emit(W::I32Const(store_map::CODE as i32));
++                self.emit(W::I32And);
++                self.emit(W::BrIf(0));
++            }
++        }
++        self.emit(W::I32Const(1));
++        self.emit(W::LocalSet(result));
++        self.emit(W::End);
++        self.emit(W::LocalGet(result));
++    }
++
++    fn block_body_inner(&mut self, b: BlockId, defer_condition: bool) {
+         let blk = &self.f.blocks[b as usize];
+         let trace = opt::dirty_trace(blk, self.a.dirty_in[b as usize]);
+         self.facts_local.clear();
+         self.alias.clear();
+         self.cur_block = b;
+         self.x87_prepare_block(blk);
+-        let deferred = self.stackify(blk);
++        let deferred = self.stackify(blk, defer_condition);
+         for (k, inst) in blk.insts.iter().enumerate() {
+             if deferred[k] {
+                 self.pending
+@@ -2793,6 +2914,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.get(*cond);
+                 self.emit(W::Select);
+             }
++            Op::Load { addr, mem } if self.cvtt_window && mem.space == Space::Guest => {
++                self.get(*addr);
++                self.emit(load_instr(ty.unwrap(), mem, false));
++            }
++            Op::Store { addr, val, mem } if self.cvtt_window && mem.space == Space::Guest => {
++                self.get(*addr);
++                self.get(*val);
++                self.emit(store_instr(self.f.ty(*val), mem, false));
++            }
++            Op::SmcBarrier(_) if self.cvtt_window => {}
+             Op::Load { addr, mem }
+                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
+             {
+@@ -3040,6 +3171,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+             Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
+             Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
++            Op::RoundIntegral { value, mode, daz, packed_f32, defer_truncation, trunc_first } =>
++                self.round_integral(*value, *mode, *daz, *packed_f32, *defer_truncation, *trunc_first, ty.unwrap()),
+             Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
+                 // `select` evaluates all operands. Keep binary64 conversion
+                 // in the fallback branch when the register already has F80 data.
+@@ -3155,7 +3288,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     fn stack_operands(op: &Op) -> (Vec<V>, bool) {
+         match op {
+             Op::Copy(a) | Op::Un(_, a) => (vec![*a], true),
+-            Op::X87Round24 { value, .. } => (vec![*value], false),
+             Op::Bin(_, a, b) => (vec![*a, *b], true),
+             Op::Select { cond, t, f } => (vec![*t, *f, *cond], true),
+             // The value is read after the address checks.
+@@ -3176,7 +3308,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     }
+ 
+     /// Marks the instructions of a block that are emitted at their use.
+-    fn stackify(&self, blk: &Block) -> Vec<bool> {
++    fn stackify(&self, blk: &Block, defer_condition: bool) -> Vec<bool> {
+         let n = blk.insts.len();
+         let mut deferred = vec![false; n];
+         let one_use = |v: V| {
+@@ -3209,8 +3341,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+             cursor
+         }
+-        if let Term::Branch { cond, .. } = blk.term {
+-            claim(blk, &mut deferred, &one_use, &[cond], true, n);
++        if defer_condition {
++            if let Term::Branch { cond, .. } = blk.term {
++                claim(blk, &mut deferred, &one_use, &[cond], true, n);
++            }
+         }
+         for c in (0..n).rev() {
+             if deferred[c] {
+@@ -3585,8 +3719,10 @@ fn vun_instr(op: VUn) -> W<'static> {
+         F64x2Trunc => W::F64x2Trunc,
+         F32x4ConvertI32x4S => W::F32x4ConvertI32x4S,
+         I32x4TruncSatF32x4S => W::I32x4TruncSatF32x4S,
++        I32x4RelaxedTruncF32x4S => W::I32x4RelaxedTruncF32x4S,
+         F64x2ConvertLowI32x4S => W::F64x2ConvertLowI32x4S,
+         I32x4TruncSatF64x2SZero => W::I32x4TruncSatF64x2SZero,
++        I32x4RelaxedTruncF64x2SZero => W::I32x4RelaxedTruncF64x2SZero,
+         F32x4DemoteF64x2Zero => W::F32x4DemoteF64x2Zero,
+         F64x2PromoteLowF32x4 => W::F64x2PromoteLowF32x4,
+         I16x8ExtAddPairwiseI8x16U => W::I16x8ExtAddPairwiseI8x16U,
+diff --git a/crates/wwt/src/codegen/cvtt_window.rs b/crates/wwt/src/codegen/cvtt_window.rs
+new file mode 100644
+index 0000000..5ea3c60
+--- /dev/null
++++ b/crates/wwt/src/codegen/cvtt_window.rs
+@@ -0,0 +1,161 @@
++//! Guard the affine source and destination ranges of a conversion block.
++
++use std::collections::HashMap;
++
++use crate::ir::{BinOp, Block, Function, Helper, Mode, Op, Space, Ty, VUn, VecOp, EAX, EDI, V};
++
++const PAGE_SIZE: i32 = 4096;
++
++#[derive(Clone, Copy)]
++struct Address {
++    base: Option<V>,
++    offset: u32,
++}
++
++impl Address {
++    fn add(self, offset: u32) -> Self {
++        Self {
++            offset: self.offset.wrapping_add(offset),
++            ..self
++        }
++    }
++}
++
++pub(super) struct Window {
++    pub base: Option<V>,
++    origin: u32,
++    start: i32,
++    end: i32,
++    writes: Option<(i32, i32)>,
++}
++
++impl Window {
++    fn include(&mut self, offset: u32, size: u8, write: bool) -> Option<()> {
++        let start = offset.wrapping_sub(self.origin) as i32;
++        if !(-PAGE_SIZE..=PAGE_SIZE).contains(&start) {
++            return None;
++        }
++        let end = start + i32::from(size);
++        self.start = self.start.min(start);
++        self.end = self.end.max(end);
++        if self.end - self.start > PAGE_SIZE {
++            return None;
++        }
++        if write {
++            self.writes = Some(match self.writes {
++                Some((lo, hi)) => (lo.min(start), hi.max(end)),
++                None => (start, end),
++            });
++        }
++        Some(())
++    }
++
++    pub(super) fn bounds(&self) -> (u32, u32) {
++        (
++            self.origin.wrapping_add(self.start as u32),
++            (self.end - self.start) as u32,
++        )
++    }
++
++    pub(super) fn write_bounds(&self) -> Option<(u32, u32)> {
++        self.writes
++            .map(|(lo, hi)| (self.origin.wrapping_add(lo as u32), (hi - lo) as u32))
++    }
++}
++
++pub(super) fn find(function: &Function, block: &Block) -> Option<Vec<Window>> {
++    if function.mode != Mode::X86
++        || function.mem64
++        || block
++            .insts
++            .iter()
++            .filter(|inst| {
++                matches!(
++                    inst.op,
++                    Op::Vec(
++                        VecOp::Un(VUn::I32x4RelaxedTruncF32x4S | VUn::I32x4RelaxedTruncF64x2SZero),
++                        _
++                    )
++                )
++            })
++            .take(4)
++            .count()
++            != 4
++    {
++        return None;
++    }
++
++    let mut addresses = HashMap::new();
++    let mut windows: Vec<Window> = Vec::new();
++    let mut accesses = 0;
++    for inst in &block.insts {
++        let address = |v| {
++            addresses.get(&v).copied().unwrap_or_else(|| {
++                (EAX..=EDI).contains(&v).then_some(Address {
++                    base: Some(v),
++                    offset: 0,
++                })
++            })
++        };
++        match inst.op {
++            Op::Load { addr, mem } | Op::Store { addr, mem, .. } => {
++                if mem.space != Space::Guest || mem.atomic || mem.offset != 0 || mem.size == 0 {
++                    return None;
++                }
++                let addr = address(addr)?.add(mem.offset);
++                let write = matches!(inst.op, Op::Store { .. });
++                let index = windows.iter().position(|window| window.base == addr.base);
++                let window = if let Some(index) = index {
++                    &mut windows[index]
++                } else {
++                    windows.push(Window {
++                        base: addr.base,
++                        origin: addr.offset,
++                        start: 0,
++                        end: 0,
++                        writes: None,
++                    });
++                    windows.last_mut().unwrap()
++                };
++                window.include(addr.offset, mem.size, write)?;
++                accesses += 1;
++            }
++            Op::Const(_)
++            | Op::Copy(_)
++            | Op::Un(..)
++            | Op::Select { .. }
++            | Op::Vec(..)
++            | Op::FaultIf { .. }
++            | Op::CallHelper(Helper::EvalCond | Helper::Eflags, _)
++            | Op::SmcBarrier(_) => {}
++            Op::Bin(op, ..) if !op.can_trap() => {}
++            _ => return None,
++        }
++        if let Some(dst) = inst.dst.filter(|&dst| function.ty(dst) == Ty::I32) {
++            let value = match inst.op {
++                Op::Const(n) => Some(Address {
++                    base: None,
++                    offset: n as u32,
++                }),
++                Op::Copy(v) => address(v),
++                Op::Bin(BinOp::I32Add, a, b) => {
++                    let a = address(a);
++                    let b = address(b);
++                    match (a, b) {
++                        (Some(a), Some(b)) if a.base.is_none() => Some(b.add(a.offset)),
++                        (Some(a), Some(b)) if b.base.is_none() => Some(a.add(b.offset)),
++                        _ => None,
++                    }
++                }
++                Op::Bin(BinOp::I32Sub, a, b) => address(a)
++                    .zip(address(b))
++                    .and_then(|(a, b)| b.base.is_none().then(|| a.add(b.offset.wrapping_neg()))),
++                _ => None,
++            };
++            addresses.insert(dst, value);
++        }
++    }
++
++    // Only duplicate a block when the entry guards replace repeated checks.
++    (accesses >= windows.len() * 4 && (1..=4).contains(&windows.len())).then_some(windows)
++}
+diff --git a/crates/wwt/src/codegen/function_unit.rs b/crates/wwt/src/codegen/function_unit.rs
+index 5a9145b..4e87e5f 100644
+--- a/crates/wwt/src/codegen/function_unit.rs
++++ b/crates/wwt/src/codegen/function_unit.rs
+@@ -17,7 +17,7 @@ pub(super) fn signature(types: &mut TypeSection) {
+     types.ty().function([ValType::I32; PARAMS as usize], [ValType::I32; RESULTS]);
+ }
+ 
+-pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
++pub(super) fn wrapper(entry: u32) -> wasm_encoder::Function {
+     let mut body = wasm_encoder::Function::new([(RESULTS as u32, ValType::I32)]);
+     let mut emit = |i| { body.instruction(&i); };
+     emit(W::LocalGet(0));
+@@ -25,22 +25,7 @@ pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
+         emit(W::LocalGet(0));
+         emit(W::I32Load(memarg(state_home(v).unwrap().0, 2)));
+     }
+-    // Read the candidate return address only when the flat mapping allows
+-    // it. The original guest RET still performs its own access and fault.
+-    let esp = (ESP + 1) as u32;
+-    emit(W::LocalGet(0));
+-    emit(W::I32Load(memarg(state_home(ESP).unwrap().0, 2)));
+-    emit(W::LocalTee(esp));
+-    emit(W::I32Const(abi::addr::NULL_LIMIT as i32));
+-    emit(W::I32Sub);
+-    emit(W::I32Const((limit - abi::addr::NULL_LIMIT - 4) as i32));
+-    emit(W::I32LeU);
+-    emit(W::If(BlockType::Result(ValType::I32)));
+-    emit(W::LocalGet(esp));
+-    emit(W::I32Load(memarg(0, 0)));
+-    emit(W::Else);
+-    emit(W::I32Const(0));
+-    emit(W::End);
++    emit(W::I32Const(0)); // Reserved in the wide body signature.
+     emit(W::I32Const(INITIAL_BUDGET));
+     emit(W::I32Const(0));
+     emit(W::Call(entry));
+@@ -61,14 +46,64 @@ pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
+     body
+ }
+ 
++/// Existing private table clients receive EXITED and a published CPU on
++/// redirection. The adapter owns that check at its call to the raw body.
++pub(super) fn table_entry(entry: u32) -> wasm_encoder::Function {
++    let mut body = wasm_encoder::Function::new([(RESULTS as u32, ValType::I32)]);
++    let mut emit = |i| { body.instruction(&i); };
++    for arg in 0..PARAMS { emit(W::LocalGet(arg)); }
++    emit(W::Call(entry));
++    for result in (PARAMS..PARAMS + RESULTS as u32).rev() { emit(W::LocalSet(result)); }
++    emit(W::LocalGet(PARAMS + 1));
++    emit(W::I32Eqz);
++    emit(W::LocalGet(PARAMS));
++    emit(W::LocalGet(EXPECTED_EIP));
++    emit(W::I32Ne);
++    emit(W::I32And);
++    emit(W::If(BlockType::Empty));
++    for (index, v) in STATE.into_iter().enumerate() {
++        emit(W::LocalGet(0));
++        emit(W::LocalGet(PARAMS + 2 + index as u32));
++        emit(W::I32Store(memarg(state_home(v).unwrap().0, 2)));
++    }
++    emit(W::I32Const(1));
++    emit(W::LocalSet(PARAMS + 1));
++    for result in PARAMS + 2..PARAMS + RESULTS as u32 {
++        emit(W::I32Const(0));
++        emit(W::LocalSet(result));
++    }
++    emit(W::End);
++    for result in PARAMS..PARAMS + RESULTS as u32 { emit(W::LocalGet(result)); }
++    emit(W::End);
++    body
++}
++
+ impl FnGen<'_, '_> {
++    pub(super) fn unit_enter(&mut self) {
++        self.emit(W::LocalGet(BUDGET));
++        self.emit(W::I32Const(1));
++        self.emit(W::I32LeU);
++        if !self.m.bounded_units.contains(&self.f.entry) {
++            self.emit(W::LocalGet(DEPTH));
++            self.emit(W::I32Const(MAX_DEPTH));
++            self.emit(W::I32GeU);
++            self.emit(W::I32Or);
++        }
++        self.emit(W::If(BlockType::Empty));
++        self.sync(0);
++        self.code_const(self.f.entry);
++        self.emit(W::Return);
++        self.emit(W::End);
++        self.emit(W::LocalGet(BUDGET));
++        self.emit(W::I32Const(1));
++        self.emit(W::I32Sub);
++        self.emit(W::LocalSet(BUDGET));
++    }
++
+     pub(super) fn unit_ret(&mut self, value: V, dirty: StateMask) {
+         let target = self.tmp_i32;
+         self.get(value);
+-        self.emit(W::LocalTee(target));
+-        self.emit(W::LocalGet(EXPECTED_EIP));
+-        self.emit(W::I32Eq);
+-        self.emit(W::If(BlockType::Empty));
++        self.emit(W::LocalSet(target));
+         self.sync_mask(dirty & !STATE_MASK);
+         self.emit(W::LocalGet(target));
+         self.emit(W::I32Const(0)); // MATCHED
+@@ -78,10 +113,7 @@ impl FnGen<'_, '_> {
+         self.emit(W::LocalGet(BUDGET));
+         // A matched return carries the live tuple instead of flushing it.
+         self.out.push(W::Return);
+-        self.emit(W::End);
+-        self.sync(dirty);
+-        self.emit(W::LocalGet(target));
+-        self.emit(W::Return);
++
+     }
+ 
+     pub(super) fn unit_backedge(&mut self, resume: u64, dirty: StateMask) {
+@@ -99,7 +131,7 @@ impl FnGen<'_, '_> {
+ 
+     pub(super) fn unit_check_owner(&mut self, resume: u64, dirty: StateMask) {
+         let entry = self.tmp_i32;
+-        self.code_const(self.f.entry);
++        self.code_const(self.m.unit_root.unwrap());
+         self.emit(W::LocalSet(entry));
+         self.lookup_index(entry);
+         self.emit(W::GlobalGet(G_TABLE_BASE));
+@@ -133,9 +165,21 @@ impl FnGen<'_, '_> {
+                 Some(site)
+             }
+         };
+-        self.guard_unit_target(destination, site, dirty);
++        let local = match target {
++            CallTarget::Direct(addr) => self.m.func_index.get(&addr)
++                .map(|&i| self.m.translated_func_index(1 + i)),
++            _ => None,
++        };
++        if local.is_none() {
++            self.guard_unit_target(destination, site, dirty);
++        }
+         self.push_unit_args(Some(ret), dirty);
+-        self.emit(W::CallIndirect { type_index: self.unit_type.unwrap(), table_index: UNIT_TABLE });
++        if let Some(index) = local {
++            self.emit(W::Call(index));
++        } else {
++            self.emit(W::LocalGet(slot));
++            self.emit(W::CallIndirect { type_index: self.unit_type.unwrap(), table_index: UNIT_TABLE });
++        }
+         self.emit(W::LocalSet(BUDGET));
+         for v in STATE.into_iter().rev() {
+             self.set(v);
+@@ -148,7 +192,16 @@ impl FnGen<'_, '_> {
+         self.emit(W::LocalGet(destination));
+         self.emit(W::Return);
+         self.emit(W::End);
+-        self.unit_check_owner(ret, 0);
++        if local.is_none() {
++            self.unit_check_owner(ret, 0);
++        } else {
++            self.emit(W::LocalGet(destination));
++            self.code_const(ret);
++            self.emit(W::I32Ne);
++            self.emit(W::If(BlockType::Empty));
++            self.unit_call_exit(destination, 0);
++            self.emit(W::End);
++        }
+         let live = self.a.state_live_in(cont) & ALL_STATE & !(STATE_MASK | opt::call_preserved(self.f));
+         self.reload(live);
+         self.do_branch(from, cont);
+@@ -164,6 +217,7 @@ impl FnGen<'_, '_> {
+         };
+         self.guard_unit_target(destination, Some(site), dirty);
+         self.push_unit_args(None, dirty);
++        self.emit(W::LocalGet(self.tmp_i32b));
+         self.emit(W::ReturnCallIndirect {
+             type_index: self.unit_type.unwrap(),
+             table_index: UNIT_TABLE,
+@@ -176,14 +230,6 @@ impl FnGen<'_, '_> {
+         self.emit(W::LocalGet(destination));
+         self.emit(W::I32Const(self.m.cfg.guest_limit.unwrap() as i32));
+         self.emit(W::I32GeU);
+-        self.emit(W::LocalGet(DEPTH));
+-        self.emit(W::I32Const(MAX_DEPTH));
+-        self.emit(W::I32GeU);
+-        self.emit(W::I32Or);
+-        self.emit(W::LocalGet(BUDGET));
+-        self.emit(W::I32Const(1));
+-        self.emit(W::I32LeU);
+-        self.emit(W::I32Or);
+         self.emit(W::If(BlockType::Empty));
+         self.unit_call_exit(destination, dirty);
+         self.emit(W::End);
+@@ -215,14 +261,11 @@ impl FnGen<'_, '_> {
+             self.emit(W::LocalGet(EXPECTED_EIP));
+         }
+         self.emit(W::LocalGet(BUDGET));
+-        self.emit(W::I32Const(1));
+-        self.emit(W::I32Sub);
+         self.emit(W::LocalGet(DEPTH));
+         if expected.is_some() {
+             self.emit(W::I32Const(1));
+             self.emit(W::I32Add);
+         }
+-        self.emit(W::LocalGet(self.tmp_i32b));
+     }
+ 
+     fn unit_call_exit(&mut self, destination: u32, dirty: StateMask) {
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index a8dba92..80b05c6 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -1,9 +1,9 @@
+ //! Guarded scalar Wasm for the common x87 operations. The architectural result
+ //! is still an extended significand, sign/exponent, and sticky exception bits.
+ 
+-use super::{F_X87, FnGen, memarg};
++use super::{F_X87, FnGen, memarg, val_type};
+ use crate::abi::cpu;
+-use crate::ir::{BinOp, Block, FPU_CW, Op, UnOp, V, X87BinaryInput};
++use crate::ir::{BinOp, Block, FPU_CW, Op, Ty, UnOp, V, X87BinaryInput};
+ use wasm_encoder::{BlockType, Instruction as W, ValType};
+ 
+ const BIAS64: i32 = 16383 - 1023;
+@@ -124,10 +124,10 @@ impl FnGen<'_, '_> {
+         let bits = self.tmp_i64;
+         let shift = self.tmp_i32;
+         let result = BlockType::Result(ValType::I64);
++        self.x87_pc24(cw);
++        self.emit(W::If(BlockType::Result(ValType::F64)));
+         self.get(value);
+         self.x87_emit([W::I64ReinterpretF64, W::LocalSet(bits)]);
+-        self.x87_pc24(cw);
+-        self.emit(W::If(result));
+         self.x87_emit([W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And]);
+         let bounded = self.x87_grid.contains_key(&value);
+         if bounded {
+@@ -149,30 +149,111 @@ impl FnGen<'_, '_> {
+             // Zero rounds to the same signed zero. Preserve NaN bits.
+             self.x87_emit([
+                 W::Else, W::LocalGet(bits), W::End,
+-                W::Else, W::LocalGet(bits), W::End, W::F64ReinterpretI64,
++                W::F64ReinterpretI64,
++            ]);
++        } else {
++            self.x87_emit([
++                W::Else,
++                // Subnormals have fewer than 24 significant bits when
++                // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.
++                W::I32Const(64 - 24),
++                W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
++                W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(shift),
++                W::I32Const(0), W::I32GtS,
++                W::LocalGet(shift), W::I32Const(SHIFT as i32), W::I32LtS,
++                W::I32And, W::If(result),
++                W::LocalGet(bits),
++                W::I64Const(1), W::LocalGet(shift), W::I32Const(1), W::I32Sub,
++                W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
++                W::LocalGet(bits), W::LocalGet(shift), W::I64ExtendI32U, W::I64ShrU,
++                W::I64Const(1), W::I64And, W::I64Add,
++                W::I64Const(-1), W::LocalGet(shift), W::I64ExtendI32U, W::I64Shl, W::I64And,
++                W::Else, W::LocalGet(bits), W::End,
++                W::End,
++                W::F64ReinterpretI64,
+             ]);
++        }
++        self.emit(W::Else);
++        self.get(value);
++        self.emit(W::End);
++    }
++
++    pub(super) fn round_integral(&mut self, value: V, mode: V, daz: Option<V>, packed_f32: bool, defer_truncation: bool, trunc_first: bool, ty: Ty) {
++        let ops = match ty {
++            Ty::F32 => [W::F32Nearest, W::F32Floor, W::F32Ceil, W::F32Trunc],
++            Ty::F64 => [W::F64Nearest, W::F64Floor, W::F64Ceil, W::F64Trunc],
++            Ty::V128 if packed_f32 => [W::F32x4Nearest, W::F32x4Floor, W::F32x4Ceil, W::F32x4Trunc],
++            Ty::V128 => [W::F64x2Nearest, W::F64x2Floor, W::F64x2Ceil, W::F64x2Trunc],
++            _ => unreachable!("rounding an integer"),
++        };
++        let result = BlockType::Result(val_type(ty));
++        if trunc_first {
++            // The common cast path feeds the original float to FIST's
++            // conversion. Check the actual loaded control word.
++            self.get(mode);
++            self.x87_emit([W::I32Const(3), W::I32Eq, W::If(result)]);
++            self.get(value);
++            self.emit(W::Else);
++            self.get(mode);
++            self.x87_emit([W::If(result)]);
++            self.get(mode);
++            self.x87_emit([W::I32Const(1), W::I32Eq, W::If(result)]);
++            self.get(value);
++            self.x87_emit([ops[1].clone(), W::Else]);
++            self.get(value);
++            self.x87_emit([ops[2].clone(), W::End, W::Else]);
++            self.get(value);
++            self.x87_emit([ops[0].clone(), W::End, W::End]);
+             return;
+         }
+-        self.x87_emit([
+-            W::Else,
+-            // Subnormals have fewer than 24 significant bits when
+-            // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.
+-            W::I32Const(64 - 24),
+-            W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
+-            W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(shift),
+-            W::I32Const(0), W::I32GtS,
+-            W::LocalGet(shift), W::I32Const(SHIFT as i32), W::I32LtS,
+-            W::I32And, W::If(result),
+-            W::LocalGet(bits),
+-            W::I64Const(1), W::LocalGet(shift), W::I32Const(1), W::I32Sub,
+-            W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
+-            W::LocalGet(bits), W::LocalGet(shift), W::I64ExtendI32U, W::I64ShrU,
+-            W::I64Const(1), W::I64And, W::I64Add,
+-            W::I64Const(-1), W::LocalGet(shift), W::I64ExtendI32U, W::I64Shl, W::I64And,
+-            W::Else, W::LocalGet(bits), W::End,
+-            W::End,
+-            W::Else, W::LocalGet(bits), W::End, W::F64ReinterpretI64,
+-        ]);
++        self.get(mode);
++        // Nearest-even is the reset mode. Execute one rounding operation even
++        // when the guest changes the direction between consecutive conversions.
++        self.emit(W::If(result));
++        for (index, op) in [(1, ops[1].clone()), (2, ops[2].clone())] {
++            self.get(mode);
++            self.x87_emit([W::I32Const(index), W::I32Eq, W::If(result)]);
++            if let Some(daz) = daz {
++                self.sse_round_input(value, daz, packed_f32, ty);
++            } else {
++                self.get(value);
++            }
++            self.emit(op);
++            self.emit(W::Else);
++        }
++        self.get(value);
++        if !defer_truncation {
++            self.emit(ops[3].clone());
++        }
++        self.x87_emit([W::End, W::End, W::Else]);
++        self.get(value);
++        self.emit(ops[0].clone());
++        self.emit(W::End);
++    }
++
++    // Denormals-as-zero only changes integer output for directed rounding.
++    // Nearest-even and truncation already map every subnormal to zero.
++    fn sse_round_input(&mut self, value: V, daz: V, packed_f32: bool, ty: Ty) {
++        let (zero, abs, minimum, lt, select) = match ty {
++            Ty::F32 => (W::F32Const(0.0.into()), W::F32Abs,
++                W::F32Const(f32::MIN_POSITIVE.into()), W::F32Lt, W::Select),
++            Ty::F64 => (W::F64Const(0.0.into()), W::F64Abs,
++                W::F64Const(f64::MIN_POSITIVE.into()), W::F64Lt, W::Select),
++            Ty::V128 if packed_f32 => (W::V128Const(0), W::F32x4Abs,
++                W::V128Const(0x0080_0000_0080_0000_0080_0000_0080_0000),
++                W::F32x4Lt, W::V128Bitselect),
++            Ty::V128 => (W::V128Const(0), W::F64x2Abs,
++                W::V128Const(0x0010_0000_0000_0000_0010_0000_0000_0000),
++                W::F64x2Lt, W::V128Bitselect),
++            _ => unreachable!("rounding an integer"),
++        };
++        self.get(daz);
++        self.x87_emit([W::If(BlockType::Result(val_type(ty))), zero]);
++        self.get(value);
++        self.get(value);
++        self.x87_emit([abs, minimum, lt, select, W::Else]);
++        self.get(value);
++        self.emit(W::End);
+     }
+ 
+     fn x87_call(&mut self, op: u32, args: &[V]) {
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 74d0550..975917c 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -685,8 +685,10 @@ pub enum VUn {
+     F64x2Trunc,
+     F32x4ConvertI32x4S,
+     I32x4TruncSatF32x4S,
++    I32x4RelaxedTruncF32x4S,
+     F64x2ConvertLowI32x4S,
+     I32x4TruncSatF64x2SZero,
++    I32x4RelaxedTruncF64x2SZero,
+     F32x4DemoteF64x2Zero,
+     F64x2PromoteLowF32x4,
+     I16x8ExtAddPairwiseI8x16U,
+@@ -800,6 +802,16 @@ pub enum Op {
+     X87(u32, Vec<V>, [Option<X87BinaryInput>; 2]),
+     /// Relaxed x87 precision adjustment when CW selects a 24-bit significand.
+     X87Round24 { value: V, cw: V },
++    /// Round by the x86 mode. A following integer conversion can perform
++    /// the truncation itself when the mode is toward zero.
++    RoundIntegral {
++        value: V,
++        mode: V,
++        daz: Option<V>,
++        packed_f32: bool,
++        defer_truncation: bool,
++        trunc_first: bool,
++    },
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -850,6 +862,7 @@ impl Op {
+             Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::X87Round24 { value, cw } => vec![*value, *cw],
++            Op::RoundIntegral { value, mode, daz, .. } => [*value, *mode].into_iter().chain(*daz).collect(),
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+         }
+@@ -879,6 +892,7 @@ impl Op {
+             Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::X87Round24 { value, cw } => vec![value, cw],
++            Op::RoundIntegral { value, mode, daz, .. } => [value, mode].into_iter().chain(daz.iter_mut()).collect(),
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+         }
+@@ -1396,6 +1410,8 @@ impl fmt::Display for Op {
+             }
+             Op::Math { op, a, b } => write!(f, "math.{op:?}({}, {})", VName(*a), VName(*b)),
+             Op::X87Round24 { value, cw } => write!(f, "x87.round24 {}, {}", VName(*value), VName(*cw)),
++            Op::RoundIntegral { value, mode, packed_f32, .. } =>
++                write!(f, "round.integral {}, {}, {packed_f32}", VName(*value), VName(*mode)),
+             Op::Vec(op, args) => {
+                 write!(f, "vec.{op:?}(")?;
+                 for (i, a) in args.iter().enumerate() {
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 2c9fd80..9969df5 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -84,6 +84,10 @@ pub struct LiftConfig {
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
+     pub relaxed_x87: bool,
++    /// The host can validate and execute WebAssembly relaxed SIMD.
++    pub simd_cvtt: bool,
++    /// Fixed flat-memory limit used by this ABI-11 translation.
++    pub flat_guest_limit: Option<u32>,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -107,6 +111,8 @@ impl Default for LiftConfig {
+             smc_checks: true,
+             smc_deopt: false,
+             relaxed_x87: false,
++            simd_cvtt: false,
++            flat_guest_limit: None,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+@@ -158,6 +164,7 @@ struct Lifter<'a> {
+     // Scoped to one IR block; faults and exits still observe the state stores.
+     fpu_top: Option<(BlockId, V, u32)>,
+     fpu_slots: [Option<V>; 8],
++    fpu_bits: [Option<V>; 8],
+     fpu_extended: [Option<fpu::Ext>; 8],
+     fpu_mirrors: [Option<V>; 8],
+     fpu_addresses: [Option<V>; 8],
+@@ -166,6 +173,17 @@ struct Lifter<'a> {
+     fpu_hi_zero: u8,
+     fpu_i64_invalid: u8,
+     relaxed_stack: fpu::RelaxedStack,
++    // These are indexed by the original x86 blocks, excluding synthetic IR blocks.
++    x87_carry_from: Vec<Option<BlockId>>,
++    x87_carry_in: Vec<Option<Box<fpu::StackCarry>>>,
++    // Predicates from a compare followed by FNSTSW AX and SAHF in this block.
++    fpu_compare: Option<(u64, fpu::ComparePredicates)>,
++    fpu_status_ax: Option<(u64, V, fpu::ComparePredicates)>,
++    fpu_sahf: Option<fpu::ComparePredicates>,
++    // Rounding controls stay valid across conversions in the same IR block.
++    fpu_round_mode: Option<(BlockId, V)>,
++    sse_round_control: Option<(BlockId, V, V)>,
++    x87_trunc_cast: bool,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+ }
+@@ -248,6 +266,9 @@ pub fn lift_function(
+     let mut seen: BTreeMap<u64, ()> = BTreeMap::new();
+     let mut work = VecDeque::from([entry]);
+     let mut extra = vec![];
++    let carry_x87 = cfg.relaxed_x87 && cfg.flat_guest_limit.is_some()
++        && !cfg.mem64 && cfg.mode == Mode::X86;
++    let mut successors = Vec::new();
+     while let Some(b) = work.pop_front() {
+         if seen.contains_key(&b) {
+             continue;
+@@ -266,8 +287,10 @@ pub fn lift_function(
+         }
+         seen.insert(b, ());
+         order.push(b);
+-        for s in x86_successors(src, disc, b) {
+-            work.push_back(s);
++        let edges = x86_successors(src, disc, b);
++        work.extend(edges.iter().copied());
++        if carry_x87 {
++            successors.push(edges);
+         }
+     }
+     let mut f = Function::new_in(entry, cfg.mode, cfg.mem64);
+@@ -277,6 +300,23 @@ pub fn lift_function(
+         let id = f.new_block(b);
+         blocks.insert(b, id);
+     }
++    let mut x87_carry_from = vec![None; successors.len()];
++    let mut has_join = vec![false; successors.len()];
++    for (from, targets) in successors.into_iter().enumerate() {
++        for target in targets {
++            let Some(&to) = blocks.get(&target) else { continue };
++            let to = to as usize;
++            let previous = x87_carry_from[to].replace(from as BlockId);
++            has_join[to] |= previous.is_some_and(|p| p as usize != from);
++        }
++    }
++    for (block, from) in x87_carry_from.iter_mut().enumerate() {
++        // Only a private forward edge can carry temporary locals. A join or
++        // loop header must be able to reload state after an external exit.
++        if has_join[block] || from.is_some_and(|p| p as usize >= block) {
++            *from = None;
++        }
++    }
+     let mut l = Lifter {
+         f,
+         cur: 0,
+@@ -291,6 +331,7 @@ pub fn lift_function(
+         fpu_int64: [None; 8],
+         fpu_top: None,
+         fpu_slots: [None; 8],
++        fpu_bits: [None; 8],
+         fpu_extended: [None; 8],
+         fpu_mirrors: [None; 8],
+         fpu_addresses: [None; 8],
+@@ -298,6 +339,14 @@ pub fn lift_function(
+         fpu_hi_zero: 0,
+         fpu_i64_invalid: 0,
+         relaxed_stack: fpu::RelaxedStack::default(),
++        x87_carry_in: vec![None; x87_carry_from.len()],
++        x87_carry_from,
++        fpu_compare: None,
++        fpu_status_ax: None,
++        fpu_sahf: None,
++        fpu_round_mode: None,
++        sse_round_control: None,
++        x87_trunc_cast: false,
+         unsupported: vec![],
+         extra_entries: vec![],
+     };
+@@ -351,7 +400,7 @@ impl<'a> Lifter<'a> {
+     // ---- Emission helpers ------------------------------------------------
+ 
+     fn push_inst(&mut self, dst: Option<V>, op: Op) {
+-        if self.cfg.relaxed_x87 && (op.may_fault()
++        if self.cfg.relaxed_x87 && !self.fixed_flat_load(&op) && (op.may_fault()
+             || matches!(&op, Op::Bin(op, ..) if op.can_trap())
+             || matches!(&op, Op::CallHelper(..) | Op::Math { .. })
+             || matches!(&op, Op::Load { mem, .. } | Op::Store { mem, .. }
+@@ -366,6 +415,28 @@ impl<'a> Lifter<'a> {
+             .push(Inst { dst, op, eip });
+     }
+ 
++    // An absolute read fully inside fixed flat RAM cannot expose pending x87
++    // writes through a fault. Dynamic addresses and all writes keep the
++    // ordinary sync points, including around code invalidation.
++    fn fixed_flat_load(&self, op: &Op) -> bool {
++        let Some(limit) = self.cfg.flat_guest_limit.filter(|_| !self.cfg.mem64) else {
++            return false;
++        };
++        let Op::Load { addr, mem } = op else { return false; };
++        if !matches!(mem.space, Space::Guest | Space::Trusted) || self.f.ty(*addr) != Ty::I32 {
++            return false;
++        }
++        let Some(Inst { dst: Some(dst), op: Op::Const(base), .. }) =
++            self.f.blocks[self.cur as usize].insts.last()
++        else {
++            return false;
++        };
++        let start = u64::from(*base as u32) + u64::from(mem.offset);
++        *dst == *addr
++            && start >= u64::from(crate::abi::addr::NULL_LIMIT)
++            && start + u64::from(mem.size) <= u64::from(limit)
++    }
++
+     fn emit(&mut self, ty: Ty, op: Op) -> V {
+         let v = self.f.new_vreg(ty);
+         self.push_inst(Some(v), op);
+@@ -373,6 +444,12 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn emit_to(&mut self, dst: V, op: Op) {
++        match dst {
++            FK => self.fpu_sahf = None,
++            FPU_CW => self.fpu_round_mode = None,
++            MXCSR => self.sse_round_control = None,
++            _ => {}
++        }
+         if dst == FPU_TOP {
+             self.flush_relaxed_stack();
+             self.fpu_top = None;
+@@ -401,6 +478,37 @@ impl<'a> Lifter<'a> {
+         self.bin(op, a, b)
+     }
+ 
++    fn round_integral(&mut self, value: V, sse: bool, packed_f32: bool, defer_truncation: bool) -> V {
++        let (mode, daz) = if sse {
++            let (mode, daz) = match self.sse_round_control {
++                Some((block, mode, daz)) if block == self.cur => (mode, daz),
++                _ => {
++                    let mode = self.bini(BinOp::I32ShrU, MXCSR, 13);
++                    let mode = self.bini(BinOp::I32And, mode, 3);
++                    let daz = self.bini(BinOp::I32And, MXCSR, 1 << 6);
++                    self.sse_round_control = Some((self.cur, mode, daz));
++                    (mode, daz)
++                }
++            };
++            (mode, Some(daz))
++        } else {
++            let mode = match self.fpu_round_mode {
++                Some((block, mode)) if block == self.cur => mode,
++                _ => {
++                    let mode = self.bini(BinOp::I32ShrU, FPU_CW, 10);
++                    let mode = self.bini(BinOp::I32And, mode, 3);
++                    self.fpu_round_mode = Some((self.cur, mode));
++                    mode
++                }
++            };
++            (mode, None)
++        };
++        self.emit(self.f.ty(value), Op::RoundIntegral {
++            value, mode, daz, packed_f32, defer_truncation,
++            trunc_first: !sse && defer_truncation && self.x87_trunc_cast,
++        })
++    }
++
+     fn un(&mut self, op: UnOp, a: V) -> V {
+         self.emit(op.result_ty(), Op::Un(op, a))
+     }
+@@ -1095,7 +1203,9 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn terminate(&mut self, t: Term) {
+-        self.flush_relaxed_stack();
++        if !self.carry_relaxed_stack(&t) {
++            self.flush_relaxed_stack();
++        }
+         self.f.blocks[self.cur as usize].term = t;
+     }
+ 
+@@ -1105,6 +1215,7 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn switch_to(&mut self, b: BlockId) {
++        self.fpu_sahf = None;
+         self.cur = b;
+     }
+ 
+@@ -1179,6 +1290,12 @@ impl<'a> Lifter<'a> {
+         self.fpu_top = None;
+         self.fpu_tag = None;
+         self.relaxed_stack = fpu::RelaxedStack::default();
++        if let Some(carry) = self.x87_carry_in.get_mut(self.cur as usize).and_then(Option::take) {
++            self.restore_relaxed_stack(*carry);
++        }
++        self.fpu_compare = None;
++        self.fpu_status_ax = None;
++        self.fpu_sahf = None;
+         let (insts, fall) = self.disc.block(start);
+         if insts.is_empty() {
+             self.eip = start;
+@@ -1188,8 +1305,11 @@ impl<'a> Lifter<'a> {
+             });
+             return;
+         }
+-        for i in &insts {
++        for (index, i) in insts.iter().enumerate() {
+             self.eip = i.ip();
++            self.x87_trunc_cast = self.cfg.relaxed_x87
++                && matches!(i.mnemonic(), Mnemonic::Fist | Mnemonic::Fistp)
++                && fpu::temporary_truncation(&insts[..index]);
+             self.next = i.next_ip();
+             if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp) {
+                 self.fpu_int64 = [None; 8];
+@@ -1468,10 +1588,16 @@ impl<'a> Lifter<'a> {
+                 self.write_reg(Register::AH, e);
+             }
+             M::Sahf => {
+-                let ah = self.read_reg(Register::AH);
++                let status = self.fpu_status_ax.take().filter(|(at, ..)| *at == self.eip);
++                let ah = if let Some((_, word, _)) = status {
++                    self.bini(BinOp::I32ShrU, word, 8)
++                } else {
++                    self.read_reg(Register::AH)
++                };
+                 let ah = self.bini(BinOp::I32And, ah, 0xd5);
+                 let of = self.cond(Cc::O);
+                 self.set_flags(fl::SAHF, 32, ah, of, None, None);
++                self.fpu_sahf = status.map(|(_, _, predicates)| predicates);
+             }
+             M::Cbw => {
+                 let v = self.read_reg(Register::AL);
+@@ -1642,7 +1768,8 @@ impl<'a> Lifter<'a> {
+             | M::Jno
+             | M::Jp
+             | M::Jnp => {
+-                let c = self.cond(cc_of(i.condition_code()));
++                let cc = cc_of(i.condition_code());
++                let c = self.fpu_branch_condition(cc).unwrap_or_else(|| self.cond(cc));
+                 self.branch(c, branch_target(i, 0).unwrap(), self.next);
+                 return false;
+             }
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index da18b4b..97f09c5 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -10,6 +10,46 @@ use super::Lifter;
+ use crate::abi::{cpu, flags as fl};
+ use crate::ir::*;
+ 
++/// Recognize the temporary control word built by common inline and CRT casts.
++pub(super) fn temporary_truncation(prefix: &[Instruction]) -> bool {
++    use Mnemonic as M;
++    let [.., update, load] = prefix else { return false };
++    if load.mnemonic() != M::Fldcw {
++        return false;
++    }
++    let same_slot = |other: &Instruction, byte_offset: u64| {
++        load.memory_base() == other.memory_base()
++            && load.memory_index() == other.memory_index()
++            && load.memory_index_scale() == other.memory_index_scale()
++            && load.memory_segment() == other.memory_segment()
++            && load.memory_displacement64().wrapping_add(byte_offset) == other.memory_displacement64()
++    };
++    let sets_truncation = |inst: &Instruction, bits: u64| {
++        inst.mnemonic() == M::Or
++            && matches!(inst.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate16)
++            && inst.immediate(1) & bits == bits
++    };
++    if update.op0_kind() == OpKind::Memory && update.mnemonic() == M::Or {
++        return match update.memory_size().size() {
++            1 => same_slot(update, 1) && sets_truncation(update, 0x0c),
++            2 => same_slot(update, 0) && sets_truncation(update, 0x0c00),
++            _ => false,
++        };
++    }
++    let [.., or, store, _] = prefix else { return false };
++    if store.mnemonic() != M::Mov || store.op0_kind() != OpKind::Memory
++        || store.op1_kind() != OpKind::Register || store.memory_size().size() != 2
++        || or.op0_kind() != OpKind::Register || !same_slot(store, 0)
++    {
++        return false;
++    }
++    let source = store.op1_register();
++    let reg = or.op0_register();
++    (reg == source && sets_truncation(or, 0x0c00))
++        || (matches!(reg, Register::AH | Register::CH | Register::DH | Register::BH)
++            && reg.full_register32() == source.full_register32() && sets_truncation(or, 0x0c))
++}
++
+ pub fn is_fpu(i: &Instruction) -> bool {
+     use iced_x86::CpuidFeature as C;
+     let f = i.cpuid_features();
+@@ -41,6 +81,14 @@ enum X87 {
+     FromInt,
+ }
+ 
++#[derive(Clone, Copy)]
++pub(super) struct ComparePredicates {
++    a: V,
++    b: V,
++    le: V,
++    ge: V,
++}
++
+ #[derive(Clone, Copy)]
+ pub(super) struct Ext {
+     pub lo: V,
+@@ -50,7 +98,7 @@ pub(super) struct Ext {
+ }
+ 
+ /// Writes deferred until the next observer of the architectural x87 state.
+-#[derive(Default)]
++#[derive(Clone, Default)]
+ pub(super) struct RelaxedStack {
+     top: Option<V>,
+     tag: Option<V>,
+@@ -60,6 +108,17 @@ pub(super) struct RelaxedStack {
+     conditions: Vec<(u32, V)>,
+ }
+ 
++/// Slots remain indexed relative to the original TOP across a private edge.
++#[derive(Clone)]
++pub(super) struct StackCarry {
++    stack: RelaxedStack,
++    base: V,
++    displacement: u32,
++    mirrors: [Option<V>; 8],
++    hi_zero: u8,
++    i64_invalid: u8,
++}
++
+ fn sti(r: Register) -> u32 {
+     assert!(
+         r >= Register::ST0 && r <= Register::ST7,
+@@ -69,6 +128,55 @@ fn sti(r: Register) -> u32 {
+ }
+ 
+ impl<'a> Lifter<'a> {
++    pub(super) fn carry_relaxed_stack(&mut self, term: &Term) -> bool {
++        let Some((block, base, displacement)) = self.fpu_top else { return false };
++        if !self.cfg.relaxed_x87 || block != self.cur {
++            return false;
++        }
++        let targets = match *term {
++            Term::Jump(t) => [t, t],
++            Term::Branch { t, f, .. } => [t, f],
++            _ => return false,
++        };
++        // A back edge, external exit, call or alternate entry must see
++        // materialized state. Only transfer when all outgoing edges qualify.
++        if !targets.iter().all(|&target| {
++            self.x87_carry_from.get(target as usize) == Some(&Some(self.cur))
++        }) {
++            return false;
++        }
++        if self.fpu_mirrors.iter().all(Option::is_none) {
++            return false;
++        }
++        let carry = StackCarry {
++            stack: std::mem::take(&mut self.relaxed_stack),
++            base,
++            displacement,
++            mirrors: self.fpu_mirrors,
++            hi_zero: self.fpu_hi_zero,
++            i64_invalid: self.fpu_i64_invalid,
++        };
++        let [first, second] = targets;
++        if first != second {
++            self.x87_carry_in[second as usize] = Some(Box::new(carry.clone()));
++        }
++        self.x87_carry_in[first as usize] = Some(Box::new(carry));
++        true
++    }
++
++    pub(super) fn restore_relaxed_stack(&mut self, carry: StackCarry) {
++        self.fpu_top = Some((self.cur, carry.base, carry.displacement));
++        self.fpu_slots = [None; 8];
++        self.fpu_bits = [None; 8];
++        self.fpu_extended = [None; 8];
++        self.fpu_mirrors = carry.mirrors;
++        self.fpu_addresses = [None; 8];
++        self.fpu_hi_zero = carry.hi_zero;
++        self.fpu_i64_invalid = carry.i64_invalid;
++        self.fpu_tag = carry.stack.tag.map(|tag| (self.cur, tag));
++        self.relaxed_stack = carry.stack;
++    }
++
+     pub(super) fn flush_relaxed_stack(&mut self) {
+         if !self.cfg.relaxed_x87 {
+             return;
+@@ -390,13 +498,16 @@ impl<'a> Lifter<'a> {
+         Ext { lo, hi, binary64: None }
+     }
+ 
+-    fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool) -> V {
++    fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool, status: bool) -> V {
+         if self.cfg.relaxed_x87 {
+             let a = a.binary64.expect("relaxed x87 operand").value;
+             let b = b.binary64.expect("relaxed x87 operand").value;
+             // Both predicates are false for unordered and true for equality.
+             let le = self.fbin(BinOp::F64Le, a, b);
+             let ge = self.fbin(BinOp::F64Ge, a, b);
++            if status {
++                self.fpu_compare = Some((self.next, ComparePredicates { a, b, le, ge }));
++            }
+             let ordered = self.bin(BinOp::I32Or, le, ge);
+             let different = self.bin(BinOp::I32Xor, le, ge);
+             let unordered = self.bini(BinOp::I32Xor, ordered, 1);
+@@ -421,6 +532,20 @@ impl<'a> Lifter<'a> {
+         self.un(UnOp::I32WrapI64, result.lo)
+     }
+ 
++    /// SAHF copied C0/C2/C3 to CF/PF/ZF. Use the original predicates for
++    /// branches reading those flags, while AX and EFLAGS still write back.
++    pub(super) fn fpu_branch_condition(&mut self, code: Cc) -> Option<V> {
++        let ComparePredicates { a, b, le, ge } = self.fpu_sahf?;
++        let (value, invert) = match code {
++            Cc::B | Cc::AE => (ge, code == Cc::B),
++            Cc::E | Cc::NE => (self.bin(BinOp::I32Xor, le, ge), code == Cc::E),
++            Cc::P | Cc::NP => (self.bin(BinOp::I32Or, le, ge), code == Cc::P),
++            Cc::A | Cc::BE => (self.fbin(BinOp::F64Gt, a, b), code == Cc::BE),
++            _ => return None,
++        };
++        Some(if invert { self.bini(BinOp::I32Xor, value, 1) } else { value })
++    }
++
+     pub(super) fn fpu_load_tag(&mut self) -> V {
+         if let Some((_, tag)) = self.fpu_tag.filter(|(block, _)| *block == self.cur) {
+             return tag;
+@@ -458,6 +583,7 @@ impl<'a> Lifter<'a> {
+         let base = self.copy(FPU_TOP);
+         self.fpu_top = Some((self.cur, base, 0));
+         self.fpu_slots = [None; 8];
++        self.fpu_bits = [None; 8];
+         self.fpu_extended = [None; 8];
+         self.fpu_mirrors = [None; 8];
+         self.fpu_addresses = [None; 8];
+@@ -500,9 +626,15 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn phys_bit(&mut self, i: u32) -> V {
++        let slot = self.fpu_slot(i);
++        if let Some(bit) = self.fpu_bits[slot] {
++            return bit;
++        }
+         let t = self.fpu_phys(i);
+         let one = self.c32(1);
+-        self.bin(BinOp::I32Shl, one, t)
++        let bit = self.bin(BinOp::I32Shl, one, t);
++        self.fpu_bits[slot] = Some(bit);
++        bit
+     }
+ 
+     fn i64_shadow(&mut self, i: u32) -> V {
+@@ -680,18 +812,7 @@ impl<'a> Lifter<'a> {
+ 
+     /// Rounds according to the control word's rounding mode.
+     pub(super) fn fround(&mut self, v: V) -> V {
+-        let rc = self.bini(BinOp::I32ShrU, FPU_CW, 10);
+-        let rc = self.bini(BinOp::I32And, rc, 3);
+-        let near = self.un(UnOp::F64Nearest, v);
+-        let down = self.un(UnOp::F64Floor, v);
+-        let up = self.un(UnOp::F64Ceil, v);
+-        let zero = self.un(UnOp::F64Trunc, v);
+-        let is1 = self.bini(BinOp::I32Eq, rc, 1);
+-        let is2 = self.bini(BinOp::I32Eq, rc, 2);
+-        let is3 = self.bini(BinOp::I32Eq, rc, 3);
+-        let x = self.select(is3, zero, near);
+-        let x = self.select(is2, up, x);
+-        self.select(is1, down, x)
++        self.round_integral(v, false, false, false)
+     }
+ 
+     /// Stores st(0) to memory as float, double, extended or integer.
+@@ -831,22 +952,36 @@ impl<'a> Lifter<'a> {
+                     return true;
+                 }
+                 MemorySize::Int16 | MemorySize::Int32 | MemorySize::Int64 => {
+-                    let rounded = if i.mnemonic() == Mnemonic::Fisttp {
+-                        self.un(UnOp::F64Trunc, v)
++                    let trunc = i.mnemonic() == Mnemonic::Fisttp;
++                    let rounded = if trunc { v } else { self.round_integral(v, false, false, true) };
++                    let bound = 2f64.powi(size as i32 * 8 - 1);
++                    // Toward zero, accept fractions above minimum - 1.
++                    // In the other modes the value is already integral.
++                    let above = if size != 8 {
++                        let min = self.f64c(-bound - 1.0);
++                        self.fbin(BinOp::F64Gt, rounded, min)
+                     } else {
+-                        self.fround(v)
++                        let min = self.f64c(-bound);
++                        self.fbin(BinOp::F64Ge, rounded, min)
+                     };
+-                    let bound = 2f64.powi(size as i32 * 8 - 1);
+-                    let min = self.f64c(-bound);
+                     let max = self.f64c(bound);
+-                    let above = self.fbin(BinOp::F64Ge, rounded, min);
+                     let below = self.fbin(BinOp::F64Lt, rounded, max);
+                     let valid = self.bin(BinOp::I32And, above, below);
+                     let invalid = self.bini(BinOp::I32Xor, valid, 1);
+-                    let value = self.un(UnOp::I64TruncSatF64S, rounded);
+-                    let indefinite = self.c64(1u64 << (size * 8 - 1));
+-                    let value = self.select(valid, value, indefinite);
+-                    if size == 8 {
++                    let value = if size == 8 {
++                        let value = self.un(UnOp::I64TruncSatF64S, rounded);
++                        let indefinite = self.c64(1u64 << 63);
++                        self.select(below, value, indefinite)
++                    } else {
++                        let value = self.un(UnOp::I32TruncSatF64S, rounded);
++                        let indefinite = self.c32(1u32 << (size * 8 - 1));
++                        // Negative saturation already has the required bits for m32.
++                        self.select(if size == 4 { below } else { valid }, value, indefinite)
++                    };
++                    if size == 8 && {
++                        let slot = self.fpu_slot(0);
++                        self.fpu_i64_invalid & (1 << slot) == 0
++                    } {
+                         let shadow = self.i64_shadow(0);
+                         let mask = self.i64_valid_mask();
+                         let bit = self.phys_bit(0);
+@@ -861,7 +996,7 @@ impl<'a> Lifter<'a> {
+                         self.select(use_shadow, shadow, value)
+                     } else {
+                         self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
+-                        self.un(UnOp::I32WrapI64, value)
++                        value
+                     }
+                 }
+                 _ => return false,
+@@ -929,7 +1064,14 @@ impl<'a> Lifter<'a> {
+         }
+         match m {
+             // The 8087/287 mode controls execute as fnop on the 387 and later.
+-            M::Wait | M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
++            M::Wait => {
++                if let Some((at, ..)) = &mut self.fpu_compare {
++                    if *at == self.eip {
++                        *at = self.next;
++                    }
++                }
++            }
++            M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
+             M::Fninit => {
+                 self.relaxed_stack.conditions.clear();
+                 self.emit_to(FPU_CW, Op::Const(0x37f));
+@@ -959,6 +1101,11 @@ impl<'a> Lifter<'a> {
+                 let v = self.bin(BinOp::I32Or, sw, top);
+                 if i.op0_kind() == OpKind::Register {
+                     self.write_reg(Register::AX, v);
++                    if let Some((at, predicates)) = self.fpu_compare.take() {
++                        if at == self.eip {
++                            self.fpu_status_ax = Some((self.next, v, predicates));
++                        }
++                    }
+                 } else {
+                     let (a, sp) = self.ea(i);
+                     self.store(a, v, 2, sp);
+@@ -1216,7 +1363,7 @@ impl<'a> Lifter<'a> {
+                         None => bail!(),
+                     }
+                 };
+-                let bits = self.ext_compare(a, b, matches!(m, M::Fucom | M::Fucomp));
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucom | M::Fucomp), true);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+                 if matches!(m, M::Fcomp | M::Fucomp | M::Ficomp) {
+                     self.fpop();
+@@ -1225,7 +1372,7 @@ impl<'a> Lifter<'a> {
+             M::Fcompp | M::Fucompp => {
+                 let a = self.x87_st(0);
+                 let b = self.x87_st(1);
+-                let bits = self.ext_compare(a, b, m == M::Fucompp);
++                let bits = self.ext_compare(a, b, m == M::Fucompp, true);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+                 self.fpop();
+                 self.fpop();
+@@ -1238,13 +1385,13 @@ impl<'a> Lifter<'a> {
+                 } else {
+                     Ext { lo: self.c64(0), hi: self.c32(0), binary64: None }
+                 };
+-                let bits = self.ext_compare(a, zero, false);
++                let bits = self.ext_compare(a, zero, false, true);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+             }
+             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+                 let a = self.x87_st(0);
+                 let b = self.x87_st(sti(i.op1_register()));
+-                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip));
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip), false);
+                 let bits = self.bini(BinOp::I32ShrU, bits, 8);
+                 self.set_flags_explicit(bits);
+                 let zero = self.c32(0);
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 3895cb2..68212d5 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -679,20 +679,19 @@ impl<'a> Lifter<'a> {
+                 let single = matches!(m, M::Cvttss2si | M::Cvtss2si);
+                 let trunc = matches!(m, M::Cvttss2si | M::Cvttsd2si);
+                 let wide = i.op0_register().size() == 8;
+-                let lane = if single { Lane::F32 } else { Lane::F64 };
+-                let x = self.scalar_src(i, 1, lane);
+-                let r = if trunc {
+-                    x
++                if trunc && !wide && self.cfg.simd_cvtt {
++                    // A zero-extending vector load reads exactly m32/m64.
++                    // Register operands already have the desired low lane.
++                    let source = src!(1);
++                    let result = self.simd_cvtt(source, single);
++                    self.vdst(i, result);
+                 } else {
+-                    let x = if single {
+-                        self.un(UnOp::F64PromoteF32, x)
+-                    } else {
+-                        x
+-                    };
+-                    self.mxcsr_round(x)
+-                };
+-                let v = self.scalar_to_int_indefinite(r, wide);
+-                self.write_reg(i.op0_register(), v);
++                    let lane = if single { Lane::F32 } else { Lane::F64 };
++                    let x = self.scalar_src(i, 1, lane);
++                    let r = if trunc { x } else { self.round_integral(x, true, false, true) };
++                    let v = self.scalar_to_int_indefinite(r, wide);
++                    self.write_reg(i.op0_register(), v);
++                }
+             }
+             M::Cvtdq2ps => {
+                 let s = src!(1);
+@@ -701,10 +700,15 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtps2dq | M::Cvttps2dq => {
+                 let s = src!(1);
++                if m == M::Cvttps2dq && self.cfg.simd_cvtt {
++                    let r = self.simd_cvtt(s, true);
++                    self.vdst(i, r);
++                    return true;
++                }
+                 let x = if m == M::Cvttps2dq {
+                     s
+                 } else {
+-                    self.vround_f32(s)
++                    self.round_integral(s, true, true, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF32x4S, x);
+                 // Lanes out of range (or NaN) become 0x80000000.
+@@ -721,10 +725,15 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtpd2dq | M::Cvttpd2dq => {
+                 let s = src!(1);
++                if m == M::Cvttpd2dq && self.cfg.simd_cvtt {
++                    let r = self.simd_cvtt(s, false);
++                    self.vdst(i, r);
++                    return true;
++                }
+                 let x = if m == M::Cvttpd2dq {
+                     s
+                 } else {
+-                    self.vround_f64(s)
++                    self.round_integral(s, true, false, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF64x2SZero, x);
+                 let hi = self.splat_f64(2147483648.0);
+@@ -767,7 +776,7 @@ impl<'a> Lifter<'a> {
+                 let x = if m == M::Cvttps2pi {
+                     s
+                 } else {
+-                    self.vround_f32(s)
++                    self.round_integral(s, true, true, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF32x4S, x);
+                 let hi = self.splat_f32(2147483648.0);
+@@ -781,7 +790,7 @@ impl<'a> Lifter<'a> {
+                 let x = if m == M::Cvttpd2pi {
+                     s
+                 } else {
+-                    self.vround_f64(s)
++                    self.round_integral(s, true, false, true)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF64x2SZero, x);
+                 let hi = self.splat_f64(2147483648.0);
+@@ -1084,62 +1093,23 @@ impl<'a> Lifter<'a> {
+         true
+     }
+ 
+-    /// Rounds an f64 by MXCSR's rounding control.
+-    fn mxcsr_round(&mut self, v: V) -> V {
+-        let rc = self.bini(BinOp::I32ShrU, MXCSR, 13);
+-        let rc = self.bini(BinOp::I32And, rc, 3);
+-        let near = self.un(UnOp::F64Nearest, v);
+-        let down = self.un(UnOp::F64Floor, v);
+-        let up = self.un(UnOp::F64Ceil, v);
+-        let zero = self.un(UnOp::F64Trunc, v);
+-        let is1 = self.bini(BinOp::I32Eq, rc, 1);
+-        let is2 = self.bini(BinOp::I32Eq, rc, 2);
+-        let is3 = self.bini(BinOp::I32Eq, rc, 3);
+-        let x = self.select(is3, zero, near);
+-        let x = self.select(is2, up, x);
+-        self.select(is1, down, x)
+-    }
+-
+-    fn vround_by(&mut self, v: V, ops: [VUn; 4]) -> V {
+-        let rc = self.bini(BinOp::I32ShrU, MXCSR, 13);
+-        let rc = self.bini(BinOp::I32And, rc, 3);
+-        let near = self.vun(ops[0], v);
+-        let down = self.vun(ops[1], v);
+-        let up = self.vun(ops[2], v);
+-        let zero = self.vun(ops[3], v);
+-        let is1 = self.bini(BinOp::I32Eq, rc, 1);
+-        let is2 = self.bini(BinOp::I32Eq, rc, 2);
+-        let is3 = self.bini(BinOp::I32Eq, rc, 3);
+-        let x = self.vselect(is3, zero, near);
+-        let x = self.vselect(is2, up, x);
+-        self.vselect(is1, down, x)
+-    }
+-
+-    fn vround_f32(&mut self, v: V) -> V {
+-        self.vround_by(
+-            v,
+-            [
+-                VUn::F32x4Nearest,
+-                VUn::F32x4Floor,
+-                VUn::F32x4Ceil,
+-                VUn::F32x4Trunc,
+-            ],
+-        )
+-    }
+-
+-    fn vround_f64(&mut self, v: V) -> V {
+-        self.vround_by(
+-            v,
+-            [
+-                VUn::F64x2Nearest,
+-                VUn::F64x2Floor,
+-                VUn::F64x2Ceil,
+-                VUn::F64x2Trunc,
+-            ],
+-        )
++    /// Convert a rounded or unrounded scalar with x86's indefinite result.
++    /// The two permitted relaxed results agree on negative overflow.
++    /// Replace positive overflow and unordered lanes before conversion so the
++    /// integer-indefinite result is deterministic on every supported host.
++    fn simd_cvtt(&mut self, input: V, single: bool) -> V {
++        let (limit, indefinite, compare, convert) = if single {
++            (self.splat_f32(2147483648.0), self.splat_f32(-2147483648.0),
++                VBin::F32x4Lt, VUn::I32x4RelaxedTruncF32x4S)
++        } else {
++            (self.splat_f64(2147483648.0), self.splat_f64(-2147483648.0),
++                VBin::F64x2Lt, VUn::I32x4RelaxedTruncF64x2SZero)
++        };
++        let valid = self.vbin(compare, input, limit);
++        let safe = self.vblend(valid, input, indefinite);
++        self.vun(convert, safe)
+     }
+ 
+-    /// Convert a rounded or unrounded scalar with x86's indefinite result.
+     fn scalar_to_int_indefinite(&mut self, value: V, wide: bool) -> V {
+         let single = self.f.ty(value) == Ty::F32;
+         let limit: f64 = if wide {
+@@ -1159,8 +1129,7 @@ impl<'a> Lifter<'a> {
+             (false, true) => UnOp::I64TruncSatF64S,
+         };
+         let hi = self.emit(ty, Op::Const(bits));
+-        // Wasm already saturates negative overflow to the indefinite value.
+-        // This comparison rejects positive overflow and unordered inputs.
++        // Saturation already yields the indefinite value for negative overflow.
+         let ok = self.bin(lt, value, hi);
+         let x = self.un(trunc, value);
+         let ind = if wide {
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 2f2e35c..36f410c 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -648,18 +648,30 @@ fn translate_discovered_reporting(
+             f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>() <= MAX_INLINE_UNIT_IR);
+         let root = funcs.iter().find(|f| f.entry == entry).unwrap();
+         let locally_closed = root.blocks.iter().all(closed_unit_block);
+-        let changed = crate::inline::inline_unit_leaves(&mut funcs, entry);
+-        funcs.retain(|f| f.entry == entry);
+-        let root = &mut funcs[0];
+-        if changed {
+-            opt::optimize(root, cfg.opt_level);
+-        }
+-        if cfg.codegen.selective_function_region {
+-            let inlined_chain = changed && locally_closed && root.blocks.iter()
+-                .all(|block| !matches!(block.term, Term::Call { .. } | Term::Exit(_)));
+-            let stack = crate::codegen::stack_window::StackWindow::analyze(root)
+-                .is_some_and(|window| window.profitable());
+-            anyhow::ensure!(inlined_chain || stack, "demand function has no local call or stack gain");
++        let local: HashSet<_> = funcs.iter().map(|f| f.entry).collect();
++        let bundled = funcs.len() > 1 && funcs.iter().all(|f|
++            f.blocks.iter().all(|block| closed_unit_block(block) && match block.term {
++                Term::Call { target: CallTarget::Direct(addr), .. } => local.contains(&addr),
++                _ => true,
++            })
++        ) && root.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }));
++        if bundled {
++            let index = funcs.iter().position(|f| f.entry == entry).unwrap();
++            funcs.swap(0, index);
++        } else {
++            let changed = crate::inline::inline_unit_leaves(&mut funcs, entry);
++            funcs.retain(|f| f.entry == entry);
++            let root = &mut funcs[0];
++            if changed {
++                opt::optimize(root, cfg.opt_level);
++            }
++            if cfg.codegen.selective_function_region {
++                let inlined_chain = changed && locally_closed && root.blocks.iter()
++                    .all(|block| !matches!(block.term, Term::Call { .. } | Term::Exit(_)));
++                let stack = crate::codegen::stack_window::StackWindow::analyze(root)
++                    .is_some_and(|window| window.profitable());
++                anyhow::ensure!(inlined_chain || stack, "demand function has no local call or stack gain");
++            }
+         }
+     }
+     if regular_i386_demand && cfg.codegen.mem_checks && !cfg.codegen.atomics {
+@@ -667,7 +679,7 @@ fn translate_discovered_reporting(
+             crate::store_diamond::convert(f);
+         }
+     }
+-    funcs.sort_by_key(|f| f.entry);
++    if !d.single_function { funcs.sort_by_key(|f| f.entry); }
+     report.functions = funcs.len();
+     report.unsupported.sort();
+     report.unsupported.dedup();

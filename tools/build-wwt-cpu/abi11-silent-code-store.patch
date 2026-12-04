@@ -1,0 +1,141 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -751,6 +751,7 @@
+     /// Scratch for the store-map byte in code-write checks.
+     tmp_map: u32,
+     tmp_i32b: u32,
++    smc_store_i32: Option<u32>,
+     tmp_i64: u32,
+     tmp_i64b: u32,
+     x87_locals: Option<x87::Locals>,
+@@ -823,6 +824,7 @@
+             pending: vec![],
+             tmp_map: 0,
+             tmp_i32b: 0,
++            smc_store_i32: None,
+             tmp_i64: 0,
+             tmp_i64b: 0,
+             x87_locals: None,
+@@ -2278,6 +2280,40 @@
+ 
+     /// Notify the host only for a store that touches a page with code.
+     fn check_smc_store(&mut self, addr: V, mem: &Mem) {
++        self.check_smc_write(addr, mem, None);
++    }
++
++    // Re-storing an identical integer leaves translated instruction bytes unchanged.
++    // The guest store still executes, including its original address checks and faults.
++    fn smc_store_value(&mut self, val: V, mem: &Mem) -> Option<(u32, u32)> {
++        let limit = self.m.cfg.guest_limit?;
++        if self.smc_pending.is_none() || self.f.mode != Mode::X86 || self.m.cfg.mem64 ||
++            mem.space == Space::Native || mem.atomic || self.f.ty(val) != Ty::I32 ||
++            !matches!(mem.size, 1 | 2 | 4) {
++            return None;
++        }
++        let local = match self.smc_store_i32 {
++            Some(local) => local,
++            None => {
++                let local = self.new_local(ValType::I32);
++                self.smc_store_i32 = Some(local);
++                local
++            }
++        };
++        self.get(val);
++        self.emit(W::LocalSet(local));
++        Some((local, limit.saturating_sub(u32::from(mem.size))))
++    }
++
++    fn emit_smc_store_value(&mut self, value: V, saved: Option<(u32, u32)>) {
++        if let Some((local, _)) = saved {
++            self.emit(W::LocalGet(local));
++        } else {
++            self.get(value);
++        }
++    }
++
++    fn check_smc_write(&mut self, addr: V, mem: &Mem, value: Option<(u32, u32)>) {
+         let Some(pending) = self.smc_pending else { return };
+         if mem.space == Space::Native {
+             return;
+@@ -2306,6 +2342,24 @@
+             self.emit(W::I32Or);
+         }
+         self.emit(W::If(BlockType::Empty));
++        if let Some((value, last_safe)) = value {
++            self.emit(W::LocalGet(at));
++            self.emit(W::I32Const(last_safe as i32));
++            self.emit(W::I32LeU);
++            self.emit(W::If(BlockType::Result(ValType::I32)));
++            self.emit(W::LocalGet(at));
++            self.emit(load_instr(Ty::I32, &Mem { offset: 0, signed: false, ..*mem }, false));
++            self.emit(W::LocalGet(value));
++            if mem.size < 4 {
++                self.emit(W::I32Const((1 << (u32::from(mem.size) * 8)) - 1));
++                self.emit(W::I32And);
++            }
++            self.emit(W::I32Ne);
++            self.emit(W::Else);
++            self.emit(W::I32Const(1));
++            self.emit(W::End);
++            self.emit(W::If(BlockType::Empty));
++        }
+         self.emit(W::LocalGet(pending));
+         self.emit(W::LocalGet(0));
+         self.emit(W::I32Const(fault::SMC_CHECK as i32));
+@@ -2314,6 +2368,9 @@
+         self.emit(W::Call(F_FAULT));
+         self.emit(W::I32Or);
+         self.emit(W::LocalSet(pending));
++        if value.is_some() {
++            self.emit(W::End);
++        }
+         self.emit(W::End);
+         self.emit(W::End);
+     }
+@@ -2456,14 +2513,15 @@
+             Op::Store { addr, val, mem }
+                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
+             {
++                let value = self.smc_store_value(*val, mem);
+                 if self.smc_pending.is_some() {
+-                    self.check_smc_store(*addr, mem);
++                    self.check_smc_write(*addr, mem, value);
+                 } else {
+                     self.check_store(*addr, mem.offset, true, dirty, inst.eip);
+                 }
+                 let la = self.addr_local(*addr);
+                 self.trap_addr(la, mem.offset);
+-                self.get(*val);
++                self.emit_smc_store_value(*val, value);
+                 self.trap_sites.push((self.out.len(), inst.eip, true));
+                 self.emit(store_instr(self.f.ty(*val), &trap_mem(mem), false));
+                 self.checked(*addr, mem.offset);
+@@ -2483,22 +2541,23 @@
+                     }
+                 }
+                 let la = self.addr_local(*addr);
+-                self.check_smc_store(*addr, mem);
++                let value = self.smc_store_value(*val, mem);
++                self.check_smc_write(*addr, mem, value);
+                 let vty = self.f.ty(*val);
+                 if mem.atomic && mem.size > 1 {
+                     self.misaligned(la, mem.offset, mem.size);
+                     self.emit(W::If(BlockType::Empty));
+                     self.emit(W::LocalGet(la));
+-                    self.get(*val);
++                    self.emit_smc_store_value(*val, value);
+                     self.emit(store_instr(vty, mem, false));
+                     self.emit(W::Else);
+                     self.emit(W::LocalGet(la));
+-                    self.get(*val);
++                    self.emit_smc_store_value(*val, value);
+                     self.emit(store_instr(vty, mem, true));
+                     self.emit(W::End);
+                 } else {
+                     self.emit(W::LocalGet(la));
+-                    self.get(*val);
++                    self.emit_smc_store_value(*val, value);
+                     self.covered_trap_site(*addr, mem, inst.eip, true);
+                     self.emit(store_instr(vty, mem, mem.atomic));
+                 }

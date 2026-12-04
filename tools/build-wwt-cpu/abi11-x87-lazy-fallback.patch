@@ -1,0 +1,85 @@
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -497,6 +497,9 @@
+     F64ToF80Lo,
+     /// (f64) -> sign and exponent word of the 80-bit encoding
+     F64ToF80Hi,
++    /// Use the existing extended component when its tag is nonzero.
++    ExtLoOrF64,
++    ExtHiOrF64,
+     /// (significand: i64, sign/exponent: i32) -> f64
+     F80ToF64,
+     /// x86-64 lazy flags: (fk: i32, fr fa fb fc: i64) -> arithmetic eflags
+@@ -511,6 +514,14 @@
+ }
+ 
+ impl Helper {
++    pub fn extended_fallback(self) -> Option<Self> {
++        match self {
++            Self::ExtLoOrF64 => Some(Self::F64ToF80Lo),
++            Self::ExtHiOrF64 => Some(Self::F64ToF80Hi),
++            _ => None,
++        }
++    }
++
+     pub fn signature(self) -> (&'static [Ty], Ty) {
+         use Helper::*;
+         use Ty::*;
+@@ -519,6 +530,8 @@
+             EvalCond => (&[I32, I32, I32, I32, I32, I32], I32),
+             F64ToF80Lo => (&[F64], I64),
+             F64ToF80Hi => (&[F64], I32),
++            ExtLoOrF64 => (&[I32, I64, F64], I64),
++            ExtHiOrF64 => (&[I32, I32, F64], I32),
+             F80ToF64 => (&[I64, I32], F64),
+             Eflags64 => (&[I32, I64, I64, I64, I64], I32),
+             EvalCond64 => (&[I32, I32, I64, I64, I64, I64], I32),
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -186,8 +186,9 @@
+                         if *h == Helper::EvalCond64 && !helpers.contains(&Helper::Eflags64) {
+                             helpers.push(Helper::Eflags64);
+                         }
+-                        if !helpers.contains(h) {
+-                            helpers.push(*h);
++                        let h = h.extended_fallback().unwrap_or(*h);
++                        if !helpers.contains(&h) {
++                            helpers.push(h);
+                         }
+                     }
+                 }
+@@ -2655,6 +2656,18 @@
+                 }
+                 self.emit(W::Call(F_X87));
+             }
++            Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
++                // `select` evaluates all operands. Keep binary64 conversion
++                // in the fallback branch when the register already has F80 data.
++                self.get(args[0]);
++                self.emit(W::If(BlockType::Result(val_type(h.signature().1))));
++                self.get(args[1]);
++                self.emit(W::Else);
++                self.get(args[2]);
++                let helper = self.m.helper_func_index(h.extended_fallback().unwrap());
++                self.emit(W::Call(helper));
++                self.emit(W::End);
++            }
+             Op::CallHelper(h, args) => {
+                 for &a in args {
+                     self.get(a);
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -152,11 +152,9 @@
+             },
+         );
+         let hi = self.bini(BinOp::I32And, tagged, 0xffff);
+-        let valid = self.bini(BinOp::I32Ne, tagged, 0);
+         let f = self.st(i);
+-        let fallback = self.ext_from_f64(f);
+         Ext {
+-            lo: self.select(valid, lo, fallback.lo),
+-            hi: self.select(valid, hi, fallback.hi),
++            lo: self.emit(Ty::I64, Op::CallHelper(Helper::ExtLoOrF64, vec![tagged, lo, f])),
++            hi: self.emit(Ty::I32, Op::CallHelper(Helper::ExtHiOrF64, vec![tagged, hi, f])),
+         }
+     }

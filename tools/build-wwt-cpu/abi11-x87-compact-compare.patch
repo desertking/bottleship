@@ -1,0 +1,63 @@
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -84,6 +84,7 @@
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
+     pub relaxed_x87: bool,
++    pub compact_x87_compare: bool,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -107,6 +108,7 @@
+             smc_checks: true,
+             smc_deopt: false,
+             relaxed_x87: false,
++            compact_x87_compare: false,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -28,6 +28,7 @@
+ const FLAG_MEM_TRAPS: u32 = 16;
+ const FLAG_SMC_DEOPT: u32 = 1 << 10;
+ const FLAG_STRICT_X87: u32 = 1 << 11;
++const FLAG_COMPACT_X87_COMPARE: u32 = 1 << 12;
+ 
+ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     let mut cfg = cfg;
+@@ -41,6 +42,7 @@
+     cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
+     cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
+     cfg.lift.relaxed_x87 = flags & FLAG_STRICT_X87 == 0;
++    cfg.lift.compact_x87_compare = flags & FLAG_COMPACT_X87_COMPARE != 0;
+     let mode = if flags & FLAG_X64 != 0 {
+         wwt::ir::Mode::X64
+     } else {
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -390,6 +390,24 @@
+             // Both predicates are false for unordered and true for equality.
+             let le = self.fbin(BinOp::F64Le, a, b);
+             let ge = self.fbin(BinOp::F64Ge, a, b);
++            if self.cfg.compact_x87_compare {
++                // In order of (ge << 1) | le: unordered, less, greater, equal.
++                // The low bit carries the sticky invalid flag for unordered.
++                let table = self.c64(
++                    ((C3 as u64) << 48) | ((C0 as u64) << 16) | (C0 | C2 | C3 | 1) as u64,
++                );
++                let ge = self.bini(BinOp::I32Shl, ge, 5);
++                let le = self.bini(BinOp::I32Shl, le, 4);
++                let shift = self.bin(BinOp::I32Or, ge, le);
++                let shift = self.un(UnOp::I64ExtendI32U, shift);
++                let packed = self.bin(BinOp::I64ShrU, table, shift);
++                let packed = self.un(UnOp::I32WrapI64, packed);
++                if !quiet {
++                    let unordered = self.bini(BinOp::I32And, packed, 1);
++                    self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, unordered, FPU_SW));
++                }
++                return self.bini(BinOp::I32And, packed, C0 | C2 | C3);
++            }
+             let ordered = self.bin(BinOp::I32Or, le, ge);
+             let different = self.bin(BinOp::I32Xor, le, ge);
+             let unordered = self.bini(BinOp::I32Xor, ordered, 1);

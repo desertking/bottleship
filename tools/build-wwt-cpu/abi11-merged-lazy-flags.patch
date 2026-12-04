@@ -1,0 +1,75 @@
+--- a/crates/wwt/src/opt.rs
++++ b/crates/wwt/src/opt.rs
+@@ -27,13 +27,21 @@
+     /// Not yet reached by the analysis.
+     Top,
+     Known(u32),
++    Either(u32, u32),
+     Unknown,
+ }
+ 
+ fn meet(a: Kind, b: Kind) -> Kind {
+     match (a, b) {
+         (Kind::Top, x) | (x, Kind::Top) => x,
+-        (Kind::Known(x), Kind::Known(y)) if x == y => Kind::Known(x),
++        (x, y) if x == y => x,
++        (Kind::Known(x), Kind::Known(y)) => Kind::Either(x.min(y), x.max(y)),
++        (pair @ Kind::Either(x, y), Kind::Known(k))
++        | (Kind::Known(k), pair @ Kind::Either(x, y))
++            if x == k || y == k =>
++        {
++            pair
++        }
+         _ => Kind::Unknown,
+     }
+ }
+@@ -90,6 +98,11 @@
+                 (Op::Cond(cc), Some(dst)) => {
+                     let e = match k {
+                         Kind::Known(kind) => Some(fix(flags::cond(*cc, kind), kind)),
++                        Kind::Either(a, b) => {
++                            let first = fix(flags::cond(*cc, a), a);
++                            let second = fix(flags::cond(*cc, b), b);
++                            (first == second).then_some(first)
++                        }
+                         _ => None,
+                     };
+                     match e {
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -84,3 +84,35 @@
+     );
+     assert!(text.contains("i32.const 4660") && text.contains("i32.const 22136"));
+ }
++
++#[test]
++fn merged_sub_widths_lower_zero_flag() {
++    use wwt::ir::{Helper, Op};
++
++    for mode in [wwt::ir::Mode::X86, wwt::ir::Mode::X64] {
++        let cfg = wwt::Config::fast().with_mode(mode);
++        for (first, expects_helper) in [(0x39, false), (0x85, true)] {
++            let code = [first, 0xdb, 0xf3, 0xa6, 0x0f, 0x94, 0xc0, 0x9c, 0x5a, 0xc3];
++            let (f, unsupported) = translate_snippet(&code, 0x401000, &cfg);
++            assert!(unsupported.is_empty(), "{unsupported:?}");
++            let calls: Vec<Helper> = f
++                .blocks
++                .iter()
++                .flat_map(|block| &block.insts)
++                .filter_map(|inst| match inst.op {
++                    Op::CallHelper(helper, _) => Some(helper),
++                    _ => None,
++                })
++                .collect();
++            assert_eq!(
++                calls
++                    .iter()
++                    .any(|h| matches!(h, Helper::EvalCond | Helper::EvalCond64)),
++                expects_helper
++            );
++            assert!(calls
++                .iter()
++                .any(|h| matches!(h, Helper::Eflags | Helper::Eflags64)));
++        }
++    }
++}

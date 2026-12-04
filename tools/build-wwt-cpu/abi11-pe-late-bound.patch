@@ -1,0 +1,207 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 0e1aabb..4b051d7 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -132,7 +132,7 @@ pub unsafe extern "C" fn wwt_translate_pe(
+     opt_level: u32,
+     flags: u32,
+ ) -> *mut u8 {
+-    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags, None)
++    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags, &[], &[], None)
+ }
+ 
+ #[cfg(target_arch = "wasm32")]
+@@ -155,10 +155,33 @@ pub unsafe extern "C" fn wwt_translate_pe_with_progress(
+     opt_level: u32,
+     flags: u32,
+ ) -> *mut u8 {
+-    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags,
++    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags, &[], &[],
+         Some(&mut |phase, completed, total| pe_progress(phase as u32, completed, total)))
+ }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn wwt_translate_pe_late_bound(
++    file: *const u8,
++    file_len: usize,
++    profile: *const u64,
++    n_profile: usize,
++    n_entries: usize,
++    n_retained: usize,
++    opt_level: u32,
++    flags: u32,
++) -> *mut u8 {
++    let Some(seed_end) = n_profile.checked_sub(n_retained) else {
++        return result(vec![]);
++    };
++    if n_entries > seed_end {
++        return result(vec![]);
++    }
++    let all = if n_profile == 0 { &[] } else { std::slice::from_raw_parts(profile, n_profile) };
++    let (entries, seeds) = all.split_at(n_entries);
++    let (seeds, retained) = seeds.split_at(seed_end - n_entries);
++    translate_pe_impl(file, file_len, seeds.as_ptr(), seeds.len(), opt_level, flags, entries, retained, None)
++}
++
+ unsafe fn translate_pe_impl(
+     file: *const u8,
+     file_len: usize,
+@@ -166,6 +189,8 @@ unsafe fn translate_pe_impl(
+     n_profile: usize,
+     opt_level: u32,
+     flags: u32,
++    entries: &[u64],
++    retained: &[u64],
+     progress: Option<&mut wwt::translate::PeProgress<'_>>,
+ ) -> *mut u8 {
+     let data = std::slice::from_raw_parts(file, file_len).to_vec();
+@@ -183,12 +208,16 @@ unsafe fn translate_pe_impl(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.late_bound_entries = entries.to_vec();
++    cfg.retained_entries = retained.to_vec();
+     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
+         return result(vec![]);
+     };
+     match wwt::translate::translate_pe_with_progress(&pe, &cfg, &profile, progress) {
+-        Ok(t) => result(t.wasm),
+-        Err(_) => result(vec![]),
++        Ok(t) if entries.iter().chain(retained).all(|pc| t.entries.binary_search(pc).is_ok()) => {
++            result(t.wasm)
++        }
++        _ => result(vec![]),
+     }
+ }
+ 
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index c197731..7835af9 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -156,6 +156,7 @@ pub struct ModuleGen<'a> {
+     /// `wwt.traps`.
+     code: Option<&'a dyn CodeSource>,
+     smc_ranges: Option<Vec<u8>>,
++    late_bound_entries: Vec<u64>,
+ }
+ 
+ impl<'a> ModuleGen<'a> {
+@@ -202,6 +203,7 @@ impl<'a> ModuleGen<'a> {
+             names: HashMap::new(),
+             code: None,
+             smc_ranges: None,
++            late_bound_entries: vec![],
+         }
+     }
+ 
+@@ -253,7 +255,15 @@ impl<'a> ModuleGen<'a> {
+         self.num_func_imports() + self.helpers.len() as u32 + i
+     }
+ 
++    pub(crate) fn with_late_bound_entries(mut self, entries: &[u64]) -> Self {
++        self.late_bound_entries = entries.to_vec();
++        self
++    }
++
+     pub fn direct_target(&self, addr: u64) -> Option<u32> {
++        if self.late_bound_entries.contains(&addr) {
++            return None;
++        }
+         self.func_index
+             .get(&addr)
+             .map(|&i| self.translated_func_index(i))
+@@ -1789,6 +1795,12 @@
+                     Some(fi) => {
+                         self.emit(W::LocalGet(0));
+                         self.emit(W::ReturnCall(fi));
++                    }
++                    None if self.m.late_bound_entries.contains(&addr) => {
++                        self.code_const(addr);
++                        let target = self.tmp_code();
++                        self.emit(W::LocalSet(target));
++                        self.call_lookup(target, true);
+                     }
+                     None if !self.mem64() && !self.code64()
+                         && self.m.cfg.smc_deopt
+diff --git a/crates/wwt/src/inline.rs b/crates/wwt/src/inline.rs
+index 50cbe8c..2d81d26 100644
+--- a/crates/wwt/src/inline.rs
++++ b/crates/wwt/src/inline.rs
+@@ -47,6 +47,10 @@ fn is_leaf(f: &Function) -> bool {
+ /// Inlines leaf callees into their callers across `funcs`. Returns the
+ /// indexes of the functions that changed (they need optimizing again).
+ pub fn inline_leaves(funcs: &mut [Function]) -> Vec<usize> {
++    inline_leaves_except(funcs, &[])
++}
++
++pub(crate) fn inline_leaves_except(funcs: &mut [Function], excluded: &[u64]) -> Vec<usize> {
+     let mut sites: HashMap<u64, usize> = HashMap::new();
+     for f in funcs.iter() {
+         for b in &f.blocks {
+@@ -63,7 +67,7 @@ pub fn inline_leaves(funcs: &mut [Function]) -> Vec<usize> {
+         .iter()
+         .filter(|g| {
+             let n = size(g);
+-            is_leaf(g)
++            !excluded.contains(&g.entry) && is_leaf(g)
+                 && (n <= SMALL
+                     || (n <= MEDIUM && sites.get(&g.entry).copied().unwrap_or(0) <= FEW_SITES))
+         })
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 05a5fa9..a04d4ee 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -31,6 +31,8 @@ pub struct Config {
+     pub scan_data: bool,
+     /// Inline small leaf functions into their callers (opt level 1).
+     pub inline: bool,
++    pub late_bound_entries: Vec<u64>,
++    pub retained_entries: Vec<u64>,
+     /// Give exported memory functions (`memmove`, `memset`, ...) built-in
+     /// bodies using WebAssembly's bulk memory operations.
+     pub builtins: bool,
+@@ -60,6 +62,8 @@ impl Default for Config {
+             opt_level: 1,
+             scan_data: true,
+             inline: true,
++            late_bound_entries: vec![],
++            retained_entries: vec![],
+             builtins: true,
+             c_abi: None,
+             prove_flags_abi: false,
+@@ -329,6 +333,16 @@ fn discover_pe_reporting(
+         }
+         d.explore_reporting(img, &mut decoded);
+     }
++    let mut needs_exploration = false;
++    for &entry in cfg.late_bound_entries.iter().chain(&cfg.retained_entries) {
++        if img.is_code(entry) {
++            needs_exploration |= !d.insts.contains_key(&entry);
++            d.add_function_seed(entry, SeedKind::Profile);
++        }
++    }
++    if needs_exploration {
++        d.explore_reporting(img, &mut decoded);
++    }
+     if let Some(report) = decoded {
+         report(d.insts.len());
+     }
+@@ -591,7 +605,7 @@ fn translate_discovered_reporting(
+         }
+     }
+     if cfg.opt_level > 0 && cfg.inline {
+-        for i in crate::inline::inline_leaves(&mut funcs) {
++        for i in crate::inline::inline_leaves_except(&mut funcs, &cfg.late_bound_entries) {
+             opt::optimize(&mut funcs[i], cfg.opt_level);
+         }
+     }
+@@ -611,7 +625,8 @@ fn translate_discovered_reporting(
+     let gen = ModuleGen::new(&cfg.codegen, &funcs)
+         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
+         .with_names(names)
+-        .with_code(src);
++        .with_code(src)
++        .with_late_bound_entries(&cfg.late_bound_entries);
+     let mut sources = Vec::new();
+     if cfg.codegen.smc_deopt && cfg.mode() == Mode::X86 {
+         let mut ranges: Vec<(u32, u32)> = d.insts.values()

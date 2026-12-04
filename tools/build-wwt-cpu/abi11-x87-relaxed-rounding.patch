@@ -1,0 +1,149 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 7bc5998..8d5f2d1 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2656,6 +2656,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 }
+             }
+             Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
++            Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
+             Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
+                 // `select` evaluates all operands. Keep binary64 conversion
+                 // in the fallback branch when the register already has F80 data.
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index 1964919..a1fa365 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -52,6 +52,49 @@ impl FnGen<'_, '_> {
+         }
+     }
+ 
++    /// Keep the rounding for PC=24 while avoiding all exponent and denormal
++    /// work at other precisions. The normal PC=24 path uses a fixed shift.
++    pub(super) fn x87_relaxed_round24(&mut self, value: V, cw: V) {
++        const MIN_NORMAL: i64 = 1 << 52;
++        const INFINITY: i64 = 0x7ff0_0000_0000_0000;
++        const SHIFT: i64 = 53 - 24;
++        let bits = self.tmp_i64;
++        let shift = self.tmp_i32;
++        let result = BlockType::Result(ValType::I64);
++        self.get(value);
++        self.x87_emit([W::I64ReinterpretF64, W::LocalSet(bits)]);
++        self.get(cw);
++        self.x87_emit([
++            W::I32Const(0x0300), W::I32And, W::I32Eqz, W::If(result),
++            // One unsigned range check covers normal values and infinities.
++            W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
++            W::I64Const(MIN_NORMAL), W::I64Sub,
++            W::I64Const(INFINITY - MIN_NORMAL), W::I64LeU, W::If(result),
++            W::LocalGet(bits), W::LocalGet(bits), W::I64Const(SHIFT), W::I64ShrU,
++            W::I64Const(1), W::I64And, W::I64Add,
++            W::I64Const((1 << (SHIFT - 1)) - 1), W::I64Add,
++            W::I64Const(-1i64 << SHIFT), W::I64And,
++            W::Else,
++            // Subnormals have fewer than 24 significant bits when
++            // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.
++            W::I32Const(64 - 24),
++            W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
++            W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(shift),
++            W::I32Const(0), W::I32GtS,
++            W::LocalGet(shift), W::I32Const(SHIFT as i32), W::I32LtS,
++            W::I32And, W::If(result),
++            W::LocalGet(bits),
++            W::I64Const(1), W::LocalGet(shift), W::I32Const(1), W::I32Sub,
++            W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
++            W::LocalGet(bits), W::LocalGet(shift), W::I64ExtendI32U, W::I64ShrU,
++            W::I64Const(1), W::I64And, W::I64Add,
++            W::I64Const(-1), W::LocalGet(shift), W::I64ExtendI32U, W::I64Shl, W::I64And,
++            W::Else, W::LocalGet(bits), W::End,
++            W::End,
++            W::Else, W::LocalGet(bits), W::End, W::F64ReinterpretI64,
++        ]);
++    }
++
+     fn x87_call(&mut self, op: u32, args: &[V]) {
+         self.get(args[0]);
+         self.emit(W::I32Const(op as i32));
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 2343bd1..9a1c321 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -784,6 +784,8 @@ pub enum Op {
+     CallHelper(Helper, Vec<V>),
+     /// Exact extended operands, optionally with their binary64 origins.
+     X87(u32, Vec<V>, [Option<X87BinaryInput>; 2]),
++    /// Relaxed x87 precision adjustment when CW selects a 24-bit significand.
++    X87Round24 { value: V, cw: V },
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -831,6 +833,7 @@ impl Op {
+             Op::CallHelper(_, args) => args.clone(),
+             Op::X87(_, args, binary64) => args.iter().copied().chain(binary64.iter().flatten().map(|input| input.value)).collect(),
+             Op::Math { a, b, .. } => vec![*a, *b],
++            Op::X87Round24 { value, cw } => vec![*value, *cw],
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+         }
+@@ -857,6 +860,7 @@ impl Op {
+             Op::CallHelper(_, args) => args.iter_mut().collect(),
+             Op::X87(_, args, binary64) => args.iter_mut().chain(binary64.iter_mut().flatten().map(|input| &mut input.value)).collect(),
+             Op::Math { a, b, .. } => vec![a, b],
++            Op::X87Round24 { value, cw } => vec![value, cw],
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+         }
+@@ -1372,6 +1376,7 @@ impl fmt::Display for Op {
+                 write!(f, ")")
+             }
+             Op::Math { op, a, b } => write!(f, "math.{op:?}({}, {})", VName(*a), VName(*b)),
++            Op::X87Round24 { value, cw } => write!(f, "x87.round24 {}, {}", VName(*value), VName(*cw)),
+             Op::Vec(op, args) => {
+                 write!(f, "vec.{op:?}(")?;
+                 for (i, a) in args.iter().enumerate() {
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 8d4131f..b386826 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -347,40 +347,7 @@ impl<'a> Lifter<'a> {
+     // Match v86's relaxed PC=24 rounding, including values outside the
+     // binary32 exponent range. Other precision settings use binary64.
+     fn relaxed_precision(&mut self, value: V) -> V {
+-        let bits = self.un(UnOp::I64ReinterpretF64, value);
+-        let magnitude_mask = self.c64(0x7fff_ffff_ffff_ffff);
+-        let magnitude = self.bin(BinOp::I64And, bits, magnitude_mask);
+-        let exponent_mask = self.c64(0x7ff0_0000_0000_0000);
+-        let exponent = self.bin(BinOp::I64And, magnitude, exponent_mask);
+-        let zero = self.c64(0);
+-        let normal = self.bin(BinOp::I64Ne, exponent, zero);
+-        let finite = self.bin(BinOp::I64Ne, exponent, exponent_mask);
+-
+-        let leading = self.un(UnOp::I64Clz, magnitude);
+-        let subnormal_base = self.c64(64 - 24);
+-        let subnormal_shift = self.bin(BinOp::I64Sub, subnormal_base, leading);
+-        let normal_shift = self.c64(53 - 24);
+-        let shift = self.select(normal, normal_shift, subnormal_shift);
+-
+-        let pc = self.bini(BinOp::I32And, FPU_CW, 0x0300);
+-        let pc_is_24 = self.is_zero(pc);
+-        let can_round = self.bin(BinOp::I64GtS, shift, zero);
+-        let round = self.bin(BinOp::I32And, can_round, finite);
+-        let round = self.bin(BinOp::I32And, round, pc_is_24);
+-
+-        let one = self.c64(1);
+-        let halfway_shift = self.bin(BinOp::I64Sub, shift, one);
+-        let halfway = self.bin(BinOp::I64Shl, one, halfway_shift);
+-        let halfway_minus_one = self.bin(BinOp::I64Sub, halfway, one);
+-        let shifted = self.bin(BinOp::I64ShrU, magnitude, shift);
+-        let odd = self.bin(BinOp::I64And, shifted, one);
+-        let bias = self.bin(BinOp::I64Add, halfway_minus_one, odd);
+-        let biased = self.bin(BinOp::I64Add, bits, bias);
+-        let mask = self.c64(u64::MAX);
+-        let mask = self.bin(BinOp::I64Shl, mask, shift);
+-        let rounded = self.bin(BinOp::I64And, biased, mask);
+-        let result = self.select(round, rounded, bits);
+-        self.un(UnOp::F64ReinterpretI64, result)
++        self.emit(Ty::F64, Op::X87Round24 { value, cw: FPU_CW })
+     }
+ 
+     fn ext_op(&mut self, op: X87, a: Ext, b: Ext, option: u32) -> Ext {
