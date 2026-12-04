@@ -12,10 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - candidate: condition-flags
-            revision: a5df0095d0486213fbc3d647f55df6fca35fbcbe
-          - candidate: cvtt
-            revision: 43ac1e47a054f4cfd415d2df1a11bd3ddd6989cc
+          - candidate: x87-edges
+            revision: a0f9bf5eff52aadc98b295f6125a7100a6689aa5
     steps:
       - uses: actions/checkout@v4
         with:
