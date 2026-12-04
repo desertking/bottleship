@@ -141,14 +141,37 @@ test("admitted units chain with private state and exit with the actual RET", asy
         // Call the private entry with a CPU structure that still contains
         // different GPRs. The private callee must consume and return locals.
         const unitTable = (machine as unknown as { functionUnits: WebAssembly.Table }).functionUnits;
-        const invoke = () => {
+        const invoke = (budget = 64) => {
             const unit = unitTable.get(machine.lookup(outer)) as (...args: number[]) => number[];
-            return unit(cpu, 10, 4, 0, 0, stack, 0, 0, 0, 0, 2, 0, 0, 0, machine.stopAddress, 64, 0);
+            return unit(cpu, 10, 4, 0, 0, stack, 0, 0, 0, 0, 2, 0, 0, 0, machine.stopAddress, budget, 0);
         };
         prepare();
         const matched = invoke();
         expect(matched.slice(0, 5)).toEqual([machine.stopAddress | 0, 0, 22, 0, 0]);
         expect(regs[0]).toBe(3);
+
+        prepare();
+        expect(invoke(2).slice(0, 2)).toEqual([inner, 1]);
+        expect([...regs].slice(0, 2)).toEqual([11, 3]);
+
+        // Revoke the active caller while its callee is in a loop safepoint.
+        // After the callee matches, the old caller must not run its ADC.
+        prepare();
+        view.setUint32(machine.tickAddr, 10, true);
+        view.setUint32(cpu + PREEMPT_AT, 9, true);
+        const revokedSlot = machine.lookup(outer);
+        machine.onPreempt = () => {
+            memory[outer + 8] = 11;
+            machine.invalidateTranslationPages(outer >>> 12, (outer >>> 12) + 1);
+            view.setUint32(cpu + PREEMPT_AT, -1, true);
+            return false;
+        };
+        expect(invoke().slice(0, 2)).toEqual([outer + 6, 1]);
+        expect(regs[0]).toBe(14);
+        expect(unitTable.get(revokedSlot)).toBeNull();
+        prepare();
+        expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+        expect(regs[0]).toBe(20);
 
         const old = machine.lookup(inner);
         memory.set([0xc7, 0x04, 0x24, 0, 0, 0, 0, 0xc3], inner); // Overwrite [ESP]; RET
