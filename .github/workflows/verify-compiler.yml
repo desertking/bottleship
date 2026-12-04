@@ -1,0 +1,32 @@
+name: Verify ABI 11 compiler candidates
+on:
+  push:
+    branches:
+      - ci/verify-abi11-preparation
+permissions:
+  contents: read
+jobs:
+  provider:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - candidate: condition-flags
+            revision: a5df0095d0486213fbc3d647f55df6fca35fbcbe
+          - candidate: cvtt
+            revision: 43ac1e47a054f4cfd415d2df1a11bd3ddd6989cc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          fetch-depth: 0
+      - run: rustup toolchain install 1.99.0 --profile minimal --target wasm32-unknown-unknown
+      - run: curl --fail --location --retry 3 https://codeload.github.com/Glavin001/WebWindows/tar.gz/5c845c1b45659cfb5ed00a0da5d3870025c022f3 --output source.tar.gz
+      - run: python3 tools/build-wwt-cpu/build-fast.py source.tar.gz output
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.candidate }}
+          path: output/wwt_abi11.wasm
