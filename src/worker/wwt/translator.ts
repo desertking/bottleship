@@ -184,7 +184,7 @@ export class WwtCompiler {
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
         guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false,
-        callEntries: number[] = [], explicitMemoryChecks = false, functionEntry?: number, selectProfitable = false): Uint8Array<ArrayBuffer> {
+        callEntries: number[] = [], explicitMemoryChecks = false, functionEntry?: number, selectProfitable = false, codeBase = address): Uint8Array<ArrayBuffer> {
         if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
             throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
         }
@@ -197,7 +197,7 @@ export class WwtCompiler {
         try {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
             const args = new DataView(ex.memory.buffer, entries, count * 8);
-            const base = BigInt(address);
+            const base = BigInt(codeBase);
             args.setBigUint64(0, BigInt(functionEntry ?? address), true);
             // The ABI uses u64 entries. Known x86 addresses only occupy the low word.
             const furtherEntries = callEntries.length ? [...callEntries, ...known] : known;

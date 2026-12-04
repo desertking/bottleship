@@ -85,6 +85,7 @@ export class BottleShipMachine implements WwtMachine {
     readonly table = new WebAssembly.Table({initial: 2, element: "anyfunc"});
     readonly stopAddress;
     readonly yieldAddress;
+    private preemptedEntry?: number;
     private restartAfterSmc: number | undefined;
     private readonly demandBySource = new Map<number, Set<DemandTranslation>>();
     private hotSmcPage = -1;
@@ -425,7 +426,10 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumePreempt(cpu: number, eip: number): number {
         const wroteCode = this.flushSmc(cpu);
-        if (this.onPreempt?.(cpu, eip) ?? true) return 1;
+        if (this.onPreempt?.(cpu, eip) ?? true) {
+            this.preemptedEntry = eip;
+            return 1;
+        }
         if (!wroteCode) return 0;
         this.restartAfterSmc = eip;
         return 1;
@@ -888,6 +892,28 @@ export class BottleShipMachine implements WwtMachine {
         return next;
     }
 
+    // A yielded loop can re-enter below its original function entry. Give
+    // discovery a small read-only prefix so backwards calls can remain direct.
+    private compileResumedLoop(address: number, end: number): Uint8Array<ArrayBuffer> | undefined {
+        const page = address >>> 12;
+        const entries = this.entriesByPage.get(page);
+        if (!entries || (this.parkExit && this.parkExit.address >>> 12 === page)
+            || (this.probeEntry && this.probeEntry.pc >>> 12 === page)
+            || (this.opcodeAabb?.stats.active && this.opcodeAabb.pages.has(page))) return;
+        const floor = Math.max(page * PAGE, address - FOREGROUND_DEMAND_WINDOW);
+        let base = address;
+        const external = [];
+        for (const pc of entries) {
+            if (pc < floor || pc >= end) continue;
+            if (this.isDemandEntry(pc)) base = Math.min(base, pc);
+            else external.push(pc);
+        }
+        if (base === address || !this.canExecute?.(base) || this.codeEnd?.(base) !== this.codeEnd?.(address)) return;
+        const bytes = this.guestBytes.subarray(base, Math.min(end, address + FOREGROUND_DEMAND_WINDOW));
+        return this.compiler.translate(bytes, address, external, this.guestLimit,
+            false, 1, false, false, [], true, undefined, false, base);
+    }
+
     private isDemandEntry(pc: number): boolean {
         const owners = this.demandBySource.get(pc >>> 12);
         if (!owners || pc === this.parkExit?.address || pc === this.probeEntry?.pc) return false;
@@ -1075,6 +1101,23 @@ export class BottleShipMachine implements WwtMachine {
                 const page = address >>> 12;
                 const regionEnd = Math.min(end, (page + 1) * PAGE);
                 if ((this.wideDemandSuperblocks || this.demandBySource.has(page)) && !this.isWritableCodePage(page)) {
+                    if (this.preemptedEntry === address && this.abi.version === 11) {
+                        this.preemptedEntry = undefined;
+                        try {
+                            const resumed = this.compileResumedLoop(address, regionEnd);
+                            if (resumed) {
+                                built = performance.now();
+                                const module = this.compileDemandBytes(resumed);
+                                this.installCompiledModule(module, address.toString(16),
+                                    pc => pc >>> 12 === page && (this.canExecute?.(pc) ?? true),
+                                    undefined, true, address);
+                                wasm = resumed;
+                                break;
+                            }
+                        } catch {
+                            // Fall back to the regular forward window on a translation miss.
+                        }
+                    }
                     const callEntries: number[] = [];
                     const regionKnown = known.filter(pc => pc < regionEnd);
                     const mergeEntries = this.demandSuperblocks ? new Set<number>() : undefined;
