@@ -38,7 +38,7 @@ index ef24ed5..2da8082 100644
          return result(vec![]);
      };
 diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
-index 551c637..9ea5133 100644
+index 551c637..7aed6fa 100644
 --- a/crates/wwt/src/codegen.rs
 +++ b/crates/wwt/src/codegen.rs
 @@ -17,6 +17,8 @@ mod indirect_cache;
@@ -50,15 +50,44 @@ index 551c637..9ea5133 100644
  use std::borrow::Cow;
  use std::collections::HashMap;
  
-@@ -177,6 +179,7 @@ pub struct ModuleGen<'a> {
+@@ -177,6 +179,8 @@ pub struct ModuleGen<'a> {
      /// `wwt.traps`.
      code: Option<&'a dyn CodeSource>,
      smc_ranges: Option<Vec<u8>>,
 +    unit_root: Option<u64>,
++    bounded_units: std::collections::BTreeSet<u64>,
      indirect_sites: indirect_cache::Sites,
  }
  
-@@ -225,6 +228,7 @@ impl<'a> ModuleGen<'a> {
+@@ -215,8 +219,27 @@ impl<'a> ModuleGen<'a> {
+             }
+         }
+         let code64 = cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64);
++        // Acyclic, module-local chains add a statically bounded number of
++        // Wasm frames. Unknown or recursive chains keep the entry guard.
++        let mut bounded_units = std::collections::BTreeSet::new();
++        if cfg.function_region {
++            loop {
++                let previous = bounded_units.len();
++                for f in funcs {
++                    if f.blocks.iter().all(|block| match &block.term {
++                        Term::Call { target: CallTarget::Direct(addr), .. } => bounded_units.contains(addr),
++                        Term::Call { .. } => false,
++                        _ => true,
++                    }) {
++                        bounded_units.insert(f.entry);
++                    }
++                }
++                if previous == bounded_units.len() { break; }
++            }
++        }
+         ModuleGen {
+             cfg,
++            bounded_units,
+             func_index,
+             code64,
+             helpers,
+@@ -225,6 +248,7 @@ impl<'a> ModuleGen<'a> {
              names: HashMap::new(),
              code: None,
              smc_ranges: None,
@@ -66,7 +95,7 @@ index 551c637..9ea5133 100644
              indirect_sites: indirect_cache::Sites::default(),
          }
      }
-@@ -480,7 +484,7 @@ impl<'a> ModuleGen<'a> {
+@@ -480,7 +504,7 @@ impl<'a> ModuleGen<'a> {
          self.indirect_sites.import(&mut imp);
          module.section(&imp);
  
@@ -75,7 +104,7 @@ index 551c637..9ea5133 100644
              && self.cfg.smc_checks && self.cfg.smc_deopt && !self.cfg.mem64
              && self.cfg.guest_limit.is_some_and(|limit| limit > NULL_LIMIT + 512)
          {
-@@ -496,12 +500,12 @@ impl<'a> ModuleGen<'a> {
+@@ -496,12 +520,12 @@ impl<'a> ModuleGen<'a> {
          for &t in &helper_type_idx {
              fsec.function(t);
          }
@@ -91,7 +120,15 @@ index 551c637..9ea5133 100644
              if stack_window.is_some() {
                  fsec.function(unit_type);
                  fsec.function(unit_type);
-@@ -516,7 +520,7 @@ impl<'a> ModuleGen<'a> {
+@@ -511,12 +535,15 @@ impl<'a> ModuleGen<'a> {
+             fsec.function(T_FN);
+             fsec.function(T_FN);
+         }
++        let adapter_index = public_count as u32 + funcs.len() as u32
++            + 2 * u32::from(stack_window.is_some()) + 2 * u32::from(public_stack);
++        if self.cfg.function_region { fsec.function(unit_type); }
+         module.section(&fsec);
+         self.indirect_sites.declare(&mut module);
  
          // Element segment placing translated functions at table_base.
          let mut elems = ElementSection::new();
@@ -100,7 +137,16 @@ index 551c637..9ea5133 100644
              .map(|i| self.translated_func_index(i))
              .collect();
          if !idxs.is_empty() {
-@@ -560,7 +564,7 @@ impl<'a> ModuleGen<'a> {
+@@ -534,7 +561,7 @@ impl<'a> ModuleGen<'a> {
+             self.helper_func_index(Helper::Eflags),
+         );
+         if self.cfg.function_region {
+-            exports.export("function_unit", ExportKind::Func, self.translated_func_index(1));
++            exports.export("function_unit", ExportKind::Func, self.translated_func_index(adapter_index));
+         }
+         module.section(&exports);
+ 
+@@ -560,7 +587,7 @@ impl<'a> ModuleGen<'a> {
                  code.function(&window.public_entry(
                      self.cfg.guest_limit.unwrap(), self.translated_func_index(4), self.translated_func_index(5),
                  ));
@@ -109,7 +155,30 @@ index 551c637..9ea5133 100644
                  || (self.cfg.cache_indirect && matches!(f.blocks.as_slice(), [b] if matches!(b.term, Term::Ret(_))))
              {
                  // A caller which fell back to the public ABI can enter a leaf
-@@ -626,15 +630,16 @@ impl<'a> ModuleGen<'a> {
+@@ -570,7 +597,7 @@ impl<'a> ModuleGen<'a> {
+                 code.function(&body);
+             } else {
+                 code.function(&function_unit::wrapper(
+-                    self.translated_func_index(1), self.cfg.guest_limit.unwrap(),
++                    self.translated_func_index(1),
+                 ));
+             }
+         }
+@@ -610,9 +637,12 @@ impl<'a> ModuleGen<'a> {
+                 code.function(&fast);
+             }
+         }
++        if self.cfg.function_region {
++            code.function(&function_unit::table_entry(self.translated_func_index(1)));
++        }
+         // The entries start after the section's id, size and count.
+         let count = (self.helpers.len() + funcs.len()) as u32
+-            + u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some())
++            + 2 * u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some())
+             + 2 * u32::from(public_stack);
+         let entries = module.len()
+             + 1
+@@ -626,15 +656,16 @@ impl<'a> ModuleGen<'a> {
          for (i, h) in self.helpers.iter().enumerate() {
              fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
          }
@@ -130,7 +199,7 @@ index 551c637..9ea5133 100644
          }
          if stack_window.is_some() {
              fnames.append(self.translated_func_index(2), &format!("x86_unit_fallback_{:x}", funcs[0].entry));
-@@ -650,8 +655,8 @@ impl<'a> ModuleGen<'a> {
+@@ -650,8 +681,8 @@ impl<'a> ModuleGen<'a> {
  
          // Function address map and metadata.
          let mut map = Vec::with_capacity(4 + funcs.len() * 8);
@@ -141,7 +210,7 @@ index 551c637..9ea5133 100644
              if self.code64 {
                  map.extend_from_slice(&f.entry.to_le_bytes());
              } else {
-@@ -888,6 +893,7 @@ struct FnGen<'g, 'a> {
+@@ -888,6 +919,7 @@ struct FnGen<'g, 'a> {
      x87_pc24_local: Option<u32>,
      x87_pc24_cached: bool,
      x87_cw_stable: bool,
@@ -149,7 +218,7 @@ index 551c637..9ea5133 100644
      /// Scratch address in the memory's address type.
      tmp_ma: u32,
      label_local: u32,
-@@ -966,6 +972,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -966,6 +998,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
              x87_pc24_local: None,
              x87_pc24_cached: false,
              x87_cw_stable: false,
@@ -157,17 +226,20 @@ index 551c637..9ea5133 100644
              tmp_ma: 0,
              label_local: 0,
              lifted: n,
-@@ -1580,6 +1587,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -1580,6 +1613,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
              }
          }
          self.compute_max_of(&order);
-+        if self.unit_type.is_some() {
++        // The root charges entry to the bundle. An internal acyclic
++        // subtree cannot re-enter it; loops still poll at their heads.
++        if self.unit_type.is_some() && (self.m.unit_root == Some(self.f.entry)
++            || !self.m.bounded_units.contains(&self.f.entry)) {
 +            self.unit_enter();
 +        }
          // Entry: load live state.
          let live = self.a.state_live_in(0) & ALL_STATE;
          let live = if self.unit_type.is_some() { live & !function_unit::STATE_MASK } else { live };
-@@ -2093,13 +2103,95 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2093,13 +2132,95 @@ impl<'g, 'a> FnGen<'g, 'a> {
      // ---- Instructions ----------------------------------------------------------
  
      fn block_body(&mut self, b: BlockId) {
@@ -264,7 +336,7 @@ index 551c637..9ea5133 100644
          for (k, inst) in blk.insts.iter().enumerate() {
              if deferred[k] {
                  self.pending
-@@ -2793,6 +2885,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -2793,6 +2914,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
                  self.get(*cond);
                  self.emit(W::Select);
              }
@@ -281,7 +353,7 @@ index 551c637..9ea5133 100644
              Op::Load { addr, mem }
                  if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
              {
-@@ -3040,6 +3142,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -3040,6 +3171,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
              }
              Op::X87(op, args, binary64) => self.x87(*op, args, *binary64),
              Op::X87Round24 { value, cw } => self.x87_relaxed_round24(*value, *cw),
@@ -290,7 +362,7 @@ index 551c637..9ea5133 100644
              Op::CallHelper(h, args) if h.extended_fallback().is_some() => {
                  // `select` evaluates all operands. Keep binary64 conversion
                  // in the fallback branch when the register already has F80 data.
-@@ -3155,7 +3259,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -3155,7 +3288,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
      fn stack_operands(op: &Op) -> (Vec<V>, bool) {
          match op {
              Op::Copy(a) | Op::Un(_, a) => (vec![*a], true),
@@ -298,7 +370,7 @@ index 551c637..9ea5133 100644
              Op::Bin(_, a, b) => (vec![*a, *b], true),
              Op::Select { cond, t, f } => (vec![*t, *f, *cond], true),
              // The value is read after the address checks.
-@@ -3176,7 +3279,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -3176,7 +3308,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
      }
  
      /// Marks the instructions of a block that are emitted at their use.
@@ -307,7 +379,7 @@ index 551c637..9ea5133 100644
          let n = blk.insts.len();
          let mut deferred = vec![false; n];
          let one_use = |v: V| {
-@@ -3209,8 +3312,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+@@ -3209,8 +3341,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
              }
              cursor
          }
@@ -320,7 +392,7 @@ index 551c637..9ea5133 100644
          }
          for c in (0..n).rev() {
              if deferred[c] {
-@@ -3585,8 +3690,10 @@ fn vun_instr(op: VUn) -> W<'static> {
+@@ -3585,8 +3719,10 @@ fn vun_instr(op: VUn) -> W<'static> {
          F64x2Trunc => W::F64x2Trunc,
          F32x4ConvertI32x4S => W::F32x4ConvertI32x4S,
          I32x4TruncSatF32x4S => W::I32x4TruncSatF32x4S,
@@ -499,18 +571,84 @@ index 0000000..5ea3c60
 +    (accesses >= windows.len() * 4 && (1..=4).contains(&windows.len())).then_some(windows)
 +}
 diff --git a/crates/wwt/src/codegen/function_unit.rs b/crates/wwt/src/codegen/function_unit.rs
-index 5a9145b..6806004 100644
+index 5a9145b..4e87e5f 100644
 --- a/crates/wwt/src/codegen/function_unit.rs
 +++ b/crates/wwt/src/codegen/function_unit.rs
-@@ -62,13 +62,38 @@ pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
+@@ -17,7 +17,7 @@ pub(super) fn signature(types: &mut TypeSection) {
+     types.ty().function([ValType::I32; PARAMS as usize], [ValType::I32; RESULTS]);
  }
  
+-pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
++pub(super) fn wrapper(entry: u32) -> wasm_encoder::Function {
+     let mut body = wasm_encoder::Function::new([(RESULTS as u32, ValType::I32)]);
+     let mut emit = |i| { body.instruction(&i); };
+     emit(W::LocalGet(0));
+@@ -25,22 +25,7 @@ pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
+         emit(W::LocalGet(0));
+         emit(W::I32Load(memarg(state_home(v).unwrap().0, 2)));
+     }
+-    // Read the candidate return address only when the flat mapping allows
+-    // it. The original guest RET still performs its own access and fault.
+-    let esp = (ESP + 1) as u32;
+-    emit(W::LocalGet(0));
+-    emit(W::I32Load(memarg(state_home(ESP).unwrap().0, 2)));
+-    emit(W::LocalTee(esp));
+-    emit(W::I32Const(abi::addr::NULL_LIMIT as i32));
+-    emit(W::I32Sub);
+-    emit(W::I32Const((limit - abi::addr::NULL_LIMIT - 4) as i32));
+-    emit(W::I32LeU);
+-    emit(W::If(BlockType::Result(ValType::I32)));
+-    emit(W::LocalGet(esp));
+-    emit(W::I32Load(memarg(0, 0)));
+-    emit(W::Else);
+-    emit(W::I32Const(0));
+-    emit(W::End);
++    emit(W::I32Const(0)); // Reserved in the wide body signature.
+     emit(W::I32Const(INITIAL_BUDGET));
+     emit(W::I32Const(0));
+     emit(W::Call(entry));
+@@ -61,14 +46,64 @@ pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
+     body
+ }
+ 
++/// Existing private table clients receive EXITED and a published CPU on
++/// redirection. The adapter owns that check at its call to the raw body.
++pub(super) fn table_entry(entry: u32) -> wasm_encoder::Function {
++    let mut body = wasm_encoder::Function::new([(RESULTS as u32, ValType::I32)]);
++    let mut emit = |i| { body.instruction(&i); };
++    for arg in 0..PARAMS { emit(W::LocalGet(arg)); }
++    emit(W::Call(entry));
++    for result in (PARAMS..PARAMS + RESULTS as u32).rev() { emit(W::LocalSet(result)); }
++    emit(W::LocalGet(PARAMS + 1));
++    emit(W::I32Eqz);
++    emit(W::LocalGet(PARAMS));
++    emit(W::LocalGet(EXPECTED_EIP));
++    emit(W::I32Ne);
++    emit(W::I32And);
++    emit(W::If(BlockType::Empty));
++    for (index, v) in STATE.into_iter().enumerate() {
++        emit(W::LocalGet(0));
++        emit(W::LocalGet(PARAMS + 2 + index as u32));
++        emit(W::I32Store(memarg(state_home(v).unwrap().0, 2)));
++    }
++    emit(W::I32Const(1));
++    emit(W::LocalSet(PARAMS + 1));
++    for result in PARAMS + 2..PARAMS + RESULTS as u32 {
++        emit(W::I32Const(0));
++        emit(W::LocalSet(result));
++    }
++    emit(W::End);
++    for result in PARAMS..PARAMS + RESULTS as u32 { emit(W::LocalGet(result)); }
++    emit(W::End);
++    body
++}
++
  impl FnGen<'_, '_> {
 +    pub(super) fn unit_enter(&mut self) {
 +        self.emit(W::LocalGet(BUDGET));
 +        self.emit(W::I32Const(1));
 +        self.emit(W::I32LeU);
-+        if self.f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })) {
++        if !self.m.bounded_units.contains(&self.f.entry) {
 +            self.emit(W::LocalGet(DEPTH));
 +            self.emit(W::I32Const(MAX_DEPTH));
 +            self.emit(W::I32GeU);
@@ -535,25 +673,22 @@ index 5a9145b..6806004 100644
 -        self.emit(W::I32Eq);
 -        self.emit(W::If(BlockType::Empty));
 +        self.emit(W::LocalSet(target));
-+        let exported = self.m.unit_root == Some(self.f.entry);
-+        if exported {
-+            self.emit(W::LocalGet(target));
-+            self.emit(W::LocalGet(EXPECTED_EIP));
-+            self.emit(W::I32Eq);
-+            self.emit(W::If(BlockType::Empty));
-+        }
          self.sync_mask(dirty & !STATE_MASK);
          self.emit(W::LocalGet(target));
          self.emit(W::I32Const(0)); // MATCHED
-@@ -78,6 +103,7 @@ impl FnGen<'_, '_> {
+@@ -78,10 +113,7 @@ impl FnGen<'_, '_> {
          self.emit(W::LocalGet(BUDGET));
          // A matched return carries the live tuple instead of flushing it.
          self.out.push(W::Return);
-+        if !exported { return; }
-         self.emit(W::End);
-         self.sync(dirty);
-         self.emit(W::LocalGet(target));
-@@ -99,7 +125,7 @@ impl FnGen<'_, '_> {
+-        self.emit(W::End);
+-        self.sync(dirty);
+-        self.emit(W::LocalGet(target));
+-        self.emit(W::Return);
++
+     }
+ 
+     pub(super) fn unit_backedge(&mut self, resume: u64, dirty: StateMask) {
+@@ -99,7 +131,7 @@ impl FnGen<'_, '_> {
  
      pub(super) fn unit_check_owner(&mut self, resume: u64, dirty: StateMask) {
          let entry = self.tmp_i32;
@@ -562,7 +697,7 @@ index 5a9145b..6806004 100644
          self.emit(W::LocalSet(entry));
          self.lookup_index(entry);
          self.emit(W::GlobalGet(G_TABLE_BASE));
-@@ -133,9 +159,21 @@ impl FnGen<'_, '_> {
+@@ -133,9 +165,21 @@ impl FnGen<'_, '_> {
                  Some(site)
              }
          };
@@ -586,14 +721,14 @@ index 5a9145b..6806004 100644
          self.emit(W::LocalSet(BUDGET));
          for v in STATE.into_iter().rev() {
              self.set(v);
-@@ -148,7 +186,16 @@ impl FnGen<'_, '_> {
+@@ -148,7 +192,16 @@ impl FnGen<'_, '_> {
          self.emit(W::LocalGet(destination));
          self.emit(W::Return);
          self.emit(W::End);
 -        self.unit_check_owner(ret, 0);
 +        if local.is_none() {
 +            self.unit_check_owner(ret, 0);
-+        } else if !matches!(target, CallTarget::Direct(addr) if Some(addr) == self.m.unit_root) {
++        } else {
 +            self.emit(W::LocalGet(destination));
 +            self.code_const(ret);
 +            self.emit(W::I32Ne);
@@ -604,7 +739,7 @@ index 5a9145b..6806004 100644
          let live = self.a.state_live_in(cont) & ALL_STATE & !(STATE_MASK | opt::call_preserved(self.f));
          self.reload(live);
          self.do_branch(from, cont);
-@@ -164,6 +211,7 @@ impl FnGen<'_, '_> {
+@@ -164,6 +217,7 @@ impl FnGen<'_, '_> {
          };
          self.guard_unit_target(destination, Some(site), dirty);
          self.push_unit_args(None, dirty);
@@ -612,7 +747,7 @@ index 5a9145b..6806004 100644
          self.emit(W::ReturnCallIndirect {
              type_index: self.unit_type.unwrap(),
              table_index: UNIT_TABLE,
-@@ -176,14 +224,6 @@ impl FnGen<'_, '_> {
+@@ -176,14 +230,6 @@ impl FnGen<'_, '_> {
          self.emit(W::LocalGet(destination));
          self.emit(W::I32Const(self.m.cfg.guest_limit.unwrap() as i32));
          self.emit(W::I32GeU);
@@ -627,7 +762,7 @@ index 5a9145b..6806004 100644
          self.emit(W::If(BlockType::Empty));
          self.unit_call_exit(destination, dirty);
          self.emit(W::End);
-@@ -215,14 +255,11 @@ impl FnGen<'_, '_> {
+@@ -215,14 +261,11 @@ impl FnGen<'_, '_> {
              self.emit(W::LocalGet(EXPECTED_EIP));
          }
          self.emit(W::LocalGet(BUDGET));
