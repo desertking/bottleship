@@ -29,6 +29,20 @@ const SLICE_MS = 5;
 const SYNC_LEAF_TIMEOUT_MS = 50;
 const DEFAULT_SLICE_BUDGET = 500_003;
 const PE_AOT_WITHOUT_PRESENT_DELAY_MS = 120_000;
+// A console executable can finish without ever creating a presenter. Use the
+// normal startup lookup so it can reuse an existing translation or warm the cache.
+function isConsoleExecutable(file: Uint8Array): boolean {
+    if (file.byteLength < 64) return false;
+    const view = new DataView(file.buffer, file.byteOffset, file.byteLength);
+    if (view.getUint16(0, true) !== 0x5a4d) return false;
+    const pe = view.getUint32(0x3c, true);
+    if (pe + 24 + 70 > file.byteLength || view.getUint32(pe, true) !== 0x4550) return false;
+    const optional = pe + 24;
+    return (view.getUint16(pe + 22, true) & 0x2000) === 0 // IMAGE_FILE_DLL
+        && view.getUint16(pe + 20, true) >= 70 && view.getUint16(optional, true) === 0x10b
+        && view.getUint16(optional + 68, true) === 3; // IMAGE_SUBSYSTEM_WINDOWS_CUI
+}
+
 const FPU_STACK_EMPTY = 816;
 const FPU_STACK_TOP = 1032;
 const FPU_CONTROL = 1036;
@@ -722,7 +736,7 @@ export class WwtCpu {
         const flags = globalThis as { __wwtOpcodeAabb?: boolean; __wwtPhysx?: unknown };
         // Let a demand-only boot reach its first frame before competing for CPU with local PE AOT.
         // Preserve the early installation path for portable PE and the PhysX scan.
-        if (fromLoader && this.machine.wallClock && typeof Worker !== "undefined"
+        if (fromLoader && !isConsoleExecutable(file) && this.machine.wallClock && typeof Worker !== "undefined"
             && this.machine instanceof BottleShipMachine && !this.machine.hasWarmPeArtifacts()
             && !this.machine.physxActive() && !flags.__wwtPhysx && !flags.__wwtOpcodeAabb
             && (globalThis as { __wwtPeAot?: boolean }).__wwtPeAot !== false && !this.machine.hotBlocks) {
