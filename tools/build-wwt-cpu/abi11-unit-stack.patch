@@ -1,0 +1,430 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index e7cff0d..ae75e2b 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -33,6 +33,9 @@ use crate::reducible;
+ #[path = "codegen/function_unit.rs"]
+ mod function_unit;
+ 
++#[path = "codegen/stack_window.rs"]
++mod stack_window;
++
+ #[derive(Debug, Clone)]
+ pub struct CodegenConfig {
+     pub mem_checks: bool,
+@@ -466,6 +469,15 @@ impl<'a> ModuleGen<'a> {
+         }
+         module.section(&imp);
+ 
++        let stack_window = if self.cfg.function_region && self.cfg.mem_checks
++            && self.cfg.smc_checks && self.cfg.smc_deopt && !self.cfg.mem64
++            && self.cfg.guest_limit.is_some_and(|limit| limit > NULL_LIMIT + 512)
++        {
++            stack_window::StackWindow::analyze(&funcs[0])
++        } else {
++            None
++        };
++
+         // Functions.
+         let mut fsec = FunctionSection::new();
+         for &t in &helper_type_idx {
+@@ -477,6 +489,10 @@ impl<'a> ModuleGen<'a> {
+         if self.cfg.function_region {
+             debug_assert_eq!(funcs.len(), 1);
+             fsec.function(unit_type);
++            if stack_window.is_some() {
++                fsec.function(unit_type);
++                fsec.function(unit_type);
++            }
+         }
+         module.section(&fsec);
+ 
+@@ -525,6 +541,13 @@ impl<'a> ModuleGen<'a> {
+                 self.translated_func_index(1), self.cfg.guest_limit.unwrap(),
+             ));
+         }
++        if let Some(window) = &stack_window {
++            code.function(&window.guarded_entry(
++                self.cfg.guest_limit.unwrap(),
++                self.translated_func_index(2),
++                self.translated_func_index(3),
++            ));
++        }
+         for (index, f) in funcs.iter().enumerate() {
+             let (body, r, t) = self.gen_function_full_with_unit(f, self.cfg.function_region.then_some(unit_type));
+             let start = code.byte_len() + leb_len(body.byte_len());
+@@ -540,8 +563,15 @@ impl<'a> ModuleGen<'a> {
+                 }
+             }
+         }
++        if let Some(window) = &stack_window {
++            let specialized = window.specialize(&funcs[0]);
++            let (body, _, traps) = self.gen_function_full_with_unit(&specialized, Some(unit_type));
++            debug_assert!(traps.is_empty());
++            code.function(&body);
++        }
+         // The entries start after the section's id, size and count.
+-        let count = (self.helpers.len() + funcs.len()) as u32 + u32::from(self.cfg.function_region);
++        let count = (self.helpers.len() + funcs.len()) as u32
++            + u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some());
+         let entries = module.len()
+             + 1
+             + leb_len(leb_len(count as usize) + code.byte_len())
+@@ -564,6 +594,10 @@ impl<'a> ModuleGen<'a> {
+         if self.cfg.function_region {
+             fnames.append(self.translated_func_index(1), &format!("x86_unit_{:x}", funcs[0].entry));
+         }
++        if stack_window.is_some() {
++            fnames.append(self.translated_func_index(2), &format!("x86_unit_fallback_{:x}", funcs[0].entry));
++            fnames.append(self.translated_func_index(3), &format!("x86_unit_stack_{:x}", funcs[0].entry));
++        }
+         let mut names = NameSection::new();
+         names.functions(&fnames);
+         module.section(&names);
+diff --git a/crates/wwt/src/codegen/stack_window.rs b/crates/wwt/src/codegen/stack_window.rs
+new file mode 100644
+index 0000000..343bcbd
+--- /dev/null
++++ b/crates/wwt/src/codegen/stack_window.rs
+@@ -0,0 +1,341 @@
++//! Specialize a private i386 leaf after its caller has guarded the stack window.
++use crate::ir::*;
++use std::collections::{BTreeSet, HashMap};
++
++const MAX_OFFSET: i32 = 256;
++const MAX_INSTRUCTIONS: usize = 384;
++const MAX_SLOTS: usize = 8;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Value {
++    Constant(u32),
++    Stack(i32),
++    Unknown,
++}
++
++#[derive(Clone, Copy)]
++struct Access {
++    offset: i32,
++    size: u8,
++    write: bool,
++}
++
++impl Access {
++    fn end(self) -> i32 {
++        self.offset + i32::from(self.size)
++    }
++}
++
++pub(super) struct StackWindow {
++    pub min_offset: i32,
++    pub span: u32,
++    pub writes: bool,
++    accesses: Vec<HashMap<usize, Access>>,
++    slots: Vec<(i32, bool)>,
++}
++
++fn address_value(op: &Op, values: &[Value]) -> Option<Value> {
++    use Value::*;
++    let at = |reg: V| values[reg as usize];
++    Some(match *op {
++        Op::Const(value) => Constant(value as u32),
++        Op::Copy(reg) => at(reg),
++        Op::Bin(BinOp::I32Add, a, b) => match (at(a), at(b)) {
++            (Stack(base), Constant(offset)) | (Constant(offset), Stack(base)) => {
++                Stack(base.checked_add(offset as i32)?)
++            }
++            _ => Unknown,
++        },
++        Op::Bin(BinOp::I32Sub, a, b) => match (at(a), at(b)) {
++            (Stack(base), Constant(offset)) => Stack(base.checked_sub(offset as i32)?),
++            _ => Unknown,
++        },
++        Op::Bin(op, ..) if op.can_trap() => return None,
++        Op::Bin(..)
++        | Op::Un(..)
++        | Op::Select { .. }
++        | Op::SmcBarrier(_)
++        | Op::Load { .. }
++        | Op::Store { .. } => Unknown,
++        _ => return None,
++    })
++}
++
++impl StackWindow {
++    pub(super) fn analyze(f: &Function) -> Option<Self> {
++        if f.mode != Mode::X86
++            || f.mem64
++            || f.blocks.len() > 32
++            || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_INSTRUCTIONS
++        {
++            return None;
++        }
++        let order = f.rpo();
++        if order.len() != f.blocks.len() {
++            return None;
++        }
++        let mut rank = vec![0; f.blocks.len()];
++        for (index, &id) in order.iter().enumerate() {
++            rank[id as usize] = index;
++        }
++
++        let mut entries = vec![None; f.blocks.len()];
++        let mut entry = vec![Value::Unknown; f.vtypes.len()];
++        entry[ESP as usize] = Value::Stack(0);
++        entries[0] = Some((entry, BTreeSet::new()));
++        let mut returned_writes: Option<BTreeSet<i32>> = None;
++        let mut accesses = vec![HashMap::new(); f.blocks.len()];
++        let (mut low, mut high) = (0, 0);
++        let mut writes = false;
++        let mut needs_initialization = BTreeSet::new();
++        for id in order {
++            let block = &f.blocks[id as usize];
++            let (mut values, mut written) = entries[id as usize].take()?;
++            for (index, inst) in block.insts.iter().enumerate() {
++                if let Op::Load { addr, mem } | Op::Store { addr, mem, .. } = inst.op {
++                    if mem.space == Space::Native
++                        || mem.atomic
++                        || !(1..=4).contains(&mem.size)
++                        || f.ty(addr) != Ty::I32
++                        || (mem.size == 4
++                            && match inst.op {
++                                Op::Store { val, .. } => f.ty(val) != Ty::I32,
++                                _ => inst.dst.is_none_or(|dst| f.ty(dst) != Ty::I32),
++                            })
++                    {
++                        return None;
++                    }
++                    let Value::Stack(base) = values[addr as usize] else {
++                        return None;
++                    };
++                    let offset = base.checked_add(i32::try_from(mem.offset).ok()?)?;
++                    let end = offset.checked_add(i32::from(mem.size))?;
++                    // Include the base as well. Wasm's memarg addition is
++                    // wider than i32 and must agree with the guarded offset.
++                    if base < -MAX_OFFSET || offset < -MAX_OFFSET || end > MAX_OFFSET {
++                        return None;
++                    }
++                    low = low.min(base).min(offset);
++                    high = high.max(end);
++                    let write = matches!(inst.op, Op::Store { .. });
++                    writes |= write;
++                    if write && mem.size == 4 {
++                        written.insert(offset);
++                    }
++                    if !write && !written.contains(&offset) {
++                        needs_initialization.insert(offset);
++                    }
++                    accesses[id as usize].insert(
++                        index,
++                        Access {
++                            offset,
++                            size: mem.size,
++                            write,
++                        },
++                    );
++                }
++                let value = address_value(&inst.op, &values)?;
++                if let Some(dst) = inst.dst {
++                    values[dst as usize] = value;
++                }
++            }
++
++            match block.term {
++                Term::Ret(_) => match &mut returned_writes {
++                    Some(all) => all.retain(|offset| written.contains(offset)),
++                    None => returned_writes = Some(written),
++                },
++                Term::Jump(_) | Term::Branch { .. } => {
++                    for successor in block.term.successors() {
++                        let successor = successor as usize;
++                        // The standalone leaf has no host boundary to flush at.
++                        if rank[successor] <= rank[id as usize] {
++                            return None;
++                        }
++                        match &mut entries[successor] {
++                            Some((entry, all)) => {
++                                for (resolved, next) in entry.iter_mut().zip(&values) {
++                                    if resolved != next {
++                                        *resolved = Value::Unknown;
++                                    }
++                                }
++                                all.retain(|offset| written.contains(offset));
++                            }
++                            slot @ None => *slot = Some((values.clone(), written.clone())),
++                        }
++                    }
++                }
++                _ => return None,
++            }
++        }
++
++        let slots = returned_writes?
++            .into_iter()
++            .filter(|&offset| {
++                let mut reads = 0;
++                for access in accesses.iter().flat_map(|block| block.values()) {
++                    if access.offset >= offset + 4 || access.end() <= offset {
++                        continue;
++                    }
++                    if access.offset != offset || access.size != 4 {
++                        return false;
++                    }
++                    reads += usize::from(!access.write);
++                }
++                reads != 0
++            })
++            .take(MAX_SLOTS)
++            .map(|offset| (offset, needs_initialization.contains(&offset)))
++            .collect();
++        Some(Self {
++            min_offset: low,
++            span: (high - low).max(1) as u32,
++            writes,
++            accesses,
++            slots,
++        })
++    }
++
++    pub(super) fn specialize(&self, f: &Function) -> Function {
++        let mut private = f.clone();
++        let eip = f.entry;
++        let mut prologue = Vec::new();
++        let mut spill = Vec::new();
++        let mut locals = HashMap::new();
++        let mem = Mem {
++            space: Space::Trusted,
++            ..Mem::guest(4)
++        };
++        for &(offset, initialize) in &self.slots {
++            let constant = private.new_vreg(Ty::I32);
++            let address = private.new_vreg(Ty::I32);
++            let slot = private.new_vreg(Ty::I32);
++            prologue.extend([
++                Inst {
++                    dst: Some(constant),
++                    op: Op::Const(offset as u32 as u64),
++                    eip,
++                },
++                Inst {
++                    dst: Some(address),
++                    op: Op::Bin(BinOp::I32Add, ESP, constant),
++                    eip,
++                },
++            ]);
++            if initialize {
++                prologue.push(Inst {
++                    dst: Some(slot),
++                    op: Op::Load { addr: address, mem },
++                    eip,
++                });
++            }
++            spill.push(Inst {
++                dst: None,
++                op: Op::Store {
++                    addr: address,
++                    val: slot,
++                    mem,
++                },
++                eip,
++            });
++            locals.insert(offset, slot);
++        }
++
++        for (block, accesses) in private.blocks.iter_mut().zip(&self.accesses) {
++            let instructions = std::mem::take(&mut block.insts);
++            for (index, mut inst) in instructions.into_iter().enumerate() {
++                if matches!(inst.op, Op::SmcBarrier(_)) {
++                    continue;
++                }
++                if let Some(access) = accesses.get(&index) {
++                    let slot = locals.get(&access.offset).copied();
++                    match (&mut inst.op, slot) {
++                        (Op::Load { .. }, Some(slot)) => inst.op = Op::Copy(slot),
++                        (Op::Store { val, .. }, Some(slot)) => {
++                            inst.op = Op::Copy(*val);
++                            inst.dst = Some(slot);
++                        }
++                        (Op::Load { mem, .. } | Op::Store { mem, .. }, None) => {
++                            mem.space = Space::Trusted
++                        }
++                        _ => unreachable!(),
++                    }
++                }
++                block.insts.push(inst);
++            }
++            if matches!(block.term, Term::Ret(_)) {
++                block.insts.extend(spill.iter().cloned());
++            }
++        }
++        private.blocks[0].insts.splice(..0, prologue);
++        crate::opt::dce(&mut private);
++        private
++    }
++}
++
++impl StackWindow {
++    /// Keep the private ABI and choose a body before executing guest code.
++    pub(super) fn guarded_entry(
++        &self,
++        limit: u32,
++        fallback: u32,
++        specialized: u32,
++    ) -> wasm_encoder::Function {
++        use super::{function_unit, memarg, store_map, G_STORE_MAP, NULL_LIMIT, W};
++        use wasm_encoder::{BlockType, ValType};
++
++        let esp = 1 + function_unit::STATE
++            .iter()
++            .position(|&reg| reg == ESP)
++            .unwrap() as u32;
++        let start = function_unit::PARAMS;
++        let mut body = wasm_encoder::Function::new([(1, ValType::I32)]);
++        let mut emit = |inst| {
++            body.instruction(&inst);
++        };
++
++        emit(W::LocalGet(esp));
++        emit(W::I32Const(self.min_offset));
++        emit(W::I32Add);
++        emit(W::LocalTee(start));
++        emit(W::I32Const(NULL_LIMIT as i32));
++        emit(W::I32Sub);
++        emit(W::I32Const((limit - NULL_LIMIT - self.span) as i32));
++        emit(W::I32LeU);
++        emit(W::If(BlockType::Empty));
++        if self.writes {
++            for offset in [0, self.span - 1] {
++                emit(W::LocalGet(start));
++                if offset != 0 {
++                    emit(W::I32Const(offset as i32));
++                    emit(W::I32Add);
++                }
++                emit(W::I32Const(12));
++                emit(W::I32ShrU);
++                emit(W::GlobalGet(G_STORE_MAP));
++                emit(W::I32Add);
++                emit(W::I32Load8U(memarg(0, 0)));
++            }
++            emit(W::I32Or);
++            emit(W::I32Const(i32::from(store_map::CODE)));
++            emit(W::I32And);
++            emit(W::I32Eqz);
++            emit(W::If(BlockType::Empty));
++        }
++        for param in 0..function_unit::PARAMS {
++            emit(W::LocalGet(param));
++        }
++        emit(W::ReturnCall(specialized));
++        if self.writes {
++            emit(W::End);
++        }
++        emit(W::End);
++
++        for param in 0..function_unit::PARAMS {
++            emit(W::LocalGet(param));
++        }
++        emit(W::ReturnCall(fallback));
++        emit(W::End);
++        body
++    }
++}

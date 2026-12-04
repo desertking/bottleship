@@ -135,3 +135,24 @@ The [binary64 operand patch](abi11-x87-binary64-operands.patch) forwards exact o
 The [binary32 load and multiply patch](abi11-x87-f32-load-product.patch) encodes FLD m32 using the promoted operand bits directly. A product of two finite binary32 operands fits exactly in binary64. The compiler reuses that fact for operand checks, precision flags and rounding while keeping the extended fallback at the binary32 exponent boundaries.
 
 The [fast FPATAN evaluator](wwt-x87-atan.h) reduces ordinary finite operands to a shorter binary128 series. The original evaluator handles special operands, small ratios and results near an extended-precision rounding boundary.
+
+Default fast ABI 11 uses the provider built with `--function-regions`.
+At the first miss for a verified direct CALL, a bounded analysis can
+publish a closed inlined call chain or a guarded leaf with promotable
+stack words. The public entry uses the regular ABI 11 calling convention.
+A rejected region uses ordinary demand translation. Indirect CALLs use
+the regular dispatch table and its call-site cache. The provider digest
+identifies the resulting demand translation cache.
+
+The public entry has the ABI 11 dispatcher type. Direct calls between
+published units pass the eight integer registers, the five lazy-flag
+values and the remaining budget through a private Wasm table. A matching
+RET returns the private state to the caller. A fault, an unresolved
+target, a revoked publication or an unexpected return materializes the
+guest state for ABI 11 dispatch. Back edges also check the existing guest
+preemption deadline.
+
+Up to four direct targets in the read-only source window can be considered
+by the existing leaf inliner. Inlined instructions share their caller's
+source dependencies. Publishing a probe at a covered address revokes the
+unit and makes the probe an external entry in subsequent units.

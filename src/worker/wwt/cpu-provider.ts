@@ -9,6 +9,7 @@ export const WWT_ABI11_SHA256 = "7568ae2cf49bc9f88829b445da57c3399821f0479413c9b
 const WWT_COMPACT_ABI11_SHA256 = "e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac";
 const WWT_INDIRECT_CACHE_ABI11_SHA256 = "af5a3cef6e50d4b23878cb7994d67ec4b84c1ce3f46231f31170424083e52b55";
 export const WWT_MEMORY_ABI11_SHA256 = "905640b7068fe08d42c16bd005a6c04a930faeb5c5be8a2dbd8ddb92f8c36839";
+export const WWT_FUNCTION_REGIONS_ABI11_SHA256 = "29aefa54e7d522388198e3d8849f9ff01786b47da56e5e839dd585dc95b28f69";
 const WWT_CODE_PAGE_BITS_ABI11_SHA256 = "77cf32333f3e8cd50c981e2be4bd159c8a8ad1348f8256be50945671bb0d7b48";
 
 const WWT_R_PACKAGE_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
@@ -111,7 +112,7 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
         : indirectCache ? ["wwt_abi11_ic.wasm", WWT_INDIRECT_CACHE_ABI11_SHA256]
         : compactX87Compare ? ["wwt_abi11_compact.wasm", WWT_COMPACT_ABI11_SHA256]
         : memoryExecution ? ["wwt_abi11_memory.wasm", WWT_MEMORY_ABI11_SHA256]
-        : ["wwt_abi11.wasm", WWT_ABI11_SHA256];
+        : ["wwt_abi11_function_regions.wasm", WWT_FUNCTION_REGIONS_ABI11_SHA256];
     const compiler = await WwtCompiler.load(prefix + (fast ? abi11File : "wwt_wasm.wasm"),
         fast || mode === true, inlinePageWalk, relaxedX87, compactX87Compare);
     if (fast && compiler.sourceDigest !== abi11Digest) {

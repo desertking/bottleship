@@ -1,0 +1,58 @@
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 823815c..4d75f6a 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -14,7 +14,7 @@ use crate::abi;
+ use crate::codegen::{CodegenConfig, ModuleGen};
+ use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
+ use crate::ir::{
+-    BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
++    Block, BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
+     Term, Ty,
+ };
+ use crate::lift::{lift_function, LiftConfig};
+@@ -476,6 +476,12 @@ pub fn translate_region_with_known(
+     translate_discovered(src, &mut d, cfg, None, &HashMap::new(), &HashMap::new())
+ }
+ 
++fn closed_unit_block(block: &Block) -> bool {
++    matches!(block.term,
++        Term::Jump(_) | Term::Branch { .. } | Term::Ret(_) | Term::Fault { .. }
++        | Term::None | Term::Call { target: CallTarget::Direct(_), .. })
++}
++
+ /// Lifts, optimizes and generates code for every discovered function.
+ /// `names` (symbols by address) label functions in the module's name
+ /// section, for profilers and debuggers, and select native heap functions;
+@@ -555,6 +561,20 @@ fn translate_discovered_reporting(
+                     }
+                 }
+             };
++            if cfg.codegen.selective_function_region
++                && d.seed_kinds.get(&entry) == Some(&SeedKind::Profile)
++            {
++                anyhow::ensure!(f.blocks.iter().all(closed_unit_block), "open demand function");
++                let has_call = f.blocks.iter().any(|block| matches!(block.term, Term::Call { .. }));
++                if !has_call {
++                    // A stack-only unit must be able to publish at least two
++                    // distinct guest stack words. One lifted store cannot do that.
++                    let stores = f.blocks.iter().flat_map(|block| &block.insts)
++                        .filter(|inst| matches!(inst.op, Op::Store { mem, .. } if mem.space != Space::Native))
++                        .take(2).count();
++                    anyhow::ensure!(stores == 2, "demand function cannot promote two stack words");
++                }
++            }
+             funcs.push(f);
+             if funcs.len() % 64 == 0 {
+                 if let Some(progress) = &mut progress {
+@@ -617,9 +637,7 @@ fn translate_discovered_reporting(
+         funcs.retain(|f| f.entry == entry ||
+             f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>() <= MAX_INLINE_UNIT_IR);
+         let root = funcs.iter().find(|f| f.entry == entry).unwrap();
+-        let locally_closed = root.blocks.iter().all(|block| matches!(block.term,
+-            Term::Jump(_) | Term::Branch { .. } | Term::Ret(_) | Term::Fault { .. }
+-            | Term::None | Term::Call { target: CallTarget::Direct(_), .. }));
++        let locally_closed = root.blocks.iter().all(closed_unit_block);
+         let changed = crate::inline::inline_unit_leaves(&mut funcs, entry);
+         funcs.retain(|f| f.entry == entry);
+         let root = &mut funcs[0];

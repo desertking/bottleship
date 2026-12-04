@@ -1,0 +1,1143 @@
+diff --git a/crates/wwt/src/byte_compare_loop.rs b/crates/wwt/src/byte_compare_loop.rs
+new file mode 100644
+index 0000000..d0524a0
+--- /dev/null
++++ b/crates/wwt/src/byte_compare_loop.rs
+@@ -0,0 +1,262 @@
++//! Widen a bounded i386 byte comparison without changing its scalar exits.
++//! After a non-faulting probe the original instructions process the first
++//! unequal byte (or the final byte of a matching chunk), publishing the
++//! original registers and flags before a possible yield or exit.
++
++use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
++
++use crate::discover::Discovery;
++use crate::ir::*;
++
++#[derive(Clone, Copy)]
++struct Address {
++    base: Register,
++    index: Register,
++    displacement: u32,
++}
++
++impl Address {
++    fn from(inst: &Instruction) -> Option<Self> {
++        if inst.segment_prefix() != Register::None || inst.memory_index_scale() != 1 {
++            return None;
++        }
++        let base = inst.memory_base();
++        let index = inst.memory_index();
++        if ![base, index]
++            .into_iter()
++            .all(|r| r == Register::None || r.is_gpr32())
++        {
++            return None;
++        }
++        Some(Self {
++            base,
++            index,
++            displacement: inst.memory_displacement32(),
++        })
++    }
++
++    fn advances_once(self, counters: [Register; 2], scratch: Register) -> bool {
++        let regs = [self.base, self.index];
++        !regs.contains(&scratch) && regs.iter().filter(|r| counters.contains(r)).count() == 1
++    }
++
++    fn emit(self, out: &mut Emitter<'_>) -> V {
++        let mut addr = match (self.base, self.index) {
++            (Register::None, Register::None) => return out.constant(self.displacement),
++            (Register::None, r) | (r, Register::None) => reg(r),
++            (b, i) => out.tmp(Op::Bin(BinOp::I32Add, reg(b), reg(i))),
++        };
++        if self.displacement != 0 {
++            let delta = out.constant(self.displacement);
++            addr = out.tmp(Op::Bin(BinOp::I32Add, addr, delta));
++        }
++        addr
++    }
++}
++
++enum Bound {
++    Reg(Register),
++    Stack(Address),
++}
++
++struct ByteLoop {
++    left: Address,
++    right: Address,
++    counters: [Register; 2],
++    bound: Bound,
++}
++
++fn reg(r: Register) -> V {
++    debug_assert!(r.is_gpr32());
++    r.number() as V
++}
++
++fn memory_operand(i: &Instruction) -> Option<u32> {
++    (0..i.op_count()).find(|&op| i.op_kind(op) == OpKind::Memory)
++}
++
++fn match_loop(
++    d: &Discovery,
++    start: u64,
++    latch: u64,
++    mismatch: u64,
++    exhausted: u64,
++) -> Option<ByteLoop> {
++    let i = |pc| d.insts.get(&pc);
++    let load = i(start)?;
++    if load.code() != Code::Mov_r8_rm8 || load.op1_kind() != OpKind::Memory {
++        return None;
++    }
++    let scratch = load.op0_register().full_register32();
++    let cmp = i(load.next_ip())?;
++    if !matches!(cmp.code(), Code::Cmp_rm8_r8 | Code::Cmp_r8_rm8)
++        || cmp.op_register(1 - memory_operand(cmp)?) != load.op0_register()
++    {
++        return None;
++    }
++
++    // One common form restores the bound register from the stack before
++    // either edge. Include that MOV in the instruction sequence.
++    let mut branch = i(cmp.next_ip())?;
++    let copied_bound = if branch.code() == Code::Mov_r32_rm32 && branch.op1_kind() == OpKind::Memory
++    {
++        let addr = Address::from(branch)?;
++        let dst = branch.op0_register();
++        branch = i(branch.next_ip())?;
++        Some((addr, dst))
++    } else {
++        None
++    };
++    if branch.mnemonic() != Mnemonic::Jne
++        || branch.near_branch_target() != mismatch
++        || branch.next_ip() != latch
++    {
++        return None;
++    }
++
++    let inc_a = i(latch)?;
++    let inc_b = i(inc_a.next_ip())?;
++    if ![inc_a, inc_b].into_iter().all(|i| {
++        i.mnemonic() == Mnemonic::Inc
++            && i.op0_kind() == OpKind::Register
++            && i.op0_register().is_gpr32()
++    }) {
++        return None;
++    }
++    let counters = [inc_a.op0_register(), inc_b.op0_register()];
++    if counters[0] == counters[1]
++        || counters.contains(&scratch)
++        || counters.contains(&Register::ESP)
++    {
++        return None;
++    }
++
++    let end_cmp = i(inc_b.next_ip())?;
++    if end_cmp.mnemonic() != Mnemonic::Cmp || end_cmp.op0_register() != counters[0] {
++        return None;
++    }
++    let end = i(end_cmp.next_ip())?;
++    if end.mnemonic() != Mnemonic::Jne
++        || end.near_branch_target() != start
++        || end.next_ip() != exhausted
++    {
++        return None;
++    }
++
++    let left = Address::from(load)?;
++    let right = Address::from(cmp)?;
++    if !left.advances_once(counters, scratch) || !right.advances_once(counters, scratch) {
++        return None;
++    }
++    let other = end_cmp.op1_register();
++    let bound = match (end_cmp.code(), end_cmp.op1_kind(), copied_bound) {
++        (Code::Cmp_r32_rm32 | Code::Cmp_rm32_r32, OpKind::Register, None)
++            if other.is_gpr32() && other != scratch && !counters.contains(&other) =>
++        {
++            Bound::Reg(other)
++        }
++        (Code::Cmp_r32_rm32, OpKind::Memory, None) => Bound::Stack(Address::from(end_cmp)?),
++        (Code::Cmp_r32_rm32 | Code::Cmp_rm32_r32, OpKind::Register, Some((addr, dst)))
++            if dst == other
++                && !counters.contains(&dst)
++                && dst != Register::ESP
++                && !(dst != scratch
++                    && [left.base, left.index, right.base, right.index].contains(&dst)) =>
++        {
++            Bound::Stack(addr)
++        }
++        _ => return None,
++    };
++    if let Bound::Stack(a) = bound {
++        // The postincrement comparison reads a fixed stack slot, or a MOV
++        // earlier in the iteration reads the same fixed slot.
++        if a.base != Register::ESP || a.index != Register::None || a.displacement > 0x7f {
++            return None;
++        }
++    }
++    Some(ByteLoop {
++        left,
++        right,
++        counters,
++        bound,
++    })
++}
++
++struct Emitter<'a> {
++    f: &'a mut Function,
++    insts: Vec<Inst>,
++    eip: u64,
++}
++
++impl Emitter<'_> {
++    fn tmp(&mut self, op: Op) -> V {
++        let v = self.f.new_vreg(Ty::I32);
++        self.push(v, op);
++        v
++    }
++
++    fn constant(&mut self, val: u32) -> V {
++        self.tmp(Op::Const(u64::from(val)))
++    }
++
++    fn push(&mut self, dst: V, op: Op) {
++        self.insts.push(Inst {
++            dst: Some(dst),
++            op,
++            eip: self.eip,
++        });
++    }
++}
++
++pub(crate) fn widen(function: &mut Function, discovery: &Discovery) {
++    if function.mode != Mode::X86 || function.mem64 {
++        return;
++    }
++    for header in 0..function.blocks.len() {
++        let Term::Branch {
++            t: exit, f: latch, ..
++        } = function.blocks[header].term
++        else {
++            continue;
++        };
++        let Term::Branch {
++            t: back, f: tail, ..
++        } = function.blocks[latch as usize].term
++        else {
++            continue;
++        };
++        if back as usize != header {
++            continue;
++        }
++        let start = function.blocks[header].addr;
++        let latch_addr = function.blocks[latch as usize].addr;
++        let exit_addr = function.blocks[exit as usize].addr;
++        let exhausted = function.blocks[tail as usize].addr;
++        let Some(plan) = match_loop(discovery, start, latch_addr, exit_addr, exhausted) else {
++            continue;
++        };
++        let mut out = Emitter {
++            f: function,
++            insts: Vec::new(),
++            eip: start,
++        };
++        let left = plan.left.emit(&mut out);
++        let right = plan.right.emit(&mut out);
++        let index = reg(plan.counters[0]);
++        let (bound, bound_is_stack) = match plan.bound {
++            Bound::Reg(r) => (reg(r), false),
++            Bound::Stack(addr) => (addr.emit(&mut out), true),
++        };
++        let delta = out.tmp(Op::ByteMatchAdvance {
++            left,
++            right,
++            index,
++            bound,
++            bound_is_stack,
++        });
++        for r in plan.counters {
++            out.push(reg(r), Op::Bin(BinOp::I32Add, reg(r), delta));
++        }
++        out.f.blocks[header].insts.splice(..0, out.insts);
++    }
++}
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 3c33fd3..551c637 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2661,6 +2661,99 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.emit(W::I32Add);
+     }
+ 
++    /// Checks that up to 16 consecutive bytes starting at this address
++    /// are within linear guest RAM. Never reads guest memory.
++    fn in_data_range(&mut self, local: u32) {
++        self.emit(W::LocalGet(local));
++        self.emit(W::I32Const(NULL_LIMIT as i32));
++        self.emit(W::I32Sub);
++        self.guest_check_value();
++        self.emit(W::I32LeU);
++    }
++
++    /// A conservative, non-faulting guard for a fused plain store. The
++    /// original paths remain responsible for exceptional addresses and SMC.
++    fn data_store_guard(&mut self, addr: V, mem: &Mem) {
++        debug_assert_eq!(mem.offset, 0);
++        let addr = self.addr_local(addr);
++        self.in_data_range(addr);
++        if !self.m.cfg.smc_checks {
++            return;
++        }
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.code_writable();
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.store_map_byte(addr);
++        if mem.size > 1 {
++            self.emit(W::LocalGet(addr));
++            self.emit(W::I32Const(0xfff));
++            self.emit(W::I32And);
++            self.emit(W::I32Const(4096 - i32::from(mem.size)));
++            self.emit(W::I32GtU);
++            self.emit(W::If(BlockType::Result(ValType::I32)));
++            self.emit(W::LocalGet(addr));
++            self.emit(W::I32Const(i32::from(mem.size) - 1));
++            self.emit(W::I32Add);
++            self.emit(W::LocalSet(self.tmp_i32b));
++            self.store_map_byte(self.tmp_i32b);
++            self.emit(W::Else);
++            self.emit(W::I32Const(0));
++            self.emit(W::End);
++            self.emit(W::I32Or);
++        }
++        self.emit(W::I32Const(store_map::CODE as i32));
++        self.emit(W::I32And);
++        self.emit(W::I32Eqz);
++        self.emit(W::Else);
++        self.emit(W::I32Const(1));
++        self.emit(W::End);
++        self.emit(W::Else);
++        self.emit(W::I32Const(0));
++        self.emit(W::End);
++    }
++
++    fn byte_match_advance(&mut self, left: V, right: V, index: V, bound: V, bound_is_stack: bool) {
++        let left = self.addr_local(left);
++        let right = self.addr_local(right);
++        let bound = self.addr_local(bound);
++        self.in_data_range(left);
++        self.in_data_range(right);
++        self.emit(W::I32And);
++        if bound_is_stack {
++            self.in_data_range(bound);
++            self.emit(W::I32And);
++        }
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.emit(W::LocalGet(bound));
++        if bound_is_stack {
++            self.emit(W::I32Load(memarg(0, 0)));
++        }
++        self.get(index);
++        self.emit(W::I32Sub);
++        self.emit(W::I32Const(8));
++        self.emit(W::I32GeU);
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.emit(W::LocalGet(left));
++        self.emit(W::I64Load(memarg(0, 0)));
++        self.emit(W::LocalGet(right));
++        self.emit(W::I64Load(memarg(0, 0)));
++        self.emit(W::I64Xor);
++        // Keep the eighth byte for the original scalar iteration even if
++        // all eight match. The synthetic highest bit caps the byte index.
++        self.emit(W::I64Const(i64::MIN));
++        self.emit(W::I64Or);
++        self.emit(W::I64Ctz);
++        self.emit(W::I32WrapI64);
++        self.emit(W::I32Const(3));
++        self.emit(W::I32ShrU);
++        self.emit(W::Else);
++        self.emit(W::I32Const(0));
++        self.emit(W::End);
++        self.emit(W::Else);
++        self.emit(W::I32Const(0));
++        self.emit(W::End);
++    }
++
+     fn needs_check(&self, mem: &Mem) -> bool {
+         mem.space == Space::Guest && self.m.cfg.mem_checks
+     }
+@@ -2732,6 +2825,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.emit(load_instr(ty, mem, mem.atomic));
+                 }
+             }
++            Op::DataStoreGuard { addr, mem } => self.data_store_guard(*addr, mem),
++            Op::ByteMatchAdvance { left, right, index, bound, bound_is_stack } => {
++                self.byte_match_advance(*left, *right, *index, *bound, *bound_is_stack);
++            }
++            Op::GuardedStore { addr, val, mem } => {
++                self.get_ma(*addr);
++                self.get(*val);
++                self.emit(store_instr(self.f.ty(*val), mem, false));
++            }
+             Op::Store { addr, val, mem }
+                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
+             {
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index e39b527..74d0550 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -744,6 +744,19 @@ pub enum Op {
+         val: V,
+         mem: Mem,
+     },
++    /// Tests whether a guest store is in bounds and touches only data.
++    DataStoreGuard { addr: V, mem: Mem },
++    /// A single guest store on the successful edge of its DataStoreGuard.
++    GuardedStore { addr: V, val: V, mem: Mem },
++    /// Number of leading equal bytes to skip before running the scalar
++    /// loop body. The last byte of a matching chunk is kept for that body.
++    ByteMatchAdvance {
++        left: V,
++        right: V,
++        index: V,
++        bound: V,
++        bound_is_stack: bool,
++    },
+     StoreIf {
+         cond: V,
+         addr: V,
+@@ -819,9 +832,11 @@ impl Op {
+             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![*a],
+             Op::Bin(_, a, b) => vec![*a, *b],
+             Op::Select { cond, t, f } => vec![*cond, *t, *f],
+-            Op::Load { addr, .. } => vec![*addr],
+-            Op::Store { addr, val, .. } => vec![*addr, *val],
++            Op::Load { addr, .. } | Op::DataStoreGuard { addr, .. } => vec![*addr],
++            Op::Store { addr, val, .. } | Op::GuardedStore { addr, val, .. } => vec![*addr, *val],
+             Op::StoreIf { cond, addr, val, .. } => vec![*cond, *addr, *val],
++            Op::ByteMatchAdvance { left, right, index, bound, .. } => vec![*left, *right, *index, *bound],
++
+             Op::AtomicRmw { addr, val, .. } => vec![*addr, *val],
+             Op::AtomicCmpxchg {
+                 addr,
+@@ -846,9 +861,11 @@ impl Op {
+             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![a],
+             Op::Bin(_, a, b) => vec![a, b],
+             Op::Select { cond, t, f } => vec![cond, t, f],
+-            Op::Load { addr, .. } => vec![addr],
+-            Op::Store { addr, val, .. } => vec![addr, val],
++            Op::Load { addr, .. } | Op::DataStoreGuard { addr, .. } => vec![addr],
++            Op::Store { addr, val, .. } | Op::GuardedStore { addr, val, .. } => vec![addr, val],
+             Op::StoreIf { cond, addr, val, .. } => vec![cond, addr, val],
++            Op::ByteMatchAdvance { left, right, index, bound, .. } => vec![left, right, index, bound],
++
+             Op::AtomicRmw { addr, val, .. } => vec![addr, val],
+             Op::AtomicCmpxchg {
+                 addr,
+@@ -871,6 +888,7 @@ impl Op {
+     pub fn has_side_effects(&self) -> bool {
+         match self {
+             Op::Store { .. }
++            | Op::GuardedStore { .. }
+             | Op::StoreIf { .. }
+             | Op::AtomicRmw { .. }
+             | Op::AtomicCmpxchg { .. }
+@@ -1388,6 +1406,10 @@ impl fmt::Display for Op {
+                 }
+                 write!(f, ")")
+             }
++            Op::DataStoreGuard { addr, mem } => write!(f, "data_store_guard{} [v{addr}]", mem.size),
++            Op::GuardedStore { addr, val, mem } => write!(f, "store{}.guarded [v{addr}], v{val}", mem.size),
++            Op::ByteMatchAdvance { left, right, index, bound, bound_is_stack } =>
++                write!(f, "byte_match_advance v{left}, v{right}, v{index}, v{bound}, stack={bound_is_stack}"),
+             Op::StoreIf { cond, addr, val, mem } => write!(
+                 f, "store_if {} {:?}[{}] = {}", VName(*cond), mem.space, VName(*addr), VName(*val),
+             ),
+diff --git a/crates/wwt/src/lib.rs b/crates/wwt/src/lib.rs
+index da8c55c..e0c2aeb 100644
+--- a/crates/wwt/src/lib.rs
++++ b/crates/wwt/src/lib.rs
+@@ -27,5 +27,7 @@ pub mod osr;
+ pub mod pe;
+ pub mod reducible;
+ pub mod translate;
++mod store_diamond;
++mod byte_compare_loop;
+ 
+ pub use translate::{translate_pe, translate_region, Config, Translation};
+diff --git a/crates/wwt/src/opt.rs b/crates/wwt/src/opt.rs
+index eb5589d..f59251b 100644
+--- a/crates/wwt/src/opt.rs
++++ b/crates/wwt/src/opt.rs
+@@ -1068,10 +1068,98 @@ pub fn narrow(f: &mut Function) {
+     }
+ }
+ 
++/// Flatten a forward branch over one non-faulting i386 register assignment.
++fn select_register_moves(f: &mut Function) {
++    if f.mode != Mode::X86 {
++        return;
++    }
++    let order = f.rpo();
++    let mut rank = vec![usize::MAX; f.blocks.len()];
++    for (i, &block) in order.iter().enumerate() {
++        rank[block as usize] = i;
++    }
++    let preds = f.predecessors();
++    let mut changed = false;
++    for block in order {
++        let Term::Branch {
++            cond,
++            t,
++            f: fallthrough,
++        } = f.blocks[block as usize].term
++        else {
++            continue;
++        };
++        for (arm, join, on_true) in [(t, fallthrough, true), (fallthrough, t, false)] {
++            // Keep loop edges (and their preemption points) and shared entries.
++            if rank[block as usize] >= rank[arm as usize]
++                || rank[arm as usize] >= rank[join as usize]
++                || preds[arm as usize] != [block]
++            {
++                continue;
++            }
++            let update = &f.blocks[arm as usize];
++            if !matches!(update.term, Term::Jump(target) if target == join) {
++                continue;
++            }
++            let Some((assignment, prefix)) = update.insts.split_last() else {
++                continue;
++            };
++            let Some(dst @ EAX..=EDI) = assignment.dst else {
++                continue;
++            };
++            let eip = assignment.eip;
++            // A source defined outside the move block is already
++            // available on its only incoming edge, from this branch.
++            let operand = match (prefix, &assignment.op) {
++                ([], op) => op,
++                ([input], Op::Copy(src)) if *src >= NUM_STATE && input.dst == Some(*src) => {
++                    &input.op
++                }
++                _ => continue,
++            };
++            let value = match operand {
++                Op::Copy(src) if f.ty(*src) == Ty::I32 => operand.clone(),
++                Op::Const(_) => operand.clone(),
++                _ => continue,
++            };
++            let (src, prefix) = match value {
++                Op::Copy(src) => (src, None),
++                Op::Const(value) => {
++                    let temp = f.new_vreg(Ty::I32);
++                    (
++                        temp,
++                        Some(Inst {
++                            dst: Some(temp),
++                            op: Op::Const(value),
++                            eip,
++                        }),
++                    )
++                }
++                _ => unreachable!(),
++            };
++            let (t, fv) = if on_true { (src, dst) } else { (dst, src) };
++            let source = &mut f.blocks[block as usize];
++            source.insts.extend(prefix);
++            source.insts.push(Inst {
++                dst: Some(dst),
++                op: Op::Select { cond, t, f: fv },
++                eip,
++            });
++            source.term = Term::Jump(join);
++            changed = true;
++            break;
++        }
++    }
++    if changed {
++        f.remove_unreachable();
++    }
++}
++
+ /// Runs the standard pipeline.
+ pub fn optimize(f: &mut Function, level: u32) {
+     lower_flags(f);
+     if level == 0 {
++        select_register_moves(f);
+         dce(f);
+         return;
+     }
+@@ -1082,6 +1170,7 @@ pub fn optimize(f: &mut Function, level: u32) {
+     propagate_state_copies(f);
+     fold_address_offsets(f);
+     narrow(f);
++    select_register_moves(f);
+     dce(f);
+ }
+ 
+diff --git a/crates/wwt/src/store_diamond.rs b/crates/wwt/src/store_diamond.rs
+new file mode 100644
+index 0000000..578c7fe
+--- /dev/null
++++ b/crates/wwt/src/store_diamond.rs
+@@ -0,0 +1,279 @@
++//! If-convert a forward i386 diamond with one ordinary store to the same address
++//! on both arms. The checked edge retains both original instruction streams.
++
++use std::collections::HashMap;
++
++use crate::ir::*;
++use crate::opt;
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++enum Expr {
++    Const(u64),
++    Bin(BinOp, V, V),
++    Un(UnOp, V),
++    Select(V, V, V),
++}
++
++impl Expr {
++    fn op(self) -> Op {
++        match self {
++            Self::Const(x) => Op::Const(x),
++            Self::Bin(op, a, b) => Op::Bin(op, a, b),
++            Self::Un(op, a) => Op::Un(op, a),
++            Self::Select(cond, t, f) => Op::Select { cond, t, f },
++        }
++    }
++}
++
++struct Builder<'a> {
++    function: &'a mut Function,
++    expressions: HashMap<Expr, V>,
++    insts: Vec<Inst>,
++    eip: u64,
++}
++
++impl Builder<'_> {
++    fn value(&mut self, expr: Expr) -> V {
++        *self.expressions.entry(expr).or_insert_with(|| {
++            let dst = self.function.new_vreg(Ty::I32);
++            self.insts.push(Inst {
++                dst: Some(dst),
++                op: expr.op(),
++                eip: self.eip,
++            });
++            dst
++        })
++    }
++
++    fn emit(&mut self, op: Op) -> V {
++        let dst = self.function.new_vreg(Ty::I32);
++        self.insts.push(Inst {
++            dst: Some(dst),
++            op,
++            eip: self.eip,
++        });
++        dst
++    }
++
++    fn arm(&mut self, insts: &[Inst]) -> Option<Arm> {
++        let mut values = HashMap::new();
++        let mut store = None;
++        for inst in insts {
++            let at = |v| values.get(&v).copied().unwrap_or(v);
++            let result = match inst.op {
++                Op::Copy(a) => at(a),
++                Op::Const(x) => self.value(Expr::Const(x as u32 as u64)),
++                Op::Bin(op, a, b) if !op.can_trap() => {
++                    let (mut a, mut b) = (at(a), at(b));
++                    if op.commutative() && a > b {
++                        std::mem::swap(&mut a, &mut b);
++                    }
++                    self.value(Expr::Bin(op, a, b))
++                }
++                Op::Un(op, a) => self.value(Expr::Un(op, at(a))),
++                Op::Select { cond, t, f } => self.value(Expr::Select(at(cond), at(t), at(f))),
++                Op::Store { addr, val, mem }
++                    if store.is_none()
++                        && mem.space != Space::Native
++                        && !mem.atomic
++                        && matches!(mem.size, 1 | 2 | 4)
++                        && self.function.ty(val) == Ty::I32 =>
++                {
++                    store = Some((at(addr), at(val), mem));
++                    continue;
++                }
++                // A successful guard proves the store cannot set SMC pending.
++                Op::SmcBarrier(_) if store.is_some() => continue,
++                _ => return None,
++            };
++            let dst = inst.dst?;
++            if self.function.ty(dst) != Ty::I32 || matches!(dst, DF..NUM_STATE) {
++                return None;
++            }
++            values.insert(dst, result);
++        }
++        let (addr, value, mem) = store?;
++        Some(Arm {
++            addr,
++            value,
++            mem,
++            values,
++        })
++    }
++}
++
++struct Arm {
++    addr: V,
++    value: V,
++    mem: Mem,
++    values: HashMap<V, V>,
++}
++
++impl Arm {
++    fn register(&self, v: V) -> V {
++        self.values.get(&v).copied().unwrap_or(v)
++    }
++}
++
++/// Move only the shared address calculation before the guard.
++fn split_address(mut insts: Vec<Inst>, addr: V) -> (Vec<Inst>, Vec<Inst>) {
++    let mut address = Vec::new();
++    let mut rest = Vec::new();
++    let mut used = vec![addr];
++    while let Some(inst) = insts.pop() {
++        if used.contains(&inst.dst.unwrap()) {
++            used.extend(inst.op.uses());
++            address.push(inst);
++        } else {
++            rest.push(inst);
++        }
++    }
++    address.reverse();
++    rest.reverse();
++    (address, rest)
++}
++
++pub(crate) fn convert(function: &mut Function) {
++    if function.mode != Mode::X86 || function.mem64 {
++        return;
++    }
++    let order = function.rpo();
++    let mut rank = vec![usize::MAX; function.blocks.len()];
++    for (i, &b) in order.iter().enumerate() {
++        rank[b as usize] = i;
++    }
++    let preds = function.predecessors();
++    let mut analysis = None;
++    let mut changed = false;
++    for block in order {
++        let Term::Branch { cond, t, f } = function.blocks[block as usize].term else {
++            continue;
++        };
++        if t == f || preds[t as usize] != [block] || preds[f as usize] != [block] {
++            continue;
++        }
++        let true_arm = &function.blocks[t as usize];
++        let false_arm = &function.blocks[f as usize];
++        let Term::Jump(join) = true_arm.term else {
++            continue;
++        };
++        if false_arm.term != Term::Jump(join)
++            || rank[block as usize] >= rank[t as usize]
++            || rank[block as usize] >= rank[f as usize]
++            || rank[t as usize] >= rank[join as usize]
++            || rank[f as usize] >= rank[join as usize]
++        {
++            continue;
++        }
++        let eligible = |b: &Block| {
++            // Opt 0 retains explicit copies of guest registers. Bound the raw
++            // input separately from the compact expression graph.
++            b.insts.len() <= 64 && b.insts.iter().any(|i| matches!(i.op, Op::Store { .. }))
++        };
++        if !eligible(true_arm) || !eligible(false_arm) {
++            continue;
++        }
++        let facts = analysis.get_or_insert_with(|| opt::analyze(function));
++        if facts.preempt[t as usize]
++            || facts.preempt[f as usize]
++            || true_arm.insts.iter().chain(&false_arm.insts).any(|i| {
++                i.dst
++                    .is_some_and(|v| v >= NUM_STATE && facts.is_live_in(join, v))
++            })
++        {
++            continue;
++        }
++
++        let original_vregs = function.vtypes.len();
++        let true_ops = true_arm.insts.clone();
++        let false_ops = false_arm.insts.clone();
++        let eip = function.blocks[block as usize].addr;
++        let mut b = Builder {
++            function,
++            expressions: HashMap::new(),
++            insts: Vec::new(),
++            eip,
++        };
++        let merged = (|| {
++            let yes = b.arm(&true_ops)?;
++            let no = b.arm(&false_ops)?;
++            if yes.addr != no.addr
++                || yes.mem.offset != 0
++                || no.mem.offset != 0
++                || yes.mem.size != no.mem.size
++                || b.function.ty(yes.addr) != Ty::I32
++            {
++                return None;
++            }
++            let mem = Mem {
++                space: Space::Guest,
++                ..yes.mem
++            };
++            let val = b.value(Expr::Select(cond, yes.value, no.value));
++            if b.insts.len() > 32 {
++                return None;
++            }
++            let (mut guard, mut fast) = split_address(std::mem::take(&mut b.insts), yes.addr);
++            let check = b.emit(Op::DataStoreGuard {
++                addr: yes.addr,
++                mem,
++            });
++            guard.append(&mut b.insts);
++            fast.push(Inst {
++                dst: None,
++                op: Op::GuardedStore {
++                    addr: yes.addr,
++                    val,
++                    mem,
++                },
++                eip,
++            });
++
++            let mut writes = Vec::new();
++            for reg in EAX..=FC {
++                if !facts.is_live_in(join, reg) {
++                    continue;
++                }
++                let (t, f) = (yes.register(reg), no.register(reg));
++                if t != reg || f != reg {
++                    let src = b.value(Expr::Select(cond, t, f));
++                    writes.push(Inst {
++                        dst: Some(reg),
++                        op: Op::Copy(src),
++                        eip,
++                    });
++                }
++            }
++            fast.append(&mut b.insts);
++            fast.extend(writes);
++            Some((check, guard, fast))
++        })();
++
++        let Some((check, guard, fast)) = merged else {
++            function.vtypes.truncate(original_vregs);
++            continue;
++        };
++        let slow_block = function.blocks.len() as BlockId;
++        let fast_block = slow_block + 1;
++        function.blocks.push(Block {
++            addr: eip,
++            insts: Vec::new(),
++            term: Term::Branch { cond, t, f },
++        });
++        function.blocks.push(Block {
++            addr: eip,
++            insts: fast,
++            term: Term::Jump(join),
++        });
++        function.blocks[block as usize].insts.extend(guard);
++        function.blocks[block as usize].term = Term::Branch {
++            cond: check,
++            t: fast_block,
++            f: slow_block,
++        };
++        changed = true;
++    }
++    if changed {
++        opt::dce(function);
++    }
++}
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index ea6922a..2f2e35c 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -593,6 +593,16 @@ fn translate_discovered_reporting(
+     } else {
+         None
+     };
++    let regular_i386_demand = meta.is_none() && cfg.mode() == Mode::X86
++        && cfg.codegen.smc_deopt && !cfg.codegen.function_region;
++    if regular_i386_demand {
++        join_direct_loop_pairs(&mut funcs);
++        if cfg.codegen.mem_checks && !cfg.codegen.atomics && !cfg.lift.strict_ordering {
++            for f in &mut funcs {
++                crate::byte_compare_loop::widen(f, d);
++            }
++        }
++    }
+     let total = funcs.len();
+     if let Some(progress) = &mut progress {
+         progress(PePhase::Lift, total, 0);
+@@ -652,6 +662,11 @@ fn translate_discovered_reporting(
+             anyhow::ensure!(inlined_chain || stack, "demand function has no local call or stack gain");
+         }
+     }
++    if regular_i386_demand && cfg.codegen.mem_checks && !cfg.codegen.atomics {
++        for f in &mut funcs {
++            crate::store_diamond::convert(f);
++        }
++    }
+     funcs.sort_by_key(|f| f.entry);
+     report.functions = funcs.len();
+     report.unsupported.sort();
+@@ -799,6 +814,87 @@ fn call_through_import_stubs(funcs: &mut [Function]) {
+ /// Lazy flag state, which the C calling convention leaves dead across calls.
+ const FLAGS: [u32; 5] = crate::ir::FLAG_STATE;
+ 
++/// Keep a loop split at two known guest entry points in one Wasm body.
++fn join_direct_loop_pairs(funcs: &mut [Function]) {
++    const MAX_JOINED_BLOCKS: usize = 256;
++    let by_entry: HashMap<_, _> = funcs
++        .iter()
++        .enumerate()
++        .map(|(index, f)| (f.entry, index))
++        .collect();
++    for index in 0..funcs.len() {
++        let start = &funcs[index];
++        let partner = start
++            .blocks
++            .iter()
++            .filter_map(|block| {
++                let Term::Exit(entry) = block.term else {
++                    return None;
++                };
++                if entry <= start.entry {
++                    return None;
++                }
++                let partner = &funcs[*by_entry.get(&entry)?];
++                (start.blocks.len() + partner.blocks.len() <= MAX_JOINED_BLOCKS
++                    && partner
++                        .blocks
++                        .iter()
++                        .any(|b| matches!(b.term, Term::Exit(t) if t == start.entry))
++                    // Copying a call loop into its outer latch duplicates the body.
++                    // Each guest call still writes state back inside the copy.
++                    && !partner.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }))
++                )
++                .then_some(partner)
++            })
++            .min_by_key(|f| f.entry);
++        let Some(partner) = partner else { continue };
++
++        // The second public entry remains callable by the lookup table. Only
++        // direct jumps within the new body bypass the CPU-state write-back.
++        let mut joined = start.clone();
++        let first = joined.blocks.len() as BlockId;
++        let temp_shift = joined.vtypes.len() as u32 - crate::ir::NUM_STATE;
++        joined
++            .vtypes
++            .extend_from_slice(&partner.vtypes[crate::ir::NUM_STATE as usize..]);
++        let remap = |v: &mut u32| {
++            if *v >= crate::ir::NUM_STATE {
++                *v += temp_shift;
++            }
++        };
++        for block in &mut joined.blocks {
++            if matches!(block.term, Term::Exit(t) if t == partner.entry) {
++                block.term = Term::Jump(first);
++            }
++        }
++        for mut block in partner.blocks.iter().cloned() {
++            for inst in &mut block.insts {
++                if let Some(ref mut dst) = inst.dst {
++                    remap(dst);
++                }
++                for v in inst.op.uses_mut() {
++                    remap(v);
++                }
++            }
++            for v in block.term.uses_mut() {
++                remap(v);
++            }
++            for target in block.term.successors_mut() {
++                *target += first;
++            }
++            if matches!(block.term, Term::Exit(t) if t == start.entry) {
++                block.term = Term::Jump(0);
++            }
++            joined.blocks.push(block);
++        }
++        // Keep the structured-loop lowering. An irreducible join would add
++        // a dispatcher inside Wasm and can make precisely these paths slower.
++        if crate::reducible::is_reducible(&joined) {
++            funcs[index] = joined;
++        }
++    }
++}
++
+ /// For a program's functions (lifted, not yet optimized): finds the callees
+ /// that never need the flags on entry, so calls to them need not write the
+ /// flags back, and the functions whose callers never read the flags they
+diff --git a/crates/wwt/tests/regressions.rs b/crates/wwt/tests/regressions.rs
+index 8d32b75..46c95ed 100644
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -116,3 +116,150 @@ fn merged_sub_widths_lower_zero_flag() {
+         }
+     }
+ }
++
++#[test]
++fn branch_over_register_move_lowers_to_select() {
++    use wwt::ir::Op;
++    // test eax,eax; jz end; mov ecx,edx; end: mov eax,ecx; ret.
++    let register = &[0x85, 0xc0, 0x74, 0x02, 0x89, 0xd1, 0x89, 0xc8, 0xc3][..];
++    // Same branch over mov ecx,3.
++    let immediate = &[0x85, 0xc0, 0x74, 0x05, 0xb9, 3, 0, 0, 0, 0x89, 0xc8, 0xc3][..];
++    // A skipped memory access can fault if evaluated unconditionally.
++    let memory = &[0x85, 0xc0, 0x74, 0x02, 0x8b, 0x0a, 0x89, 0xc8, 0xc3][..];
++    for cfg in [wwt::Config::fast(), wwt::Config::default()] {
++        for (code, expected) in [(register, true), (immediate, true), (memory, false)] {
++            let (f, unsupported) = translate_snippet(code, 0x401000, &cfg);
++            assert!(unsupported.is_empty(), "{unsupported:?}");
++            let has_select = f
++                .blocks
++                .iter()
++                .flat_map(|b| &b.insts)
++                .any(|i| matches!(i.op, Op::Select { .. }));
++            assert_eq!(has_select, expected, "{code:x?} {f:#?}");
++            wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
++                .validate_all(&build_module(&[f], &cfg))
++                .expect("valid module");
++        }
++    }
++}
++
++#[test]
++fn direct_loop_pair_leaves_inner_calls_in_their_own_function() {
++    use wwt::discover::FlatCode;
++    use wwt::translate::translate_region;
++
++    let base = 0x401000;
++    // inc eax; jmp inner; inner: call leaf; dec ecx; jnz outer; ret; leaf: ret
++    let bytes = vec![0x40, 0xeb, 0x00, 0xe8, 4, 0, 0, 0, 0x49, 0x75, 0xf5, 0xc3, 0xc3];
++    let mut cfg = wwt::Config::fast();
++    cfg.codegen.smc_deopt = true;
++    let translated = translate_region(&FlatCode { base, bytes }, &[base, base + 3], &cfg).unwrap();
++    let text = wasmprinter::print_bytes(&translated.wasm).unwrap();
++    assert!(text.contains("return_call $x86_401003"), "{text}");
++}
++
++#[test]
++fn direct_loop_pair_keeps_both_guest_entries() {
++    use wwt::discover::FlatCode;
++    use wwt::translate::translate_region;
++
++    let base = 0x401000;
++    // first: inc eax; jmp other; other: dec ecx; jnz first; ret.
++    let bytes = vec![0x40, 0xeb, 0x00, 0x49, 0x75, 0xfa, 0xc3];
++    let mut cfg = wwt::Config::fast();
++    cfg.codegen.smc_deopt = true;
++    let translated = translate_region(&FlatCode { base, bytes }, &[base, base + 3], &cfg).unwrap();
++    let text = wasmprinter::print_bytes(&translated.wasm).unwrap();
++    assert!(text.contains("loop"), "{text}");
++    assert!(
++        text.contains("$x86_401000") && text.contains("$x86_401003"),
++        "{text}"
++    );
++    assert!(!text.contains("return_call $x86_401003"), "{text}");
++    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
++        .validate_all(&translated.wasm)
++        .expect("valid module");
++}
++
++#[test]
++fn guarded_store_diamond_keeps_both_fault_sites() {
++    use wwt::discover::FlatCode;
++    use wwt::ir::Op;
++    use wwt::translate::translate_region;
++
++    let base = 0x401000;
++    // cmp eax,edx; jae high; mov eax,edx; lea esi,[esi+7];
++    // mov [ebx+ecx*2],si; add ecx,ecx; jmp done;
++    // high: sub eax,edx; sub esi,edx; mov [ebx+ecx*2],si;
++    // lea ecx,[ecx+ecx+1]; done: ret.
++    let bytes = vec![
++        0x39, 0xd0, 0x73, 0x0d, 0x89, 0xd0, 0x8d, 0x76, 0x07, 0x66, 0x89, 0x34, 0x4b, 0x01,
++        0xc9, 0xeb, 0x0c, 0x29, 0xd0, 0x29, 0xd6, 0x66, 0x89, 0x34, 0x4b, 0x8d, 0x4c, 0x09,
++        0x01, 0xc3,
++    ];
++    let mut cfg = wwt::Config::default();
++    cfg.lift.smc_deopt = true;
++    cfg.codegen.smc_deopt = true;
++    let result = translate_region(&FlatCode { base, bytes }, &[base], &cfg).unwrap();
++    let insts: Vec<_> = result.ir[0].blocks.iter().flat_map(|b| &b.insts).collect();
++    assert_eq!(insts.iter().filter(|i| matches!(i.op, Op::GuardedStore { .. })).count(), 1);
++    for eip in [base + 9, base + 21] {
++        assert!(insts.iter().any(|i| matches!(i.op, Op::Store { .. }) && i.eip == eip));
++    }
++    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
++        .validate_all(&result.wasm)
++        .expect("valid module");
++}
++
++#[test]
++fn bounded_byte_comparison_keeps_both_scalar_exits() {
++    use wwt::discover::FlatCode;
++    use wwt::ir::Op;
++    use wwt::translate::translate_region;
++
++    let base = 0x401000;
++    // mov cl,[edx]; cmp cl,[ebx+eax]; jne mismatch; inc eax; inc edx;
++    // cmp eax,edi; jne base; mov ebp,1; ret; mismatch: mov ebp,2; ret.
++    let bytes = vec![
++        0x8a, 0x0a, 0x3a, 0x0c, 0x03, 0x75, 0x0c, 0x40, 0x42, 0x39, 0xf8, 0x75, 0xf3, 0xbd,
++        0x01, 0x00, 0x00, 0x00, 0xc3, 0xbd, 0x02, 0x00, 0x00, 0x00, 0xc3,
++    ];
++    let mut cfg = wwt::Config::default();
++    cfg.lift.smc_deopt = true;
++    cfg.codegen.smc_deopt = true;
++    let result = translate_region(&FlatCode { base, bytes }, &[base], &cfg).unwrap();
++    let body = &result.ir[0].blocks[0];
++    assert!(body.insts.iter().any(|i| matches!(i.op, Op::ByteMatchAdvance { .. })));
++    assert!(result.ir[0].blocks.iter().any(|b| b.addr == base + 13));
++    assert!(result.ir[0].blocks.iter().any(|b| b.addr == base + 19));
++    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
++        .validate_all(&result.wasm)
++        .expect("valid module");
++}
++
++#[test]
++fn guarded_range_coder_diamond_also_lowers_in_fast_mode() {
++    use wwt::discover::FlatCode;
++    use wwt::ir::Op;
++    use wwt::translate::translate_region;
++
++    let base = 0x401000;
++    // The two arms use the probability from [ebx + 2*ecx] and write
++    // different range/code/symbol states and a different 16-bit value.
++    let bytes = vec![
++        0x0f, 0xb7, 0x14, 0x4b, 0x89, 0xc7, 0xc1, 0xef, 0x0b, 0x0f, 0xaf, 0xfa, 0x39, 0xfe,
++        0x73, 0x16, 0x89, 0xf8, 0xbf, 0x00, 0x08, 0x00, 0x00, 0x29, 0xd7, 0xc1, 0xef, 0x05,
++        0x01, 0xd7, 0x66, 0x89, 0x3c, 0x4b, 0x01, 0xc9, 0xeb, 0x13, 0x29, 0xf8, 0x29, 0xfe,
++        0x89, 0xd7, 0xc1, 0xef, 0x05, 0x29, 0xfa, 0x66, 0x89, 0x14, 0x4b, 0x8d, 0x4c, 0x09,
++        0x01, 0x81, 0xf9, 0xff, 0x00, 0x00, 0x00, 0xc3,
++    ];
++    let mut cfg = wwt::Config::fast();
++    cfg.lift.smc_deopt = true;
++    cfg.codegen.smc_deopt = true;
++    let result = translate_region(&FlatCode { base, bytes }, &[base], &cfg).unwrap();
++    assert!(result.ir[0].blocks.iter().flat_map(|b| &b.insts)
++        .any(|i| matches!(i.op, Op::GuardedStore { .. })));
++    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
++        .validate_all(&result.wasm)
++        .expect("valid module");
++}

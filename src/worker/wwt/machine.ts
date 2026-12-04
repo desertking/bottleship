@@ -22,6 +22,9 @@ const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
 const FOREGROUND_DEMAND_WINDOW = 1024;
 const MAX_DEMAND_SUPERBLOCK_PAGES = 8;
+const FUNCTION_REGION_PAGES = 8;
+const MAX_FUNCTION_ATTEMPTS_PER_SECOND = 128;
+const FUNCTION_ADMISSION_SLOTS = 4096;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
@@ -44,6 +47,7 @@ interface LinkedPeModule {
 }
 
 interface DemandTranslation {
+    functionRegion?: boolean;
     source: Map<number, { start: number; end: number }[]>;
     entries: Uint32Array;
     firstSlot: number;
@@ -81,6 +85,7 @@ export class BottleShipMachine implements WwtMachine {
     readonly table = new WebAssembly.Table({initial: 2, element: "anyfunc"});
     readonly stopAddress;
     readonly yieldAddress;
+    private preemptedEntry?: number;
     private restartAfterSmc: number | undefined;
     private readonly demandBySource = new Map<number, Set<DemandTranslation>>();
     private hotSmcPage = -1;
@@ -113,6 +118,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.compiler.codePageBits) {
             for (const page of binding.pages) this.markCodePage(page);
         }
+        this.revokeFunctionUnitsAt(binding.pc);
         const slot = this.lookup(binding.pc);
         if (slot > 1) this.wrapEntry(slot, binding.run);
     }
@@ -128,6 +134,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.disposed) throw new Error("WWT machine has been disposed");
         if (this.probeEntry || this.parkExit?.address === pc) throw new Error("WWT probe entry is already in use");
         this.probeEntry = { pc, decide, dispose };
+        this.revokeFunctionUnitsAt(pc);
         const slot = this.lookup(pc);
         if (slot > 1) this.wrapEntry(slot, decide);
     }
@@ -140,6 +147,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly nativeEnd: number;
     private readonly allocatedL2 = new Map<number, number>();
     private readonly lookupEpoch?: WebAssembly.Global<"i32">;
+    private readonly unitIndirectTarget?: WebAssembly.Global<"i32">;
     private readonly jumpAliases = new Map<number, number>();
     private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases !== false;
     private readonly wideDemandSuperblocks =
@@ -149,11 +157,15 @@ export class BottleShipMachine implements WwtMachine {
     private readonly splitDemandBudget =
         (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
     private aliasDepth = 0;
+    private readonly unitAdmission: Uint32Array | undefined;
+    private readonly functionUnits: WebAssembly.Table | undefined;
+    private unitAdmissionDeadline = 0;
+    private unitAdmissionAttempts = 0;
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
-        bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
     };
@@ -220,6 +232,9 @@ export class BottleShipMachine implements WwtMachine {
         this.abi = compiler.abi;
         if (compiler.supportsIndirectCache) {
             this.lookupEpoch = new WebAssembly.Global({ value: "i32", mutable: true }, 1);
+            if (compiler.supportsFunctionRegions) {
+                this.unitIndirectTarget = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+            }
         }
         if (this.abi.version === 11 && this.abi.fault.SMC_CHECK !== undefined) this.demandReuse = new WwtDemandReuse();
         this.stopAddress = this.abi.stop_address;
@@ -248,6 +263,10 @@ export class BottleShipMachine implements WwtMachine {
         this.bytes = new Uint8Array(this.memory.buffer);
         this.words = new Uint32Array(this.memory.buffer);
         this.guestBytes = new Uint8Array(this.memory.buffer, this.guestOffset, guestLimit);
+        if (compiler.supportsFunctionRegions) {
+            this.unitAdmission = new Uint32Array(FUNCTION_ADMISSION_SLOTS);
+            this.functionUnits = new WebAssembly.Table({ initial: this.table.length, element: "anyfunc" });
+        }
         this.guestWords = new Uint32Array(this.memory.buffer, this.guestOffset, guestLimit / 4);
         this.cursor = this.storeMap + PAGE_COUNT;
         this.tickAddr = this.nativeAlloc(this.guestOffset ? 8 : 4);
@@ -331,7 +350,11 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     l1At(page: number): number { return this.words[this.lookupL1 / 4 + page]; }
-    setL1(page: number, value: number): void { this.writeLookupWord(this.lookupL1 / 4 + page, value, this.zeroL2); }
+    setL1(page: number, value: number): void {
+        // A republished page can reuse its L2 address after generated code
+        // cleared L1. Its earlier slots must not become cache hits again.
+        this.writeLookupWord(this.lookupL1 / 4 + page, value);
+    }
 
     private writeLookupWord(word: number, value: number, empty = 0): void {
         const epoch = this.lookupEpoch;
@@ -403,7 +426,10 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumePreempt(cpu: number, eip: number): number {
         const wroteCode = this.flushSmc(cpu);
-        if (this.onPreempt?.(cpu, eip) ?? true) return 1;
+        if (this.onPreempt?.(cpu, eip) ?? true) {
+            this.preemptedEntry = eip;
+            return 1;
+        }
         if (!wroteCode) return 0;
         this.restartAfterSmc = eip;
         return 1;
@@ -494,6 +520,32 @@ export class BottleShipMachine implements WwtMachine {
             }
             if (this.jumpAliases.size) this.removeJumpAliases((_pc, targetSlot) => targetSlot === slot);
             this.table.set(slot, null);
+            if (this.functionUnits && slot < this.functionUnits.length) this.functionUnits.set(slot, null);
+        }
+    }
+
+    private revokeFunctionUnitsAt(address: number): void {
+        if (!this.functionUnits) return;
+        const page = address >>> 12;
+        const owners = this.demandBySource.get(page);
+        if (!owners) return;
+        let revoked = false;
+        for (const owner of owners) {
+            if (!owner.functionRegion ||
+                !owner.source.get(page)!.some(range => range.start <= address && address < range.end)) continue;
+            this.unlinkDemand(owner);
+            revoked = true;
+        }
+        if (revoked) this.publishCodeWritePolicy();
+    }
+
+    private clearFunctionAdmissions(first: number, end: number): void {
+        if (this.unitAdmission) {
+            for (let i = 0; i < this.unitAdmission.length; i++) {
+                const page = this.unitAdmission[i] >>> 12;
+                // The recognizer reads neighboring pages for loops and Jcc.
+                if (page + FUNCTION_REGION_PAGES >= first && page - 1 < end) this.unitAdmission[i] = 0;
+            }
         }
     }
 
@@ -515,11 +567,15 @@ export class BottleShipMachine implements WwtMachine {
                 invalidated = true;
             }
         }
-        if (invalidated) this.publishCodeWritePolicy();
+        if (invalidated) {
+            this.clearFunctionAdmissions(start >>> 12, Math.ceil(end / PAGE));
+            this.publishCodeWritePolicy();
+        }
         return invalidated;
     }
 
     invalidateTranslationPages(first: number, end: number): boolean {
+        this.clearFunctionAdmissions(first, end);
         this.invalidatePhysx(first, end);
         this.invalidateOpcodeAabb(first, end);
         let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => (pc >>> 12) >= first && (pc >>> 12) < end);
@@ -596,6 +652,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.parkExit) this.invalidateParkEntry(this.parkExit.address);
         const binding = { address, publish };
         this.parkExit = binding;
+        this.revokeFunctionUnitsAt(address);
         const slot = this.lookup(address);
         if (slot > 1) this.wrapParkEntry(address, slot);
         return () => {
@@ -648,6 +705,8 @@ export class BottleShipMachine implements WwtMachine {
             ...section(10, [1, body.length, ...body]),
         ));
         const wrapped = new WebAssembly.Instance(this.entryTrampoline, { env: { decide: (cpu: number) => decide(cpu >>> 0), original } });
+        // A probe or scheduler wrapper must observe all entries to this PC.
+        this.functionUnits?.set(slot, null);
         this.table.set(slot, wrapped.exports.enter as WasmFn);
     }
 
@@ -833,9 +892,31 @@ export class BottleShipMachine implements WwtMachine {
         return next;
     }
 
+    // A yielded loop can re-enter below its original function entry. Give
+    // discovery a small read-only prefix so backwards calls can remain direct.
+    private compileResumedLoop(address: number, end: number): Uint8Array<ArrayBuffer> | undefined {
+        const page = address >>> 12;
+        const entries = this.entriesByPage.get(page);
+        if (!entries || (this.parkExit && this.parkExit.address >>> 12 === page)
+            || (this.probeEntry && this.probeEntry.pc >>> 12 === page)
+            || (this.opcodeAabb?.stats.active && this.opcodeAabb.pages.has(page))) return;
+        const floor = Math.max(page * PAGE, address - FOREGROUND_DEMAND_WINDOW);
+        let base = address;
+        const external = [];
+        for (const pc of entries) {
+            if (pc < floor || pc >= end) continue;
+            if (this.isDemandEntry(pc)) base = Math.min(base, pc);
+            else external.push(pc);
+        }
+        if (base === address || !this.canExecute?.(base) || this.codeEnd?.(base) !== this.codeEnd?.(address)) return;
+        const bytes = this.guestBytes.subarray(base, Math.min(end, address + FOREGROUND_DEMAND_WINDOW));
+        return this.compiler.translate(bytes, address, external, this.guestLimit,
+            false, 1, false, false, [], true, undefined, false, base);
+    }
+
     private isDemandEntry(pc: number): boolean {
         const owners = this.demandBySource.get(pc >>> 12);
-        if (!owners || pc === this.parkExit?.address) return false;
+        if (!owners || pc === this.parkExit?.address || pc === this.probeEntry?.pc) return false;
         const slot = this.lookup(pc);
         for (const owner of owners) {
             const index = slot - owner.firstSlot;
@@ -844,7 +925,94 @@ export class BottleShipMachine implements WwtMachine {
         return false;
     }
 
+    private admitFunctionRegion(cpu: number, address: number, now: number): boolean {
+        const admissions = this.unitAdmission;
+        if (!admissions) return false;
+        const index = Math.imul(address ^ (address >>> 12), 0x9e3779b1) >>> 20;
+        // A WWT miss normally publishes an entry immediately. A subsequent
+        // arrival hits that entry, so the first miss is the opportunity to
+        // try. The table remembers failed attempts until code invalidation.
+        if (admissions[index] === address) return false;
+        if (now >= this.unitAdmissionDeadline) {
+            this.unitAdmissionDeadline = now + 1000;
+            this.unitAdmissionAttempts = 0;
+        }
+        if (this.unitAdmissionAttempts >= MAX_FUNCTION_ATTEMPTS_PER_SECOND) return false;
+
+        const esp = this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2];
+        if (esp < this.abi.null_limit || esp > this.guestLimit - 4) return false;
+        const view = new DataView(this.guestBytes.buffer);
+        const ret = view.getUint32(esp, true);
+        const call = ret - 5;
+        if (call < this.abi.null_limit || ret > this.guestLimit ||
+            (call >>> 12) !== ((ret - 1) >>> 12) ||
+            !this.canExecute?.(call) || !this.canExecute(ret - 1) ||
+            this.guestBytes[call] !== 0xe8 || ((ret + view.getInt32(call + 1, true)) >>> 0) !== address) return false;
+
+        admissions[index] = address;
+        this.unitAdmissionAttempts++;
+        return true;
+    }
+
+    private compileFunctionRegion(cpu: number, address: number, codeEnd: number, now: number, opt: number):
+        { wasm: Uint8Array<ArrayBuffer>; built: number } | undefined {
+        const page = address >>> 12;
+        if (!this.wallClock || this.warmRecorder || this.guestOffset || this.physx?.stats.active ||
+            this.guestMmio || codeEnd >= this.guestLimit || this.isWritableCodePage(page) ||
+            !this.admitFunctionRegion(cpu, address, now)) return;
+
+        const park = this.parkExit?.address;
+        const canInclude = (first: number, last: number) => first >= this.abi.null_limit &&
+            !this.isWritableCodePage(first >>> 12) && this.codeEnd?.(first) === codeEnd &&
+            this.canExecute?.(first) && this.canExecute?.(last);
+
+        let begin = page * PAGE;
+        if (!canInclude(begin, Math.min(codeEnd, begin + PAGE) - 1)) begin = address;
+        if (!canInclude(begin, Math.min(codeEnd, (page + 1) * PAGE) - 1)) return;
+        // A loop may branch backwards into the preceding page of the section.
+        if (begin === page * PAGE && canInclude(begin - PAGE, begin - 1)) begin -= PAGE;
+        let end = Math.min(codeEnd, (page + 1) * PAGE);
+        const limit = Math.min(codeEnd, (page + FUNCTION_REGION_PAGES) * PAGE);
+        while (end < limit && canInclude(end, Math.min(limit, end + PAGE) - 1)) {
+            end = Math.min(limit, end + PAGE);
+        }
+        if (park !== undefined && park >= begin && park < end) {
+            if (park === address) return;
+            if (park < address) begin = park + 1;
+            else end = park;
+        }
+
+        const boundaries = [];
+        for (let p = begin >>> 12; p <= (end - 1) >>> 12; p++) {
+            for (const pc of this.entriesByPage.get(p) ?? []) {
+                if (pc >= begin && pc < end) boundaries.push(pc);
+            }
+        }
+        if (this.probeEntry) boundaries.push(this.probeEntry.pc);
+        if (this.opcodeAabb?.stats.active) boundaries.push(this.opcodeAabb.pc);
+        this.translationStats.functionRegionAttempts++;
+        try {
+            const wasm = this.compiler.translate(this.guestBytes.subarray(begin, end), begin,
+                boundaries, this.guestLimit, false, opt, false, false, [], true, address, true);
+            const built = performance.now();
+            const module = this.compileDemandBytes(wasm);
+            this.installCompiledModule(module, address.toString(16), pc => pc === address,
+                undefined, true, address, true);
+            this.translationStats.functionRegions++;
+            return { wasm, built };
+        } catch {
+            // Unbounded or unsupported decoding goes through regular demand.
+            return;
+        }
+    }
+
     private translateAt(cpu: number, address: number): number {
+        let observedIndirect = false;
+        if (this.unitIndirectTarget && this.unitIndirectTarget.value !== 0) {
+            observedIndirect = (this.unitIndirectTarget.value >>> 0) === address;
+            this.unitIndirectTarget.value = 0;
+            if (observedIndirect) this.translationStats.indirectUnitHints++;
+        }
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
             return 1;
@@ -878,6 +1046,10 @@ export class BottleShipMachine implements WwtMachine {
                 if (pc > address && pc < end) known.push(pc);
             }
         }
+        // A probe that rejected unit admission must also remain a boundary
+        // in the regular demand bundle that replaces it.
+        const probe = this.probeEntry?.pc;
+        if (probe !== undefined && probe > address && probe < end && !known.includes(probe)) known.push(probe);
         const start = performance.now();
         const flags = this.warmPackage || this.warmRecorder || this.hotBlocks
             ? this.compiler.flags(this.guestLimit, this.guestMmio) >>> 0 : 0;
@@ -912,6 +1084,17 @@ export class BottleShipMachine implements WwtMachine {
                     this.warmPackage!.stats.errors++;
                 }
             }
+            // An indirect miss already uses the canonical call-site cache.
+            // Speculating on its target here adds a second translation even
+            // when the target has neither stack slots nor local direct calls.
+            if (tryWarm && !(split && this.splitDemandBudget) &&
+                this.compiler.supportsFunctionRegions && !observedIndirect) {
+                const region = this.compileFunctionRegion(cpu, address, codeEnd, start, 1);
+                if (region) {
+                    ({ wasm, built } = region);
+                    break;
+                }
+            }
             // A bounded split miss uses the short foreground window. Building an
             // optimized call region here would bypass that window and its worker job.
             if (tryWarm && !(split && this.splitDemandBudget) && this.wallClock &&
@@ -919,6 +1102,23 @@ export class BottleShipMachine implements WwtMachine {
                 const page = address >>> 12;
                 const regionEnd = Math.min(end, (page + 1) * PAGE);
                 if ((this.wideDemandSuperblocks || this.demandBySource.has(page)) && !this.isWritableCodePage(page)) {
+                    if (this.preemptedEntry === address && this.abi.version === 11) {
+                        this.preemptedEntry = undefined;
+                        try {
+                            const resumed = this.compileResumedLoop(address, regionEnd);
+                            if (resumed) {
+                                built = performance.now();
+                                const module = this.compileDemandBytes(resumed);
+                                this.installCompiledModule(module, address.toString(16),
+                                    pc => pc >>> 12 === page && (this.canExecute?.(pc) ?? true),
+                                    undefined, true, address);
+                                wasm = resumed;
+                                break;
+                            }
+                        } catch {
+                            // Fall back to the regular forward window on a translation miss.
+                        }
+                    }
                     const callEntries: number[] = [];
                     const regionKnown = known.filter(pc => pc < regionEnd);
                     const mergeEntries = this.demandSuperblocks ? new Set<number>() : undefined;
@@ -1259,7 +1459,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
-        fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number): WwtModule & { entries: number } {
+        fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number, functionRegion = false): WwtModule & { entries: number } {
         if (this.guestOffset && !WebAssembly.Module.imports(module).some(entry =>
             entry.module === "env" && entry.name === "guest_offset" && entry.kind === "global")) {
             throw new Error(`WWT module ${name} does not support relocated guest RAM`);
@@ -1312,13 +1512,20 @@ export class BottleShipMachine implements WwtMachine {
         }
         const demandSource = !fullImage && this.abi.fault.SMC_CHECK !== undefined
             ? this.readDemandSource(module, map.subarray(1), name) : undefined;
+        const functionUnits = functionRegion ? this.functionUnits : undefined;
+        if (functionRegion && (!functionUnits || map[0] !== 1 || !demandSource?.size ||
+            !WebAssembly.Module.exports(module).some(entry => entry.name === "function_unit" && entry.kind === "function"))) {
+            throw new Error(`Invalid WWT function unit in ${name}`);
+        }
         const base = this.wallClock || this.guestOffset ? this.reserveTableSlots(map[0]) : this.table.grow(map[0]);
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
+            ...(functionUnits && { function_units: functionUnits }),
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
             guest_limit: this.guestLimit - this.abi.null_limit - 16,
             guest_offset: this.guestOffset,
             ...(this.lookupEpoch && { lookup_epoch: this.lookupEpoch }),
+            ...(this.unitIndirectTarget && { unit_indirect_target: this.unitIndirectTarget }),
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu >>> 0, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu >>> 0, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
@@ -1328,6 +1535,7 @@ export class BottleShipMachine implements WwtMachine {
             mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu >>> 0, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
         }});
+        if (functionUnits) functionUnits.set(base, instance.exports.function_unit as WasmFn);
         this.evalFlags ??= instance.exports.eflags as WasmFn;
         const traps = this.abi.traps_section && WebAssembly.Module.customSections(module, this.abi.traps_section)[0];
         if (traps) this.traps?.register(map.subarray(1), traps);
@@ -1335,7 +1543,7 @@ export class BottleShipMachine implements WwtMachine {
             if (!keepExisting || !this.lookup(map[i])) this.installEntry(map[i], base + i - 1);
         }
         if (demandSource?.size && map[0]) {
-            const translation = { source: demandSource, entries: map.subarray(1), firstSlot: base };
+            const translation = { source: demandSource, entries: map.subarray(1), firstSlot: base, functionRegion };
             for (const page of demandSource.keys()) {
                 let owners = this.demandBySource.get(page);
                 if (!owners) this.demandBySource.set(page, owners = new Set());
@@ -1384,7 +1592,11 @@ export class BottleShipMachine implements WwtMachine {
     private reserveTableSlots(count: number): number {
         const base = this.tableUsed;
         const end = base + count;
-        if (end > this.table.length) this.table.grow(Math.max(this.table.length, end - this.table.length));
+        if (end > this.table.length) {
+            const grow = Math.max(this.table.length, end - this.table.length);
+            this.table.grow(grow);
+            this.functionUnits?.grow(grow);
+        }
         this.tableUsed = end;
         return base;
     }
@@ -1422,7 +1634,8 @@ export class BottleShipMachine implements WwtMachine {
         for (let page = first; page < end; page++) {
             if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedPeBySource.has(page)) continue;
             const writable = this.isWritableCodePage(page);
-            if (writable && this.linkedPeBySource.has(page)) {
+            if (writable && (this.linkedPeBySource.has(page) ||
+                [...(this.demandBySource.get(page) ?? [])].some(translation => translation.functionRegion))) {
                 invalidated = this.invalidateTranslationPages(page, page + 1) || invalidated;
             }
             if (writable && (this.bytes[this.storeMap + page] & STORE_MAP_CODE)) this.writableCodePages.add(page);

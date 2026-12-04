@@ -33,6 +33,7 @@ def main():
     parser.add_argument("--indirect-cache", action="store_true")
     parser.add_argument("--code-page-bits", action="store_true")
     parser.add_argument("--memory-execution", action="store_true")
+    parser.add_argument("--function-regions", action="store_true")
     parser.add_argument("--combined-split", action="store_true")
     parser.add_argument("--offline", action="store_true", help="use the local Cargo cache")
     parser.add_argument("--vendor", type=Path, help="use an existing cargo-vendor directory")
@@ -46,6 +47,10 @@ def main():
         parser.error("--code-page-bits builds the standalone page-bit compiler")
     if args.indirect_cache and (args.compact_x87_compare or args.late_bound_pe or args.combined_split):
         parser.error("--indirect-cache builds the standalone demand compiler")
+
+    if args.function_regions and any((args.late_bound_pe, args.compact_x87_compare, args.indirect_cache,
+                                      args.code_page_bits, args.memory_execution, args.combined_split)):
+        parser.error("--function-regions builds a standalone provider")
 
     vendor = args.vendor.resolve() if args.vendor else None
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
@@ -93,13 +98,19 @@ def main():
                 "abi11-sse-trunc.patch",
                 "abi11-x87-relaxed-slot-writes.patch",
             )]
-            if not args.memory_execution:
+            if not (args.memory_execution or args.function_regions):
                 patches = patches + [
                     ROOT / "abi11-fp-rounding-stack.patch",
                     ROOT / "abi11-fp-carry.patch",
                 ]
         if args.memory_execution:
             patches = patches + [ROOT / "abi11-memory-execution.patch"]
+        if args.function_regions:
+            patches = patches + [ROOT / name for name in (
+                "abi11-function-regions.patch", "abi11-unit-stack.patch", "abi11-unit-pic.patch",
+                "abi11-unit-nested-inline.patch", "abi11-unit-selective.patch", "abi11-unit-cache-sites.patch", "abi11-unit-early-filter.patch", "abi11-unit-regular-resume.patch",
+                "abi11-unit-fp-bundle.patch",
+            )]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:
@@ -119,6 +130,8 @@ def main():
             name += "_page_bits"
         if args.memory_execution:
             name += "_memory"
+        if args.function_regions:
+            name += "_function_regions"
         dest = args.output / (name + ".wasm")
         shutil.copyfile(artifact, dest)
         print(f"BottleShip ABI11 SHA-256 {sha256(dest)}  {dest}", flush=True)

@@ -1,0 +1,655 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index bb29819..9e35729 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -28,6 +28,12 @@ const FLAG_MEM64: u32 = 8;
+ const FLAG_MEM_TRAPS: u32 = 16;
+ const FLAG_SMC_DEOPT: u32 = 1 << 10;
+ const FLAG_STRICT_X87: u32 = 1 << 11;
++const FLAG_FUNCTION_REGION: u32 = 1 << 15;
++
++#[no_mangle]
++pub extern "C" fn wwt_function_regions_version() -> u32 {
++    1
++}
+ 
+ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     let mut cfg = cfg;
+@@ -112,6 +118,19 @@ pub unsafe extern "C" fn wwt_translate(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    if flags & FLAG_FUNCTION_REGION != 0 {
++        if cfg.mode() != wwt::ir::Mode::X86 || cfg.codegen.mem64 || !cfg.codegen.smc_deopt
++            || !cfg.codegen.mem_checks || !cfg.codegen.smc_checks
++            || cfg.codegen.guest_limit.is_none() || n_entries != 1
++        {
++            return result(vec![]);
++        }
++        cfg.codegen.function_region = true;
++        cfg.codegen.mem_traps = false;
++        cfg.codegen.osr = false;
++        cfg.inline = false;
++        cfg.lift.max_blocks = 256;
++    }
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index e6643ce..e7cff0d 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -30,9 +30,14 @@ use crate::ir::*;
+ use crate::opt::{self, Analysis, StateMask, ALL_STATE, FAULT_SYNC};
+ use crate::reducible;
+ 
++#[path = "codegen/function_unit.rs"]
++mod function_unit;
++
+ #[derive(Debug, Clone)]
+ pub struct CodegenConfig {
+     pub mem_checks: bool,
++    /// Keep external control-flow exits on the regular dispatcher.
++    pub function_region: bool,
+     /// Fast mode: plain guest loads and stores have no explicit check and
+     /// rely on the engine's bounds trap instead (see `Fun::trap_access`).
+     /// The runtime turns the trap into an access violation at the right
+@@ -64,6 +69,7 @@ impl Default for CodegenConfig {
+     fn default() -> Self {
+         CodegenConfig {
+             mem_checks: true,
++            function_region: false,
+             mem_traps: false,
+             smc_checks: true,
+             smc_deopt: false,
+@@ -260,6 +266,9 @@ impl<'a> ModuleGen<'a> {
+     }
+ 
+     pub fn direct_target(&self, addr: u64) -> Option<u32> {
++        if self.cfg.function_region {
++            return None;
++        }
+         self.func_index
+             .get(&addr)
+             .map(|&i| self.translated_func_index(i))
+@@ -360,6 +369,10 @@ impl<'a> ModuleGen<'a> {
+             };
+             native_type_idx.push(T_FIRST_HELPER + idx as u32);
+         }
++        let unit_type = types.len();
++        if self.cfg.function_region {
++            function_unit::signature(&mut types);
++        }
+         module.section(&types);
+ 
+         // Imports.
+@@ -412,6 +425,19 @@ impl<'a> ModuleGen<'a> {
+                 shared: false,
+             },
+         );
++        if self.cfg.function_region {
++            imp.import(
++                imports::MODULE,
++                "function_units",
++                EntityType::Table(TableType {
++                    element_type: RefType::FUNCREF,
++                    minimum: 1,
++                    maximum: None,
++                    table64: false,
++                    shared: false,
++                }),
++            );
++        }
+         let mut globals = vec![
+             imports::TABLE_BASE,
+             imports::LOOKUP_L1,
+@@ -448,6 +474,10 @@ impl<'a> ModuleGen<'a> {
+         for _ in funcs {
+             fsec.function(T_FN);
+         }
++        if self.cfg.function_region {
++            debug_assert_eq!(funcs.len(), 1);
++            fsec.function(unit_type);
++        }
+         module.section(&fsec);
+ 
+         // Element segment placing translated functions at table_base.
+@@ -469,6 +499,9 @@ impl<'a> ModuleGen<'a> {
+             ExportKind::Func,
+             self.helper_func_index(Helper::Eflags),
+         );
++        if self.cfg.function_region {
++            exports.export("function_unit", ExportKind::Func, self.translated_func_index(1));
++        }
+         module.section(&exports);
+ 
+         module.section(&elems);
+@@ -487,8 +520,13 @@ impl<'a> ModuleGen<'a> {
+         // Trapping accesses, at first by their offset in the code section's
+         // entries.
+         let mut traps = Vec::new();
++        if self.cfg.function_region {
++            code.function(&function_unit::wrapper(
++                self.translated_func_index(1), self.cfg.guest_limit.unwrap(),
++            ));
++        }
+         for (index, f) in funcs.iter().enumerate() {
+-            let (body, r, t) = self.gen_function_full(f);
++            let (body, r, t) = self.gen_function_full_with_unit(f, self.cfg.function_region.then_some(unit_type));
+             let start = code.byte_len() + leb_len(body.byte_len());
+             traps.extend(t.into_iter().map(|t| TrapSite {
+                 at: start as u32 + t.at,
+@@ -503,7 +541,7 @@ impl<'a> ModuleGen<'a> {
+             }
+         }
+         // The entries start after the section's id, size and count.
+-        let count = (self.helpers.len() + funcs.len()) as u32;
++        let count = (self.helpers.len() + funcs.len()) as u32 + u32::from(self.cfg.function_region);
+         let entries = module.len()
+             + 1
+             + leb_len(leb_len(count as usize) + code.byte_len())
+@@ -523,6 +561,9 @@ impl<'a> ModuleGen<'a> {
+             };
+             fnames.append(self.translated_func_index(i as u32), &name);
+         }
++        if self.cfg.function_region {
++            fnames.append(self.translated_func_index(1), &format!("x86_unit_{:x}", funcs[0].entry));
++        }
+         let mut names = NameSection::new();
+         names.functions(&fnames);
+         module.section(&names);
+@@ -594,6 +635,12 @@ impl<'a> ModuleGen<'a> {
+ 
+     /// The function, the emulation left in it and its trapping accesses.
+     fn gen_function_full(&self, f: &Function) -> (wasm_encoder::Function, Residue, Vec<TrapSite>) {
++        self.gen_function_full_with_unit(f, None)
++    }
++
++    fn gen_function_full_with_unit(&self, f: &Function, unit_type: Option<u32>)
++        -> (wasm_encoder::Function, Residue, Vec<TrapSite>) {
++
+         let fixed;
+         let mut osr_reentry = None;
+         // Blocks from here on are made by the passes below, not lifted.
+@@ -616,7 +663,7 @@ impl<'a> ModuleGen<'a> {
+             &fixed
+         };
+         let a = opt::analyze(f);
+-        let mut g = FnGen::new(self, f, &a);
++        let mut g = FnGen::new(self, f, &a, unit_type);
+         if self.cfg.smc_deopt && self.cfg.smc_checks && f.mode == Mode::X86 && !self.cfg.mem64 {
+             g.smc_pending = Some(g.new_local(ValType::I32));
+         }
+@@ -716,6 +763,7 @@ fn is_zero(n: &u32) -> bool {
+ struct FnGen<'g, 'a> {
+     m: &'g ModuleGen<'a>,
+     residue: Residue,
++    unit_type: Option<u32>,
+     /// Trapping accesses (fast mode): the index in `out` of the load or
+     /// store, its x86 address and whether it writes.
+     trap_sites: Vec<(usize, u64, bool)>,
+@@ -802,11 +850,12 @@ struct FnGen<'g, 'a> {
+ const UNASSIGNED: u32 = u32::MAX;
+ 
+ impl<'g, 'a> FnGen<'g, 'a> {
+-    fn new(m: &'g ModuleGen<'a>, f: &'g Function, a: &'g Analysis) -> Self {
++    fn new(m: &'g ModuleGen<'a>, f: &'g Function, a: &'g Analysis, unit_type: Option<u32>) -> Self {
+         let n = f.blocks.len();
+         let mut g = FnGen {
+             m,
+             residue: Residue::default(),
++            unit_type,
+             trap_sites: Vec::new(),
+             in_fault: false,
+             f,
+@@ -856,6 +905,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             max_of: vec![],
+         };
+         g.local_of[CPU as usize] = 0;
++        if unit_type.is_some() {
++            for (index, &reg) in function_unit::STATE.iter().enumerate() {
++                g.local_of[reg as usize] = index as u32 + 1;
++            }
++        }
+         g.assign_locals();
+         g.tmp_i32 = g.new_local(ValType::I32);
+         if f.blocks.iter().any(|b| b.term.clobbers_state()) {
+@@ -884,7 +938,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+ 
+     fn new_local(&mut self, t: ValType) -> u32 {
+         self.local_types.push(t);
+-        self.local_types.len() as u32 // param 0 is cpu
++        self.local_types.len() as u32
++            + if self.unit_type.is_some() { function_unit::PARAMS - 1 } else { 0 }
+     }
+ 
+     /// Gives every vreg a local. Temporaries that live within one block share
+@@ -916,7 +971,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             }
+         }
+         for v in 0..f.vtypes.len() {
+-            if v as V == CPU || block_of[v] == u32::MAX {
++            if self.local_of[v] != UNASSIGNED || block_of[v] == u32::MAX {
+                 continue;
+             }
+             let global = (v as V) < NUM_STATE || multi[v] || self.a.dense[v] != u32::MAX;
+@@ -984,7 +1039,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         (func, traps)
+     }
+ 
+-    fn emit(&mut self, i: W<'static>) {
++    fn emit(&mut self, mut i: W<'static>) {
++        if self.unit_type.is_some() {
++            // Existing fault and preemption exits already materialize state.
++            // Their EIP becomes the first result of an EXITED tuple.
++            if let W::ReturnCall(target) = i {
++                self.out.push(W::Call(target));
++                i = W::Return;
++            }
++            if matches!(i, W::Return) {
++                self.out.push(W::I32Const(1));
++                self.out.extend(std::iter::repeat_n(W::I32Const(0), function_unit::STATE.len() + 1));
++            }
++        }
+         match i {
+             W::Block(_) | W::Loop(_) | W::If(_) => self.open_labels += 1,
+             W::End => self.open_labels -= 1,
+@@ -1012,6 +1079,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     // ---- State write-back ----------------------------------------------------
+ 
+     fn sync(&mut self, mask: StateMask) {
++        let mask = if self.unit_type.is_some() { mask | function_unit::STATE_MASK } else { mask };
++        self.sync_mask(mask);
++    }
++
++    fn sync_mask(&mut self, mask: StateMask) {
+         for v in 0..NUM_STATE {
+             if mask >> v & 1 == 0 || v == CPU {
+                 continue;
+@@ -1422,6 +1494,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.compute_max_of(&order);
+         // Entry: load live state.
+         let live = self.a.state_live_in(0) & ALL_STATE;
++        let live = if self.unit_type.is_some() { live & !function_unit::STATE_MASK } else { live };
+         self.reload(live);
+         if reducible {
+             self.do_tree(0);
+@@ -1568,6 +1641,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     }
+ 
+     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
++        if self.unit_type.is_some() {
++            self.unit_backedge(resume, dirty);
++        }
+         self.emit(W::GlobalGet(G_TICK));
+         self.emit(W::I32Load(memarg(0, 2)));
+         self.emit(W::LocalGet(0));
+@@ -1587,6 +1663,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         });
+         self.emit(W::Return);
+         self.emit(W::End);
++        if self.unit_type.is_some() {
++            self.unit_check_owner(resume, dirty);
++        }
+         self.ctx.pop();
+         self.emit(W::End);
+     }
+@@ -1746,11 +1825,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.emit(W::End);
+                 self.sync(dirty);
+                 self.get_code(fallback);
++                if self.unit_type.is_some() {
++                    self.emit(W::Return);
++                    return;
++                }
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+                 self.call_lookup(t, true);
+             }
+             Term::Call { target, ret, cont } => {
++                if self.unit_type.is_some() {
++                    self.unit_call(target, ret, cont, x, dirty);
++                    return;
++                }
+                 self.sync(dirty);
+                 self.call_depth_enter(target.clone());
+                 match target {
+@@ -1796,6 +1883,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.preempt_at(addr, dirty);
+                 }
+                 self.sync(dirty);
++                if self.m.cfg.function_region {
++                    self.code_const(addr);
++                    self.emit(W::Return);
++                    return;
++                }
+                 match self.m.direct_target(addr) {
+                     Some(fi) => {
+                         self.emit(W::LocalGet(0));
+@@ -1814,6 +1906,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 }
+             }
+             Term::Ret(v) => {
++                if self.unit_type.is_some() {
++                    self.unit_ret(v, dirty);
++                    return;
++                }
+                 self.sync(dirty);
+                 self.get_code(v);
+                 self.emit(W::Return);
+@@ -1821,6 +1917,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             Term::JmpInd(v) => {
+                 self.sync(dirty);
+                 self.get_code(v);
++                if self.m.cfg.function_region {
++                    self.emit(W::Return);
++                    return;
++                }
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+                 self.call_lookup(t, true);
+diff --git a/crates/wwt/src/codegen/function_unit.rs b/crates/wwt/src/codegen/function_unit.rs
+new file mode 100644
+index 0000000..2d46c50
+--- /dev/null
++++ b/crates/wwt/src/codegen/function_unit.rs
+@@ -0,0 +1,189 @@
++//! The public wrapper uses the ABI-11 dispatcher type. Only admitted units
++//! call the private entry, carrying integer state and the native lazy tuple.
++use super::*;
++
++pub(super) const STATE: [V; 13] = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI, FK, FR, FA, FB, FC];
++pub(super) const STATE_MASK: StateMask = (1 << STATE.len()) - 1;
++const EXPECTED_EIP: u32 = STATE.len() as u32 + 1;
++const BUDGET: u32 = EXPECTED_EIP + 1;
++const DEPTH: u32 = BUDGET + 1;
++pub(super) const PARAMS: u32 = DEPTH + 1;
++const RESULTS: usize = STATE.len() + 3;
++const MAX_DEPTH: i32 = 12;
++const INITIAL_BUDGET: i32 = 2048;
++const UNIT_TABLE: u32 = 1;
++
++pub(super) fn signature(types: &mut TypeSection) {
++    types.ty().function([ValType::I32; PARAMS as usize], [ValType::I32; RESULTS]);
++}
++
++pub(super) fn wrapper(entry: u32, limit: u32) -> wasm_encoder::Function {
++    let mut body = wasm_encoder::Function::new([(RESULTS as u32, ValType::I32)]);
++    let mut emit = |i| { body.instruction(&i); };
++    emit(W::LocalGet(0));
++    for v in STATE {
++        emit(W::LocalGet(0));
++        emit(W::I32Load(memarg(state_home(v).unwrap().0, 2)));
++    }
++    // Read the candidate return address only when the flat mapping allows
++    // it. The original guest RET still performs its own access and fault.
++    let esp = (ESP + 1) as u32;
++    emit(W::LocalGet(0));
++    emit(W::I32Load(memarg(state_home(ESP).unwrap().0, 2)));
++    emit(W::LocalTee(esp));
++    emit(W::I32Const(abi::addr::NULL_LIMIT as i32));
++    emit(W::I32Sub);
++    emit(W::I32Const((limit - abi::addr::NULL_LIMIT - 4) as i32));
++    emit(W::I32LeU);
++    emit(W::If(BlockType::Result(ValType::I32)));
++    emit(W::LocalGet(esp));
++    emit(W::I32Load(memarg(0, 0)));
++    emit(W::Else);
++    emit(W::I32Const(0));
++    emit(W::End);
++    emit(W::I32Const(INITIAL_BUDGET));
++    emit(W::I32Const(0));
++    emit(W::Call(entry));
++    for local in (1..=RESULTS as u32).rev() {
++        emit(W::LocalSet(local));
++    }
++    emit(W::LocalGet(2)); // EXITED has already materialized the state.
++    emit(W::I32Eqz);
++    emit(W::If(BlockType::Empty));
++    for (index, v) in STATE.into_iter().enumerate() {
++        emit(W::LocalGet(0));
++        emit(W::LocalGet(3 + index as u32));
++        emit(W::I32Store(memarg(state_home(v).unwrap().0, 2)));
++    }
++    emit(W::End);
++    emit(W::LocalGet(1));
++    emit(W::End);
++    body
++}
++
++impl FnGen<'_, '_> {
++    pub(super) fn unit_ret(&mut self, value: V, dirty: StateMask) {
++        let target = self.tmp_i32;
++        self.get(value);
++        self.emit(W::LocalTee(target));
++        self.emit(W::LocalGet(EXPECTED_EIP));
++        self.emit(W::I32Eq);
++        self.emit(W::If(BlockType::Empty));
++        self.sync_mask(dirty & !STATE_MASK);
++        self.emit(W::LocalGet(target));
++        self.emit(W::I32Const(0)); // MATCHED
++        for v in STATE {
++            self.get(v);
++        }
++        self.emit(W::LocalGet(BUDGET));
++        // A matched return carries the live tuple instead of flushing it.
++        self.out.push(W::Return);
++        self.emit(W::End);
++        self.sync(dirty);
++        self.emit(W::LocalGet(target));
++        self.emit(W::Return);
++    }
++
++    pub(super) fn unit_backedge(&mut self, resume: u64, dirty: StateMask) {
++        self.emit(W::LocalGet(BUDGET));
++        self.emit(W::I32Const(1));
++        self.emit(W::I32Sub);
++        self.emit(W::LocalTee(BUDGET));
++        self.emit(W::I32Eqz);
++        self.emit(W::If(BlockType::Empty));
++        self.sync(dirty);
++        self.code_const(resume);
++        self.emit(W::Return);
++        self.emit(W::End);
++    }
++
++    pub(super) fn unit_check_owner(&mut self, resume: u64, dirty: StateMask) {
++        let entry = self.tmp_i32;
++        self.code_const(self.f.entry);
++        self.emit(W::LocalSet(entry));
++        self.lookup_index(entry);
++        self.emit(W::GlobalGet(G_TABLE_BASE));
++        self.emit(W::I32Ne);
++        self.emit(W::If(BlockType::Empty));
++        self.sync(dirty);
++        self.code_const(resume);
++        self.emit(W::Return);
++        self.emit(W::End);
++    }
++
++    pub(super) fn unit_call(&mut self, target: CallTarget, ret: u64, cont: BlockId, from: BlockId, dirty: StateMask) {
++        let destination = self.tmp_i32;
++        match target {
++            CallTarget::Direct(addr) => self.code_const(addr),
++            CallTarget::Indirect(v) => {
++                self.get(v);
++                self.emit(W::LocalSet(destination));
++                self.unit_call_exit(destination, dirty);
++                return;
++            }
++        }
++        self.emit(W::LocalSet(destination));
++        let slot = self.tmp_i32b;
++        // The range check is required before indexing the ABI-11 L1 table.
++        self.emit(W::LocalGet(destination));
++        self.emit(W::I32Const(self.m.cfg.guest_limit.unwrap() as i32));
++        self.emit(W::I32GeU);
++        self.emit(W::LocalGet(DEPTH));
++        self.emit(W::I32Const(MAX_DEPTH));
++        self.emit(W::I32GeU);
++        self.emit(W::I32Or);
++        self.emit(W::LocalGet(BUDGET));
++        self.emit(W::I32Const(1));
++        self.emit(W::I32LeU);
++        self.emit(W::I32Or);
++        self.emit(W::If(BlockType::Empty));
++        self.unit_call_exit(destination, dirty);
++        self.emit(W::End);
++        self.lookup_index(destination);
++        self.emit(W::LocalTee(slot));
++        self.emit(W::TableGet(UNIT_TABLE));
++        self.emit(W::RefIsNull);
++        self.emit(W::If(BlockType::Empty));
++        self.unit_call_exit(destination, dirty);
++        self.emit(W::End);
++
++        // A private callee can read any of the carried values. Other state
++        // retains the ABI-11 CPU layout across the call.
++        self.sync_mask(dirty & !STATE_MASK);
++        self.emit(W::LocalGet(0));
++        for v in STATE {
++            self.get(v);
++        }
++        self.code_const(ret);
++        self.emit(W::LocalGet(BUDGET));
++        self.emit(W::I32Const(1));
++        self.emit(W::I32Sub);
++        self.emit(W::LocalGet(DEPTH));
++        self.emit(W::I32Const(1));
++        self.emit(W::I32Add);
++        self.emit(W::LocalGet(slot));
++        self.emit(W::CallIndirect { type_index: self.unit_type.unwrap(), table_index: UNIT_TABLE });
++        self.emit(W::LocalSet(BUDGET));
++        for v in STATE.into_iter().rev() {
++            self.set(v);
++        }
++        self.emit(W::LocalSet(slot)); // status
++        self.emit(W::LocalSet(destination)); // actual EIP
++        self.emit(W::LocalGet(slot));
++        self.emit(W::If(BlockType::Empty));
++        // EXITED has already published the nested guest state.
++        self.emit(W::LocalGet(destination));
++        self.emit(W::Return);
++        self.emit(W::End);
++        self.unit_check_owner(ret, 0);
++        let live = self.a.state_live_in(cont) & ALL_STATE & !(STATE_MASK | opt::call_preserved(self.f));
++        self.reload(live);
++        self.do_branch(from, cont);
++    }
++
++    fn unit_call_exit(&mut self, destination: u32, dirty: StateMask) {
++        self.sync(dirty);
++        self.emit(W::LocalGet(destination));
++        self.emit(W::Return);
++    }
++}
+diff --git a/crates/wwt/src/discover.rs b/crates/wwt/src/discover.rs
+index 7918f16..9489d65 100644
+--- a/crates/wwt/src/discover.rs
++++ b/crates/wwt/src/discover.rs
+@@ -111,6 +111,10 @@ pub struct Discovery {
+     /// memory operands, `lea`), filled before tables are read without a
+     /// bound: a table ends where code refers to the next thing.
+     pub data_refs: HashSet<u64>,
++    /// Publish one demand entry. Discover a bounded number of direct
++    /// callees for inlining and leave indirect jumps to the dispatcher.
++    pub(crate) single_function: bool,
++    pub(crate) unit_inline_targets: BTreeSet<u64>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+@@ -333,12 +337,29 @@ impl Discovery {
+                     FlowControl::Call => {
+                         if let Some(t) = branch_target(&inst, 0) {
+                             // `call $+5` is a get-PC idiom, not a call.
+-                            push(self, t, t != next);
++                            if self.single_function && t != next {
++                                self.functions.insert(t);
++                                self.leaders.insert(t);
++                                let seed = self.seed_kinds.entry(t).or_insert(SeedKind::Call);
++                                if *seed == SeedKind::Call && !self.external.contains(&t)
++                                    && !self.unit_inline_targets.contains(&t)
++                                {
++                                    const MAX_UNIT_INLINE_TARGETS: usize = 4;
++                                    if self.unit_inline_targets.len() < MAX_UNIT_INLINE_TARGETS && src.is_code(t) {
++                                        self.unit_inline_targets.insert(t);
++                                        push(self, t, true);
++                                    } else {
++                                        self.external.insert(t);
++                                    }
++                                }
++                            } else {
++                                push(self, t, t != next);
++                            }
+                         }
+                         push(self, next, false);
+                     }
+                     FlowControl::IndirectCall => push(self, next, false),
+-                    FlowControl::IndirectBranch => {
++                    FlowControl::IndirectBranch if !self.single_function => {
+                         // A table whose range check is not decoded yet (its
+                         // dispatch block reached first through a branch)
+                         // waits; see below.
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 05a5fa9..effe54c 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -459,10 +459,14 @@ pub fn translate_region_with_known(
+     cfg: &Config,
+ ) -> Result<Translation> {
+     let mut d = Discovery::new_in(cfg.mode());
++    d.single_function = cfg.codegen.function_region;
+     for &k in known {
+         if !entries.contains(&k) {
+             d.functions.insert(k);
+             d.external.insert(k);
++            if d.single_function {
++                d.leaders.insert(k);
++            }
+         }
+     }
+     for &e in entries {
+@@ -521,7 +525,10 @@ fn translate_discovered_reporting(
+             done.insert(entry);
+             // Entries outside the decodable region (calls out of a fast-mode
+             // window) are reached through the lookup instead.
+-            if !d.insts.contains_key(&entry) {
++            if !d.insts.contains_key(&entry)
++                || d.single_function && !matches!(d.seed_kinds.get(&entry), Some(SeedKind::Profile))
++                    && !d.unit_inline_targets.contains(&entry)
++            {
+                 continue;
+             }
+             let name = names.get(&entry);
+@@ -556,6 +563,13 @@ fn translate_discovered_reporting(
+             }
+         }
+     }
++    let unit_entry = if d.single_function {
++        let root = funcs.iter().find(|f| d.seed_kinds.get(&f.entry) == Some(&SeedKind::Profile)
++            && f.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))));
++        Some(root.ok_or_else(|| anyhow::anyhow!("no reachable return in demand function"))?.entry)
++    } else {
++        None
++    };
+     let total = funcs.len();
+     if let Some(progress) = &mut progress {
+         progress(PePhase::Lift, total, 0);
+@@ -595,6 +609,17 @@ fn translate_discovered_reporting(
+             opt::optimize(&mut funcs[i], cfg.opt_level);
+         }
+     }
++    if let Some(entry) = unit_entry {
++        const MAX_INLINE_UNIT_IR: usize = 150;
++        funcs.retain(|f| f.entry == entry ||
++            f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>() <= MAX_INLINE_UNIT_IR);
++        for i in crate::inline::inline_leaves(&mut funcs) {
++            if funcs[i].entry == entry {
++                opt::optimize(&mut funcs[i], cfg.opt_level);
++            }
++        }
++        funcs.retain(|f| f.entry == entry);
++    }
+     funcs.sort_by_key(|f| f.entry);
+     report.functions = funcs.len();
+     report.unsupported.sort();
