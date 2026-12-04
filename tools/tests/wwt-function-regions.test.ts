@@ -381,3 +381,91 @@ test("revoking a published loop target during a bundled call resumes the current
         machine.dispose();
     }
 });
+
+test("an inlined PUSH/POP block rechecks both stack pages on every entry", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const leaf = 0x21000;
+        const entry = leaf + 0x40;
+        const memory = machine.guestBytes;
+        const view = new DataView(memory.buffer);
+        // Save and restore four registers, then add EDX into EAX.
+        const group = [0x50, 0x52, 0x51, 0x50, 0x58, 0x59, 0x5a, 0x58, 0x01, 0xd0];
+        memory.set([...group, ...group, ...group, ...group, ...group, 0xc3], leaf);
+        // CALL leaf; DEC ESI; JNZ entry; RET.
+        memory.set([0xe8, 0, 0, 0, 0, 0x4e, 0x75, 0xf8, 0xc3], entry);
+        view.setInt32(entry + 1, leaf - (entry + 5), true);
+        machine.canExecute = pc => pc >= leaf && pc < entry + 9;
+        machine.codeEnd = () => entry + 9;
+        machine.canWriteCode = pc => pc >= 0x51000 && pc < 0x54000;
+        machine.loadModuleSync(compiler.translate(memory.slice(leaf, entry + 9), entry, [], ram,
+            false, 1, false, false, [], false, undefined, false, leaf), "inlined-stack");
+        const cpu = machine.newCpu();
+        const regs = new Uint32Array(memory.buffer, cpu + machine.abi.cpu.GPR, 8);
+        view.setUint32(cpu + machine.abi.cpu.PREEMPT_AT, -1, true);
+        // The PUSH in CALL writes esp-4. Use leaf PUSH addresses below it.
+        for (const [esp, translatedByte] of [[0x52080, 0], [0x52080, 0x52074],
+            [0x53010, 0x52ffc], [0x53010, 0x53004]]) {
+            if (translatedByte) {
+                memory[translatedByte] = 0xc3;
+                machine.loadModuleSync(compiler.translate(memory.slice(translatedByte, translatedByte + 1),
+                    translatedByte, [], ram, false, 0), "stack-page-code");
+                expect(machine.lookup(translatedByte)).not.toBe(0);
+            }
+            regs.set([3, 5, 7, 9, esp, 13, 2, 17]);
+            view.setUint32(esp, machine.stopAddress, true);
+            expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+            expect([...regs]).toEqual([73, 5, 7, 9, esp + 4, 13, 0, 17]);
+            expect([4, 8, 12, 16, 20].map(n => view.getUint32(esp - n, true)))
+                .toEqual([entry + 5, 66, 7, 5, 66]);
+            if (translatedByte) expect(machine.lookup(translatedByte)).toBe(0);
+        }
+    } finally {
+        machine.dispose();
+    }
+});
+
+test("the private table adapter preserves untouched words on normal and early exits", async () => {
+    const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url)).arrayBuffer();
+    const compiler = await WwtCompiler.fromBytes(bytes, true);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const entry = 0x21000;
+        const code = Uint8Array.of(0x89, 0xc8, 0xc3); // MOV EAX, ECX; RET
+        machine.guestBytes.set(code, entry);
+        const wasm = compiler.translate(code, entry, [], ram, false, 1, false, false, [], true, entry);
+        const module = new WebAssembly.Module(wasm);
+        const host = machine as unknown as {
+            installCompiledModule(m: WebAssembly.Module, name: string, allowed: (pc: number) => boolean,
+                image: undefined, staged: boolean, entry: number, unit: boolean): {instance: WebAssembly.Instance};
+        };
+        const {instance} = host.installCompiledModule(module, "compact-leaf", pc => pc === entry,
+            undefined, false, entry, true);
+        const invoke = instance.exports.function_unit as (...args: number[]) => number[];
+        const cpu = machine.newCpu();
+        const view = new DataView(machine.memory.buffer);
+        const abi = machine.abi.cpu;
+        const offsets = [...Array.from({ length: 8 }, (_, i) => abi.GPR + i * 4),
+            abi.FK, abi.FR, abi.FA, abi.FB, abi.FC];
+        const input = [11, 12, 13, 14, stack, 16, 17, 18, 0, 0x203, 21, 22, 23];
+        const ret = entry + 0x100;
+        for (const [expected, budget] of [[ret, 32], [ret + 4, 32], [ret, 1]]) {
+            for (const offset of offsets) view.setUint32(cpu + offset, 0xbad, true);
+            view.setUint32(stack, ret, true);
+            const out = invoke(cpu, ...input, expected, budget, 0);
+            const words = [...input];
+            if (budget > 1) { words[0] = words[1]; words[4] += 4; }
+            expect(out[0]).toBe(budget > 1 ? ret : entry);
+            if (expected === ret && budget > 1) {
+                expect(out.slice(1, -1)).toEqual([0, ...words]);
+            } else {
+                expect(out.slice(1)).toEqual([1, ...Array(14).fill(0)]);
+                expect(offsets.map(offset => view.getUint32(cpu + offset, true))).toEqual(words);
+            }
+        }
+    } finally { machine.dispose(); }
+});
