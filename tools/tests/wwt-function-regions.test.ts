@@ -65,7 +65,8 @@ async function execute(regions: boolean, mode: "loop" | "indirect" | "fault" | "
         };
         prepare();
         let end = machine.run(cpu, caller);
-        expect(machine.translationStats.functionRegions).toBe(Number(regions));
+        // An open CFG without promoted stack words keeps its ordinary entry.
+        expect(machine.translationStats.functionRegions).toBe(0);
         if (mode === "preempt") {
             expect(end).toBe(machine.yieldAddress);
             expect(resume).toBe(nextPage);
@@ -85,7 +86,7 @@ async function execute(regions: boolean, mode: "loop" | "indirect" | "fault" | "
             prepare();
             expect(machine.run(cpu, caller)).toBe(machine.stopAddress);
             expect(machine.lookup(target)).not.toBe(previous);
-            expect(machine.translationStats.functionRegions).toBe(regions ? 2 : 0);
+            expect(machine.translationStats.functionRegions).toBe(0);
             expect(registers[0]).toBe(12);
         }
         return { first, final: state(), resume, paused, faults };
@@ -103,6 +104,13 @@ for (const mode of ["loop", "indirect", "fault", "exception", "preempt", "invali
 test("admitted units chain with private state and exit with the actual RET", async () => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    // Exercise the underlying cross-module ABI independently of the
+    // production profitability policy, which rejects these open regions.
+    const translate = compiler.translate.bind(compiler);
+    compiler.translate = (...args) => {
+        args[11] = false;
+        return translate(...args);
+    };
     const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
     try {
         await machine.init();
@@ -265,6 +273,50 @@ test("nested inline calls preserve RET targets and share source dependencies", a
         machine.invalidateTranslationPages(outer >>> 12, (outer >>> 12) + 1);
         expect(run()).toBe(14);
         expect(observed).toBe(1);
+    } finally {
+        machine.dispose();
+    }
+});
+
+test("guarded public stack entry keeps its ABI across a rejected window", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, ram, 0x40000, 0);
+    try {
+        await machine.init();
+        const leaf = 0x21000, entry = 0x25000;
+        const memory = machine.guestBytes;
+        const view = new DataView(memory.buffer);
+        memory.set([0xe8, 0, 0, 0, 0, 0xc3], entry);
+        view.setInt32(entry + 1, leaf - entry - 5, true);
+        // PUSH ECX; PUSH EDX; POP EAX; POP EBX; RET.
+        memory.set([0x51, 0x52, 0x58, 0x5b, 0xc3], leaf);
+        machine.codeEnd = pc => (pc & -4096) + 32;
+        machine.canExecute = pc => (pc & 4095) < 32 && ((pc & -4096) === leaf || (pc & -4096) === entry);
+        machine.canWriteCode = pc => pc >= 0x54000 && pc < 0x55000;
+        const cpu = machine.newCpu();
+        const regs = new Uint32Array(memory.buffer, cpu + machine.abi.cpu.GPR, 8);
+        const run = (esp: number) => {
+            regs.set([3, 5, 7, 0, esp, 0, 0, 0]);
+            view.setUint32(esp, machine.stopAddress, true);
+            expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+            expect([...regs].slice(0, 5)).toEqual([7, 5, 7, 5, esp + 4]);
+            expect(view.getUint32(esp - 8, true)).toBe(5);
+            expect(view.getUint32(esp - 12, true)).toBe(7);
+        };
+        run(0x53080);
+        expect(machine.translationStats.functionRegions).toBe(1);
+
+        // A live translated byte inside the prospective frame forces the
+        // regular checked stores and invalidates its code owner.
+        const stackCode = 0x54074;
+        memory[stackCode] = 0xc3;
+        machine.loadModuleSync(compiler.translate(memory.subarray(stackCode, stackCode + 1),
+            stackCode, [], ram, false, 0), "stack-page-code");
+        expect(machine.lookup(stackCode)).not.toBe(0);
+        run(0x54080);
+        expect(machine.lookup(stackCode)).toBe(0);
+        expect(machine.translationStats.functionRegions).toBe(1);
     } finally {
         machine.dispose();
     }

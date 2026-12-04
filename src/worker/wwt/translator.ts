@@ -9,6 +9,7 @@ const FLAG_SMC_DEOPT = 1 << 10;
 const FLAG_STAGED_RELAXED_X87 = 1 << 12;
 const FLAG_GUEST_OFFSET = 1 << 13;
 const FLAG_SHARED_STAGED_HELPERS = 1 << 14;
+const FLAG_SELECTIVE_FUNCTION_REGION = 1 << 13; // ABI 11 only, with FLAG_FUNCTION_REGION.
 const FLAG_FUNCTION_REGION = 1 << 15;
 const FLAG_MEM_TRAPS = 1 << 4;
 const FLAG_STRICT_X87 = 1 << 11;
@@ -183,7 +184,7 @@ export class WwtCompiler {
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,
         guestMmio = false, optLevel = 1, relocatedRam = false, sharedStagedHelpers = false,
-        callEntries: number[] = [], explicitMemoryChecks = false, functionEntry?: number): Uint8Array<ArrayBuffer> {
+        callEntries: number[] = [], explicitMemoryChecks = false, functionEntry?: number, selectProfitable = false): Uint8Array<ArrayBuffer> {
         if (relocatedRam && (!this.supportsGuestOffset || this.flatRam || guestMmio)) {
             throw new Error("Relocated guest RAM requires a protected WWT compiler without external MMIO");
         }
@@ -209,7 +210,8 @@ export class WwtCompiler {
             const flags = (callEntries.length || explicitMemoryChecks ? baseFlags & ~FLAG_MEM_TRAPS : baseFlags) | (relocatedRam ? FLAG_GUEST_OFFSET : 0)
                 | (relocatedRam && this.relaxedX87 ? FLAG_STAGED_RELAXED_X87 : 0)
                 | (sharedStagedHelpers ? FLAG_SHARED_STAGED_HELPERS : 0)
-                | (functionEntry === undefined ? 0 : FLAG_FUNCTION_REGION);
+                | (functionEntry === undefined ? 0 : FLAG_FUNCTION_REGION |
+                    (selectProfitable ? FLAG_SELECTIVE_FUNCTION_REGION : 0));
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, base, entries, entryCount,
                 entries + entryCount * 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);

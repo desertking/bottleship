@@ -1,0 +1,256 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 639c750..ef24ed5 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -28,6 +28,7 @@ const FLAG_MEM64: u32 = 8;
+ const FLAG_MEM_TRAPS: u32 = 16;
+ const FLAG_SMC_DEOPT: u32 = 1 << 10;
+ const FLAG_STRICT_X87: u32 = 1 << 11;
++const FLAG_SELECTIVE_FUNCTION_REGION: u32 = 1 << 13;
+ const FLAG_FUNCTION_REGION: u32 = 1 << 15;
+ 
+ #[no_mangle]
+@@ -126,10 +127,11 @@ pub unsafe extern "C" fn wwt_translate(
+             return result(vec![]);
+         }
+         cfg.codegen.function_region = true;
++        cfg.codegen.selective_function_region = flags & FLAG_SELECTIVE_FUNCTION_REGION != 0;
+         cfg.codegen.mem_traps = false;
+         cfg.codegen.osr = false;
+         cfg.inline = false;
+-        cfg.lift.max_blocks = 256;
++        cfg.lift.max_blocks = if cfg.codegen.selective_function_region { 64 } else { 256 };
+     }
+     cfg.codegen.cache_indirect = cfg.codegen.smc_checks && cfg.codegen.smc_deopt
+         && cfg.mode() == wwt::ir::Mode::X86 && !cfg.codegen.mem64;
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 32ba2ac..ced3d37 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -37,13 +37,14 @@ use crate::reducible;
+ mod function_unit;
+ 
+ #[path = "codegen/stack_window.rs"]
+-mod stack_window;
++pub(crate) mod stack_window;
+ 
+ #[derive(Debug, Clone)]
+ pub struct CodegenConfig {
+     pub mem_checks: bool,
+     /// Keep external control-flow exits on the regular dispatcher.
+     pub function_region: bool,
++    pub selective_function_region: bool,
+     /// Fast mode: plain guest loads and stores have no explicit check and
+     /// rely on the engine's bounds trap instead (see `Fun::trap_access`).
+     /// The runtime turns the trap into an access violation at the right
+@@ -77,6 +78,7 @@ impl Default for CodegenConfig {
+         CodegenConfig {
+             mem_checks: true,
+             function_region: false,
++            selective_function_region: false,
+             mem_traps: false,
+             smc_checks: true,
+             smc_deopt: false,
+@@ -486,6 +488,8 @@ impl<'a> ModuleGen<'a> {
+             None
+         };
+ 
++        let public_stack = self.cfg.selective_function_region && stack_window.is_some();
++
+         // Functions.
+         let mut fsec = FunctionSection::new();
+         for &t in &helper_type_idx {
+@@ -502,6 +506,10 @@ impl<'a> ModuleGen<'a> {
+                 fsec.function(unit_type);
+             }
+         }
++        if public_stack {
++            fsec.function(T_FN);
++            fsec.function(T_FN);
++        }
+         module.section(&fsec);
+         self.indirect_sites.declare(&mut module);
+ 
+@@ -547,7 +555,13 @@ impl<'a> ModuleGen<'a> {
+         let mut traps = Vec::new();
+         if self.cfg.function_region {
+             let f = &funcs[0];
+-            if self.cfg.cache_indirect && matches!(f.blocks.as_slice(), [b] if matches!(b.term, Term::Ret(_))) {
++            if let Some(window) = stack_window.as_ref().filter(|_| public_stack) {
++                code.function(&window.public_entry(
++                    self.cfg.guest_limit.unwrap(), self.translated_func_index(4), self.translated_func_index(5),
++                ));
++            } else if self.cfg.selective_function_region
++                || (self.cfg.cache_indirect && matches!(f.blocks.as_slice(), [b] if matches!(b.term, Term::Ret(_))))
++            {
+                 // A caller which fell back to the public ABI can enter a leaf
+                 // directly. Its separate typed slot still carries private state.
+                 let (body, _, traps) = self.gen_function_full(f);
+@@ -586,10 +600,19 @@ impl<'a> ModuleGen<'a> {
+             let (body, _, traps) = self.gen_function_full_with_unit(&specialized, Some(unit_type));
+             debug_assert!(traps.is_empty());
+             code.function(&body);
++            if public_stack {
++                let (ordinary, _, traps) = self.gen_function_full(&funcs[0]);
++                debug_assert!(traps.is_empty());
++                code.function(&ordinary);
++                let (fast, _, traps) = self.gen_function_full(&specialized);
++                debug_assert!(traps.is_empty());
++                code.function(&fast);
++            }
+         }
+         // The entries start after the section's id, size and count.
+         let count = (self.helpers.len() + funcs.len()) as u32
+-            + u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some());
++            + u32::from(self.cfg.function_region) + 2 * u32::from(stack_window.is_some())
++            + 2 * u32::from(public_stack);
+         let entries = module.len()
+             + 1
+             + leb_len(leb_len(count as usize) + code.byte_len())
+@@ -615,6 +638,10 @@ impl<'a> ModuleGen<'a> {
+         if stack_window.is_some() {
+             fnames.append(self.translated_func_index(2), &format!("x86_unit_fallback_{:x}", funcs[0].entry));
+             fnames.append(self.translated_func_index(3), &format!("x86_unit_stack_{:x}", funcs[0].entry));
++            if public_stack {
++                fnames.append(self.translated_func_index(4), &format!("x86_stack_fallback_{:x}", funcs[0].entry));
++                fnames.append(self.translated_func_index(5), &format!("x86_stack_{:x}", funcs[0].entry));
++            }
+         }
+         let mut names = NameSection::new();
+         names.functions(&fnames);
+@@ -1943,7 +1970,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.preempt_at(addr, dirty);
+                 }
+                 self.sync(dirty);
+-                if self.m.cfg.function_region {
++                if self.unit_type.is_some() {
+                     self.code_const(addr);
+                     self.emit(W::Return);
+                     return;
+diff --git a/crates/wwt/src/codegen/stack_window.rs b/crates/wwt/src/codegen/stack_window.rs
+index 343bcbd..89fbf56 100644
+--- a/crates/wwt/src/codegen/stack_window.rs
++++ b/crates/wwt/src/codegen/stack_window.rs
+@@ -26,7 +26,7 @@ impl Access {
+     }
+ }
+ 
+-pub(super) struct StackWindow {
++pub(crate) struct StackWindow {
+     pub min_offset: i32,
+     pub span: u32,
+     pub writes: bool,
+@@ -62,7 +62,7 @@ fn address_value(op: &Op, values: &[Value]) -> Option<Value> {
+ }
+ 
+ impl StackWindow {
+-    pub(super) fn analyze(f: &Function) -> Option<Self> {
++    pub(crate) fn analyze(f: &Function) -> Option<Self> {
+         if f.mode != Mode::X86
+             || f.mem64
+             || f.blocks.len() > 32
+@@ -274,6 +274,19 @@ impl StackWindow {
+ }
+ 
+ impl StackWindow {
++    pub(crate) fn profitable(&self) -> bool {
++        // A lone return load cannot repay the entry range and code-page guard.
++        self.slots.iter().filter(|(offset, _)| *offset < 0).count() >= 2
++    }
++
++    /// Keep the regular ABI when called by ordinary demand modules.
++    pub(super) fn public_entry(&self, limit: u32, fallback: u32, specialized: u32) -> wasm_encoder::Function {
++        self.guarded_entry_with(limit, fallback, specialized, 1, |emit| {
++            emit(super::W::LocalGet(0));
++            emit(super::W::I32Load(super::memarg(super::state_home(ESP).unwrap().0, 2)));
++        })
++    }
++
+     /// Keep the private ABI and choose a body before executing guest code.
+     pub(super) fn guarded_entry(
+         &self,
+@@ -281,20 +294,31 @@ impl StackWindow {
+         fallback: u32,
+         specialized: u32,
+     ) -> wasm_encoder::Function {
+-        use super::{function_unit, memarg, store_map, G_STORE_MAP, NULL_LIMIT, W};
++        use super::{function_unit, W};
++        let esp = 1 + function_unit::STATE.iter().position(|&reg| reg == ESP).unwrap() as u32;
++        self.guarded_entry_with(limit, fallback, specialized, function_unit::PARAMS, |emit| {
++            emit(W::LocalGet(esp));
++        })
++    }
++
++    fn guarded_entry_with(
++        &self,
++        limit: u32,
++        fallback: u32,
++        specialized: u32,
++        params: u32,
++        load_esp: impl FnOnce(&mut dyn FnMut(super::W<'static>)),
++    ) -> wasm_encoder::Function {
++        use super::{memarg, store_map, G_STORE_MAP, NULL_LIMIT, W};
+         use wasm_encoder::{BlockType, ValType};
+ 
+-        let esp = 1 + function_unit::STATE
+-            .iter()
+-            .position(|&reg| reg == ESP)
+-            .unwrap() as u32;
+-        let start = function_unit::PARAMS;
++        let start = params;
+         let mut body = wasm_encoder::Function::new([(1, ValType::I32)]);
+         let mut emit = |inst| {
+             body.instruction(&inst);
+         };
+ 
+-        emit(W::LocalGet(esp));
++        load_esp(&mut emit);
+         emit(W::I32Const(self.min_offset));
+         emit(W::I32Add);
+         emit(W::LocalTee(start));
+@@ -322,7 +346,7 @@ impl StackWindow {
+             emit(W::I32Eqz);
+             emit(W::If(BlockType::Empty));
+         }
+-        for param in 0..function_unit::PARAMS {
++        for param in 0..params {
+             emit(W::LocalGet(param));
+         }
+         emit(W::ReturnCall(specialized));
+@@ -331,7 +355,7 @@ impl StackWindow {
+         }
+         emit(W::End);
+ 
+-        for param in 0..function_unit::PARAMS {
++        for param in 0..params {
+             emit(W::LocalGet(param));
+         }
+         emit(W::ReturnCall(fallback));
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 3c05517..823815c 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -616,10 +616,22 @@ fn translate_discovered_reporting(
+         const MAX_INLINE_UNIT_IR: usize = 150;
+         funcs.retain(|f| f.entry == entry ||
+             f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>() <= MAX_INLINE_UNIT_IR);
++        let root = funcs.iter().find(|f| f.entry == entry).unwrap();
++        let locally_closed = root.blocks.iter().all(|block| matches!(block.term,
++            Term::Jump(_) | Term::Branch { .. } | Term::Ret(_) | Term::Fault { .. }
++            | Term::None | Term::Call { target: CallTarget::Direct(_), .. }));
+         let changed = crate::inline::inline_unit_leaves(&mut funcs, entry);
+         funcs.retain(|f| f.entry == entry);
++        let root = &mut funcs[0];
+         if changed {
+-            opt::optimize(&mut funcs[0], cfg.opt_level);
++            opt::optimize(root, cfg.opt_level);
++        }
++        if cfg.codegen.selective_function_region {
++            let inlined_chain = changed && locally_closed && root.blocks.iter()
++                .all(|block| !matches!(block.term, Term::Call { .. } | Term::Exit(_)));
++            let stack = crate::codegen::stack_window::StackWindow::analyze(root)
++                .is_some_and(|window| window.profitable());
++            anyhow::ensure!(inlined_chain || stack, "demand function has no local call or stack gain");
+         }
+     }
+     funcs.sort_by_key(|f| f.entry);
