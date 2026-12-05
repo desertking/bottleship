@@ -1249,11 +1249,11 @@ export class BottleShipMachine implements WwtMachine {
 
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, cacheOnly = false): Promise<void> {
+        onStatus?: (status: PeAotStatus) => void, cacheOnly = false, refreshOnly = false): Promise<boolean> {
         const guestMmio = this.guestMmio;
         if (this.guestOffset || (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage)))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
-            return;
+            return false;
         }
         const policy = this.wallClock ? "upstream-linked-v1" : fullImage ? "linked-smc-v2" : "page-local-v2";
         const flags = this.compiler.flags(this.guestLimit, guestMmio);
@@ -1288,21 +1288,21 @@ export class BottleShipMachine implements WwtMachine {
             if (await this.installPackagedLatePe(binding, file, name, executable, verifyCurrent,
                 fullImage, warmModeKey, portableModule, cached?.bytes)) {
                 onStatus?.({ phase: "ready", source: "server" });
-                return;
+                return true;
             }
             this.queueLateBoundPe(binding, file, name, executable, verifyCurrent, cached?.seeds ?? profile,
                 fullImage, modeKey, portableModule, cached?.bytes);
             if (!cached) {
                 onStatus?.({ phase: "fallback", reason: "cold-cache" });
-                return;
+                return false;
             }
         }
         if (cacheOnly && !cached) {
             notePeAotLookup(null);
-            return;
+            return false;
         }
         const plan = cacheOnly || portableModule ? "use" : planPeAot(cached?.seeds ?? null, profile, background);
-        notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
+        if (!refreshOnly) notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
         if (background && plan !== "use" &&
             (recorder || typeof globalThis.navigator?.storage?.getDirectory === "function")) {
             // Size the budget by executable bytes, since the packed PE can
@@ -1324,6 +1324,7 @@ export class BottleShipMachine implements WwtMachine {
                 console.warn(`[WWT AOT] ${name} (background): ${String(error)}`);
             });
         }
+        if (refreshOnly) return false;
         let bytes: Uint8Array<ArrayBuffer>;
         if (plan !== "rebuild") {
             bytes = cached!.bytes;
@@ -1332,7 +1333,7 @@ export class BottleShipMachine implements WwtMachine {
         } else {
             if (background) {
                 onStatus?.({ phase: "fallback", reason: "cold-cache" });
-                return;
+                return false;
             }
             const start = performance.now();
             onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
@@ -1348,11 +1349,11 @@ export class BottleShipMachine implements WwtMachine {
         const compiled = portableModule ?? await WebAssembly.compile(bytes);
         if (this.guestMmio !== guestMmio || !verifyCurrent()) {
             onStatus?.({ phase: "fallback", reason: "image-changed" });
-            return;
+            return false;
         }
         if (this.wallClock && fullImage && !this.canLinkUpstreamImage(fullImage)) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
-            return;
+            return false;
         }
         const installing = performance.now();
         const module = this.installCompiledModule(compiled, name, executable, fullImage);
@@ -1363,6 +1364,7 @@ export class BottleShipMachine implements WwtMachine {
             wasmBytes: bytes.length, entries: module.entries };
         console.info("[WWT AOT] " + JSON.stringify(report));
         onStatus?.({ phase: "ready", source });
+        return true;
     }
 
     private peEntries(module: WebAssembly.Module, name: string): Uint32Array {

@@ -741,12 +741,15 @@ export class WwtCpu {
             && !this.machine.physxActive() && !flags.__wwtPhysx && !flags.__wwtOpcodeAabb
             && (globalThis as { __wwtPeAot?: boolean }).__wwtPeAot !== false && !this.machine.hotBlocks) {
             const generation = this.peAotGeneration;
+            const installed = (globalThis as { __wwtEarlyPeCache?: boolean }).__wwtEarlyPeCache !== false
+                && await this.preparePeImage(name, base, size, file, true, true);
+            if (installed && cacheOnly) return;
             const ready = this.waitForBackgroundPeAot();
             this.peImageQueue = this.peImageQueue.then(async () => {
                 await ready;
                 await new Promise<void>(resolve => setTimeout(resolve, 0));
                 if (this.peAotGeneration === generation) {
-                    await this.preparePeImage(name, base, size, file, cacheOnly, true);
+                    await this.preparePeImage(name, base, size, file, cacheOnly, true, installed);
                 }
             });
             return;
@@ -755,7 +758,7 @@ export class WwtCpu {
     }
 
     private async preparePeImage(name: string, base: number, size: number, file: Uint8Array,
-        cacheOnly: boolean, background = false): Promise<void> {
+        cacheOnly: boolean, background = false, refreshOnly = false): Promise<boolean> {
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -767,10 +770,10 @@ export class WwtCpu {
         const opcodeAabbMachine = (globalThis as { __wwtOpcodeAabb?: boolean }).__wwtOpcodeAabb === true
             && this.machine instanceof BottleShipMachine && !this.machine.opcodeAabbStats?.active
             ? this.machine : undefined;
-        if (!aotEnabled && !hot && !opcodeAabbMachine) return;
-        if (this.machine.guestOffset || base < 0 || size <= 0 || base + size > this.mem8.length) return;
+        if (!aotEnabled && !hot && !opcodeAabbMachine) return false;
+        if (this.machine.guestOffset || base < 0 || size <= 0 || base + size > this.mem8.length) return false;
         const ranges = this.moduleRanges.filter(range => range.start >= base && range.end <= base + size);
-        if (ranges.length === 0) return;
+        if (ranges.length === 0) return false;
         const reportFailure = (error: unknown) => console.warn(`[WWT AOT] ${name}: ${String(error)}`);
         const generation = this.peAotGeneration;
         let onStatus: ((status: PeAotStatus) => void) | undefined;
@@ -784,22 +787,22 @@ export class WwtCpu {
         }
         try {
             const digest = await sha256Hex(file);
-            if (this.peAotGeneration !== generation) return;
+            if (this.peAotGeneration !== generation) return false;
             hot?.addImage(file, digest, base, size);
-            if (!aotEnabled) return;
+            if (!aotEnabled) return false;
             const executable = (pc: number) => ranges.some(range => range.start <= pc && pc < range.end);
             const saved = selector === "learn" ? [] : await peProfileEntries(digest, base, size, this.machine.warmProfile?.(digest));
             // Keep the canonical RVA order and leave obsolete, non-executable entries
             // out of the cache key for the current image.
             const profile = defaultFast ? saved.filter(executable) : saved;
-            if (this.peAotGeneration !== generation) return;
+            if (this.peAotGeneration !== generation) return false;
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);
-            if (!learnOnly && fast && options.__wwtPeAotLinkage === "page-local") return;
+            if (!learnOnly && fast && options.__wwtPeAotLinkage === "page-local") return false;
             if (learnOnly || (defaultFast && hasOpfs)) {
                 this.profileRecorder ??= new PeProfileRecorder();
                 this.profileRecorder.watch(digest, base, ranges);
             }
-            if (learnOnly) return;
+            if (learnOnly) return false;
             const publish = cacheOnly || background ? undefined : this.beginPeAot?.(name);
             if (publish) {
                 onStatus = status => {
@@ -810,16 +813,17 @@ export class WwtCpu {
             const packed = packMappedPe(this.mem8.subarray(base, base + size), file, base);
             const linkage = fast ? "full" : (options.__wwtPeAotLinkage ?? (selector === "auto" ? "full" : "page-local"));
             const imageBounds = linkage === "full" ? { base, end: base + size, executableRanges: ranges } : undefined;
-            await this.machine.loadPeAot(packed, name, executable, () => {
+            return await this.machine.loadPeAot(packed, name, executable, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus, cacheOnly);
+            }, profile, imageBounds, onStatus, cacheOnly, refreshOnly);
         } catch (error) {
             reportFailure(error);
             onStatus?.(error instanceof PeAotCompileTimeoutError
                 ? { phase: "fallback", reason: "timeout", budgetMs: error.budgetMs }
                 : { phase: "fallback", reason: "error" });
+            return false;
         }
     }
 

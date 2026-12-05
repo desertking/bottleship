@@ -41,6 +41,7 @@ export class PeProfileRecorder {
 
     watch(hash: string, base: number, ranges: CodeRange[]): void {
         if (!this.seen.has(hash)) this.seen.set(hash, new Set());
+        if (this.ranges.some(range => range.hash === hash && range.base === base)) return;
         for (const range of ranges) this.ranges.push({ ...range, hash, base });
     }
 
