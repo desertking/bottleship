@@ -22,7 +22,7 @@ type X87Import = (cpu: number, op: number, cw: number, aLo: bigint, aHi: number,
 
 // @transient(immutable Wasm adapter shared by compiler instances)
 let x87Bridge: WebAssembly.Module | undefined;
-const HEAP_LIMIT = 2 * 1024 ** 3;
+const HEAP_LIMIT = 3.75 * 1024 ** 3;
 const HEAP_STEP = 64 << 20;
 const HEAP_MIN_STEP = 16 << 20;
 
