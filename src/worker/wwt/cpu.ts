@@ -741,15 +741,23 @@ export class WwtCpu {
             && !this.machine.physxActive() && !flags.__wwtPhysx && !flags.__wwtOpcodeAabb
             && (globalThis as { __wwtPeAot?: boolean }).__wwtPeAot !== false && !this.machine.hotBlocks) {
             const generation = this.peAotGeneration;
-            const installed = (globalThis as { __wwtEarlyPeCache?: boolean }).__wwtEarlyPeCache !== false
-                && await this.preparePeImage(name, base, size, file, true, true);
+            const early = (globalThis as { __wwtEarlyPeCache?: boolean }).__wwtEarlyPeCache !== false;
+            let pristine: Uint8Array<ArrayBuffer> | undefined;
+            try {
+                if (early && base >= 0 && size > 0 && base + size <= this.mem8.length) {
+                    pristine = packMappedPe(this.mem8.subarray(base, base + size), file, base);
+                }
+            } catch {
+                pristine = undefined;
+            }
+            const installed = early && await this.preparePeImage(name, base, size, file, true, true, false, pristine);
             if (installed && cacheOnly) return;
             const ready = this.waitForBackgroundPeAot();
             this.peImageQueue = this.peImageQueue.then(async () => {
                 await ready;
                 await new Promise<void>(resolve => setTimeout(resolve, 0));
                 if (this.peAotGeneration === generation) {
-                    await this.preparePeImage(name, base, size, file, cacheOnly, true, installed);
+                    await this.preparePeImage(name, base, size, file, cacheOnly, true, installed, pristine);
                 }
             });
             return;
@@ -758,7 +766,7 @@ export class WwtCpu {
     }
 
     private async preparePeImage(name: string, base: number, size: number, file: Uint8Array,
-        cacheOnly: boolean, background = false, refreshOnly = false): Promise<boolean> {
+        cacheOnly: boolean, background = false, refreshOnly = false, pristine?: Uint8Array<ArrayBuffer>): Promise<boolean> {
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -810,7 +818,7 @@ export class WwtCpu {
                 };
                 onStatus({ phase: "lookup" });
             }
-            const packed = packMappedPe(this.mem8.subarray(base, base + size), file, base);
+            const packed = pristine ?? packMappedPe(this.mem8.subarray(base, base + size), file, base);
             const linkage = fast ? "full" : (options.__wwtPeAotLinkage ?? (selector === "auto" ? "full" : "page-local"));
             const imageBounds = linkage === "full" ? { base, end: base + size, executableRanges: ranges } : undefined;
             return await this.machine.loadPeAot(packed, name, executable, () => {

@@ -765,3 +765,64 @@ test.each([true, false])("a windowed PE reuses its local translation before the 
         else Reflect.deleteProperty(globalThis, "navigator");
     }
 });
+
+test("a deferred PE compile is keyed by the image at load time", async () => {
+    const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const options = globalThis as { __wwtPeAot?: boolean | string };
+    const oldMode = options.__wwtPeAot;
+    class CompilingWorker {
+        onmessage?: (event: { data: { type: "done"; wasm: Uint8Array<ArrayBuffer> } }) => void;
+        postMessage(request: PeAotCompileRequest): void {
+            const compiler = WwtCompiler.fromAbi11Module(request.module, request.cacheId);
+            const wasm = compiler.translatePe(request.file, request.profile, request.guestLimit, false, false);
+            queueMicrotask(() => this.onmessage?.({ data: { type: "done", wasm } }));
+        }
+        terminate(): void {}
+    }
+    try {
+        installFakeOpfs();
+        delete options.__wwtPeAot;
+        Object.defineProperty(globalThis, "Worker", { configurable: true, value: CompilingWorker });
+        const ramSize = 4 << 20;
+        const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+        const wasm = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();
+        const base = 0x90000, entry = base + 0x1000;
+        const file = minimalPe(0x1000);
+        new DataView(file.buffer).setUint16(0x58 + 0x44, 2, true);
+        file.set([0xc3], 0x200);
+        const start = async () => {
+            const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, true), ramSize);
+            await host.init();
+            const cpuState = host.nativeAlloc(4096, 4096);
+            const hooks = await installWwtHypercall(host, ramSize, cpuState, {
+                hypercall: await wasm("wwt-hypercall.wasm"), d3d9Arena: await wasm("wwt-d3d9-arena.wasm"),
+            });
+            const core = new WwtCpu(host, ramSize, hooks, cpuState);
+            core.setCodePermissionReader(() => true);
+            core.reset();
+            core.mem8.set(file.subarray(0x200), entry);
+            core.registerCodeRange(entry, base + 0x3000, false);
+            return { host, core };
+        };
+        const first = await start();
+        await first.core.registerPeImage("window.exe", base, 0x3000, file, false, true);
+        expect(first.host.lookup(entry)).toBe(0);
+        first.core.mem8[base + 0x2800] = 0x5a;
+        first.core.startBackgroundPeAot();
+        for (let i = 0; i < 50 && first.core.getTranslationStats().peAotCache.writes === 0; i++) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+            await first.host.settlePeAotWrites();
+        }
+        const second = await start();
+        await second.core.registerPeImage("window.exe", base, 0x3000, file, false, true);
+        expect(second.host.lookup(entry) > 0).toBe(true);
+    } finally {
+        if (oldMode === undefined) delete options.__wwtPeAot;
+        else options.__wwtPeAot = oldMode;
+        if (previousWorker) Object.defineProperty(globalThis, "Worker", previousWorker);
+        else Reflect.deleteProperty(globalThis, "Worker");
+        if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
+});
