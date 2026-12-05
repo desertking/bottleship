@@ -21,20 +21,26 @@ interface CompilerWorker {
     pending?: (result: DemandCompileResult) => void;
 }
 
+const MAX_QUEUED_JOBS = 64;
+
 /** Each worker owns its compiler heap and holds at most one speculative region. */
 export class WwtDemandCompiler {
     private readonly workers: CompilerWorker[] = [];
+    private readonly queue: [DemandCompileJob, (result: DemandCompileResult) => void][] = [];
 
-    constructor(compiler: WwtCompiler) {
-        const count = Math.min(2, Math.max(0, (globalThis.navigator?.hardwareConcurrency ?? 2) - 2));
+    constructor(compiler: WwtCompiler, createWorker: () => Worker = () =>
+        new Worker(new URL("./demand-compiler.worker.ts", import.meta.url), { type: "module" }),
+        count = Math.min(2, Math.max(0, (globalThis.navigator?.hardwareConcurrency ?? 2) - 2))) {
         for (let i = 0; i < count; i++) {
             try {
-                const worker = new Worker(new URL("./demand-compiler.worker.ts", import.meta.url), { type: "module" });
+                const worker = createWorker();
                 const slot: CompilerWorker = { worker };
                 worker.onmessage = ({ data }: MessageEvent<DemandCompileResult>) => {
                     const complete = slot.pending;
                     slot.pending = undefined;
                     complete?.(data);
+                    const next = this.queue.pop();
+                    if (next) this.post(slot, ...next);
                 };
                 worker.onerror = worker.onmessageerror = () => {
                     worker.terminate();
@@ -55,9 +61,20 @@ export class WwtDemandCompiler {
     get available(): boolean { return this.workers.length > 0; }
     get hasIdleWorker(): boolean { return this.workers.some(slot => !slot.pending); }
 
+    get queued(): number { return this.queue.length; }
+
     submit(job: DemandCompileJob, complete: (result: DemandCompileResult) => void): void {
         const slot = this.workers.find(candidate => !candidate.pending);
-        if (!slot) return;
+        if (slot) {
+            this.post(slot, job, complete);
+            return;
+        }
+        if (!this.workers.length) return;
+        if (this.queue.length >= MAX_QUEUED_JOBS) this.queue.shift();
+        this.queue.push([job, complete]);
+    }
+
+    private post(slot: CompilerWorker, job: DemandCompileJob, complete: (result: DemandCompileResult) => void): void {
         slot.pending = complete;
         try {
             slot.worker.postMessage(job);
@@ -68,6 +85,7 @@ export class WwtDemandCompiler {
     }
 
     dispose(): void {
+        this.queue.length = 0;
         for (const slot of this.workers) {
             slot.pending = undefined;
             slot.worker.terminate();

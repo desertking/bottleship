@@ -167,7 +167,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
-        functionRegionAttempts: 0, functionRegions: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -832,7 +832,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.wallClock && typeof Worker === "function") this.demandCompiler ??= new WwtDemandCompiler(this.compiler);
     }
 
-    private installBackgroundDemand(address: number, code: Uint8Array, result: DemandCompileResult): void {
+    private installBackgroundDemand(address: number, code: Uint8Array, result: DemandCompileResult, foregroundSlot?: number): void {
         const stats = this.translationStats;
         if (!result.module) {
             stats.demandPoolFailed++;
@@ -854,13 +854,15 @@ export class BottleShipMachine implements WwtMachine {
                 if (pc < address || pc >= end || !(this.canExecute?.(pc) ?? true)) return;
                 if (!this.lookup(pc)) missing++;
             }
-            // Foreground translations may already cover every entry when the worker replies.
-            if (!missing) return;
+            const replace = foregroundSlot !== undefined && this.lookup(address) === foregroundSlot ? address : undefined;
+            if (!missing && replace === undefined) return;
             for (let i = 0; i < code.length; i++) {
                 if (this.guestBytes[address + i] !== code[i]) return;
             }
-            this.installCompiledModule(result.module, address.toString(16), undefined, undefined, true, address);
+            this.installCompiledModule(result.module, address.toString(16), undefined, undefined, true, address,
+                false, replace);
             stats.demandPoolInstalled++;
+            if (replace !== undefined) stats.demandPoolReplaced++;
             stats.demandPoolEntries += missing;
         } catch {
             stats.demandPoolFailed++;
@@ -1218,11 +1220,12 @@ export class BottleShipMachine implements WwtMachine {
             } else {
                 this.translationStats.reusedDemandModules++;
             }
-            if (wasm && foreground && pool?.hasIdleWorker) {
+            if (wasm && foreground && pool?.available) {
                 const snapshot = code.slice();
+                const foregroundSlot = this.lookup(address);
                 this.translationStats.demandPoolSubmitted++;
                 pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
-                    result => this.installBackgroundDemand(address, snapshot, result));
+                    result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
             }
             break;
         }
@@ -1469,7 +1472,8 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
-        fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number, functionRegion = false): WwtModule & { entries: number } {
+        fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number, functionRegion = false,
+        replaceEntry?: number): WwtModule & { entries: number } {
         if (this.guestOffset && !WebAssembly.Module.imports(module).some(entry =>
             entry.module === "env" && entry.name === "guest_offset" && entry.kind === "global")) {
             throw new Error(`WWT module ${name} does not support relocated guest RAM`);
@@ -1550,7 +1554,7 @@ export class BottleShipMachine implements WwtMachine {
         const traps = this.abi.traps_section && WebAssembly.Module.customSections(module, this.abi.traps_section)[0];
         if (traps) this.traps?.register(map.subarray(1), traps);
         for (let i = 1; i < map.length; i++) {
-            if (!keepExisting || !this.lookup(map[i])) this.installEntry(map[i], base + i - 1);
+            if (!keepExisting || map[i] === replaceEntry || !this.lookup(map[i])) this.installEntry(map[i], base + i - 1);
         }
         if (demandSource?.size && map[0]) {
             const translation = { source: demandSource, entries: map.subarray(1), firstSlot: base, functionRegion };
