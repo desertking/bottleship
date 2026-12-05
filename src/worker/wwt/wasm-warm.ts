@@ -64,7 +64,9 @@ function readImports(bytes: Uint8Array): ImportEntry[] {
     return entries;
 }
 
+// @transient(scratch memory of the pool worker that warms compiled modules)
 let scratchMemory: WebAssembly.Memory | undefined;
+// @transient(sharing mode of the scratch memory)
 let scratchShared = false;
 
 export function warmModule(module: WebAssembly.Module, bytes: Uint8Array): number {
