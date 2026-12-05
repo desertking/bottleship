@@ -1,5 +1,6 @@
 import type { DemandCompileJob, DemandCompileResult } from "./demand-compiler";
 import { WwtCompiler } from "./translator";
+import { warmModule } from "./wasm-warm";
 
 // @transient(worker-local translator for the current emulation session)
 let compiler: WwtCompiler;
@@ -16,8 +17,9 @@ self.onmessage = ({ data }: MessageEvent<DemandCompileJob | {
     try {
         const wasm = compiler.translate(data.code, data.address, data.known, data.guestLimit, false, data.opt);
         const translated = performance.now();
-        result = { module: new WebAssembly.Module(wasm), translateMs: translated - started,
-            compileMs: performance.now() - translated };
+        const module = new WebAssembly.Module(wasm);
+        warmModule(module, wasm);
+        result = { module, translateMs: translated - started, compileMs: performance.now() - translated };
     } catch {
         result = {};
     }
