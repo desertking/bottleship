@@ -153,6 +153,7 @@ type CounterSnapshot = {
 };
 
 let windowBaseline: CounterSnapshot | null = null;
+// @transient(harness fault counter baseline for one measurement window; holds no guest state)
 let faultBaseline: { memTraps: number; guestFaults: number } | null = null;
 const readFaults = () => {
     const stats = (cpu() as { getTranslationStats?: () => { memTraps?: number; guestFaults?: number } } | null)?.getTranslationStats?.();
