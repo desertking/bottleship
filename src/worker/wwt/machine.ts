@@ -170,6 +170,9 @@ export class BottleShipMachine implements WwtMachine {
         functionRegionAttempts: 0, functionRegions: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
+        memTraps: 0, guestFaults: 0,
+        /** Guest EIPs of engine bounds traps (Wasm trap path), at most 64 distinct sites. */
+        memTrapSites: {} as Record<string, number>,
     };
     private readonly demandReuse?: WwtDemandReuse;
     private demandCompiler?: WwtDemandCompiler;
@@ -461,6 +464,7 @@ export class BottleShipMachine implements WwtMachine {
             this.restartAfterSmc = eip >>> 0;
             return this.yieldAddress;
         }
+        this.translationStats.guestFaults++;
         const next = this.onFault?.(cpu, fault, eip >>> 0, info >>> 0);
         if (next === undefined) throw new Error(`Unhandled WWT exception 0x${(code >>> 0).toString(16)} at 0x${(eip >>> 0).toString(16)}`);
         if (wroteCode && next !== this.yieldAddress && next !== this.stopAddress) {
@@ -1707,6 +1711,9 @@ export class BottleShipMachine implements WwtMachine {
                 } catch (error) {
                     const site = this.traps?.find(error);
                     if (!site) throw error;
+                    this.translationStats.memTraps++;
+                    const sites = this.translationStats.memTrapSites, key = "0x" + (site.eip >>> 0).toString(16);
+                    if (key in sites || Object.keys(sites).length < 64) sites[key] = (sites[key] ?? 0) + 1;
                     if (savedDepth !== undefined) this.words[depthWord] = savedDepth;
                     this.words[(cpu + this.abi.cpu.EIP) >>> 2] = site.eip;
                     const fault = (site.flags & this.abi.trap!.WRITE)

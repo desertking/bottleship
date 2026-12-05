@@ -1,0 +1,237 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 739b9fa..aba9d00 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -923,6 +923,10 @@ struct FnGen<'g, 'a> {
+     tmp_map: u32,
+     tmp_i32b: u32,
+     smc_store_i32: Option<u32>,
++    sg_sites: Vec<Option<(usize, Option<(u32, u32)>)>>,
++    sg_cur: Option<(usize, Option<(u32, u32)>)>,
++    sg_locals: Vec<u32>,
++    sg_live: Vec<bool>,
+     tmp_i64: u32,
+     tmp_i64b: u32,
+     x87_locals: Option<x87::Locals>,
+@@ -1003,6 +1007,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             tmp_map: 0,
+             tmp_i32b: 0,
+             smc_store_i32: None,
++            sg_sites: vec![],
++            sg_cur: None,
++            sg_locals: vec![],
++            sg_live: vec![],
+             tmp_i64: 0,
+             tmp_i64b: 0,
+             x87_locals: None,
+@@ -2233,6 +2241,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.cur_block = b;
+         self.x87_prepare_block(blk);
+         let deferred = if stack.is_some() { vec![false; blk.insts.len()] } else { self.stackify(blk, defer_condition) };
++        if stack.is_some() {
++            self.sg_sites.clear();
++            self.sg_sites.resize(blk.insts.len(), None);
++        } else {
++            self.plan_store_groups(b);
++        }
+         let mut accesses = stack.into_iter().flat_map(|w| w.stack_accesses.iter().copied()).peekable();
+         let mut slots = std::collections::BTreeMap::new();
+         let mut last_write = std::collections::BTreeMap::new();
+@@ -2278,7 +2292,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.pending
+                     .push((inst.dst.unwrap(), inst.clone(), trace[k]));
+             } else {
++                self.sg_cur = self.sg_sites[k];
+                 self.inst(inst, trace[k]);
++                self.sg_cur = None;
+             }
+             if let Some(d) = inst.dst {
+                 // Facts and aliases about the old value of `d` are void.
+@@ -2646,6 +2662,125 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     /// 64-bit addresses (x86-64 code, or a 64-bit memory) have no fast
+     /// path: the map covers only the guest region, so the address is
+     /// checked first, then the map's CODE bit.
++    fn plan_store_groups(&mut self, b: BlockId) {
++        struct Group {
++            root: V,
++            base: u32,
++            lo: i64,
++            hi: i64,
++            members: Vec<usize>,
++        }
++        let f = self.f;
++        let insts = &f.blocks[b as usize].insts;
++        self.sg_sites.clear();
++        self.sg_sites.resize(insts.len(), None);
++        self.sg_live.iter_mut().for_each(|l| *l = false);
++        if !self.m.cfg.smc_checks || self.smc_pending.is_none() || self.mem64() {
++            return;
++        }
++        let mut alias: HashMap<V, (V, u32)> = HashMap::new();
++        let mut open: Vec<Group> = vec![];
++        let mut done: Vec<Group> = vec![];
++        for (k, inst) in insts.iter().enumerate() {
++            match &inst.op {
++                Op::Store { addr, mem, .. }
++                    if mem.space != Space::Native && !mem.atomic && f.ty(*addr) == Ty::I32 =>
++                {
++                    let (root, c) = alias.get(addr).copied().unwrap_or((*addr, 0));
++                    let off = c.wrapping_add(mem.offset);
++                    let size = i64::from(mem.size);
++                    let mut placed = false;
++                    if let Some(i) = open.iter().position(|g| g.root == root) {
++                        let g = &mut open[i];
++                        let rel = i64::from(off.wrapping_sub(g.base) as i32);
++                        let (lo, hi) = (g.lo.min(rel), g.hi.max(rel + size));
++                        if hi - lo <= 4096 {
++                            g.lo = lo;
++                            g.hi = hi;
++                            g.members.push(k);
++                            placed = true;
++                        } else {
++                            done.push(open.swap_remove(i));
++                        }
++                    }
++                    if !placed {
++                        open.push(Group { root, base: off, lo: 0, hi: size, members: vec![k] });
++                    }
++                }
++                Op::Const(_) | Op::Copy(_) | Op::Bin(..) | Op::Un(..) | Op::Select { .. } |
++                Op::Load { .. } | Op::Cond(_) | Op::Eflags | Op::X87(..) | Op::X87Round24 { .. } |
++                Op::RoundIntegral { .. } | Op::Math { .. } | Op::Vec(..) | Op::SmcBarrier(_) => {}
++                Op::Store { mem, .. } if mem.space == Space::Native && !mem.atomic => {}
++                _ => done.append(&mut open),
++            }
++            if let Some(d) = inst.dst {
++                let mut i = 0;
++                while i < open.len() {
++                    if open[i].root == d {
++                        done.push(open.swap_remove(i));
++                    } else {
++                        i += 1;
++                    }
++                }
++                alias.retain(|_, &mut (r, _)| r != d);
++                alias.remove(&d);
++                let src = match inst.op {
++                    Op::Copy(x) => Some((x, 0)),
++                    Op::Bin(BinOp::I32Add, x, y) => {
++                        match (self.const_of[y as usize], self.const_of[x as usize]) {
++                            (Some(c), _) => Some((x, c)),
++                            (None, Some(c)) => Some((y, c)),
++                            _ => None,
++                        }
++                    }
++                    _ => None,
++                };
++                if let Some((x, c)) = src {
++                    if x != d && f.ty(x) == Ty::I32 && f.ty(d) == Ty::I32 {
++                        let (r, c0) = alias.get(&x).copied().unwrap_or((x, 0));
++                        if r != d {
++                            alias.insert(d, (r, c0.wrapping_add(c)));
++                        }
++                    }
++                }
++            }
++        }
++        done.append(&mut open);
++        done.retain(|g| g.members.len() >= 2);
++        done.sort_by_key(|g| g.members[0]);
++        for (slot, g) in done.iter().enumerate() {
++            if self.sg_locals.len() <= slot {
++                let l = self.new_local(ValType::I32);
++                self.sg_locals.push(l);
++                self.sg_live.push(false);
++            }
++            let span = (g.lo as i32 as u32, (g.hi - 1) as i32 as u32);
++            for (n, &k) in g.members.iter().enumerate() {
++                self.sg_sites[k] = Some((slot, if n == 0 { Some(span) } else { None }));
++            }
++        }
++    }
++
++    fn store_group_lookup(&mut self, v: V, off: u32, flag: u32, span: (u32, u32)) {
++        let addr = self.local_of[v as usize];
++        for d in [span.0, span.1] {
++            self.emit(W::LocalGet(addr));
++            let o = off.wrapping_add(d);
++            if o != 0 {
++                self.emit(W::I32Const(o as i32));
++                self.emit(W::I32Add);
++            }
++            self.emit(W::I32Const(12));
++            self.emit(W::I32ShrU);
++            let t = self.native_table(G_STORE_MAP);
++            self.emit(W::I32Load8U(memarg(t, 0)));
++        }
++        self.emit(W::I32Or);
++        self.emit(W::I32Const(store_map::CODE as i32));
++        self.emit(W::I32And);
++        self.emit(W::LocalSet(flag));
++    }
++
+     fn check_store(&mut self, v: V, off: u32, covered: bool, dirty: StateMask, eip: u64) {
+         let (mem, smc) = (self.m.cfg.mem_checks, self.m.cfg.smc_checks);
+         let plain = mem && !covered;
+@@ -2709,12 +2844,49 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     }
+ 
+     fn check_smc_write(&mut self, addr: V, mem: &Mem, value: Option<(u32, u32)>) {
++        let site = self.sg_cur.take();
++        if self.smc_pending.is_none() || mem.space == Space::Native {
++            return;
++        }
++        let mut gate = None;
++        if let Some((slot, lead)) = site {
++            if self.f.ty(addr) == Ty::I32 && !self.mem64() {
++                let flag = self.sg_locals[slot];
++                if let Some(span) = lead {
++                    gate = Some((flag, Some(span)));
++                    self.sg_live[slot] = true;
++                } else if self.sg_live[slot] {
++                    gate = Some((flag, None));
++                }
++            }
++        }
++        self.check_smc_write_unchanged(addr, mem, value, gate);
++    }
++
++    fn check_smc_write_unchanged(&mut self, addr: V, mem: &Mem, value: Option<(u32, u32)>,
++                                 gate: Option<(u32, Option<(u32, u32)>)>) {
+         let Some(pending) = self.smc_pending else { return };
+         if mem.space == Space::Native {
+             return;
+         }
+-        self.code_writable();
+-        self.emit(W::If(BlockType::Empty));
++        match gate {
++            None => {
++                self.code_writable();
++                self.emit(W::If(BlockType::Empty));
++            }
++            Some((flag, Some(span))) => {
++                self.code_writable();
++                self.emit(W::LocalTee(flag));
++                self.emit(W::If(BlockType::Empty));
++                self.store_group_lookup(addr, mem.offset, flag, span);
++                self.emit(W::LocalGet(flag));
++                self.emit(W::If(BlockType::Empty));
++            }
++            Some((flag, None)) => {
++                self.emit(W::LocalGet(flag));
++                self.emit(W::If(BlockType::Empty));
++            }
++        }
+         let at = self.tmp_i32b;
+         let addr = self.addr_local(addr);
+         self.emit(W::LocalGet(addr));
+@@ -2768,6 +2940,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         }
+         self.emit(W::End);
+         self.emit(W::End);
++        if matches!(gate, Some((_, Some(_)))) {
++            self.emit(W::End);
++        }
+     }
+ 
+     /// Pushes `cpu.CODE_WRITABLE`.

@@ -1,0 +1,849 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 2da8082..51bf415 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -47,6 +47,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     cfg.lift.mem_checks = mc;
+     cfg.codegen.mem_checks = mc;
+     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
++    cfg.lift.x87_cold_sync = mc;
+     cfg.lift.smc_checks = sc;
+     cfg.codegen.smc_checks = sc;
+     cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 8bb8959..feaf98d 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -206,6 +206,13 @@ impl<'a> ModuleGen<'a> {
+                     }
+                 }
+                 for inst in &b.insts {
++                    if matches!(inst.op, Op::X87Round24 { .. }) {
++                        for h in [Helper::Round24Bounded, Helper::Round24Unbounded] {
++                            if !helpers.contains(&h) {
++                                helpers.push(h);
++                            }
++                        }
++                    }
+                     if let Op::CallHelper(h, _) = &inst.op {
+                         if *h == Helper::EvalCond64 && !helpers.contains(&Helper::Eflags64) {
+                             helpers.push(Helper::Eflags64);
+@@ -911,6 +918,9 @@ struct FnGen<'g, 'a> {
+     tmp_map: u32,
+     tmp_i32b: u32,
+     smc_store_i32: Option<u32>,
++    x87_sync: Vec<(V, Vec<X87Sync>, Option<V>)>,
++    x87_cold: Option<(Vec<X87Sync>, Option<V>)>,
++    x87_next: Option<(Vec<X87Sync>, Option<V>)>,
+     sg_sites: Vec<Option<(usize, Option<(u32, u32)>)>>,
+     sg_cur: Option<(usize, Option<(u32, u32)>)>,
+     sg_locals: Vec<u32>,
+@@ -995,6 +1005,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             tmp_map: 0,
+             tmp_i32b: 0,
+             smc_store_i32: None,
++            x87_sync: vec![],
++            x87_cold: None,
++            x87_next: None,
+             sg_sites: vec![],
+             sg_cur: None,
+             sg_locals: vec![],
+@@ -2482,6 +2495,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             self.emit(W::LocalGet(self.tmp_i64b));
+             self.emit(W::I32WrapI64);
+             self.emit(W::LocalSet(self.tmp_i32b));
++            if let Some(sync) = self.x87_cold.clone() {
++                self.emit_x87_sync(&sync);
++            }
+             self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+             self.emit(W::End);
+             return;
+@@ -2497,10 +2513,87 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.guest_check_value();
+         self.emit(W::I32GtU);
+         self.emit(W::If(BlockType::Empty));
++        if let Some(sync) = self.x87_cold.clone() {
++            self.emit_x87_sync(&sync);
++        }
+         self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+         self.emit(W::End);
+     }
+ 
++    fn has_x87_sync(&self, load: Option<V>) -> bool {
++        load.is_some_and(|l| self.x87_sync.iter().any(|(v, ..)| *v == l))
++    }
++
++    fn take_x87_sync(&mut self, load: Option<V>) -> Option<(Vec<X87Sync>, Option<V>)> {
++        let load = load?;
++        let k = self.x87_sync.iter().position(|(l, ..)| *l == load)?;
++        let (_, stores, top) = self.x87_sync.swap_remove(k);
++        Some((stores, top))
++    }
++
++    /// The x87 writes a load's fault path owes the guest, including TOP in
++    /// its local (written back by the fault block) and in memory.
++    fn emit_x87_sync(&mut self, sync: &(Vec<X87Sync>, Option<V>)) {
++        let (stores, top) = sync;
++        for store in stores {
++            match *store {
++                X87Sync::At { addr, val, mem } => {
++                    self.get(addr);
++                    self.get(val);
++                    self.emit(store_instr(self.f.ty(val), &mem, false));
++                }
++                X87Sync::Status { .. } => {}
++                X87Sync::Slot { phys, val, mem } => {
++                    self.emit(W::LocalGet(0));
++                    self.get(phys);
++                    self.emit(W::I32Const(mem.size.trailing_zeros() as i32));
++                    self.emit(W::I32Shl);
++                    self.emit(W::I32Add);
++                    let ty = match val {
++                        Some(v) => {
++                            self.get(v);
++                            self.f.ty(v)
++                        }
++                        None => {
++                            self.emit(W::I32Const(0));
++                            Ty::I32
++                        }
++                    };
++                    self.emit(store_instr(ty, &mem, false));
++                }
++            }
++        }
++        let status: Vec<(u32, V)> = stores.iter().filter_map(|s| match *s {
++            X87Sync::Status { mask, bits } => Some((mask, bits)),
++            _ => None,
++        }).collect();
++        if !status.is_empty() && self.local_of[FPU_SW as usize] != UNASSIGNED {
++            let all = status.iter().fold(0, |m, (mask, _)| m | mask);
++            self.emit(W::LocalGet(0));
++            self.get(FPU_SW);
++            self.emit(W::I32Const((!all & 0xffff) as i32));
++            self.emit(W::I32And);
++            for &(mask, bits) in &status {
++                self.get(bits);
++                self.emit(W::I32Const(mask as i32));
++                self.emit(W::I32And);
++                self.emit(W::I32Or);
++            }
++            let sw = self.local_of[FPU_SW as usize];
++            self.emit(W::LocalTee(sw));
++            self.emit(W::I32Store16(memarg(cpu::FPU_SW, 1)));
++        }
++        if let Some(top) = *top {
++            self.emit(W::LocalGet(0));
++            self.get(top);
++            self.emit(W::I32Store(memarg(cpu::FPU_TOP, 2)));
++            if self.local_of[FPU_TOP as usize] != UNASSIGNED {
++                self.get(top);
++                self.set(FPU_TOP);
++            }
++        }
++    }
++
+     /// Pushes the store-map byte for local `a` (an i32 address).
+     fn store_map_byte(&mut self, a: u32) {
+         self.emit(W::LocalGet(a));
+@@ -2652,7 +2745,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 }
+                 Op::Const(_) | Op::Copy(_) | Op::Bin(..) | Op::Un(..) | Op::Select { .. } |
+                 Op::Load { .. } | Op::Cond(_) | Op::Eflags | Op::X87(..) | Op::X87Round24 { .. } |
+-                Op::RoundIntegral { .. } | Op::Math { .. } | Op::Vec(..) | Op::SmcBarrier(_) => {}
++                Op::RoundIntegral { .. } | Op::Math { .. } | Op::Vec(..) | Op::SmcBarrier(_) | Op::X87FaultSync { .. } => {}
+                 Op::Store { mem, .. } if mem.space == Space::Native && !mem.atomic => {}
+                 _ => done.append(&mut open),
+             }
+@@ -3085,18 +3178,37 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.emit(W::Select);
+             }
+             Op::Load { addr, mem } if self.cvtt_window && mem.space != Space::Native => {
++                self.take_x87_sync(inst.dst);
+                 self.get(*addr);
+                 self.emit(load_instr(ty.unwrap(), mem, false));
+             }
+             Op::Store { addr, val, mem } if self.cvtt_window && mem.space != Space::Native => {
++                self.x87_next = None;
+                 self.get(*addr);
+                 self.get(*val);
+                 self.emit(store_instr(self.f.ty(*val), mem, false));
+             }
+-            Op::SmcBarrier(_) if self.cvtt_window => {}
++            Op::SmcBarrier(_) if self.cvtt_window => self.x87_next = None,
++            Op::Load { addr, mem }
++                if self.trap_access(*addr, mem) && self.has_x87_sync(inst.dst) =>
++            {
++                // A load with pending x87 writes takes the explicit check:
++                // its fault path writes them, the hot path does not.
++                let sync = self.take_x87_sync(inst.dst);
++                if !self.check_covered(*addr, mem.offset) {
++                    self.x87_cold = sync;
++                    self.check_addr(*addr, mem.offset, false, dirty, inst.eip);
++                    self.x87_cold = None;
++                    self.checked(*addr, mem.offset);
++                }
++                let la = self.addr_local(*addr);
++                self.emit(W::LocalGet(la));
++                self.emit(load_instr(ty.unwrap(), mem, false));
++            }
+             Op::Load { addr, mem }
+                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
+             {
++                self.take_x87_sync(inst.dst);
+                 let la = self.addr_local(*addr);
+                 self.trap_addr(la, mem.offset);
+                 self.trap_sites.push((self.out.len(), inst.eip, false));
+@@ -3104,8 +3216,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.checked(*addr, mem.offset);
+             }
+             Op::Load { addr, mem } => {
++                let sync = self.take_x87_sync(inst.dst);
+                 if self.needs_check(mem) && !self.check_covered(*addr, mem.offset) {
++                    self.x87_cold = sync;
+                     self.check_addr(*addr, mem.offset, false, dirty, inst.eip);
++                    self.x87_cold = None;
+                     self.checked(*addr, mem.offset);
+                 }
+                 let la = self.addr_local(*addr);
+@@ -3136,7 +3251,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.emit(store_instr(self.f.ty(*val), mem, false));
+             }
+             Op::Store { addr, val, mem }
+-                if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
++                if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset)
++                    && self.x87_next.is_none() =>
+             {
+                 let value = self.smc_store_value(*val, mem);
+                 if self.smc_pending.is_some() {
+@@ -3152,6 +3268,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.checked(*addr, mem.offset);
+             }
+             Op::Store { addr, val, mem } => {
++                self.x87_cold = self.x87_next.take();
+                 if mem.space == Space::Guest {
+                     let covered = self.check_covered(*addr, mem.offset);
+                     if self.smc_pending.is_some() {
+@@ -3186,6 +3303,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.covered_trap_site(*addr, mem, inst.eip, true);
+                     self.emit(store_instr(vty, mem, mem.atomic));
+                 }
++                self.x87_cold = None;
+             }
+             Op::AtomicRmw { op, addr, val, mem } => {
+                 if mem.space == Space::Guest && self.m.cfg.mem_checks {
+@@ -3405,9 +3523,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.facts_tree.truncate(tree_facts);
+             }
+             Op::SmcBarrier(next) => {
++                let x87 = self.x87_next.take();
+                 let pending = self.smc_pending.expect("SMC barrier without write checks");
+                 self.emit(W::LocalGet(pending));
+                 self.emit(W::If(BlockType::Empty));
++                if let Some(sync) = x87 {
++                    self.emit_x87_sync(&sync);
++                }
+                 self.sync(dirty);
+                 self.emit(W::LocalGet(0));
+                 self.emit(W::I32Const(fault::SMC_RESUME as i32));
+@@ -3417,6 +3539,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.emit(W::Return);
+                 self.emit(W::End);
+             }
++            Op::X87FaultSync { load, stores, top } if *load == X87_SYNC_NEXT => {
++                self.x87_next = Some((stores.clone(), *top));
++            }
++            Op::X87FaultSync { load, stores, top } => {
++                self.x87_sync.retain(|(l, ..)| l != load);
++                self.x87_sync.push((*load, stores.clone(), *top));
++            }
+             Op::FaultIf { cond, code, info } => {
+                 self.get(*cond);
+                 self.emit(W::If(BlockType::Empty));
+diff --git a/crates/wwt/src/codegen/cvtt_window.rs b/crates/wwt/src/codegen/cvtt_window.rs
+index 5ea3c60..33cdb59 100644
+--- a/crates/wwt/src/codegen/cvtt_window.rs
++++ b/crates/wwt/src/codegen/cvtt_window.rs
+@@ -127,7 +127,8 @@ pub(super) fn find(function: &Function, block: &Block) -> Option<Vec<Window>> {
+             | Op::Vec(..)
+             | Op::FaultIf { .. }
+             | Op::CallHelper(Helper::EvalCond | Helper::Eflags, _)
+-            | Op::SmcBarrier(_) => {}
++            | Op::SmcBarrier(_)
++            | Op::X87FaultSync { .. } => {}
+             Op::Bin(op, ..) if !op.can_trap() => {}
+             _ => return None,
+         }
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index 80b05c6..60b2e0e 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -3,7 +3,7 @@
+ 
+ use super::{F_X87, FnGen, memarg, val_type};
+ use crate::abi::cpu;
+-use crate::ir::{BinOp, Block, FPU_CW, Op, Ty, UnOp, V, X87BinaryInput};
++use crate::ir::{BinOp, Block, FPU_CW, Helper, Op, Ty, UnOp, V, X87BinaryInput};
+ use wasm_encoder::{BlockType, Instruction as W, ValType};
+ 
+ const BIAS64: i32 = 16383 - 1023;
+@@ -118,61 +118,29 @@ impl FnGen<'_, '_> {
+     /// Keep the rounding for PC=24 while avoiding all exponent and denormal
+     /// work at other precisions. The normal PC=24 path uses a fixed shift.
+     pub(super) fn x87_relaxed_round24(&mut self, value: V, cw: V) {
+-        const MIN_NORMAL: i64 = 1 << 52;
+-        const INFINITY: i64 = 0x7ff0_0000_0000_0000;
+-        const SHIFT: i64 = 53 - 24;
+         let bits = self.tmp_i64;
+-        let shift = self.tmp_i32;
+-        let result = BlockType::Result(ValType::I64);
++        // Magnitudes from the smallest binary32 normal up to (excluding) the
++        // rounding midpoint above the largest binary32 value round exactly
++        // like binary32 conversion; everything else takes the bit path.
++        const F32_LOW: i64 = 0x3810_0000_0000_0000;
++        const F32_HIGH: i64 = 0x47ef_ffff_f000_0000;
+         self.x87_pc24(cw);
+         self.emit(W::If(BlockType::Result(ValType::F64)));
+         self.get(value);
+-        self.x87_emit([W::I64ReinterpretF64, W::LocalSet(bits)]);
+-        self.x87_emit([W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And]);
+-        let bounded = self.x87_grid.contains_key(&value);
+-        if bounded {
+-            self.x87_emit([W::I64Const(INFINITY), W::I64LeU]);
+-        } else {
+-            self.x87_emit([
+-                W::I64Const(MIN_NORMAL), W::I64Sub,
+-                W::I64Const(INFINITY - MIN_NORMAL), W::I64LeU,
+-            ]);
+-        }
+         self.x87_emit([
+-            W::If(result),
+-            W::LocalGet(bits), W::LocalGet(bits), W::I64Const(SHIFT), W::I64ShrU,
+-            W::I64Const(1), W::I64And, W::I64Add,
+-            W::I64Const((1 << (SHIFT - 1)) - 1), W::I64Add,
+-            W::I64Const(-1i64 << SHIFT), W::I64And,
++            W::I64ReinterpretF64, W::I64Const(i64::MAX), W::I64And, W::LocalTee(bits),
++            W::I64Const(F32_LOW), W::I64Sub,
++            W::I64Const(F32_HIGH - F32_LOW), W::I64LtU,
++            W::LocalGet(bits), W::I64Eqz, W::I32Or,
++            W::If(BlockType::Result(ValType::F64)),
+         ]);
+-        if bounded {
+-            // Zero rounds to the same signed zero. Preserve NaN bits.
+-            self.x87_emit([
+-                W::Else, W::LocalGet(bits), W::End,
+-                W::F64ReinterpretI64,
+-            ]);
+-        } else {
+-            self.x87_emit([
+-                W::Else,
+-                // Subnormals have fewer than 24 significant bits when
+-                // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.
+-                W::I32Const(64 - 24),
+-                W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
+-                W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(shift),
+-                W::I32Const(0), W::I32GtS,
+-                W::LocalGet(shift), W::I32Const(SHIFT as i32), W::I32LtS,
+-                W::I32And, W::If(result),
+-                W::LocalGet(bits),
+-                W::I64Const(1), W::LocalGet(shift), W::I32Const(1), W::I32Sub,
+-                W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
+-                W::LocalGet(bits), W::LocalGet(shift), W::I64ExtendI32U, W::I64ShrU,
+-                W::I64Const(1), W::I64And, W::I64Add,
+-                W::I64Const(-1), W::LocalGet(shift), W::I64ExtendI32U, W::I64Shl, W::I64And,
+-                W::Else, W::LocalGet(bits), W::End,
+-                W::End,
+-                W::F64ReinterpretI64,
+-            ]);
+-        }
++        self.get(value);
++        self.x87_emit([W::F32DemoteF64, W::F64PromoteF32, W::Else]);
++        self.get(value);
++        let helper = if self.x87_grid.contains_key(&value) { Helper::Round24Bounded } else { Helper::Round24Unbounded };
++        let index = self.m.helper_func_index(helper);
++        self.emit(W::Call(index));
++        self.emit(W::End);
+         self.emit(W::Else);
+         self.get(value);
+         self.emit(W::End);
+diff --git a/crates/wwt/src/fpu_helpers.rs b/crates/wwt/src/fpu_helpers.rs
+index b0f38e2..f67764a 100644
+--- a/crates/wwt/src/fpu_helpers.rs
++++ b/crates/wwt/src/fpu_helpers.rs
+@@ -13,6 +13,7 @@ pub fn gen(h: Helper, out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
+         Helper::BcdToBin => bcd_to_bin(out, locals),
+         Helper::BinToBcd => bin_to_bcd(out, locals),
+         Helper::RoundSignificand24 => round_significand24(out, locals),
++        Helper::Round24Bounded | Helper::Round24Unbounded => round24_relaxed(h == Helper::Round24Bounded, out, locals),
+         _ => unreachable!("not an FPU helper"),
+     }
+ }
+@@ -352,3 +353,49 @@ fn round_significand24(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
+         W::F64ReinterpretI64,
+     ]);
+ }
++
++/// param 0: f64. Locals: 1 bits (i64), 2 shift (i32). The bit path of the
++/// relaxed PC=24 rounding (see `codegen::x87`), kept out of line.
++fn round24_relaxed(bounded: bool, out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
++    const MIN_NORMAL: i64 = 1 << 52;
++    const INFINITY: i64 = 0x7ff0_0000_0000_0000;
++    const SHIFT: i64 = 53 - 24;
++    locals.extend([ValType::I64, ValType::I32]);
++    let result = BlockType::Result(ValType::I64);
++    out.extend([W::LocalGet(0), W::I64ReinterpretF64, W::LocalSet(1)]);
++    out.extend([W::LocalGet(1), W::I64Const(i64::MAX), W::I64And]);
++    if bounded {
++        out.extend([W::I64Const(INFINITY), W::I64LeU]);
++    } else {
++        out.extend([W::I64Const(MIN_NORMAL), W::I64Sub, W::I64Const(INFINITY - MIN_NORMAL), W::I64LeU]);
++    }
++    out.extend([
++        W::If(result),
++        W::LocalGet(1), W::LocalGet(1), W::I64Const(SHIFT), W::I64ShrU,
++        W::I64Const(1), W::I64And, W::I64Add,
++        W::I64Const((1 << (SHIFT - 1)) - 1), W::I64Add,
++        W::I64Const(-1i64 << SHIFT), W::I64And,
++    ]);
++    if bounded {
++        out.extend([W::Else, W::LocalGet(1), W::End, W::F64ReinterpretI64]);
++    } else {
++        out.extend([
++            W::Else,
++            W::I32Const(64 - 24),
++            W::LocalGet(1), W::I64Const(i64::MAX), W::I64And,
++            W::I64Clz, W::I32WrapI64, W::I32Sub, W::LocalTee(2),
++            W::I32Const(0), W::I32GtS,
++            W::LocalGet(2), W::I32Const(SHIFT as i32), W::I32LtS,
++            W::I32And, W::If(result),
++            W::LocalGet(1),
++            W::I64Const(1), W::LocalGet(2), W::I32Const(1), W::I32Sub,
++            W::I64ExtendI32U, W::I64Shl, W::I64Const(1), W::I64Sub, W::I64Add,
++            W::LocalGet(1), W::LocalGet(2), W::I64ExtendI32U, W::I64ShrU,
++            W::I64Const(1), W::I64And, W::I64Add,
++            W::I64Const(-1), W::LocalGet(2), W::I64ExtendI32U, W::I64Shl, W::I64And,
++            W::Else, W::LocalGet(1), W::End,
++            W::End,
++            W::F64ReinterpretI64,
++        ]);
++    }
++}
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 975917c..765b52b 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -519,6 +519,10 @@ pub enum Helper {
+     /// (value) -> the value with its significand rounded to 24 bits, half to
+     /// even, keeping the exponent (x87 precision control PC=00).
+     RoundSignificand24,
++    /// Relaxed PC=24 rounding outside the binary32 range (bounded: the value
++    /// is never a binary64 subnormal), as the inline x87 path.
++    Round24Bounded,
++    Round24Unbounded,
+ }
+ 
+ impl Helper {
+@@ -546,7 +550,7 @@ impl Helper {
+             DivU128 => (&[I64, I64, I64], I64),
+             Tsc => (&[I64], I64),
+             BcdToBin | BinToBcd => (&[I64], I64),
+-            RoundSignificand24 => (&[F64], F64),
++            RoundSignificand24 | Round24Bounded | Round24Unbounded => (&[F64], F64),
+         }
+     }
+ }
+@@ -828,6 +832,27 @@ pub enum Op {
+         code: u32,
+         info: V,
+     },
++    /// Pending x87 writes for the fault path of the guest load defining
++    /// `load`: written only when that load fails its address check.
++    X87FaultSync {
++        load: V,
++        stores: Vec<X87Sync>,
++        top: Option<V>,
++    },
++}
++
++/// `X87FaultSync::load` for the next store or SMC barrier instead of a load.
++pub const X87_SYNC_NEXT: V = V::MAX;
++
++/// One pending x87 write on a load's fault path. `Slot` addresses the
++/// physical register `phys` (the store's size is the stride); a missing
++/// value writes zero.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum X87Sync {
++    At { addr: V, val: V, mem: Mem },
++    Slot { phys: V, val: Option<V>, mem: Mem },
++    /// Pending x87 condition bits `mask` taken from `bits` into FPU_SW.
++    Status { mask: u32, bits: V },
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -865,6 +890,11 @@ impl Op {
+             Op::RoundIntegral { value, mode, daz, .. } => [*value, *mode].into_iter().chain(*daz).collect(),
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
++            Op::X87FaultSync { stores, top, .. } => stores.iter().flat_map(|s| match *s {
++                X87Sync::At { addr, val, .. } => vec![addr, val],
++                X87Sync::Slot { phys, val, .. } => std::iter::once(phys).chain(val).collect(),
++                X87Sync::Status { bits, .. } => vec![bits],
++            }).chain(*top).collect(),
+         }
+     }
+ 
+@@ -895,6 +925,11 @@ impl Op {
+             Op::RoundIntegral { value, mode, daz, .. } => [value, mode].into_iter().chain(daz.iter_mut()).collect(),
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
++            Op::X87FaultSync { stores, top, .. } => stores.iter_mut().flat_map(|s| match s {
++                X87Sync::At { addr, val, .. } => vec![addr, val],
++                X87Sync::Slot { phys, val, .. } => std::iter::once(phys).chain(val.iter_mut()).collect(),
++                X87Sync::Status { bits, .. } => vec![bits],
++            }).chain(top.iter_mut()).collect(),
+         }
+     }
+ 
+@@ -910,7 +945,8 @@ impl Op {
+             | Op::MemFill { .. }
+             | Op::X87(..)
+             | Op::SmcBarrier(_)
+-            | Op::FaultIf { .. } => true,
++            | Op::FaultIf { .. }
++            | Op::X87FaultSync { .. } => true,
+             // Checked guest loads can fault; atomic loads order memory.
+             Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,
+             Op::Bin(op, _, _) => op.can_trap(),
+@@ -1430,6 +1466,7 @@ impl fmt::Display for Op {
+                 f, "store_if {} {:?}[{}] = {}", VName(*cond), mem.space, VName(*addr), VName(*val),
+             ),
+             Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
++            Op::X87FaultSync { load, stores, top } => write!(f, "x87_fault_sync v{load} stores={} top={top:?}", stores.len()),
+             Op::FaultIf { cond, code, info } => {
+                 write!(
+                     f,
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 9969df5..f0392ca 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -88,6 +88,9 @@ pub struct LiftConfig {
+     pub simd_cvtt: bool,
+     /// Fixed flat-memory limit used by this ABI-11 translation.
+     pub flat_guest_limit: Option<u32>,
++    /// Guest loads have an explicit address check (no engine bounds trap):
++    /// pending x87 writes can move into the check's fault path.
++    pub x87_cold_sync: bool,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -113,6 +116,7 @@ impl Default for LiftConfig {
+             relaxed_x87: false,
+             simd_cvtt: false,
+             flat_guest_limit: None,
++            x87_cold_sync: false,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+@@ -179,7 +183,8 @@ struct Lifter<'a> {
+     // Predicates from a compare followed by FNSTSW AX and SAHF in this block.
+     fpu_compare: Option<(u64, fpu::ComparePredicates)>,
+     fpu_status_ax: Option<(u64, V, fpu::ComparePredicates)>,
+-    fpu_sahf: Option<fpu::ComparePredicates>,
++    // Second field: 0 for SAHF/FCOMI flags, else the TEST AH mask.
++    fpu_sahf: Option<(fpu::ComparePredicates, u8)>,
+     // Rounding controls stay valid across conversions in the same IR block.
+     fpu_round_mode: Option<(BlockId, V)>,
+     sse_round_control: Option<(BlockId, V, V)>,
+@@ -400,7 +405,7 @@ impl<'a> Lifter<'a> {
+     // ---- Emission helpers ------------------------------------------------
+ 
+     fn push_inst(&mut self, dst: Option<V>, op: Op) {
+-        if self.cfg.relaxed_x87 && !self.fixed_flat_load(&op) && (op.may_fault()
++        if self.cfg.relaxed_x87 && !self.fixed_flat_load(&op) && !self.guard_x87_load(dst, &op) && (op.may_fault()
+             || matches!(&op, Op::Bin(op, ..) if op.can_trap())
+             || matches!(&op, Op::CallHelper(..) | Op::Math { .. })
+             || matches!(&op, Op::Load { mem, .. } | Op::Store { mem, .. }
+@@ -1474,7 +1479,8 @@ impl<'a> Lifter<'a> {
+             | M::Cmovp
+             | M::Cmovnp => {
+                 let w = self.op_width(i, 0);
+-                let c = self.cond(cc_of(i.condition_code()));
++                let cc = cc_of(i.condition_code());
++                let c = self.fpu_branch_condition(cc).unwrap_or_else(|| self.cond(cc));
+                 let src = self.read_op(i, 1);
+                 let r = i.op0_register();
+                 // A 32-bit cmov always writes (zero-extending in 64-bit mode;
+@@ -1500,7 +1506,8 @@ impl<'a> Lifter<'a> {
+             | M::Setno
+             | M::Setp
+             | M::Setnp => {
+-                let c = self.cond(cc_of(i.condition_code()));
++                let cc = cc_of(i.condition_code());
++                let c = self.fpu_branch_condition(cc).unwrap_or_else(|| self.cond(cc));
+                 let d = self.loc(i, 0);
+                 self.write(d, c, 8);
+             }
+@@ -1597,7 +1604,7 @@ impl<'a> Lifter<'a> {
+                 let ah = self.bini(BinOp::I32And, ah, 0xd5);
+                 let of = self.cond(Cc::O);
+                 self.set_flags(fl::SAHF, 32, ah, of, None, None);
+-                self.fpu_sahf = status.map(|(_, _, predicates)| predicates);
++                self.fpu_sahf = status.map(|(_, _, predicates)| (predicates, 0));
+             }
+             M::Cbw => {
+                 let v = self.read_reg(Register::AL);
+@@ -1630,6 +1637,15 @@ impl<'a> Lifter<'a> {
+                 let s = self.bin(BinOp::I64ShrS, EAX, k);
+                 self.set_gpr(EDX, s);
+             }
++            M::Test if i.op0_kind() == OpKind::Register && i.op0_register() == Register::AH
++                && i.op1_kind() == OpKind::Immediate8
++                && i.immediate8() != 0 && i.immediate8() & !0x45 == 0 =>
++            {
++                // FNSTSW AX; TEST AH, mask of C0/C2/C3: branches use the compare.
++                let status = self.fpu_status_ax.filter(|(at, ..)| *at == self.eip);
++                self.lift_alu(i);
++                self.fpu_sahf = status.map(|(_, _, predicates)| (predicates, i.immediate8()));
++            }
+             M::Add | M::Adc | M::Sub | M::Sbb | M::Cmp | M::And | M::Or | M::Xor | M::Test => {
+                 self.lift_alu(i)
+             }
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 97f09c5..2282d9a 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -108,6 +108,13 @@ pub(super) struct RelaxedStack {
+     conditions: Vec<(u32, V)>,
+ }
+ 
++impl RelaxedStack {
++    fn pending(&self) -> bool {
++        self.top.is_some() || self.tag.is_some() || self.valid.is_some() || !self.conditions.is_empty()
++            || self.mirror.iter().any(Option::is_some) || self.shadow.iter().any(Option::is_some)
++    }
++}
++
+ /// Slots remain indexed relative to the original TOP across a private edge.
+ #[derive(Clone)]
+ pub(super) struct StackCarry {
+@@ -177,6 +184,77 @@ impl<'a> Lifter<'a> {
+         self.relaxed_stack = carry.stack;
+     }
+ 
++    /// A checked guest load only needs the pending x87 writes on its fault
++    /// path; they are handed to the code generator for that path alone.
++    pub(super) fn guard_x87_load(&mut self, dst: Option<V>, op: &Op) -> bool {
++        let (load, addr, mem) = match (dst, op) {
++            (Some(load), Op::Load { addr, mem }) => (load, *addr, *mem),
++            (None, Op::Store { addr, mem, .. }) => (X87_SYNC_NEXT, *addr, *mem),
++            (None, Op::SmcBarrier(_)) => (X87_SYNC_NEXT, CPU, Mem::native(4, 0)),
++            _ => return false,
++        };
++        let barrier = matches!(op, Op::SmcBarrier(_));
++        if !barrier && (mem.space != Space::Guest || mem.atomic || self.f.ty(addr) != Ty::I32) {
++            return false;
++        }
++        if !self.cfg.x87_cold_sync || !self.cfg.mem_checks || self.cfg.mem64
++            || self.cfg.flat_guest_limit.is_none() || !self.relaxed_stack.pending()
++        {
++            return false;
++        }
++        let pending = self.relaxed_stack.clone();
++        let mut stores: Vec<X87Sync> = pending.conditions.iter()
++            .map(|&(mask, bits)| X87Sync::Status { mask, bits }).collect();
++        if let Some(tag) = pending.tag {
++            stores.push(X87Sync::At { addr: CPU, val: tag, mem: Mem::native(1, cpu::FPU_TAG) });
++        }
++        let phys = |this: &Self, slot: usize| -> Option<V> {
++            let (_, base, _) = this.fpu_top?;
++            if slot == 0 { Some(base) } else { this.fpu_slots[slot] }
++        };
++        for (slot, write) in pending.mirror.into_iter().enumerate() {
++            if let Some((addr, hi, value)) = write {
++                let zero_hi = self.fpu_hi_zero & (1 << slot) == 0;
++                match phys(self, slot) {
++                    Some(p) => {
++                        stores.push(X87Sync::Slot { phys: p, val: Some(value), mem: Mem::native(8, cpu::FPU_ST) });
++                        if zero_hi {
++                            stores.push(X87Sync::Slot { phys: p, val: None, mem: Mem::native(4, cpu::FPU_EXT_HI) });
++                        }
++                    }
++                    None => {
++                        stores.push(X87Sync::At { addr, val: value, mem: Mem::native(8, cpu::FPU_ST) });
++                        if zero_hi {
++                            let z = self.c32(0);
++                            stores.push(X87Sync::At { addr: hi, val: z, mem: Mem::native(4, cpu::FPU_EXT_HI) });
++                        }
++                    }
++                }
++            }
++        }
++        for (slot, write) in pending.shadow.into_iter().enumerate() {
++            if let Some((addr, value)) = write {
++                stores.push(match phys(self, slot) {
++                    Some(p) => X87Sync::Slot { phys: p, val: Some(value), mem: Mem::native(8, cpu::FPU_I64) },
++                    None => X87Sync::At { addr, val: value, mem: Mem::native(8, cpu::FPU_I64) },
++                });
++            }
++        }
++        if let Some(valid) = pending.valid {
++            stores.push(X87Sync::At { addr: CPU, val: valid, mem: Mem::native(1, cpu::FPU_I64_VALID) });
++        }
++        if load == X87_SYNC_NEXT && stores.len() < 3 {
++            return false;
++        }
++        let eip = self.eip;
++        self.f.blocks[self.cur as usize].insts.push(Inst {
++            dst: None,
++            op: Op::X87FaultSync { load, stores, top: pending.top },
++            eip,
++        });
++        true
++    }
++
+     pub(super) fn flush_relaxed_stack(&mut self) {
+         if !self.cfg.relaxed_x87 {
+             return;
+@@ -534,16 +612,75 @@ impl<'a> Lifter<'a> {
+ 
+     /// SAHF copied C0/C2/C3 to CF/PF/ZF. Use the original predicates for
+     /// branches reading those flags, while AX and EFLAGS still write back.
++    /// Lets Jcc, SETcc and CMOVcc after COMISS/UCOMISS (and the SD forms)
++    /// read the f64 comparison directly; EFLAGS are still written.
++    pub(super) fn sse_compare_flags(&mut self, a: V, b: V) {
++        let le = self.fbin(BinOp::F64Le, a, b);
++        let ge = self.fbin(BinOp::F64Ge, a, b);
++        self.fpu_sahf = Some((ComparePredicates { a, b, le, ge }, 0));
++    }
++
+     pub(super) fn fpu_branch_condition(&mut self, code: Cc) -> Option<V> {
+-        let ComparePredicates { a, b, le, ge } = self.fpu_sahf?;
+-        let (value, invert) = match code {
+-            Cc::B | Cc::AE => (ge, code == Cc::B),
+-            Cc::E | Cc::NE => (self.bin(BinOp::I32Xor, le, ge), code == Cc::E),
+-            Cc::P | Cc::NP => (self.bin(BinOp::I32Or, le, ge), code == Cc::P),
+-            Cc::A | Cc::BE => (self.fbin(BinOp::F64Gt, a, b), code == Cc::BE),
+-            _ => return None,
++        let (predicates, mask) = self.fpu_sahf?;
++        // Outcomes as bits: unordered 1, less 2, equal 4, greater 8.
++        let set = if mask == 0 {
++            // SAHF or FCOMI: CF = C0, PF = C2, ZF = C3.
++            match code {
++                Cc::B => 0b0011,
++                Cc::AE => 0b1100,
++                Cc::E => 0b0101,
++                Cc::NE => 0b1010,
++                Cc::P => 0b0001,
++                Cc::NP => 0b1110,
++                Cc::A => 0b1000,
++                Cc::BE => 0b0111,
++                _ => return None,
++            }
++        } else {
++            // TEST AH, mask: AH holds C0 at bit 0, C2 at bit 2 and C3 at bit 6.
++            let bits = [0x45u8, 0x01, 0x40, 0x00].map(|b| b & mask);
++            let mut set = 0u8;
++            for (outcome, b) in bits.iter().enumerate() {
++                let taken = match code {
++                    Cc::E => *b == 0,
++                    Cc::NE => *b != 0,
++                    Cc::P => b.count_ones() % 2 == 0,
++                    Cc::NP => b.count_ones() % 2 == 1,
++                    _ => return None,
++                };
++                set |= (taken as u8) << outcome;
++            }
++            set
++        };
++        Some(self.compare_outcomes(predicates, set))
++    }
++
++    fn compare_outcomes(&mut self, p: ComparePredicates, set: u8) -> V {
++        let ComparePredicates { a, b, le, ge } = p;
++        let (value, invert) = match set {
++            0 => return self.c32(0),
++            0b1111 => return self.c32(1),
++            _ if set.count_ones() == 3 => (15 - set, true),
++            _ => (set, false),
+         };
+-        Some(if invert { self.bini(BinOp::I32Xor, value, 1) } else { value })
++        let (value, flip) = match value {
++            0b0001 => (self.bin(BinOp::I32Or, le, ge), true),
++            0b0010 => (self.fbin(BinOp::F64Lt, a, b), false),
++            0b0100 => (self.fbin(BinOp::F64Eq, a, b), false),
++            0b1000 => (self.fbin(BinOp::F64Gt, a, b), false),
++            0b0110 => (le, false),
++            0b1100 => (ge, false),
++            0b1010 => (self.bin(BinOp::I32Xor, le, ge), false),
++            0b0101 => (self.bin(BinOp::I32Xor, le, ge), true),
++            0b0011 => (ge, true),
++            0b1001 => (le, true),
++            _ => unreachable!("compare outcome set"),
++        };
++        if invert != flip {
++            self.bini(BinOp::I32Xor, value, 1)
++        } else {
++            value
++        }
+     }
+ 
+     pub(super) fn fpu_load_tag(&mut self) -> V {
+@@ -1221,12 +1358,14 @@ impl<'a> Lifter<'a> {
+                 };
+                 let a = self.st(0);
+                 let b = self.st(j);
+-                let xa = self.i64_shadow(0);
+-                let xb = self.i64_shadow(j);
+                 let slot_a = self.fpu_slot(0);
+                 let slot_b = self.fpu_slot(j);
+                 let slots = (1 << slot_a) | (1 << slot_b);
+                 let invalid = self.fpu_i64_invalid;
++                let known_invalid = |slot: usize| self.cfg.relaxed_x87 && invalid & (1 << slot) != 0;
++                let (skip_a, skip_b) = (known_invalid(slot_a), known_invalid(slot_b));
++                let xa = (!skip_a).then(|| self.i64_shadow(0));
++                let xb = (!skip_b).then(|| self.i64_shadow(j));
+                 let valid = (!self.cfg.relaxed_x87 || invalid & slots != slots).then(|| {
+                     let mask = self.i64_valid_mask();
+                     let ba = self.phys_bit(0);
+@@ -1255,8 +1394,12 @@ impl<'a> Lifter<'a> {
+                     self.save_ext(0, eb);
+                     self.save_ext(j, ea);
+                 }
+-                self.set_i64_shadow(0, xb);
+-                self.set_i64_shadow(j, xa);
++                if let Some(xb) = xb {
++                    self.set_i64_shadow(0, xb);
++                }
++                if let Some(xa) = xa {
++                    self.set_i64_shadow(j, xa);
++                }
+                 if let Some(mask) = valid {
+                     self.store_i64_valid(mask);
+                     let a = ((invalid >> slot_a) & 1) << slot_b;
+@@ -1391,9 +1534,11 @@ impl<'a> Lifter<'a> {
+             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+                 let a = self.x87_st(0);
+                 let b = self.x87_st(sti(i.op1_register()));
+-                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip), false);
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip), true);
++                let predicates = self.fpu_compare.take().filter(|(at, _)| *at == self.next);
+                 let bits = self.bini(BinOp::I32ShrU, bits, 8);
+                 self.set_flags_explicit(bits);
++                self.fpu_sahf = predicates.map(|(_, predicates)| (predicates, 0));
+                 let zero = self.c32(0);
+                 self.set_cc(zero, C1);
+                 if matches!(m, M::Fcomip | M::Fucomip) {
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 68212d5..d6e61a5 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -596,6 +596,9 @@ impl<'a> Lifter<'a> {
+                 let e = self.bin(BinOp::I32Or, cf, pf);
+                 let e = self.bin(BinOp::I32Or, e, z);
+                 self.set_flags_explicit(e);
++                if self.cfg.relaxed_x87 {
++                    self.sse_compare_flags(a, b);
++                }
+             }
+             M::Shufps | M::Shufpd => {
+                 let d = src!(0);
