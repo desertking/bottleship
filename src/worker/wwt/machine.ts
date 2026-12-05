@@ -21,6 +21,9 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
 const FOREGROUND_DEMAND_WINDOW = 1024;
+const RETURN_SCAN_WORDS = 64;
+const MAX_RETURN_PREFETCH = 2;
+const MAX_RETURN_MEMORY = 1 << 14;
 const MAX_DEMAND_SUPERBLOCK_PAGES = 8;
 const FUNCTION_REGION_PAGES = 8;
 const MAX_FUNCTION_ATTEMPTS_PER_SECOND = 128;
@@ -167,7 +170,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -829,6 +832,50 @@ export class BottleShipMachine implements WwtMachine {
             return this.lookup(address);
         } catch {
             return 0;
+        }
+    }
+
+    private readonly returnPrefetched = new Set<number>();
+
+    private isReturnSite(ret: number): boolean {
+        const b = this.guestBytes;
+        if (ret < this.abi.null_limit + 6 || ret >= this.guestLimit) return false;
+        if (this.canExecute && (!this.canExecute(ret) || !this.canExecute(ret - 1))) return false;
+        return b[ret - 5] === 0xe8 ||
+            (b[ret - 6] === 0xff && (b[ret - 5] === 0x15 || ((b[ret - 5] & 0xf8) === 0x90 && b[ret - 5] !== 0x94))) ||
+            (b[ret - 2] === 0xff && ((b[ret - 1] & 0xf8) === 0xd0 || ((b[ret - 1] & 0xf8) === 0x10 && b[ret - 1] !== 0x14 && b[ret - 1] !== 0x15))) ||
+            (b[ret - 3] === 0xff && (b[ret - 2] & 0xf8) === 0x50 && b[ret - 2] !== 0x54);
+    }
+
+    private prefetchReturns(cpu: number): void {
+        const pool = this.demandCompiler;
+        if (!pool?.available || !this.wallClock || this.guestMmio || this.guestOffset || this.warmRecorder ||
+            this.physx?.stats.active) return;
+        const esp = this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2];
+        if (esp < this.abi.null_limit || esp > this.guestLimit - RETURN_SCAN_WORDS * 4 || esp & 3) return;
+        if (this.returnPrefetched.size > MAX_RETURN_MEMORY) this.returnPrefetched.clear();
+        const view = new DataView(this.guestBytes.buffer, this.guestBytes.byteOffset);
+        let submitted = 0;
+        for (let i = 0; i < RETURN_SCAN_WORDS && submitted < MAX_RETURN_PREFETCH; i++) {
+            const ret = view.getUint32(esp + i * 4, true);
+            if (!pool.hasIdleWorker) break;
+            if (this.returnPrefetched.has(ret) || !this.isReturnSite(ret) || this.lookup(ret)) continue;
+            const codeEnd = this.codeEnd?.(ret) ?? this.guestLimit;
+            if (codeEnd >= this.guestLimit || this.isWritableCodePage(ret >>> 12)) continue;
+            const end = Math.min(ret + this.regionWindow, codeEnd);
+            const known: number[] = [];
+            for (let page = ret >>> 12; page <= (end - 1) >>> 12; page++) {
+                const entries = this.entriesByPage.get(page);
+                if (entries && this.l1At(page) !== this.zeroL2) for (const pc of entries) {
+                    if (pc > ret && pc < end) known.push(pc);
+                }
+            }
+            const snapshot = this.guestBytes.slice(ret, end);
+            this.returnPrefetched.add(ret);
+            this.translationStats.returnPrefetchSubmitted++;
+            pool.submit({ address: ret, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+                result => this.installBackgroundDemand(ret, snapshot, result));
+            submitted++;
         }
     }
 
@@ -1735,7 +1782,10 @@ export class BottleShipMachine implements WwtMachine {
                     this.flushSmc(cpu);
                 }
                 const resume = this.restartAfterSmc;
-                if (resume === undefined) return result;
+                if (resume === undefined) {
+                    if (result === this.yieldAddress) this.prefetchReturns(cpu);
+                    return result;
+                }
                 this.restartAfterSmc = undefined;
                 if (this.hotSmcHits >= 16 && this.hotSmcPage === resume >>> 12 && this.onHotSmc?.(cpu, resume)) {
                     return this.yieldAddress;
