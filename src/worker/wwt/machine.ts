@@ -194,7 +194,11 @@ export class BottleShipMachine implements WwtMachine {
         this.warmRecorder?.close();
         const linker = this.flagLinker;
         this.warmPackage = url ? new WwtWarmPackage(url, this.compiler.cacheId, measure, deferDemand,
-            linker && (async bytes => WebAssembly.compile(linker.link(bytes))),
+            async bytes => {
+                const linked = linker ? linker.link(bytes) : bytes;
+                const pool = this.demandCompiler;
+                return pool?.available ? pool.compileModule(linked) : WebAssembly.compile(linked);
+            },
             this.compiler.flags(this.guestLimit) >>> 16) : undefined;
         this.warmRecorder = await WwtWarmRecorder.open(recording, this.compiler.cacheId);
         await this.warmPackage?.ready;

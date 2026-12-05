@@ -6,6 +6,7 @@ export interface DemandCompileJob {
     known: number[];
     guestLimit: number;
     opt: number;
+    wasm?: Uint8Array<ArrayBuffer>;
 }
 
 export type DemandCompileResult = {
@@ -70,8 +71,14 @@ export class WwtDemandCompiler {
             return;
         }
         if (!this.workers.length) return;
-        if (this.queue.length >= MAX_QUEUED_JOBS) this.queue.shift();
+        if (this.queue.length >= MAX_QUEUED_JOBS) this.queue.shift()![1]({});
         this.queue.push([job, complete]);
+    }
+
+    compileModule(wasm: Uint8Array<ArrayBuffer>): Promise<WebAssembly.Module> {
+        return new Promise((resolve, reject) => this.submit(
+            { address: 0, code: new Uint8Array(0), known: [], guestLimit: 0, opt: 0, wasm },
+            result => result.module ? resolve(result.module) : reject(new Error("WWT pool compile failed"))));
     }
 
     private post(slot: CompilerWorker, job: DemandCompileJob, complete: (result: DemandCompileResult) => void): void {
