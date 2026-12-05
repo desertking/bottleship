@@ -4,7 +4,7 @@ import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "f4704e5af80d52c47947b662f0ef621aa7f8f457f23219eb78dc5694a0e43dc7";
+export const WWT_ABI11_SHA256 = "e4c1a156274d93fbfb51bfca856ddf4b19c48aca6bd2eb1024d99ddce9d7822c";
 
 export interface WwtAbi {
     version: number;
