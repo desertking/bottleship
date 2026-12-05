@@ -43,3 +43,19 @@ test("the pool compiles prebuilt package modules and reports failures", async ()
     await expect(failed).rejects.toThrow();
     pool.dispose();
 });
+
+test("package modules wait ahead of demand jobs and are never dropped", () => {
+    const posted: string[] = [];
+    let worker!: { onmessage?: (event: { data: unknown }) => void; postMessage(job: unknown): void; terminate(): void };
+    const pool = new WwtDemandCompiler({ module: {}, relaxedX87: true, compactX87Compare: false } as unknown as WwtCompiler, () => {
+        worker = { postMessage: job => { const j = job as DemandCompileJob; if (j.address !== undefined) posted.push(j.wasm ? "paket" : String(j.address)); }, terminate() {} };
+        return worker as unknown as Worker;
+    }, 1);
+    const job = (address: number): DemandCompileJob => ({ address, code: new Uint8Array(1), known: [], guestLimit: 1 << 20, opt: 1 });
+    pool.submit(job(0), () => {});
+    void pool.compileModule(Uint8Array.of(1)).catch(() => {});
+    for (let address = 1; address < 100; address++) pool.submit(job(address), () => {});
+    worker.onmessage!({ data: {} });
+    expect(posted).toEqual(["0", "paket"]);
+    pool.dispose();
+});
