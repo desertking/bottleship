@@ -334,6 +334,9 @@ unsafe fn try_enter_critical_section(guest: Guest, page: u32) -> Option<u32> {
     let recursion = u32_at(ptr + 8) as i32;
     let owner = u32_at(ptr + 12);
     if owner == thread {
+        if recursion <= 0 {
+            return None;
+        }
         put_u32(ptr + 8, recursion.wrapping_add(1) as u32);
         return Some(1);
     }
@@ -369,7 +372,7 @@ unsafe fn critical_section(guest: Guest, page: u32, enter: bool) -> Option<u32> 
             put_u32(ptr + 4, 0);
             put_u32(ptr + 8, 1);
             put_u32(ptr + 12, thread);
-        } else if owner == thread {
+        } else if owner == thread && recursion > 0 {
             put_u32(ptr + 8, recursion.wrapping_add(1) as u32);
         } else {
             return None;
