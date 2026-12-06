@@ -779,7 +779,7 @@ export class WwtCpu {
         const aotEnabled = selector === true || selector === "learn" || selector === "auto"
             || (Array.isArray(selector) && selector.includes(name.toLowerCase()));
         const hot = this.machine.hotBlocks;
-        const opcodeAabbMachine = (globalThis as { __wwtOpcodeAabb?: boolean }).__wwtOpcodeAabb === true
+        const opcodeAabbMachine = (globalThis as { __wwtOpcodeAabb?: boolean }).__wwtOpcodeAabb !== false
             && this.machine instanceof BottleShipMachine && !this.machine.opcodeAabbStats?.active
             ? this.machine : undefined;
         if (!aotEnabled && !hot && !opcodeAabbMachine) return false;
