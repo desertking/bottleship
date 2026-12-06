@@ -37,6 +37,7 @@ describe("D3D9 raster emulation policy", () => {
         const fake = {
             textureStageStates: new Map<number, number>(), recordingStateBlock: false,
             projectedSetCount: 0, projectedFlagsSeen: 0,
+            syncSetterShadow: () => {},
             makeStageStateKey: (stage: number, type: number) => (((stage & 0xffff) << 16) | (type & 0xffff)) >>> 0,
         } as any;
         expect(D3D9_FFP_STAGE_COUNT).toBe(8);

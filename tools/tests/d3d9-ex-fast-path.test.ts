@@ -60,7 +60,7 @@ const inherited = (c: Call): boolean => /^(IDirect3DDevice9|IDirect3D9)_/.test(c
 /** Same registration modulo the handler closures: same non-function args, same handler code. */
 const shape = (c: Call) => ({
     method: c.method,
-    args: c.args.map((a) => (typeof a === 'function' ? `fn:${a.toString()}` : a)),
+    args: c.args.map((a) => (typeof a === 'function' ? `fn:${a.toString()}` : typeof a === 'string' ? exName(a) : a)),
 });
 
 async function passes() {
@@ -167,7 +167,7 @@ describe('the Ex setter shadows stay in lock-step with the base ones', () => {
         try {
             const { ex } = await passes();
             const shadowed = ex.filter((c) => c.method === 'registerShadowedWriteBufferFunction').map((c) => c.name);
-            expect(shadowed.length).toBe(5);
+            expect(shadowed.length).toBe(6);
             expect(shadowed.sort()).toEqual(Object.values(D3D9EX_SHADOWED_SETTERS).sort());
             for (const [base, exFn] of Object.entries(D3D9EX_SHADOWED_SETTERS)) expect(exName(base)).toBe(exFn);
         } finally {

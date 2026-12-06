@@ -801,11 +801,28 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }
 
     // SetTextureStageState (4 args) — scalar FFP setter, same shape as SetSamplerState.
-    dispatcher.registerWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
-        (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
-            const device = devices.lookup(mem32[ptr >> 2]);
-            if (device) device.setTextureStageState(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], mem32[(ptr + 12) >> 2]);
-        }, true, 0x7);
+    const textureStageHandler = (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+        const device = devices.lookup(mem32[ptr >> 2]);
+        if (device) device.setTextureStageState(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], mem32[(ptr + 12) >> 2]);
+    };
+    if (regShadowed) {
+        dispatcher.registerShadowedWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
+            textureStageHandler, 0x7,
+            { argCount: 4, valueArgIndex: 3, slotCount: 256, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] });
+    } else {
+        dispatcher.registerWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
+            textureStageHandler, true, 0x7);
+    }
+
+    if (regShadowed && typeof dispatcher.registerShadowGetter === 'function'
+        && !(globalThis as { __noShadowGetters?: boolean }).__noShadowGetters) {
+        dispatcher.registerShadowGetter('d3d9', dev('GetRenderState'), dev('SetRenderState'),
+            { argCount: 3, outArgIndex: 2, keyParts: [{ argIndex: 1, shift: 0, max: 256 }] });
+        dispatcher.registerShadowGetter('d3d9', dev('GetSamplerState'), dev('SetSamplerState'),
+            { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 4, max: 16 }, { argIndex: 2, shift: 0, max: 16 }] });
+        dispatcher.registerShadowGetter('d3d9', dev('GetTextureStageState'), dev('SetTextureStageState'),
+            { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] });
+    }
 
     // LightEnable (3 args)
     dispatcher.registerWriteBufferFunction('d3d9', dev('LightEnable'), 3,

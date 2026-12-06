@@ -97,6 +97,7 @@ export const devices = new DeviceRegistry();
 export const D3D9EX_SHADOWED_SETTERS: Readonly<Record<string, string>> = Object.freeze({
     IDirect3DDevice9_SetRenderState: 'IDirect3DDevice9Ex_SetRenderState',
     IDirect3DDevice9_SetSamplerState: 'IDirect3DDevice9Ex_SetSamplerState',
+    IDirect3DDevice9_SetTextureStageState: 'IDirect3DDevice9Ex_SetTextureStageState',
     IDirect3DDevice9_SetTexture: 'IDirect3DDevice9Ex_SetTexture',
     IDirect3DDevice9_SetVertexShader: 'IDirect3DDevice9Ex_SetVertexShader',
     IDirect3DDevice9_SetPixelShader: 'IDirect3DDevice9Ex_SetPixelShader',

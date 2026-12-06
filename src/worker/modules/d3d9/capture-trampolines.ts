@@ -207,6 +207,71 @@ export function writeShadowTrampoline(
     };
 }
 
+export interface ShadowGetterSpec {
+    argCount: number;
+    outArgIndex: number;
+    keyParts: Array<{ argIndex: number; shift: number; max: number }>;
+}
+
+export function writeShadowGetterTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    lastOwnerGlobal: number,
+    shadowBase: number,
+    sentinel: number,
+    spec: ShadowGetterSpec,
+): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
+    const CODE_SIZE = 160;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+    const cmpImm = (modrm: number, m: number) => { if (m <= 0x7F) { w8(0x83); w8(modrm); w8(m); } else { w8(0x81); w8(modrm); w32(m); } };
+    const retPop = spec.argCount * 4;
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    const argDisp = (i: number) => 16 + pf + i * 4;
+    const slow: number[] = [];
+    const jSlow = (op: number) => { w8(0x0F); w8(op); slow.push(off); w32(0); };
+
+    if (pf) w8(0x9C);
+    w8(0x52); w8(0x53); w8(0x51);
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(0));
+    w8(0x3B); w8(0x1D); w32(lastOwnerGlobal);
+    jSlow(0x85);
+    if (spec.keyParts.length === 0) { w8(0x31); w8(0xD2); }
+    spec.keyParts.forEach((part, index) => {
+        const reg = index === 0 ? 0x54 : 0x4C;
+        w8(0x8B); w8(reg); w8(0x24); w8(argDisp(part.argIndex));
+        cmpImm(index === 0 ? 0xFA : 0xF9, part.max);
+        jSlow(0x83);
+        if (part.shift) { w8(0xC1); w8(index === 0 ? 0xE2 : 0xE1); w8(part.shift); }
+        if (index > 0) { w8(0x09); w8(0xCA); }
+    });
+    w8(0x8B); w8(0x0C); w8(0x95); w32(shadowBase);
+    w8(0x81); w8(0xF9); w32(sentinel);
+    jSlow(0x84);
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(spec.outArgIndex));
+    w8(0x85); w8(0xDB);
+    jSlow(0x84);
+    w8(0x89); w8(0x0B);
+    w8(0x59); w8(0x5B); w8(0x5A);
+    w8(0x31); w8(0xC0);
+    if (pf) w8(0x9D);
+    w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);
+
+    const slowAddr = off;
+    w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);
+    w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);
+    for (const p of slow) dv.setInt32(p, slowAddr - (p + 4), true);
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('shadow getter trampoline overflow');
+    return { trampAddr: codeRegionBase, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
+
 /**
  * GENERIC guest-side INC-AND-RETURN trampoline for a COM AddRef whose refcount lives in the
  * object itself (`this[fieldOffset]`), the layout real COM uses. The whole method becomes

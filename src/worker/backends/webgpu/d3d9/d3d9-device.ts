@@ -6084,8 +6084,10 @@ export class D3D9Device {
         if (!Number.isInteger(stage) || stage < 0 || stage >= D3D9_FFP_STAGE_COUNT) return D3DERR_INVALIDCALL;
         const key = this.makeStageStateKey(stage, type);
         const v = value >>> 0;
+        const shadowed = type >= 0 && type < 32;
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "textureStageState", stage, type, value: v });
+            if (shadowed) this.syncSetterShadow('IDirect3DDevice9_SetTextureStageState', (stage << 5) | type, this.getTextureStageState(stage, type));
             return 0;
         }
         if (this.textureStageStates.get(key) === v) {
@@ -6093,6 +6095,7 @@ export class D3D9Device {
             return 0;
         }
         this.textureStageStates.set(key, v);
+        if (shadowed) this.syncSetterShadow('IDirect3DDevice9_SetTextureStageState', (stage << 5) | type, v);
         this.pipelineStateGeneration++;
         // Diagnostic: remember if the title ever requests projective texturing (D3DTTFF_PROJECTED).
         // A per-draw flag toggled on/off is invisible to a between-frames stage-state snapshot, so a
@@ -6121,7 +6124,7 @@ export class D3D9Device {
             this.recordStateBlock({ op: "samplerState", sampler, type, value: v });
             // Resync the optimistic guest-side shadow write (see setRenderState).
             if (sampler >= 0 && sampler < 16 && type >= 0 && type < 16) {
-                this.syncSetterShadow('IDirect3DDevice9_SetSamplerState', (sampler << 4) | type, this.samplerStates.get(key) ?? 0);
+                this.syncSetterShadow('IDirect3DDevice9_SetSamplerState', (sampler << 4) | type, this.getSamplerState(sampler, type));
             }
             return 0;
         }
