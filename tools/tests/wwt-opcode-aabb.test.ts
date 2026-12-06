@@ -103,15 +103,13 @@ test("OPCODE prefix preserves i386 state and falls back without guest writes", a
         });
 
         const stats = { active: true, hits: 0, fallbacks: 0 };
-        machine.setOpcodeAabb({
-            pc: caller, pages, stats,
-            run(pointer) {
-                if (!stats.active) return 0;
-                const resume = prefix(pointer, machine.guestLimit, machine.storeMap, loop);
-                if (resume) stats.hits++;
-                return resume;
-            },
-        });
+        const run = (pointer: number) => {
+            if (!stats.active) return 0;
+            const resume = prefix(pointer, machine.guestLimit, machine.storeMap, loop);
+            if (resume) stats.hits++;
+            return resume;
+        };
+        machine.setOpcodeAabb({ pc: caller, pages, stats, entries: [{ pc: caller, run }] } as never);
         for (const [i, count] of counts.entries()) {
             setup(count, 1, 0x3f800000, false);
             expect(machine.run(cpu, caller)).toBe(machine.stopAddress);

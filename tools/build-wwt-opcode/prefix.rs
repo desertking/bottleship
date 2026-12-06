@@ -156,3 +156,152 @@ pub extern "C" fn prefix(cpu: u32, limit: u32, map: u32, loop_header: u32) -> u3
     write(cpu + 28, count - 1);
     loop_header
 }
+
+const FPU_CW: u32 = 88;
+const MAX_PRIMITIVES: u32 = 1 << 20;
+
+/// x87 result rounding of the relaxed translator: PC=24 keeps 24 significant
+/// bits of a normal binary64 value, other precisions keep binary64.
+fn x87_round(value: f64, pc24: bool) -> Option<f64> {
+    let bits = value.to_bits();
+    let magnitude = bits & i64::MAX as u64;
+    const MIN_NORMAL: u64 = 1 << 52;
+    const INFINITY: u64 = 0x7ff0_0000_0000_0000;
+    if magnitude == 0 {
+        return Some(value);
+    }
+    if magnitude.wrapping_sub(MIN_NORMAL) > INFINITY - MIN_NORMAL - 1 {
+        return None;
+    }
+    if !pc24 {
+        return Some(value);
+    }
+    const SHIFT: u64 = 53 - 24;
+    let rounded = (bits + ((bits >> SHIFT) & 1) + ((1 << (SHIFT - 1)) - 1)) & (u64::MAX << SHIFT);
+    ((rounded & i64::MAX as u64) < INFINITY).then_some(f64::from_bits(rounded))
+}
+
+fn finite_input(value: f32) -> bool {
+    let magnitude = value.to_bits() & 0x7fff_ffff;
+    magnitude == 0 || magnitude.wrapping_sub(0x0080_0000) < 0x7f00_0000
+}
+
+/// The centre (max + min) * half of one axis, as the verified leaf routines
+/// compute it with FLD/FADD/FMUL on binary32 memory operands.
+fn centre(address: u32, axis: u32, half: f32, pc24: bool) -> Option<f64> {
+    let high = read::<f32>(address + 0xc + axis * 4);
+    let low = read::<f32>(address + axis * 4);
+    if !finite_input(high) || !finite_input(low) {
+        return None;
+    }
+    let sum = x87_round(high as f64 + low as f64, pc24)?;
+    x87_round(sum * half as f64, pc24)
+}
+
+/// Implements Opcode::AABBTreeNode::Split up to its last loop iteration for
+/// builders whose GetSplittingValue slots are the verified leaf routines.
+/// The guest resumes at the loop header and executes the final iteration.
+#[unsafe(no_mangle)]
+pub extern "C" fn split(
+    cpu: u32, limit: u32, map: u32, loop_header: u32,
+    centre_fn: u32, value_fn: u32, half_address: u32, entry: u32,
+) -> u32 {
+    let esp = read::<u32>(cpu + 16);
+    let node = read::<u32>(cpu + 4);
+    if limit < 0x20000
+        || esp < NULL_LIMIT + 64
+        || !inside(esp - 48, 64, limit)
+        || !plain_ram(map, esp - 48, 64)
+        || !inside(node, 0x28, limit)
+        || !inside(half_address, 4, limit)
+        || read::<u32>(cpu + EFLAGS_SYS) & 0x100 != 0
+    {
+        return 0;
+    }
+    let axis = read::<u32>(esp + 4);
+    let builder = read::<u32>(esp + 8);
+    if axis > 2 || !inside(builder, 0x4c, limit) {
+        return 0;
+    }
+    let vtable = read::<u32>(builder);
+    if !inside(vtable, 16, limit)
+        || read::<u32>(vtable + 8) != centre_fn
+        || read::<u32>(vtable + 12) != value_fn
+    {
+        return 0;
+    }
+    let count = read::<u32>(node + 0x24);
+    let primitives = read::<u32>(node + 0x20);
+    let boxes = read::<u32>(builder + 0x48);
+    if !(2..=MAX_PRIMITIVES).contains(&count)
+        || !inside(primitives, 4 * count, limit)
+        || !plain_ram(map, primitives, 4 * count)
+        || !separate(primitives, 4 * count, esp - 48, 64)
+    {
+        return 0;
+    }
+    let cw = read::<u16>(cpu + FPU_CW) as u32;
+    if cw & 0x0c00 != 0 {
+        return 0;
+    }
+    let pc24 = cw & 0x0300 == 0;
+    let top = read::<u32>(cpu + FPU_TOP);
+    if top > 7 || read::<u8>(cpu + FPU_TAG) & (1 << ((top + 7) & 7)) != 0 {
+        return 0;
+    }
+    let half = read::<f32>(half_address);
+    if !finite_input(half) {
+        return 0;
+    }
+    let Some(node_centre) = centre(node, axis, half, pc24) else { return 0; };
+    let split_value = node_centre as f32;
+    if !finite_input(split_value) {
+        return 0;
+    }
+    let split_value = split_value as f64;
+
+    // Validate every box first so a fallback leaves no guest writes.
+    for i in 0..count - 1 {
+        let index = read::<u32>(primitives + 4 * i);
+        let Some(offset) = index.checked_mul(BOX_BYTES) else { return 0; };
+        let Some(address) = boxes.checked_add(offset) else { return 0; };
+        if !inside(address, BOX_BYTES, limit) || centre(address, axis, half, pc24).is_none() {
+            return 0;
+        }
+    }
+
+    let mut positive = 0u32;
+    let mut last = 0u32;
+    for i in 0..count - 1 {
+        let index = read::<u32>(primitives + 4 * i);
+        let address = boxes + index * BOX_BYTES;
+        let value = centre(address, axis, half, pc24).unwrap_or(0.0);
+        if value > split_value {
+            let a = read::<u32>(primitives + 4 * positive);
+            write(primitives + 4 * i, a);
+            write(primitives + 4 * positive, index);
+            positive += 1;
+        }
+        last = index;
+    }
+
+    // Guest frame as after the prologue, the first virtual call and the
+    // pushes of the previous loop iteration.
+    let frame = esp - 16;
+    write(esp - 4, read::<u32>(cpu + 12));
+    write(esp - 8, read::<u32>(cpu + 20));
+    write(esp - 12, read::<u32>(cpu + 24));
+    write(esp - 16, read::<u32>(cpu + 28));
+    write(frame - 16, primitives);
+    write(frame - 20, entry + 0x22);
+    write(frame - 4, axis);
+    write(frame - 8, last);
+    write(frame - 12, entry + 0x46);
+    write(esp + 8, node_centre as f32);
+    write(cpu + 12, positive);
+    write(cpu + 16, frame);
+    write(cpu + 20, builder);
+    write(cpu + 24, node);
+    write(cpu + 28, count - 1);
+    loop_header
+}

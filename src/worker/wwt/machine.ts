@@ -123,9 +123,11 @@ export class BottleShipMachine implements WwtMachine {
         if (this.compiler.codePageBits) {
             for (const page of binding.pages) this.markCodePage(page);
         }
-        this.revokeFunctionUnitsAt(binding.pc);
-        const slot = this.lookup(binding.pc);
-        if (slot > 1) this.wrapEntry(slot, binding.run);
+        for (const entry of binding.entries) {
+            this.revokeFunctionUnitsAt(entry.pc);
+            const slot = this.lookup(entry.pc);
+            if (slot > 1) this.wrapEntry(slot, entry.run);
+        }
     }
     private probeEntry?: { pc: number; decide: (cpu: number) => number; dispose: () => void };
     private disposed = false;
@@ -1052,7 +1054,7 @@ export class BottleShipMachine implements WwtMachine {
             }
         }
         if (this.probeEntry) boundaries.push(this.probeEntry.pc);
-        if (this.opcodeAabb?.stats.active) boundaries.push(this.opcodeAabb.pc);
+        if (this.opcodeAabb?.stats.active) boundaries.push(...this.opcodeAabb.entries.map(entry => entry.pc));
         this.translationStats.functionRegionAttempts++;
         try {
             const wasm = this.compiler.translate(this.guestBytes.subarray(begin, end), begin,
@@ -1743,7 +1745,8 @@ export class BottleShipMachine implements WwtMachine {
         this.entriesByPage.get(page)!.add(pc);
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
         if (this.physx?.stats.active) this.wrapPhysxEntry(pc, slot);
-        if (this.opcodeAabb?.stats.active && this.opcodeAabb.pc === pc) this.wrapEntry(slot, this.opcodeAabb.run);
+        const opcodeEntry = this.opcodeAabb?.stats.active ? this.opcodeAabb.entries.find(entry => entry.pc === pc) : undefined;
+        if (opcodeEntry) this.wrapEntry(slot, opcodeEntry.run);
         if (this.probeEntry?.pc === pc) this.wrapEntry(slot, this.probeEntry.decide);
     }
 

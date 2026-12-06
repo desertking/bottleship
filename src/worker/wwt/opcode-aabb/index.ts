@@ -1,12 +1,44 @@
 import prefixUrl from "./prefix.wasm?url";
-import { callDisplacement, callerHex, leafHex, loopOffset } from "./signature";
+import { callDisplacement, callerHex, centreHalfOffset, centreHex, leafHex, loopOffset, splitHex, splitLoopOffset,
+    valueHalfOffset, valueHex } from "./signature";
 import type { BottleShipMachine } from "../machine";
 
 type Range = { start: number; end: number };
 type Prefix = (cpu: number, limit: number, storeMap: number, loopHeader: number) => number;
+type Split = (cpu: number, limit: number, storeMap: number, loopHeader: number,
+    centre: number, value: number, half: number, entry: number) => number;
 const toBytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, byte => Number.parseInt(byte, 16));
 const caller = toBytes(callerHex);
 const leaf = toBytes(leafHex);
+const splitBytes = toBytes(splitHex);
+const centreBytes = toBytes(centreHex);
+const valueBytes = toBytes(valueHex);
+
+/** First match of `expected` in the ranges, ignoring the 4-byte field at `skip`. */
+function findMasked(bytes: Uint8Array, ranges: readonly Range[], expected: Uint8Array, skip = -4) {
+    for (const { start, end } of ranges) {
+        for (let pc = bytes.indexOf(expected[0], start); pc >= 0 && pc + expected.length <= end;
+            pc = bytes.indexOf(expected[0], pc + 1)) {
+            if (expected.every((byte, i) => (skip <= i && i < skip + 4) || bytes[pc + i] === byte)) return pc;
+        }
+    }
+    return undefined;
+}
+
+export function findOpcodeSplit(bytes: Uint8Array, ranges: readonly Range[]) {
+    const split = findMasked(bytes, ranges, splitBytes);
+    const centre = findMasked(bytes, ranges, centreBytes, centreHalfOffset);
+    const value = findMasked(bytes, ranges, valueBytes, valueHalfOffset);
+    if (split === undefined || centre === undefined || value === undefined) return undefined;
+    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const half = data.getUint32(centre + centreHalfOffset, true);
+    if (data.getUint32(value + valueHalfOffset, true) !== half || half + 4 > bytes.length) return undefined;
+    const pages = new Set<number>();
+    for (const [address, length] of [[split, splitBytes.length], [centre, centreBytes.length], [value, valueBytes.length], [half, 4]]) {
+        for (let page = address >>> 12; page <= (address + length - 1) >>> 12; page++) pages.add(page);
+    }
+    return { pc: split, loop: split + splitLoopOffset, centre, value, half, pages };
+}
 
 export function findOpcodeAabb(bytes: Uint8Array, ranges: readonly Range[]) {
     const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -49,11 +81,11 @@ export async function bindOpcodeAabb(machine: BottleShipMachine, ranges: readonl
     const current = findOpcodeAabb(bytes, ranges);
     if (!eligible() || current?.pc !== match.pc || current.target !== match.target) return;
     const prefix = instance.exports.prefix as Prefix;
-    const stats = { active: true, hits: 0, fallbacks: 0 };
-    return {
+    const splitKernel = instance.exports.split as Split;
+    const stats = { active: true, hits: 0, fallbacks: 0, splitHits: 0, splitFallbacks: 0 };
+    const pages = new Set(match.pages);
+    const entries: { pc: number; run: (cpu: number) => number }[] = [{
         pc: match.pc,
-        pages: match.pages,
-        stats,
         run(cpuPointer: number) {
             if (!stats.active || machine.hasGuestMmio) return 0;
             const next = prefix(cpuPointer, machine.guestLimit, machine.storeMap, match.loop);
@@ -61,7 +93,23 @@ export async function bindOpcodeAabb(machine: BottleShipMachine, ranges: readonl
             else stats.fallbacks++;
             return next;
         },
-    };
+    }];
+    const split = findOpcodeSplit(bytes, ranges);
+    if (split && [...split.pages].every(page => machine.canWriteCode?.(page << 12) === false)) {
+        for (const page of split.pages) pages.add(page);
+        entries.push({
+            pc: split.pc,
+            run(cpuPointer: number) {
+                if (!stats.active || machine.hasGuestMmio) return 0;
+                const next = splitKernel(cpuPointer, machine.guestLimit, machine.storeMap, split.loop,
+                    split.centre, split.value, split.half, split.pc);
+                if (next) stats.splitHits++;
+                else stats.splitFallbacks++;
+                return next;
+            },
+        });
+    }
+    return { pc: match.pc, pages, stats, entries };
 }
 
 export type OpcodeAabbBinding = NonNullable<Awaited<ReturnType<typeof bindOpcodeAabb>>>;
