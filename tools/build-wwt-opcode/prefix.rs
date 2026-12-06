@@ -400,9 +400,17 @@ impl Frame {
     }
 }
 
-fn finite_box(address: u32) -> bool {
-    (0..6).all(|k| finite_input(read::<f32>(address + 4 * k)))
+/// The values GetSplittingValues stores: (min + max) * half per axis.
+fn centre3(address: u32, half: f32, pc24: bool) -> Option<[f32; 3]> {
+    let v = |k: u32| read::<f32>(address + 4 * k) as f64;
+    let h = half as f64;
+    Some([
+        x87_round(x87_round(v(0) + v(3), pc24)? * h, pc24)? as f32,
+        x87_round(x87_round(v(4) + v(1), pc24)? * h, pc24)? as f32,
+        x87_round(x87_round(v(5) + v(2), pc24)? * h, pc24)? as f32,
+    ])
 }
+
 
 /// GetSplittingValues of the AABB builder: the box centre written to `out`.
 fn splitting_values(x: &mut X87, f: &mut Frame, body: u32, boxes: u32, index: u32, half: f32, out: u32, ret: u32) -> Option<()> {
@@ -471,10 +479,6 @@ fn run_subdivide(cpu: u32, limit: u32, map: u32, entry: u32, validate_fn: u32, v
     let half = read::<f32>(half_address);
     check(finite_input(half))?;
     let boxes = read::<u32>(builder + 0x48);
-    for i in 0..count {
-        let b = box_address(boxes, read::<u32>(primitives + 4 * i), limit)?;
-        check(separate(b, BOX_BYTES, low, 4 * FRAME_WORDS as u32) && finite_box(b))?;
-    }
     let cw = read::<u16>(cpu + FPU_CW) as u32;
     check(cw & 0x0c00 == 0)?;
     let top0 = read::<u32>(cpu + FPU_TOP);
@@ -520,10 +524,33 @@ fn run_subdivide(cpu: u32, limit: u32, map: u32, entry: u32, validate_fn: u32, v
     f.setf(body + 0x20, x.get(0));
     x.fstp(3);
     x.fstp(1);
+    // All but the last iteration only change the sums; the last one also
+    // leaves the register file and the callee frame as the guest does.
+    let pc24 = x.pc24;
+    let mut sums = [0f32; 3];
+    let mut registers = [0f64; 3];
+    let frame_bytes = 4 * FRAME_WORDS as u32;
     for i in 0..count {
-        if i > 0 {
-            x.fstp(2);
+        let b = box_address(boxes, read::<u32>(primitives + 4 * i), limit)?;
+        check(separate(b, BOX_BYTES, low, frame_bytes))?;
+    }
+    for i in 0..count - 1 {
+        let c = centre3(boxes + read::<u32>(primitives + 4 * i) * BOX_BYTES, half, pc24)?;
+        for k in 0..3 {
+            registers[k] = x87_round(c[k] as f64 + sums[k] as f64, pc24)?;
+            sums[k] = registers[k] as f32;
         }
+    }
+    for k in 0..3 {
+        f.set(body + 0x18 + 4 * k as u32, sums[k].to_bits());
+    }
+    x.pop();
+    x.pop();
+    for k in 0..3 {
+        x.push(registers[k]);
+    }
+    for i in count - 1..count {
+        x.fstp(2);
         x.fstp(0);
         x.fstp(0);
         let index = read::<u32>(primitives + 4 * i);
@@ -569,8 +596,30 @@ fn run_subdivide(cpu: u32, limit: u32, map: u32, entry: u32, validate_fn: u32, v
     f.setf(body + 0x2c, x.get(0));
     x.fstp(0);
     x.fstp(0);
+    let means = [f.getf(body + 0x18) as f64, f.getf(body + 0x1c) as f64, f.getf(body + 0x20) as f64];
+    let mut first = 0;
+    if count >= 3 {
+        let mut variance = [0f32; 3];
+        for j in 0..count - 2 {
+            let c = centre3(boxes + read::<u32>(primitives + 4 * j) * BOX_BYTES, half, pc24)?;
+            for k in 0..3 {
+                let d = x87_round(c[k] as f64 - means[k], pc24)?;
+                let d = x87_round(d * d, pc24)?;
+                registers[k] = x87_round(d + variance[k] as f64, pc24)?;
+                variance[k] = registers[k] as f32;
+            }
+        }
+        for k in 0..3 {
+            f.set(body + 0x24 + 4 * k as u32, variance[k].to_bits());
+        }
+        x.pop();
+        for k in 0..3 {
+            x.push(registers[k]);
+        }
+        first = count - 2;
+    }
     let mut last = 0;
-    for j in 0..count - 1 {
+    for j in first..count - 1 {
         if j > 0 {
             x.fstp(0);
             x.fstp(1);
