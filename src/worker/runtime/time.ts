@@ -219,7 +219,33 @@ export class TimeService {
         return this.nowMs() + TimeService.GUEST_BOOT_UPTIME_MS;
     }
 
+    private boundaryDepth = 0;
+    private boundaryNowMs: number | undefined;
+    private boundaryOffsetMs = 0;
+
+    openBoundaryClock(): void {
+        if (this.boundaryDepth++ === 0) this.boundaryNowMs = undefined;
+    }
+
+    closeBoundaryClock(): void {
+        if (--this.boundaryDepth === 0) this.boundaryNowMs = undefined;
+    }
+
     nowMs(): number {
+        if (this.boundaryNowMs !== undefined && this.boundaryDepth > 0 && this.mode === "realtime"
+            && !this.virtualTimeActive && this.boundaryOffsetMs === this.wallOffsetMs) {
+            this.restoredNowMs = null;
+            return this.boundaryNowMs;
+        }
+        const value = this.readNowMs();
+        if (this.boundaryDepth > 0 && this.mode === "realtime" && !this.virtualTimeActive) {
+            this.boundaryNowMs = value;
+            this.boundaryOffsetMs = this.wallOffsetMs;
+        }
+        return value;
+    }
+
+    private readNowMs(): number {
         this.restoredNowMs = null;
         let currentMs: number;
         if (this.mode === "manual") {

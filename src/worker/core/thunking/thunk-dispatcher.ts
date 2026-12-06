@@ -3096,7 +3096,13 @@ export class ThunkDispatcher {
             // virtual time by the deficit (capped at 16ms to avoid large jumps).
             // Also refresh the hypercall page so the WASM GetTickCount hypercall sees the
             // updated value within the same tick (it reads OFF_HC_TICK_COUNT directly).
-            this.refreshTimeAfterSyncThunk(cpu);
+            this.openThunkClock();
+            try {
+                this.refreshTimeAfterSyncThunk(cpu);
+            } catch (error) {
+                this.closeThunkClock();
+                throw error;
+            }
         }
 
         if (isAsync || (typeof result === 'object' && result !== null && result.suspendedForCallback)) {
@@ -3104,7 +3110,11 @@ export class ThunkDispatcher {
             this.reusableContext = { ...this.reusableContext };
             this.reusableArgs = this.reusableArgs.slice();
         }
-        this.notifySchedulerBoundary(cpu);
+        try {
+            this.notifySchedulerBoundary(cpu);
+        } finally {
+            this.closeThunkClock();
+        }
 
         if (!isAsync) {
             if (profileThunk) profiler.endAsync(thunkName);
@@ -3112,6 +3122,20 @@ export class ThunkDispatcher {
         }
     }
 
+
+    private thunkClockOpen = false;
+
+    private openThunkClock(): void {
+        if (this.thunkClockOpen) return;
+        (this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance())).openBoundaryClock();
+        this.thunkClockOpen = true;
+    }
+
+    private closeThunkClock(): void {
+        if (!this.thunkClockOpen) return;
+        this.thunkClockOpen = false;
+        this.cachedTimeService!.closeBoundaryClock();
+    }
 
     private refreshTimeAfterSyncThunk(cpu: any): void {
         const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());

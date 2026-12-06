@@ -1464,6 +1464,15 @@ export class Scheduler {
         if (this.onPollAsyncRestores?.(cpu, "onThunkBoundary")) return;
 
         // 2. Poll timers
+        this.timeService.openBoundaryClock?.();
+        try {
+            this.pollBoundaryTimers(cpu, kind, cleanup);
+        } finally {
+            this.timeService.closeBoundaryClock?.();
+        }
+    }
+
+    private pollBoundaryTimers(cpu: V86Cpu, kind: ThunkBoundaryKind, cleanup: number): void {
         const now = this.timeService.nowMs();
         this.timerWheel.poll(now);
         this.balanceSetScan();
