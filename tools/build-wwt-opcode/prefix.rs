@@ -5,7 +5,7 @@ use core::ptr::{read_unaligned, write_unaligned};
 
 const NULL_LIMIT: u32 = 0x10000;
 const BOX_BYTES: u32 = 24;
-const MAX_BOXES: u32 = 256;
+const MAX_BOXES: u32 = 1 << 20;
 const STORE_PAGE_SHIFT: u32 = 12;
 
 const EFLAGS_SYS: u32 = 60;

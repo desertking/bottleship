@@ -8,9 +8,9 @@ const caller = 0x21000;
 const leaf = 0x23000;
 const stack = 0x54000;
 const builder = 0x60000;
-const indices = 0x61000;
-const boxes = 0x62000;
-const output = 0x64000;
+const indices = 0x100000;
+const boxes = 0x110000;
+const output = 0x130000;
 const readBytes = (hex: string) => Uint8Array.from(Buffer.from(hex, "hex"));
 const callerBytes = readBytes(callerHex);
 const leafBytes = readBytes(leafHex);
@@ -95,7 +95,7 @@ test("OPCODE prefix preserves i386 state and falls back without guest writes", a
             frame: memory.slice(stack - 128, stack + 16),
             data: Buffer.from(memory.slice(builder, output + 24)).toString("base64"),
         });
-        const counts = [4, 5, 32, 256];
+        const counts = [4, 5, 32, 256, 257, 4096];
         const expected = counts.map(count => {
             setup(count, 1, 0x3f800000, false);
             expect(machine.run(cpu, caller)).toBe(machine.stopAddress);
