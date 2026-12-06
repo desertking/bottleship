@@ -98,6 +98,7 @@ class SplitStream {
                 if (remote) {
                     remote.ship(queue, end, this.queueId, this.methodNames);
                     this.shipSerial++;
+                    remote.queryResults.bump();
                     return true;
                 }
                 // `__splitDropReplay` (debug): the emulator thread's cost of a split whose twin
@@ -391,6 +392,8 @@ class SplitStream {
             result: (token) => table.result(token),
             noteAnswered: () => table.noteAnswered(),
             noteShipReadyAnswered: () => table.noteShipReadyAnswered(),
+            pollVersion: () => table.version,
+            watchPollVersion: (publish) => { table.onVersion = publish; },
         };
     }
 

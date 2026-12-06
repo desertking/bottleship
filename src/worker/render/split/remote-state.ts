@@ -57,6 +57,15 @@ export class SplitQueryResultTable {
         flushes: 0, unrecorded: 0, ready: 0, fallback: 0, unavailable: 0,
     };
 
+    version = 0;
+    // @transient(poll-table publisher, rebound by the lazy GetData install)
+    onVersion?: (version: number) => void;
+
+    bump(): void {
+        this.version = (this.version + 1) >>> 0;
+        this.onVersion?.(this.version);
+    }
+
     /** A new END: the generation GetData will wait for. */
     expect(): number {
         const token = this.nextToken++;
@@ -81,6 +90,7 @@ export class SplitQueryResultTable {
     settle(result: SplitQueryResult): void {
         if (!this.awaited.has(result.token)) return;
         this.awaited.set(result.token, result);
+        this.bump();
     }
 
     /** Results from the worker, in any order. Each generation is final once it has one. */
@@ -94,6 +104,7 @@ export class SplitQueryResultTable {
             this.counters.arrived++;
             this.counters[r.state]++;
         }
+        if (results.length) this.bump();
     }
 
     /** undefined while the generation's result has not arrived. */
@@ -139,6 +150,8 @@ export interface SplitQueryChannel {
     result(token: number): SplitQueryResult | undefined;
     noteAnswered(): void;
     noteShipReadyAnswered(): void;
+    pollVersion?(): number;
+    watchPollVersion?(publish: ((version: number) => void) | undefined): void;
 }
 
 export type RemoteGpuStatus = "ok" | "lost" | "unavailable";

@@ -280,7 +280,7 @@ export function writeQueryPollTrampoline(
     getMemory: () => Uint8Array,
 ): { trampAddr: number; tableBase: number; codeRegionBase: number; codeRegionEnd: number } {
     const tableBase = allocator.alloc(16 + QUERY_POLL_ENTRIES * 16, 'THUNK_DATA', 'rw');
-    const CODE_SIZE = 128;
+    const CODE_SIZE = 144;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
     const mem = getMemory();
     const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -309,7 +309,10 @@ export function writeQueryPollTrampoline(
     w8(0x83); w8(0x7A); w8(0x08); w8(0x00);
     jSlow(0x84);
     w8(0xF6); w8(0x44); w8(0x24); w8(argDisp(3)); w8(0x01);
-    jSlow(0x85);
+    w8(0x74); const flushPatch = off; w8(0);
+    w8(0x83); w8(0x7A); w8(0x0C); w8(0x00);
+    jSlow(0x84);
+    mem[flushPatch] = off - (flushPatch + 1);
     w8(0x83); w8(0x7C); w8(0x24); w8(argDisp(1)); w8(0x00);
     w8(0x75); const okPatch = off; w8(0);
     w8(0x83); w8(0x7C); w8(0x24); w8(argDisp(2)); w8(0x00);

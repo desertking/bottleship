@@ -226,20 +226,26 @@ function publishQueryPollSerial(domain: unknown, serial: number): void {
 
 function rememberQueryPoll(queryPtr: number, query: QueryRecord): void {
     if (!pollCache) return;
-    const domain = hasManagerSubmissionDomain(query.gpuManager) ? query.gpuManager : `device:${query.devicePtr >>> 0}`;
+    const remote = query.remote;
+    const domain = remote ?? (hasManagerSubmissionDomain(query.gpuManager) ? query.gpuManager : `device:${query.devicePtr >>> 0}`);
     if (pollCache.domain === null) {
-        pollCache.domain = domain;
-        if (typeof domain === 'object' && domain) {
+        if (remote) {
+            if (!remote.pollVersion || !remote.watchPollVersion) return;
+            remote.watchPollVersion(version => publishQueryPollSerial(remote, version));
+        } else if (typeof domain === 'object' && domain) {
             (domain as { onSubmittedSerial?: (serial: number) => void }).onSubmittedSerial = serial => publishQueryPollSerial(domain, serial);
         }
+        pollCache.domain = domain;
     }
     if (pollCache.domain !== domain) return;
     const view = pollCache.view;
-    view.setUint32(pollCache.tableBase, observedSubmissionSerial(query) >>> 0, true);
+    const serial = remote ? remote.pollVersion!() >>> 0 : observedSubmissionSerial(query) >>> 0;
+    view.setUint32(pollCache.tableBase, serial, true);
     const at = pollEntry(queryPtr);
     view.setUint32(at, queryPtr >>> 0, true);
-    view.setUint32(at + 4, query.issueSerial >>> 0, true);
+    view.setUint32(at + 4, remote ? (serial + 1) >>> 0 : query.issueSerial >>> 0, true);
     view.setUint32(at + 8, QUERY_POLL_BUDGET, true);
+    view.setUint32(at + 12, remote && query.remoteFlushed ? 1 : 0, true);
 }
 /** Adapter-free fallback serials. A live query manager owns the only submission domain for
  * that device; this map is intentionally never consulted once a manager is attached. */
@@ -439,13 +445,14 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
     if (query.remote) {
         if (query.remote.result(query.remoteToken) || remoteReadyOnShip(query)) return null;
         ledger.pending++;
+        rememberQueryPoll(queryPtr, query);
         return S_FALSE;
     }
     if (query.issueSerial > observedSubmissionSerial(query)) {
         // Same counter the thunk's S_FALSE uses: a fast path that skips the ledger makes
         // the poll census disagree with the work it stands for.
         ledger.pending++;
-        if ((flags & D3DGETDATA_FLUSH) === 0) rememberQueryPoll(queryPtr, query);
+        rememberQueryPoll(queryPtr, query);
         return S_FALSE;
     }
     return null;
