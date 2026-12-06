@@ -305,3 +305,308 @@ pub extern "C" fn split(
     write(cpu + 28, count - 1);
     loop_header
 }
+
+const FPU_ST: u32 = 96;
+const FPU_I64_VALID: u32 = 576;
+const FPU_EXT_HI: u32 = 896;
+
+/// Relaxed x87 register file as the translator stores it: binary64 slots,
+/// a tag bit per occupied slot and an exact-integer shadow per slot.
+struct X87 {
+    top: u32,
+    slot: [f64; 8],
+    tag: u8,
+    exact: u8,
+    shadow: [Option<i64>; 8],
+    touched: u8,
+    pc24: bool,
+}
+
+impl X87 {
+    fn phys(&self, i: u32) -> usize {
+        ((self.top + i) & 7) as usize
+    }
+    fn get(&self, i: u32) -> f64 {
+        self.slot[self.phys(i)]
+    }
+    fn set(&mut self, i: u32, value: f64) {
+        let p = self.phys(i);
+        self.slot[p] = value;
+        self.exact &= !(1 << p);
+        self.touched |= 1 << p;
+    }
+    fn push(&mut self, value: f64) {
+        self.top = (self.top + 7) & 7;
+        self.tag |= 1 << self.top;
+        self.set(0, value);
+    }
+    fn pop(&mut self) {
+        self.tag &= !(1 << self.top);
+        self.top = (self.top + 1) & 7;
+    }
+    fn fstp(&mut self, i: u32) {
+        let value = self.get(0);
+        let p = self.phys(0);
+        let q = self.phys(i);
+        if p != q {
+            self.set(i, value);
+            if self.exact & (1 << p) != 0 {
+                self.exact |= 1 << q;
+                self.shadow[q] = self.shadow[p];
+            }
+        }
+        self.pop();
+    }
+    fn fxch(&mut self, i: u32) {
+        let (p, q) = (self.phys(0), self.phys(i));
+        self.slot.swap(p, q);
+        self.shadow.swap(p, q);
+        let (ep, eq) = (self.exact >> p & 1, self.exact >> q & 1);
+        self.exact = self.exact & !(1 << p) & !(1 << q) | eq << p | ep << q;
+        self.touched |= 1 << p | 1 << q;
+    }
+    fn round(&self, value: f64) -> Option<f64> {
+        x87_round(value, self.pc24)
+    }
+}
+
+/// Stack frame of Subdivide from the callee locals of GetSplittingValues
+/// up to the first argument, as 32-bit words.
+const FRAME_LOW: u32 = 24;
+const FRAME_WORDS: usize = 23;
+
+struct Frame {
+    base: u32,
+    words: [u32; FRAME_WORDS],
+}
+
+impl Frame {
+    fn index(&self, address: u32) -> usize {
+        ((address - self.base) / 4) as usize
+    }
+    fn get(&self, address: u32) -> u32 {
+        let i = self.index(address) % FRAME_WORDS;
+        self.words[i]
+    }
+    fn set(&mut self, address: u32, value: u32) {
+        let i = self.index(address) % FRAME_WORDS;
+        self.words[i] = value;
+    }
+    fn getf(&self, address: u32) -> f32 {
+        f32::from_bits(self.get(address))
+    }
+    fn setf(&mut self, address: u32, value: f64) {
+        self.set(address, (value as f32).to_bits());
+    }
+}
+
+fn finite_box(address: u32) -> bool {
+    (0..6).all(|k| finite_input(read::<f32>(address + 4 * k)))
+}
+
+/// GetSplittingValues of the AABB builder: the box centre written to `out`.
+fn splitting_values(x: &mut X87, f: &mut Frame, body: u32, boxes: u32, index: u32, half: f32, out: u32, ret: u32) -> Option<()> {
+    let b = boxes + index * BOX_BYTES;
+    let v = |k: u32| read::<f32>(b + 4 * k) as f64;
+    f.set(body - 4, out);
+    f.set(body - 8, index);
+    f.set(body - 12, ret);
+    let locals = body - 24;
+    x.push(v(0));
+    x.set(0, x.round(x.get(0) + v(3))?);
+    x.push(v(4));
+    x.set(0, x.round(x.get(0) + v(1))?);
+    x.push(v(5));
+    x.set(0, x.round(x.get(0) + v(2))?);
+    x.push(half as f64);
+    x.set(3, x.round(x.get(3) * x.get(0))?);
+    x.fxch(3);
+    f.setf(locals, x.get(0));
+    x.pop();
+    x.fxch(1);
+    x.set(0, x.round(x.get(0) * x.get(2))?);
+    f.setf(locals + 4, x.get(0));
+    x.pop();
+    x.set(1, x.round(x.get(1) * x.get(0))?);
+    x.pop();
+    f.setf(locals + 8, x.get(0));
+    x.pop();
+    for k in 0..3 {
+        f.set(out + 4 * k, f.get(locals + 4 * k));
+    }
+    Some(())
+}
+
+/// Opcode::AABBTreeNode::Subdivide with SPLIT_SPLATTER_POINTS up to the last
+/// iteration of the variance loop. The guest resumes at that loop's header.
+#[unsafe(no_mangle)]
+pub extern "C" fn subdivide(
+    cpu: u32, limit: u32, map: u32, entry: u32,
+    validate_fn: u32, values_fn: u32, half_address: u32,
+) -> u32 {
+    run_subdivide(cpu, limit, map, entry, validate_fn, values_fn, half_address).unwrap_or(0)
+}
+
+fn run_subdivide(cpu: u32, limit: u32, map: u32, entry: u32, validate_fn: u32, values_fn: u32, half_address: u32) -> Option<u32> {
+    let esp0 = read::<u32>(cpu + 16);
+    let node = read::<u32>(cpu + 4);
+    let check = |ok: bool| ok.then_some(());
+    check(limit >= 0x20000 && esp0 >= NULL_LIMIT + 0x100 && inside(esp0, 8, limit))?;
+    let body = esp0 - 0x2c - 16;
+    let low = body - FRAME_LOW;
+    check(plain_ram(map, low, 4 * FRAME_WORDS as u32) && read::<u32>(cpu + EFLAGS_SYS) & 0x100 == 0)?;
+    check(inside(node, 0x28, limit) && separate(node, 0x28, low, 4 * FRAME_WORDS as u32))?;
+    let builder = read::<u32>(esp0 + 4);
+    check(inside(builder, 0x4c, limit) && separate(builder, 0x4c, low, 4 * FRAME_WORDS as u32))?;
+    let vtable = read::<u32>(builder);
+    check(inside(vtable, 0x18, limit))?;
+    check(read::<u32>(vtable + 0x10) == values_fn && read::<u32>(vtable + 0x14) == validate_fn)?;
+    let count = read::<u32>(node + 0x24);
+    let primitives = read::<u32>(node + 0x20);
+    check((2..=MAX_PRIMITIVES).contains(&count))?;
+    check(count > read::<u32>(builder + 4))?;
+    check(read::<u32>(builder + 8) & 3 == 2)?;
+    check(inside(primitives, 4 * count, limit) && separate(primitives, 4 * count, low, 4 * FRAME_WORDS as u32))?;
+    check(inside(half_address, 4, limit))?;
+    let half = read::<f32>(half_address);
+    check(finite_input(half))?;
+    let boxes = read::<u32>(builder + 0x48);
+    for i in 0..count {
+        let b = box_address(boxes, read::<u32>(primitives + 4 * i), limit)?;
+        check(separate(b, BOX_BYTES, low, 4 * FRAME_WORDS as u32) && finite_box(b))?;
+    }
+    let cw = read::<u16>(cpu + FPU_CW) as u32;
+    check(cw & 0x0c00 == 0)?;
+    let top0 = read::<u32>(cpu + FPU_TOP);
+    check(top0 <= 7)?;
+    let tag0 = read::<u8>(cpu + FPU_TAG);
+    let mut x = X87 {
+        top: top0,
+        slot: [0.0; 8],
+        tag: tag0,
+        exact: read::<u8>(cpu + FPU_I64_VALID),
+        shadow: [None; 8],
+        touched: 0,
+        pc24: cw & 0x0300 == 0,
+    };
+    for k in 1..=6 {
+        check(tag0 & (1 << ((top0 + 8 - k) & 7)) == 0)?;
+    }
+    for p in 0..8 {
+        x.slot[p] = read::<f64>(cpu + FPU_ST + 8 * p as u32);
+    }
+
+    let mut f = Frame { base: low, words: [0; FRAME_WORDS] };
+    for (i, word) in f.words.iter_mut().enumerate() {
+        *word = read::<u32>(low + 4 * i as u32);
+    }
+    let esp_a = esp0 - 0x2c;
+    f.set(esp_a - 4, read::<u32>(cpu + 12));
+    f.set(esp_a - 8, read::<u32>(cpu + 24));
+    f.set(esp_a - 12, read::<u32>(cpu + 20));
+    f.set(esp0 + 4, node + 0x24);
+    f.set(body, node);
+    f.set(body - 4, count);
+    f.set(body - 8, primitives);
+    f.set(body - 12, entry + 0x38);
+    f.set(body, read::<u32>(cpu + 28));
+
+    x.push(0.0);
+    x.push(x.get(0));
+    f.setf(body + 0x18, x.get(0));
+    x.push(x.get(1));
+    f.setf(body + 0x1c, x.get(0));
+    x.push(x.get(2));
+    f.setf(body + 0x20, x.get(0));
+    x.fstp(3);
+    x.fstp(1);
+    for i in 0..count {
+        if i > 0 {
+            x.fstp(2);
+        }
+        x.fstp(0);
+        x.fstp(0);
+        let index = read::<u32>(primitives + 4 * i);
+        splitting_values(&mut x, &mut f, body, boxes, index, half, body + 0x24, entry + 0x128)?;
+        for k in 0..3 {
+            x.push(f.getf(body + 0x24 + 4 * k) as f64);
+            x.set(0, x.round(x.get(0) + f.getf(body + 0x18 + 4 * k) as f64)?);
+            f.setf(body + 0x18 + 4 * k, x.get(0));
+        }
+    }
+    x.push(0.0);
+    x.fxch(3);
+    x.fxch(2);
+    x.fxch(1);
+    x.push(count as f64);
+    let p = x.phys(0);
+    x.exact |= 1 << p;
+    x.shadow[p] = Some(count as i64);
+    x.push(1.0);
+    x.set(1, x.round(x.get(0) / x.get(1))?);
+    x.pop();
+    x.push(x.get(0));
+    x.set(4, x.round(x.get(4) * x.get(0))?);
+    x.pop();
+    x.fxch(3);
+    f.setf(body + 0x18, x.get(0));
+    x.pop();
+    x.push(x.get(2));
+    x.set(2, x.round(x.get(2) * x.get(0))?);
+    x.pop();
+    x.fxch(1);
+    f.setf(body + 0x1c, x.get(0));
+    x.pop();
+    x.set(1, x.round(x.get(1) * x.get(0))?);
+    x.pop();
+    f.setf(body + 0x20, x.get(0));
+    x.pop();
+    x.push(x.get(0));
+    f.setf(body + 0x24, x.get(0));
+    x.push(x.get(1));
+    f.setf(body + 0x28, x.get(0));
+    x.fxch(2);
+    f.setf(body + 0x2c, x.get(0));
+    x.fstp(0);
+    x.fstp(0);
+    let mut last = 0;
+    for j in 0..count - 1 {
+        if j > 0 {
+            x.fstp(0);
+            x.fstp(1);
+        }
+        x.fstp(0);
+        last = read::<u32>(primitives + 4 * j);
+        splitting_values(&mut x, &mut f, body, boxes, last, half, body + 0x30, entry + 0x1c1)?;
+        for k in 0..3 {
+            x.push(f.getf(body + 0x30 + 4 * k) as f64);
+            x.set(0, x.round(x.get(0) - f.getf(body + 0x18 + 4 * k) as f64)?);
+            x.set(0, x.round(x.get(0) * x.get(0))?);
+            x.set(0, x.round(x.get(0) + f.getf(body + 0x24 + 4 * k) as f64)?);
+            f.setf(body + 0x24 + 4 * k, x.get(0));
+        }
+    }
+    let _ = last;
+
+    for (i, word) in f.words.iter().enumerate() {
+        write(low + 4 * i as u32, *word);
+    }
+    for p in 0..8u32 {
+        if x.touched & (1 << p) != 0 {
+            write(cpu + FPU_ST + 8 * p, x.slot[p as usize]);
+            write(cpu + FPU_EXT_HI + 4 * p, 0u32);
+        }
+    }
+    write(cpu + FPU_TOP, x.top);
+    write(cpu + FPU_TAG, x.tag);
+    write(cpu + FPU_I64_VALID, x.exact);
+    write(cpu, body + 0x30);
+    write(cpu + 4, f.get(body - 20));
+    write(cpu + 8, f.get(body - 16));
+    write(cpu + 12, builder);
+    write(cpu + 16, body);
+    write(cpu + 20, primitives + 4 * count);
+    write(cpu + 24, node);
+    write(cpu + 28, primitives + 4 * (count - 1));
+    Some(entry + 0x1a7)
+}
