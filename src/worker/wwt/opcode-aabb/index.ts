@@ -34,7 +34,7 @@ export function findOpcodeSplit(bytes: Uint8Array, ranges: readonly Range[]) {
     const half = data.getUint32(centre + centreHalfOffset, true);
     if (data.getUint32(value + valueHalfOffset, true) !== half || half + 4 > bytes.length) return undefined;
     const pages = new Set<number>();
-    for (const [address, length] of [[split, splitBytes.length], [centre, centreBytes.length], [value, valueBytes.length], [half, 4]]) {
+    for (const [address, length] of [[split, splitBytes.length], [centre, centreBytes.length], [value, valueBytes.length]]) {
         for (let page = address >>> 12; page <= (address + length - 1) >>> 12; page++) pages.add(page);
     }
     return { pc: split, loop: split + splitLoopOffset, centre, value, half, pages };
