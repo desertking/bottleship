@@ -154,9 +154,18 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         registerShadowGetter?: (dll: string, fn: string, setter: string, spec: ShadowGetterSpec) => boolean;
     };
     let shadowGetterEpoch = -1;
+    let gettersInstalled = false;
+    const fillShadow = (view: DataView, devicePtr: number, setter: string, slot: number, value: number): void => {
+        if (!gettersInstalled || shadowGetterEpoch !== lazy.lazyEpoch) return;
+        const d = dispatcher as unknown as { shadowOwnerGlobal?: number; writeShadowSlot?: (dll: string, fn: string, slot: number, value: number) => void };
+        const owner = d.shadowOwnerGlobal ?? 0;
+        if (owner === 0 || view.getUint32(owner, true) !== devicePtr >>> 0) return;
+        d.writeShadowSlot?.('d3d9', setter, slot, value);
+    };
     const ensureShadowGetters = (): void => {
         if (lazy.lazyEpoch === undefined || shadowGetterEpoch === lazy.lazyEpoch) return;
         shadowGetterEpoch = lazy.lazyEpoch;
+        gettersInstalled = false;
         const g = globalThis as { __noSetterShadow?: boolean; __noShadowGetters?: boolean };
         if (g.__noSetterShadow || g.__noShadowGetters || !lazy.installLazyShadowSetter || !lazy.registerShadowGetter) return;
         if (!lazy.installLazyShadowSetter('d3d9', dev('SetTextureStageState'),
@@ -167,6 +176,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
             { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 4, max: 16 }, { argIndex: 2, shift: 0, max: 16 }] });
         lazy.registerShadowGetter('d3d9', dev('GetTextureStageState'), dev('SetTextureStageState'),
             { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] });
+        gettersInstalled = true;
     };
 
     if (!inherited) {
@@ -300,7 +310,10 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const out = view.getUint32(esp + 12, true);
         if (!device || !out) return D3DERR_INVALIDCALL;
         const state = view.getUint32(esp + 8, true);
-        return Mem.writeUint32(out, device.getRenderState(state)) ? D3D_OK : D3DERR_INVALIDCALL;
+        const value = device.getRenderState(state);
+        if (!Mem.writeUint32(out, value)) return D3DERR_INVALIDCALL;
+        if (state < 256) fillShadow(view, view.getUint32(esp + 4, true), dev('SetRenderState'), state, value);
+        return D3D_OK;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetTransform(thisPtr, State, pMatrix)
@@ -419,7 +432,10 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const out = view.getUint32(esp + 16, true);
         if (!device || !out || !isD3D9TextureStage(sampler)) return D3DERR_INVALIDCALL;
         const type = view.getUint32(esp + 12, true);
-        return Mem.writeUint32(out, device.getSamplerState(sampler, type)) ? D3D_OK : D3DERR_INVALIDCALL;
+        const value = device.getSamplerState(sampler, type);
+        if (!Mem.writeUint32(out, value)) return D3DERR_INVALIDCALL;
+        if (sampler < 16 && type < 16) fillShadow(view, view.getUint32(esp + 4, true), dev('SetSamplerState'), (sampler << 4) | type, value);
+        return D3D_OK;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetPixelShader(thisPtr, pShader)
@@ -498,7 +514,10 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const out = view.getUint32(esp + 16, true);
         if (!device || !out || stage >= D3D9_FFP_STAGE_COUNT) return D3DERR_INVALIDCALL;
         const type = view.getUint32(esp + 12, true);
-        return Mem.writeUint32(out, device.getTextureStageState(stage, type)) ? D3D_OK : D3DERR_INVALIDCALL;
+        const value = device.getTextureStageState(stage, type);
+        if (!Mem.writeUint32(out, value)) return D3DERR_INVALIDCALL;
+        if (type < 32) fillShadow(view, view.getUint32(esp + 4, true), dev('SetTextureStageState'), (stage << 5) | type, value);
+        return D3D_OK;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetMaterial(thisPtr, pMaterial)

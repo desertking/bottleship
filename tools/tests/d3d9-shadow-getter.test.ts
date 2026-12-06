@@ -240,10 +240,13 @@ describe("guest query poll trampoline", () => {
         expect(call(query, data, 4, 0)).toEqual({ trapped: true, eax: 0x1234, esp: stack });
         arm(5, 8);
         expect(call(query, data, 4, 1).trapped).toBe(true);
+        view.setUint32(entry + 12, 1, true);
+        expect(call(query, data, 4, 1)).toEqual({ trapped: false, eax: 1, esp: stack + 4 + 16 });
+        view.setUint32(entry + 12, 0, true);
         expect(call(query, 0, 4, 0).trapped).toBe(true);
         expect(call(query + 0x1000, data, 4, 0).trapped).toBe(true);
         view.setUint32(h.tableBase, 5, true);
         expect(call(query, data, 4, 0).trapped).toBe(true);
-        expect(view.getUint32(entry + 8, true)).toBe(8);
+        expect(view.getUint32(entry + 8, true)).toBe(7);
     });
 });
