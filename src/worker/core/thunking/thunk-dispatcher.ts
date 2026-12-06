@@ -8805,8 +8805,8 @@ export class ThunkDispatcher {
         if (!mem8 || mem8.byteLength === 0) return;
         for (const stub of this.findStubsByName(dllName, funcName)) {
             if (stub.functionId >= MAX_THUNK_ID) continue;
-            if (typeof stub.argCount === 'number' && stub.argCount !== argCount) continue;
             const a = stub.address;
+            if (mem8[a + 11] !== 0xC2 || mem8[a + 12] !== ((argCount * 4) & 0xFF) || mem8[a + 13] !== 0) continue;
             if (target === null) {
                 mem8.set([0xBA, 0x77, 0xB0, 0x00, 0x00], a + 5);
             } else {
@@ -8858,7 +8858,9 @@ export class ThunkDispatcher {
     installQueryPoll(dllName: string, funcName: string): { memory: () => Uint8Array; tableBase: number } | null {
         const key = `${dllName}:${funcName}`.toLowerCase();
         if (!this.thunkMemoryManager || !this.getMemory || this.lazyPatches.has(key)) return null;
-        if (!this.findStubsByName(dllName, funcName).some((s) => s.functionId < MAX_THUNK_ID && s.argCount === 4)) return null;
+        const mem = this.getMemory();
+        if (!this.findStubsByName(dllName, funcName).some((s) => s.functionId < MAX_THUNK_ID
+            && mem[s.address + 11] === 0xC2 && mem[s.address + 12] === 16 && mem[s.address + 13] === 0)) return null;
         const h = writeQueryPollTrampoline(this.thunkMemoryManager.stubAllocator, this.getMemory);
         try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
         this.patchStubJump(dllName, funcName, 4, h.trampAddr);
