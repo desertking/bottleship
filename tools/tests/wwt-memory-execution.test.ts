@@ -342,7 +342,7 @@ test("short REP checks include the untranslated pages watched by an active OPCOD
         machine.guestBytes.set(code, entry);
         machine.loadModuleSync(compiler.translate(code, entry, [], ram), "rep-opcode-page");
         const stats = { active: true, hits: 0, fallbacks: 0 };
-        machine.setOpcodeAabb({ pc: target, pages: new Set([target >>> 12]), stats, run: () => 0 });
+        machine.setOpcodeAabb({ pc: target, pages: new Set([target >>> 12]), stats, entries: [{ pc: target, run: () => 0 }] });
         const { GPR, PREEMPT_AT, CODE_WRITABLE } = machine.abi.cpu;
         const words = new Uint32Array(machine.memory.buffer);
         const set = (offset: number, value: number) => { words[(cpu + offset) >>> 2] = value; };
