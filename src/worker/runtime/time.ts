@@ -18,6 +18,13 @@ export class TimeService {
     private virtualTimeActive = false;
     private virtualTimeMs = 0;
     private wallOffsetMs = 0;
+    private restoredNowMs: number | null = null;
+    // Calendar time is the guest clock plus a fixed epoch offset, taken from the host
+    // calendar on first use. Windows derives GetSystemTime* and GetTickCount from the same
+    // interrupt time, so their deltas agree; a guest that cross-checks them (timer
+    // tamper detection in benchmarks) sees drift otherwise, because the guest clock is
+    // instruction-paced and runs behind the host calendar whenever emulation is slower.
+    private unixEpochOffsetMs: number | null = null;
 
     static getInstance(): TimeService {
         if (!TimeService.instance) {
@@ -58,14 +65,15 @@ export class TimeService {
         this.manualUnixMs += delta;
     }
 
-    /**
-     * Enable instruction-based virtual time.
-     * Initializes virtual clock to current wall-clock to avoid discontinuity.
-     */
-    useWallTime(): void {
+    /** Start a wall-paced clock at the current guest time when changing CPU backends. */
+    useWallTime(preserveGuestTime = false): void {
+        if (preserveGuestTime && this.virtualTimeActive) {
+            this.wallOffsetMs = Math.max(this.virtualTimeMs, this.lastReturnedMs) - performance.now();
+        }
         this.virtualTimeActive = false;
     }
 
+    /** Start instruction-paced time at the current wall clock. */
     enableVirtualTime(): void {
         if (this.virtualTimeActive) return;
         this.virtualTimeActive = true;
@@ -166,6 +174,8 @@ export class TimeService {
         this.manualUnixMs = 0;
         this.lastReturnedMs = 0;
         this.wallOffsetMs = 0;
+        this.restoredNowMs = null;
+        this.unixEpochOffsetMs = null;
         if (this.virtualTimeActive) {
             this.virtualTimeMs = this.wallMs();
         }
@@ -210,6 +220,7 @@ export class TimeService {
     }
 
     nowMs(): number {
+        this.restoredNowMs = null;
         let currentMs: number;
         if (this.mode === "manual") {
             currentMs = this.manualNowMs;
@@ -254,11 +265,14 @@ export class TimeService {
         return currentMs;
     }
 
+    /** Calendar time in whole Unix ms, advancing in lockstep with nowMs(). */
     nowUnixMs(): number {
         if (this.mode === "manual") {
             return this.manualUnixMs;
         }
-        return Date.now();
+        const now = this.nowMs();
+        if (this.unixEpochOffsetMs === null) this.unixEpochOffsetMs = Date.now() - now;
+        return Math.floor(this.unixEpochOffsetMs + now);
     }
 
     nowMicros(): number {
@@ -283,9 +297,20 @@ export class TimeService {
     }
 
     restoreClock(saved: ClockState): void {
+        this.restoredNowMs = saved.nowMs;
         this.wallOffsetMs = saved.nowMs - performance.now();
         this.lastReturnedMs = saved.nowMs;
+        this.unixEpochOffsetMs = null;
         if (this.virtualTimeActive) this.virtualTimeMs = saved.nowMs;
+    }
+
+    resumeRestoredClock(): boolean {
+        const saved = this.restoredNowMs;
+        if (saved === null) return false;
+        this.wallOffsetMs = saved - performance.now();
+        this.lastReturnedMs = saved;
+        if (this.virtualTimeActive) this.virtualTimeMs = saved;
+        return true;
     }
 
     /**

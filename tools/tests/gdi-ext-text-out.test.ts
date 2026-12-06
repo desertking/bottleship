@@ -106,6 +106,29 @@ test('ABC widths retain negative bearings and blank glyphs while their sum equal
     expect([0, 4, 8].map(i => view.getInt32(1024 + i, true))).toEqual([0, 0, 6]);
 });
 
+test('widths of placed glyphs accept both an index buffer and a consecutive range', () => {
+    const exports = createPaintingExports();
+    const context = pixelsContext(40, 20);
+    context.measureText = (text: string) => text === 'j'
+        ? { width: 8, actualBoundingBoxLeft: 2.25, actualBoundingBoxRight: 8.25 }
+        : { width: 6, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 0 };
+    gdi.contexts.set(1, context);
+    gdi.hdcStates.set(1, state());
+    view.setUint16(512, 'j'.charCodeAt(0), true);
+    view.setUint16(514, ' '.charCodeAt(0), true);
+    expect(exports.GetCharWidthI(null as never, memory, [1, 0xffff, 2, 512, 1024])).toBe(1);
+    expect([view.getInt32(1024, true), view.getInt32(1028, true)]).toEqual([8, 6]);
+    expect(exports.GetCharABCWidthsI(null as never, memory, [1, 'j'.charCodeAt(0), 1, 0, 2048])).toBe(1);
+    expect([0, 4, 8].map(i => view.getInt32(2048 + i, true))).toEqual([-3, 12, -1]);
+    expect(exports.GetCharWidthI(null as never, memory, [1, 0, 2, 8190, 1024])).toBe(0);
+    const draws: string[] = [];
+    gdi.textOut = (_hdc, _x, _y, text) => { draws.push(text); return true; };
+    expect(extTextOut([1, 0, 0, 0x10, 0, 512, 2, 0], true)).toBe(1);
+    expect(draws).toEqual(['j ']);
+    expect(extTextOut([1, 0, 0, 0x10, 0, 512, 2, 0], false)).toBe(1);
+    expect(draws).toEqual(['j ']);
+});
+
 test('selecting a differently sized bitmap reapplies the DC font after Canvas resets its state', () => {
     const dc = pixelsContext(2, 2);
     dc.font = '24px sans-serif';

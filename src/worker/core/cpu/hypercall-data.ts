@@ -25,6 +25,7 @@ import {
     OFF_HC_MUTEX_MIRROR_PTR,
     MUX_VALID,
     MUX_HAS_WAITERS,
+    MUX_OWNER_MASK,
     mutexMirrorValuesInRange,
     packMutexMirrorWord,
     unpackMutexMirrorWord,
@@ -129,6 +130,9 @@ const HANDLER_CDECL_FMOD = 42;
 const HANDLER_CDECL_POW = 43;
 const HANDLER_CDECL_CEIL = 44;
 const HANDLER_CDECL_FLOOR = 45;
+const HANDLER_CHAR_NEXT_A = 46;
+const HANDLER_CHAR_NEXT_W = 47;
+const CHAR_NEXT_HANDLERS = new Set([HANDLER_CHAR_NEXT_A, HANDLER_CHAR_NEXT_W]);
 // String/memory hypercalls (Tier 3)
 const HANDLER_WCSLEN = 51;
 const HANDLER_WCSCPY = 52;
@@ -163,6 +167,8 @@ const HANDLER_FLS_GET_VALUE = 69;
 // Heap arena hypercalls (Tier 5)
 const HANDLER_HEAP_ALLOC = 70;
 const HANDLER_HEAP_FREE = 71;
+const WWT_HANDLER_CRT_MALLOC = 87;
+const WWT_HANDLER_CRT_FREE = 88;
 const HANDLER_SET_EVENT = 72;
 // Tier 1/3 additions
 const HANDLER_GET_CURRENT_THREAD_ID = 73;
@@ -237,6 +243,10 @@ const WASM_WRITE_HANDLERS = new Set<number>([
  *  which reads the TEB. The writers (SetLastError, Tls*) write the TEB and stay routed. */
 // @transient(constant handler-id set, never mutated)
 const TEB_STUB_CACHE_HANDLERS = new Set<number>([HANDLER_GET_LAST_ERROR, HANDLER_FLS_GET_VALUE]);
+
+const POLL_BACKOFF_HANDLERS = new Set([
+    HANDLER_ENTER_CS, HANDLER_LEAVE_CS, HANDLER_WAIT_FOR_SINGLE_OBJECT,
+]);
 
 const HANDLER_MAP: Record<string, number> = {
     'kernel32.gettickcount': HANDLER_GET_TICK_COUNT,
@@ -415,9 +425,16 @@ const HANDLER_MAP: Record<string, number> = {
     'crtdll._wcsnicmp': HANDLER_WCSNICMP,
     'msvcrt.wcsncpy': HANDLER_WCSNCPY,
     'crtdll.wcsncpy': HANDLER_WCSNCPY,
+    // A text loop that walks a buffer with CharNextA pays one call per character.
+    'user32.charnexta': HANDLER_CHAR_NEXT_A,
+    'user32.charnextw': HANDLER_CHAR_NEXT_W,
     // Heap arena hypercalls
     'kernel32.heapalloc': HANDLER_HEAP_ALLOC,
     'kernel32.heapfree': HANDLER_HEAP_FREE,
+    'msvcrt.malloc': WWT_HANDLER_CRT_MALLOC,
+    'msvcrt._malloc': WWT_HANDLER_CRT_MALLOC,
+    'msvcrt.free': WWT_HANDLER_CRT_FREE,
+    'msvcrt._free': WWT_HANDLER_CRT_FREE,
 };
 
 // Mirror msvcrt hypercall entries for msvcr90 (VC9 CRT alias).
@@ -580,6 +597,7 @@ export class HypercallDataManager {
     // or a WASM-buffer change would silently re-enable them mid-run and the write trap
     // would report a clean range it never actually covered.
     private wasmStringWritersOff = false;
+    private pollBackoff = false;
     /** TEB stubs require GetLastError to bypass its cache; FLS always bypasses the cache. */
     private tebStubsBound = false;
     /** thread handle -> slot index in the shared suspend table (packed from the front). */
@@ -621,6 +639,17 @@ export class HypercallDataManager {
         this.initialized = true;
         Logger.log(LogCategory.SYSTEM,
             `[HYPERCALL] Initialized, page base=0x${hpBase.toString(16)}`);
+    }
+
+    /** The staged backend retains the live v86 page and its Win32 mirrors. */
+    bindSharedCpu(cpu: unknown, supportsHandler: (id: number) => boolean): void {
+        this.cpu = cpu;
+        this.backendSupportsHandler = supportsHandler;
+        // The shared memory may have grown, but its previous contents are still live.
+        this.wasmMemory = this.cpu.wasm_memory.buffer;
+        this.view = new DataView(this.wasmMemory!);
+        TimeService.getInstance().useWallTime(true);
+        this.resetInsnBaseline();
     }
 
     isInitialized(): boolean {
@@ -1153,6 +1182,14 @@ export class HypercallDataManager {
         };
     }
 
+    wouldHandleWaitProbe(handle: number, threadId: number): boolean {
+        if (!this.enabled || threadId === 0 || threadId > MUX_OWNER_MASK) return false;
+        const event = this.readEventMirrorState(handle);
+        if (event) return !event.manualReset && !event.pendingWake && !event.signaled;
+        const mutex = this.readMutexMirrorState(handle);
+        return !!mutex && !mutex.hasWaiters && !mutex.abandoned && mutex.owner !== null && mutex.owner !== threadId;
+    }
+
     /**
      * Set the starvation limit for WASM SetEvent handler.
      * Every N consecutive fast-path calls, one falls through to JS.
@@ -1170,6 +1207,12 @@ export class HypercallDataManager {
         return typeof probe === "function" ? Number(probe()) : 0;
     }
 
+    /** 1 when this engine build carries the CharNextA/CharNextW handlers, else 0. */
+    private charNextAbi(): number {
+        const probe = (this.cpu as any)?.wm?.exports?.get_char_next_abi;
+        return typeof probe === "function" ? Number(probe()) : 0;
+    }
+
     /**
      * Register a function for WASM handling.
      * Called after stubs are generated so functionId is known.
@@ -1181,10 +1224,13 @@ export class HypercallDataManager {
         const key = `${dllName.toLowerCase()}.${functionName.toLowerCase()}`;
         const handlerId = HANDLER_MAP[key];
         if (!handlerId || this.backendSupportsHandler?.(handlerId) === false) return;
+        if ((handlerId === WWT_HANDLER_CRT_MALLOC || handlerId === WWT_HANDLER_CRT_FREE) &&
+            (!this.backendSupportsHandler || (globalThis as { __noHeapSlab?: boolean }).__noHeapSlab)) return;
         // A v86 built before these kernels has no handler behind the id, and an unhandled
         // dispatch answers with an untouched EAX rather than declining. Registering only
         // when the engine reports the ABI keeps such a build on its JS fallbacks.
         if (!this.backendSupportsHandler && BULK_MEMORY_HANDLERS.has(handlerId) && this.bulkMemoryAbi() !== BULK_MEMORY_ABI) return;
+        if (!this.backendSupportsHandler && CHAR_NEXT_HANDLERS.has(handlerId) && this.charNextAbi() !== 1) return;
 
         this.refreshViews();
         if (!this.view) return;
@@ -1263,7 +1309,21 @@ export class HypercallDataManager {
         // The old cache reader neither clears LastError nor detects a thread without a block.
         return handlerId === HANDLER_FLS_GET_VALUE
             || (this.wasmStringWritersOff && WASM_WRITE_HANDLERS.has(handlerId))
+            || (this.pollBackoff && POLL_BACKOFF_HANDLERS.has(handlerId))
             || (this.tebStubsBound && TEB_STUB_CACHE_HANDLERS.has(handlerId));
+    }
+
+    setPollBackoff(enabled: boolean): void {
+        if (this.pollBackoff === enabled) return;
+        this.pollBackoff = enabled;
+        this.refreshViews();
+        if (!this.view || this.hpBase === 0) return;
+        for (const [functionId, handlerId] of this.registeredEntries) {
+            if (POLL_BACKOFF_HANDLERS.has(handlerId)) {
+                this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId),
+                    this.isSuppressed(handlerId) ? 0 : handlerId);
+            }
+        }
     }
 
     /** The TEB guest stubs were bound (pe-loader): route the page-cache readers to JS. */
@@ -1328,7 +1388,7 @@ export class HypercallDataManager {
         if (machine?.wallClock) {
             TimeService.getInstance().useWallTime();
             machine.refreshWallTimers = () => this.refreshTimeAfterThunk(this.cpu);
-        } else {
+        } else if (!machine?.guestOffset) {
             TimeService.getInstance().enableVirtualTime();
         }
 
@@ -1681,6 +1741,23 @@ export class HypercallDataManager {
         this.refreshViews();
         if (!this.view) return;
         this.view.setUint32(this.hpBase + OFF_HC_LAST_ERROR, value >>> 0, true);
+    }
+
+    /**
+     * Sample only at the empty PeekMessage fallback. Calls to other WASM
+     * handlers, and any change to the guest clock, break the observed streak.
+     */
+    sampleWallClockMessagePoll(): { clock: number; ticks: number; peeks: number; calls: number; insns: number } | undefined {
+        if (!this.initialized || !this.view || this.hpBase === 0 ||
+            !this.cpu?.machine?.wallClock) return undefined;
+        const base = this.hpBase;
+        return {
+            clock: this.view.getUint32(base + OFF_HC_TICK_COUNT, true),
+            ticks: this.view.getUint32(base + OFF_HC_HANDLER_CALLS + 4 * HANDLER_GET_TICK_COUNT, true),
+            peeks: this.view.getUint32(base + OFF_HC_HANDLER_CALLS + 4 * HANDLER_PEEK_MESSAGE, true),
+            calls: this.getCallCount(),
+            insns: readRetiredInsns(this.cpu),
+        };
     }
 
     /** Get total WASM-handled call count (diagnostic) */

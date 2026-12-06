@@ -1,4 +1,7 @@
 import { CaptureRefusal } from "../../savestate/object-codecs";
+import { ownsSavedBuffer } from '../d3dx9/buffer';
+import { ownsSavedConstantTable } from '../d3dx9/constant-table';
+import { ownsSavedEffect } from '../d3dx9/effects';
 import type { FieldPolicy } from "../../savestate/participant";
 import { savestateParticipants, stateKeys } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
@@ -17,13 +20,13 @@ import {
     D3D9_DEVICE_FIELDS, D3D9_INDEX_BUFFER_FIELDS, D3D9_PALETTE_FIELDS, D3D9_PRESENTATION_FIELDS, D3D9_RECORDER_FIELDS,
     D3D9_STATE_BLOCK_FIELDS, D3D9_STREAM_FIELDS, D3D9_TEXTURE_STORE_FIELDS, D3D9_TRACKER_FIELDS, D3D9_VERTEX_BUFFER_FIELDS,
     adoptIndexBuffer, adoptTexture, adoptVertexBuffer, captureDeviceState, captureIndexBuffer, capturePresentation,
-    captureTexture, captureVertexBuffer, describeDevice, isReadableRenderTargetFormat, materializedBlockEntries,
+    captureTexture, captureVertexBuffer, d3d9CaptureBlocker, describeDevice, isReadableRenderTargetFormat, materializedBlockEntries,
     readBackDevice, refuseIfLocked, restoreDeviceState, restorePresentation, restoreRecording,
     restoreTargets, restoreViewport, retireDevice, savedTokens, seedBackbuffer, tokensOf,
     type BlobSource, type Io, type SavedBuffer, type SavedDeviceState, type SavedTexture,
 } from "../../backends/webgpu/d3d9/d3d9-savestate";
 import { getD3DTextureLayout } from "../../backends/webgpu/shared/texture-formats";
-import { isDxDepthStencilFormat } from "../../backends/webgpu/shared/dx-format-support";
+import { FOURCC_NULL, isDxDepthStencilFormat } from "../../backends/webgpu/shared/dx-format-support";
 import { Logger, LogCategory } from "../../core/logger";
 import { d3dShaderTokenCount } from "../../backends/webgpu/d3d9/shader/bytecode-extent";
 import {
@@ -32,7 +35,7 @@ import {
 } from "./shared-state";
 import { captureComRefs, liveComObjects, restoreComRefs, type ComRefsState } from "./com-refs";
 import {
-    captureDeviceBackBufferSurfaces, captureDeviceSlotRefs, cubeFaceSurfaces, deviceBoundDepthStencil, deviceBoundRenderTarget,
+    AUTO_DEPTH_STENCIL_SLOT, captureDeviceBackBufferSurfaces, captureDeviceSlotRefs, cubeFaceSurfaces, deviceBoundDepthStencil, deviceBoundRenderTarget,
     indexBufferMeta, setDeviceBackBufferSurface, setDeviceRenderTarget, setDeviceSlotRef, surfaceMeta, textureLevelSurfaces,
     textureMeta, vertexBufferMeta, releaseSurfaceMetadata, dropDeviceBackBufferSurface,
     type BufferMeta, type SurfaceMeta, type TextureMeta,
@@ -52,13 +55,16 @@ import {
     captureRecordingDevices, registerPixelShaderObject, registerStateBlockObject, registerVertexDeclObject,
     registerVertexShaderObject, restoreRecordingDevices,
 } from "./state";
-import { captureQueries, restoreQuery, type SavedQuery } from "./query";
+import { captureQueries, restoreQuery, verifySavedQuery, type SavedQuery } from "./query";
 import { captureSwapChains, restoreSwapChains, type SavedSwapChains } from "./swapchain";
 import { captureExState, restoreExState, type SavedExState } from "./ex";
 import { captureResourceContract, restoreResourceContract, type SavedContract } from "./resource-contract";
 import { captureShaderValidators, restoreShaderValidators } from "./shader-validator";
 import { captureOpenWindows, restoreOpenWindows } from "./state-block-shadow-window";
-import { bindD3D9DevicePointer, forgetRtFastPaths, newD3D9Device, registerDeviceFinalizer, resetSetterShadows } from "./device";
+import {
+    bindD3D9DevicePointer, forgetRtFastPaths, newD3D9Device, registerAutoDepthStencilFinalizer,
+    registerDeviceFinalizer, resetSetterShadows,
+} from "./device";
 import { d3d9SplitAudit, d3d9SplitFlush, d3d9SplitStats } from "./split";
 import { resetSwapChainRegistry } from "./swapchain";
 
@@ -169,6 +175,7 @@ export interface D3D9SavedState {
     gamma: { red: Float32Array; green: Float32Array; blue: Float32Array; isIdentity: boolean } | null;
     cursors: { cursors: DeviceCursorState[]; activeDevice: number } | null;
     renderActive: number;
+    droppedGpuContents: DroppedGpuContent[];
 }
 
 export interface DroppedGpuContent {
@@ -205,8 +212,21 @@ export const D3D9_RECORD_POLICIES = {
     presentationParameters: PRESENTATION_PARAMETER_FIELDS,
 };
 
-export const D3D9_SCHEMA = {
-    device: D3D9_DEVICE_FIELDS,
+// These fields belong to the new renderer transport and carry no saved data.
+const {
+    splitReadSavestateBackbuffer: _backbuffer,
+    splitPresentReady: _presentReady,
+    presentParks: _parks,
+    presentsReleased: _released,
+    renderTargetShadowSerials: _serials,
+    renderTargetWriteLedger: _ledger,
+    skipCleanLockReadback: _skip,
+    depthSamplingViews: _depthSamplingViews,
+    ...persistedDeviceFields
+} = D3D9_DEVICE_FIELDS;
+
+const D3D9_V1_SCHEMA = {
+    device: persistedDeviceFields,
     tracker: D3D9_TRACKER_FIELDS,
     streams: D3D9_STREAM_FIELDS,
     vertexBufferStore: D3D9_VERTEX_BUFFER_FIELDS,
@@ -225,7 +245,7 @@ export const D3D9_SCHEMA = {
         volumes: true, vertexBuffers: true, indexBuffers: true, vertexShaders: true, pixelShaders: true,
         declarations: true, stateBlocks: true, queries: true, contract: true, textureBase: true, volumeBase: true,
         recordingDevices: true, openWindows: true, validators: true, ex: true, gamma: true, cursors: true,
-        renderActive: true,
+        renderActive: true, droppedGpuContents: true,
     }),
     saved: {
         device: stateKeys<SavedDevice>({
@@ -253,7 +273,7 @@ export const D3D9_SCHEMA = {
             faces: true,
         }),
         buffer: stateKeys<SavedBufferObject>({ ptr: true, devicePtr: true, meta: true, store: true }),
-        bufferStore: stateKeys<SavedBuffer>({ size: true, pool: true, kind: true, guestPtr: true, data: true }),
+        bufferStore: stateKeys<Omit<SavedBuffer, "lock">>({ size: true, pool: true, kind: true, guestPtr: true, data: true }),
         volume: stateKeys<SavedVolume>({
             ptr: true, devicePtr: true, width: true, height: true, depth: true, levels: true, usage: true, pool: true,
             format: true, levelData: true, levelObjects: true,
@@ -264,9 +284,10 @@ export const D3D9_SCHEMA = {
         shader: stateKeys<SavedShaderObject>({ ptr: true, devicePtr: true, bytecode: true }),
         declaration: stateKeys<SavedDeclaration>({ ptr: true, devicePtr: true, elements: true }),
         stateBlock: stateKeys<SavedStateBlock>({ ptr: true, devicePtr: true, blockType: true, entries: true }),
+        droppedGpuContent: stateKeys<DroppedGpuContent>({ ptr: true, devicePtr: true, kind: true }),
         query: stateKeys<SavedQuery>({
             ptr: true, devicePtr: true, type: true, issued: true, occlusionBeginDraws: true, occlusionEndDraws: true,
-            disjointBeginTime: true, disjointEndTime: true,
+            disjointBeginTime: true, disjointEndTime: true, measurement: true,
         }),
         swapChains: stateKeys<SavedSwapChains>({ chains: true, presentation: true }),
         ex: stateKeys<SavedExState>({ maxFrameLatencies: true, objects: true, devices: true }),
@@ -284,6 +305,14 @@ let readbackResult: {
 const deviceEntries = (): Array<[number, D3D9Device]> =>
     [...devices.entries()].sort((a, b) => a[0] - b[0]);
 
+export function d3d9SavestateBlocker(): string | null {
+    for (const [ptr, device] of devices) {
+        const blocker = d3d9CaptureBlocker(device, ptr);
+        if (blocker) return blocker;
+    }
+    return null;
+}
+
 function vtableNames(): Map<number, string> {
     const out = new Map<number, string>();
     for (const [name, address] of captureVTables() ?? []) out.set(address >>> 0, name);
@@ -293,6 +322,19 @@ function vtableNames(): Map<number, string> {
 function name32(ptr: number): string {
     return `0x${(ptr >>> 0).toString(16)}`;
 }
+
+export const D3D9_SCHEMA = {
+    ...D3D9_V1_SCHEMA,
+    vertexBufferStore: {
+        ...D3D9_VERTEX_BUFFER_FIELDS,
+        lockedPtrs: "derive", lockedSizes: "save", lockedOffsets: "save", nestedLocks: "save",
+    },
+    saved: {
+        ...D3D9_V1_SCHEMA.saved,
+        bufferStore: stateKeys<SavedBuffer>({ size: true, pool: true, kind: true, guestPtr: true, data: true, lock: true }),
+    },
+    vertexLock: ["offset", "size", "nested", "flags", "discarded"],
+};
 
 export async function prepareD3D9(): Promise<void> {
     readbackResult = null;
@@ -397,7 +439,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         const device = devices.get(devicePtr)!;
         const store = captureTexture(device, ptr, io);
         if (!store) throw new CaptureRefusal(`d3d9: texture ${name32(ptr)} has no device storage`);
-        if (store.renderTarget && !store.cube && !isReadableRenderTargetFormat(store.format)) {
+        if (store.renderTarget && !store.cube && store.format !== FOURCC_NULL && !isReadableRenderTargetFormat(store.format)) {
             throw new CaptureRefusal(`d3d9: render target texture ${name32(ptr)} has format ${store.format}, which has no readback conversion`);
         }
         if (store.renderTarget && store.cube) {
@@ -462,6 +504,9 @@ export function captureD3D9(io: Io): D3D9SavedState {
     for (const [ptr] of validators) claim(ptr);
 
     const refs = captureComRefs();
+    // D3DX adopts its objects after this participant restores the devices and resources.
+    // They have public counts only and are never D3D9 device children or binding targets.
+    refs.counts = refs.counts.filter(([ptr]) => !ownsSavedEffect(ptr) && !ownsSavedBuffer(ptr) && !ownsSavedConstantTable(ptr));
     for (const [ptr] of refs.counts) {
         if (!claimed.has(ptr)) {
             const vtable = names.get((Mem.readUint32(ptr) ?? 0) >>> 0);
@@ -471,9 +516,10 @@ export function captureD3D9(io: Io): D3D9SavedState {
 
     const active = System.getInstance().services.render.getActive();
     let renderActive = 0;
-    for (const [ptr, device] of devices.entries()) if ((device as unknown) === active) renderActive = ptr;
-    const unrestorable = droppedContents(savedDevices, surfaces, textures, swapChains);
-    if (unrestorable.length > 0) throw new CaptureRefusal(`d3d9: ${describeUnrestorable(unrestorable)}`);
+    for (const [ptr, device] of devices.entries()) {
+        // An in-process split presents through the twin, but only the front has a COM pointer.
+        if (device === active || (device.renderTwin && device.renderTwin === active)) renderActive = ptr;
+    }
     const hasDevices = savedDevices.length > 0;
     const cursors = hasDevices ? captureDeviceCursors() : null;
     if (cursors) cursors.cursors = cursors.cursors.filter(c => devices.has(c.devicePtr));
@@ -504,6 +550,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         gamma: hasDevices ? gammaService.captureRamp() : null,
         cursors,
         renderActive,
+        droppedGpuContents: droppedContents(savedDevices, surfaces, textures, swapChains),
     };
 }
 
@@ -532,15 +579,16 @@ function droppedContents(
         });
     }
     out.sort((a, b) => a.devicePtr - b.devicePtr || a.ptr - b.ptr || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+    if (out.length > 0) Logger.log(LogCategory.D3D9, `savestate: ${describeDropped(out)}`);
     return out;
 }
 
-export function describeUnrestorable(list: DroppedGpuContent[]): string {
-    const depth = list.filter(d => d.kind === "depth-stencil").map(d => name32(d.ptr));
-    const msaa = list.filter(d => d.kind === "multisample").map(d => name32(d.ptr));
+export function describeDropped(list: DroppedGpuContent[]): string {
+    const depth = list.filter(d => d.kind === "depth-stencil").length;
+    const msaa = list.filter(d => d.kind === "multisample").length;
     const parts: string[] = [];
-    if (depth.length > 0) parts.push(`the contents of depth-stencil surface(s) ${depth.join(", ")} cannot be restored`);
-    if (msaa.length > 0) parts.push(`the per-sample contents of multisampled target(s) ${msaa.join(", ")} cannot be restored`);
+    if (depth > 0) parts.push(`${depth} depth-stencil surface(s) are not carried and start at depth 0, stencil 0 until the guest clears them`);
+    if (msaa > 0) parts.push(`${msaa} multisampled target(s) are carried only as their resolved image, the per-sample contents are not`);
     return parts.join("; ");
 }
 
@@ -573,6 +621,15 @@ export function eachSavedBlob(state: D3D9SavedState, visit: (hash: string, bytes
 }
 
 export function verifyD3D9(state: D3D9SavedState, blob: BlobSource): void {
+    for (const query of state.queries) verifySavedQuery(query);
+    for (const { ptr, store } of state.vertexBuffers) {
+        const lock = store.lock;
+        if (!lock) continue;
+        if (![lock.offset, lock.size, lock.nested, lock.flags].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) ||
+            lock.offset + lock.size > store.size || typeof lock.discarded !== "boolean") {
+            throw new Error(`d3d9: invalid saved lock for vertex buffer ${name32(ptr)}`);
+        }
+    }
     eachSavedBlob(state, (hash, bytes, what) => {
         let data: Uint8Array;
         try {
@@ -666,12 +723,15 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     }
     restoreSwapChains(state.swapChains, restorePresentation);
 
+    const automaticDepth = new Set(state.devices.flatMap(d => d.slotRefs
+        .filter(([slot]) => slot === AUTO_DEPTH_STENCIL_SLOT).map(([, ptr]) => ptr)));
     for (const s of state.surfaces) {
         const device = deviceFor(s.devicePtr, `surface ${name32(s.ptr)}`);
         adoptComObject(s.ptr);
         resourceToDevice.set(s.ptr, device);
         surfaceMeta.set(s.ptr, { ...s.meta });
-        if (s.kind === "depth") registerStandaloneSurfaceFinalizer(s.ptr, s.devicePtr);
+        if (automaticDepth.has(s.ptr)) registerAutoDepthStencilFinalizer(s.ptr);
+        else if (s.kind === "depth") registerStandaloneSurfaceFinalizer(s.ptr, s.devicePtr);
         else if (s.kind === "implicit") {
             registerComFinalizer(s.ptr, () => {
                 dropDeviceBackBufferSurface(s.devicePtr, s.ptr);
@@ -801,7 +861,7 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     if (state.cursors) restoreDeviceCursors(state.cursors);
     if (state.renderActive !== 0) {
         const active = devices.get(state.renderActive);
-        if (active) render.setActive(active as never);
+        if (active) render.setActive(active.renderTwin ?? active);
     } else if (state.devices.length > 0) {
         render.setActive(null);
     }
@@ -814,6 +874,7 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     if (audit.differences.length > 0) {
         throw new Error(`d3d9: after the load the split twin differs from the front: ${audit.differences.slice(0, 3).join("; ")}`);
     }
+    if (state.droppedGpuContents.length > 0) Logger.log(LogCategory.D3D9, `savestate load: ${describeDropped(state.droppedGpuContents)}`);
 }
 
 function splitEncodeErrors(): number {
@@ -826,10 +887,18 @@ function splitEncodeErrors(): number {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 2, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
-        // v2 classified device fields that are never saved (split present gate, readback ledger,
-        // present counters): a v1 section carries exactly the same data.
-        migrations: { 1: { schemaHash: "94431a8e8fb7ec7a", migrate: (saved) => saved } },
+        id: 'd3d9', version: 4, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        migrations: {
+            1: { schemaHash: ["420e07fb58d49c1d", "94431a8e8fb7ec7a"], migrate: s => s },
+            2: { schemaHash: ["ad95a45cbaf4ad64", "251e64ca71ddcf7e"], migrate: s => s },
+            3: {
+                schemaHash: "ad95a45cbaf4ad64",
+                migrate: (s) => {
+                    const state = s as unknown as D3D9SavedState;
+                    return { ...state, queries: state.queries.map(query => ({ ...query, measurement: null })) } as unknown as SaveValue;
+                },
+            },
+        },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),
         capture: (io) => captureD3D9(io) as unknown as SaveValue,

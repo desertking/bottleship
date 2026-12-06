@@ -35,12 +35,17 @@ const MAX_EXTENT_ENTRIES = 1024;
 const MAX_EXTENT_FONTS = 64;
 const MAX_EXTENT_TEXT = 256;
 interface TextExtent { width: number; height: number }
+interface CachedTextExtent { extent: TextExtent; exactWidth: number }
 // @transient(host text measurements, bounded and rebuilt after font changes)
-const extents = new Map<string, Map<string, TextExtent>>();
+const extents = new Map<string, Map<string, CachedTextExtent>>();
 // @transient(host text cache occupancy)
 let extentEntries = 0;
 
+// @transient(host text-cache generation, bumped whenever the host caches are dropped)
+export let textCacheGeneration = 0;
+
 export function invalidateTextExtentCache(): void {
+    textCacheGeneration++;
     caches.clear();
     extents.clear();
     extentEntries = 0;
@@ -162,6 +167,14 @@ export function measureTextMetricsCached(ctx: TextMeasurer, defaults: MeasuredTe
 }
 /** Whole-string measurements preserve shaping and ligatures that a sum of advances cannot. */
 export function measureWholeTextCached(ctx: TextMeasurer, text: string): TextExtent | null {
+    return measureWholeRun(ctx, text)?.extent ?? null;
+}
+
+export function measureWholeTextWidthCached(ctx: TextMeasurer, text: string): number | undefined {
+    return measureWholeRun(ctx, text)?.exactWidth;
+}
+
+function measureWholeRun(ctx: TextMeasurer, text: string): CachedTextExtent | null {
     const canvas = ctx as TextMeasurer & Partial<Pick<CanvasRenderingContext2D,
         'letterSpacing' | 'wordSpacing' | 'fontKerning' | 'fontStretch' | 'fontVariantCaps' | 'textRendering'>>;
     const cacheable = text.length <= MAX_EXTENT_TEXT
@@ -171,25 +184,26 @@ export function measureWholeTextCached(ctx: TextMeasurer, text: string): TextExt
         && (!canvas.fontStretch || canvas.fontStretch === 'normal')
         && (!canvas.fontVariantCaps || canvas.fontVariantCaps === 'normal')
         && (!canvas.textRendering || canvas.textRendering === 'auto');
-    let byText = cacheable ? extents.get(ctx.font) : undefined;
+    const key = cacheable ? ctx.font + '\0' + ((canvas as Partial<CanvasRenderingContext2D>).direction ?? '') : '';
+    let byText = cacheable ? extents.get(key) : undefined;
     const cached = byText?.get(text);
     if (cached) return cached;
-    let width: number, height = 16;
+    let exactWidth: number, height = 16;
     try {
         const metrics = ctx.measureText(text);
-        width = Math.round(metrics.width);
+        exactWidth = metrics.width;
         if (metrics.fontBoundingBoxAscent !== undefined) {
             height = Math.ceil(metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent!);
         }
     } catch { return null; }
-    const result = { width, height };
+    const result = { extent: { width: Math.round(exactWidth), height }, exactWidth };
     if (!cacheable) return result;
     if (extentEntries >= MAX_EXTENT_ENTRIES || (!byText && extents.size >= MAX_EXTENT_FONTS)) {
         extents.clear();
         extentEntries = 0;
         byText = undefined;
     }
-    if (!byText) { byText = new Map(); extents.set(ctx.font, byText); }
+    if (!byText) { byText = new Map(); extents.set(key, byText); }
     byText.set(text, result);
     extentEntries++;
     return result;

@@ -21,9 +21,9 @@
  */
 
 import { Logger, LogCategory } from '../../core/logger';
-import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type HleDispatcher } from '../../core/thunking/thunk-dispatcher';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
-import { devices, resourceToDevice } from './shared-state';
+import { addComRef, devices, releaseComRefAboveOne, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
 import { d3d8Census, noteD3D8BufferLock } from './census';
 import { D3DLOCK_READONLY } from './lock-flags';
@@ -86,6 +86,35 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                 return peekDxDepthStencilMatch(8,
                     view.getUint32(esp + 8, true), view.getUint32(esp + 12, true), view.getUint32(esp + 16, true),
                     view.getUint32(esp + 20, true), view.getUint32(esp + 24, true));
+            }, { trivial: true });
+    }
+
+    if ((globalThis as { __d3d8RefcountFastPath?: boolean }).__d3d8RefcountFastPath !== false) {
+        dispatcher.registerFastPath('d3d8', 'IDirect3DTexture8_AddRef',
+            (esp: number, view: DataView): number | null => addComRef(view.getUint32(esp + 4, true)) ?? null,
+            { trivial: true });
+        dispatcher.registerFastPath('d3d8', 'IDirect3DTexture8_Release',
+            (esp: number, view: DataView): number | null => releaseComRefAboveOne(view.getUint32(esp + 4, true)) ?? null,
+            { trivial: true });
+    }
+
+    if ((globalThis as { __d3d8UpFastPath?: boolean }).__d3d8UpFastPath === true) {
+        dispatcher.registerFastPath('d3d8', 'IDirect3DDevice8_DrawPrimitiveUP',
+            (esp: number, view: DataView): number | null => {
+                const device = devices.get(view.getUint32(esp + 4, true));
+                if (!device) return D3DERR_INVALIDCALL;
+                return device.drawPrimitiveUP(view.getUint32(esp + 8, true), view.getUint32(esp + 12, true),
+                    view.getUint32(esp + 16, true), view.getUint32(esp + 20, true));
+            });
+        dispatcher.registerFastPath('d3d8', 'IDirect3DDevice8_GetTransform',
+            (esp: number, view: DataView, mem: Uint8Array): number | null => {
+                const device = devices.get(view.getUint32(esp + 4, true));
+                if (!device) return D3DERR_INVALIDCALL;
+                const out = view.getUint32(esp + 12, true);
+                if (out && (out + 64 > mem.length || overlapsThunkReturn(esp, out, 64))) return null;
+                const m = device.getTransform(view.getUint32(esp + 8, true));
+                if (m && out) for (let i = 0; i < 16; i++) view.setFloat32(out + i * 4, m[i]!, true);
+                return D3D_OK;
             }, { trivial: true });
     }
 

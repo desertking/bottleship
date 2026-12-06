@@ -2,7 +2,7 @@ import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { addMemoryFontResource, removeMemoryFontResource, installedFontCoverage } from './font-resource';
-import { encodeGlyphSet } from './sfnt-coverage.mjs';
+import { writeGlyphSet } from './sfnt-coverage.mjs';
 
 export function registerFontExtraExports(exports: Record<string, ThunkImplementation>): void {
     exports['AddFontMemResourceEx'] = (_ctx, mem, args): number | Promise<number> => {
@@ -43,10 +43,12 @@ export function registerFontExtraExports(exports: Record<string, ThunkImplementa
         const coverage = installedFontCoverage(gdi.getSelectedFontFace(args[0]));
         if (!coverage) return 0;
         const out = args[1] >>> 0;
-        const size = 16 + coverage.ranges.length * 4;
+        const size = writeGlyphSet(new DataView(new ArrayBuffer(0)), 0, coverage);
         if (!out) return size;
         if (out + size > mem.length) return 0;
-        const bytes = encodeGlyphSet(coverage);
-        return Mem.writeBytes(out, bytes) === bytes.length ? bytes.length : 0;
+        const bytes = new Uint8Array(size + 1);
+        writeGlyphSet(new DataView(bytes.buffer), 1, coverage);
+        return Mem.writeBytes(out, bytes.subarray(1)) === size ? size : 0;
     };
+
 }

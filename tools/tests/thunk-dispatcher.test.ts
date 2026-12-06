@@ -5,11 +5,14 @@
 // async-park atomicization. These are CHARACTERIZATION tests: they
 // assert what the code does TODAY. Pin first, slice second.
 
-import { afterEach, beforeEach, describe, it, expect } from 'bun:test';
+import { afterEach, beforeEach, describe, it, expect, spyOn } from 'bun:test';
+import { CallbackManager } from '../../src/worker/core/thunking/callback-manager';
+import { cpuViewsForBuffer } from '../../src/worker/core/cpu/cpu-views';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { Logger } from '../../src/worker/core/logger';
 import { stubRegistry } from '../../src/worker/core/diagnostics/stub-registry';
 import { preemptionManager } from '../../src/worker/core/cpu/preemption-manager';
+import { hypercallDataManager } from '../../src/worker/core/cpu/hypercall-data';
 import { System } from '../../src/worker/core/system';
 import { ThunkBoundaryKind } from '../../src/worker/core/scheduler/types';
 import { TimeService } from '../../src/worker/runtime/time';
@@ -45,6 +48,36 @@ describe('ThunkDispatcher — instantiation', () => {
     it('constructs in isolation with a fake v86 (no WASM/DOM)', () => {
         expect(mkDispatcher()).toBeTruthy();
     });
+});
+
+it('rebinds the thunk port and callbacks when two CPUs share guest memory', () => {
+    const buffer = new SharedArrayBuffer(0x20000);
+    const mem8 = new Uint8Array(buffer, 0x2000, 0x10000);
+    const emulatorAt = (cpuStateBase: number) => {
+        const views = cpuViewsForBuffer(buffer, cpuStateBase);
+        const ports: Array<{ write32(id: number): void } | undefined> = [];
+        return { mem8, cpu: {
+            cpuStateBase, reg32: views.reg32, instruction_pointer: views.instructionPointer,
+            flags: views.flags, io: { ports },
+        } };
+    };
+    const v86 = emulatorAt(0);
+    const wwt = emulatorAt(0x16000);
+    const d = mkDispatcher();
+    const callbacks = new CallbackManager(v86, d.thunkGenerator, () => mem8);
+    d._callbackManager = callbacks;
+    d.handlePortWrite = (id: number) => { d.cachedReg32Raw[0] = id; };
+
+    d.bindEmulator(v86);
+    v86.cpu.io.ports[0xb077]!.write32(17);
+    d.bindEmulator(wwt);
+    wwt.cpu.io.ports[0xb077]!.write32(22);
+
+    expect(v86.cpu.reg32[0]).toBe(17);
+    expect(wwt.cpu.reg32[0]).toBe(22);
+    expect(d.callbackManager).toBe(callbacks);
+    expect((callbacks as unknown as { v86: unknown }).v86).toBe(wwt);
+    expect(d.cachedDataView.byteOffset).toBe(mem8.byteOffset);
 });
 
 describe('ThunkDispatcher — failed sync call ABI', () => {
@@ -217,7 +250,12 @@ describe('ThunkDispatcher — zero-argument WBUF registration', () => {
         };
         const pm = preemptionManager as any;
         const oldExports = pm.wasmExports;
-        pm.wasmExports = { jit_dirty_cache: () => {}, jit_wbuf_intrinsic_clear_registry: () => {} };
+        const intrinsics: number[][] = [];
+        pm.wasmExports = {
+            jit_dirty_cache: () => {}, jit_wbuf_intrinsic_clear_registry: () => {},
+            jit_wbuf_intrinsic_set_enabled: () => {},
+            jit_wbuf_intrinsic_register: (...args: number[]) => { intrinsics.push(args); return 1; },
+        };
         try {
             const d = new ThunkDispatcher({ add_listener: () => {} } as any, generator as any) as any;
             const { mem } = bindMemory(d, 0x10000);
@@ -232,6 +270,8 @@ describe('ThunkDispatcher — zero-argument WBUF registration', () => {
                 expect(d.writeBufHandlerTable[s.functionId]).toBe(handler);
                 expect(d.writeBufArgCountTable[s.functionId]).toBe(1);
             }
+            expect(intrinsics.map(a => [a[0], a[1], a[2], a[3], a[4]])).toEqual(
+                stubs.slice(0, 2).map(s => [s.address, s.functionId, 2, 0, 1]));
             expect(mem[stubs[2]!.address + 5]).not.toBe(0xE9);
             expect(d.writeBufHandlerTable[stubs[2]!.functionId]).toBeFalsy();
 
@@ -1021,6 +1061,23 @@ describe('ThunkDispatcher - implementation-lookup miss cache', () => {
             const advanced = thunks(10, 2);
             expect(advanced).toBeGreaterThan(15);
             expect(advanced).toBeLessThan(200);
+        });
+
+        it('publishes the wall-paced clock without sampling a virtual-time deficit', () => {
+            const dispatcher = mkDispatcher();
+            const wallClock = new TimeService();
+            dispatcher.cachedTimeService = wallClock;
+            const sampleWall = spyOn(wallClock, 'wallMs');
+            const refreshPage = spyOn(hypercallDataManager, 'refreshTimeAfterThunk').mockImplementation(() => {});
+            const cpu = {};
+            try {
+                dispatcher.refreshTimeAfterSyncThunk(cpu);
+                expect(sampleWall).not.toHaveBeenCalled();
+                expect(refreshPage).toHaveBeenCalledWith(cpu);
+            } finally {
+                sampleWall.mockRestore();
+                refreshPage.mockRestore();
+            }
         });
     });
 

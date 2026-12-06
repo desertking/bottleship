@@ -1,0 +1,471 @@
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -30,6 +30,7 @@
+ const FLAG_FLAT_RAM: u32 = 64;
+ const FLAG_GUEST_OFFSET: u32 = 1 << 13;
+ const FLAG_SHARED_STAGED_HELPERS: u32 = 1 << 14;
++const FLAG_STAGED_RELAXED_X87: u32 = 1 << 12;
+ const FLAG_INLINE_PAGE_WALK: u32 = 1 << 8;
+
+ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+@@ -42,6 +43,7 @@
+     cfg.codegen.guest_mmio = flags & FLAG_GUEST_MMIO != 0;
+     cfg.codegen.guest_page_tlb = true;
+     cfg.codegen.guest_offset = flags & FLAG_GUEST_OFFSET != 0;
++    cfg.lift.relaxed_x87 = cfg.codegen.guest_offset && flags & FLAG_STAGED_RELAXED_X87 != 0;
+     cfg.codegen.shared_staged_helpers = cfg.codegen.guest_offset && flags & FLAG_SHARED_STAGED_HELPERS != 0;
+     cfg.codegen.outline_page_walk = cfg.codegen.guest_offset || flags & FLAG_INLINE_PAGE_WALK == 0;
+     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -83,6 +83,7 @@
+     /// Emit code-page checks on stores that might modify translated code.
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
++    pub relaxed_x87: bool,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -105,6 +106,7 @@
+             mem_checks: true,
+             smc_checks: true,
+             smc_deopt: false,
++            relaxed_x87: false,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -234,9 +234,35 @@
+         self.save_ext(i, ext);
+     }
+
++    // The relaxed mode carries binary64 values in the mirror alone.
++    // Convert at the m80 and legacy state-image boundaries.
++    fn relaxed_value(&mut self, value: V) -> Ext {
++        Ext {
++            lo: self.c64(0),
++            hi: self.c32(0),
++            binary64: Some(X87BinaryInput { value, from_f32: false }),
++        }
++    }
++
++    fn x87_st(&mut self, i: u32) -> Ext {
++        if self.cfg.relaxed_x87 {
++            let value = self.st(i);
++            return self.relaxed_value(value);
++        }
++        self.ext_st(i)
++    }
++
++    fn x87_write(&mut self, i: u32, ext: Ext) {
++        if self.cfg.relaxed_x87 {
++            self.set_st(i, ext.binary64.expect("relaxed x87 operand").value);
++        } else {
++            self.set_ext(i, ext);
++        }
++    }
++
+     fn ext_src(&mut self, i: &Instruction, n: u32) -> Option<Ext> {
+         match i.op_kind(n) {
+-            OpKind::Register => Some(self.ext_st(sti(i.op_register(n)))),
++            OpKind::Register => Some(self.x87_st(sti(i.op_register(n)))),
+             OpKind::Memory if i.memory_size() == MemorySize::Float80 => {
+                 let (addr, sp) = self.ea(i);
+                 let lo = self.emit(
+@@ -248,17 +274,85 @@
+                 );
+                 let addr = self.addr_add(addr, 8);
+                 let hi = self.load(addr, 2, sp);
+-                Some(Ext { lo, hi, binary64: None })
++                if self.cfg.relaxed_x87 {
++                    let value = self.emit(Ty::F64, Op::CallHelper(Helper::F80ToF64, vec![lo, hi]));
++                    Some(self.relaxed_value(value))
++                } else {
++                    Some(Ext { lo, hi, binary64: None })
++                }
+             }
+             OpKind::Memory => {
+                 let f = self.fload_mem(i)?;
+-                Some(self.ext_from_f64(f, i.memory_size() == MemorySize::Float32))
++                Some(if self.cfg.relaxed_x87 {
++                    self.relaxed_value(f)
++                } else {
++                    self.ext_from_f64(f, i.memory_size() == MemorySize::Float32)
++                })
+             }
+             _ => None,
+         }
+     }
+
++    // Match v86's relaxed PC=24 rounding, including values outside the
++    // binary32 exponent range. Other precision settings use binary64.
++    fn relaxed_precision(&mut self, value: V) -> V {
++        let bits = self.un(UnOp::I64ReinterpretF64, value);
++        let magnitude_mask = self.c64(0x7fff_ffff_ffff_ffff);
++        let magnitude = self.bin(BinOp::I64And, bits, magnitude_mask);
++        let exponent_mask = self.c64(0x7ff0_0000_0000_0000);
++        let exponent = self.bin(BinOp::I64And, magnitude, exponent_mask);
++        let zero = self.c64(0);
++        let normal = self.bin(BinOp::I64Ne, exponent, zero);
++        let finite = self.bin(BinOp::I64Ne, exponent, exponent_mask);
++
++        let leading = self.un(UnOp::I64Clz, magnitude);
++        let subnormal_base = self.c64(64 - 24);
++        let subnormal_shift = self.bin(BinOp::I64Sub, subnormal_base, leading);
++        let normal_shift = self.c64(53 - 24);
++        let shift = self.select(normal, normal_shift, subnormal_shift);
++
++        let pc = self.bini(BinOp::I32And, FPU_CW, 0x0300);
++        let pc_is_24 = self.is_zero(pc);
++        let can_round = self.bin(BinOp::I64GtS, shift, zero);
++        let round = self.bin(BinOp::I32And, can_round, finite);
++        let round = self.bin(BinOp::I32And, round, pc_is_24);
++
++        let one = self.c64(1);
++        let halfway_shift = self.bin(BinOp::I64Sub, shift, one);
++        let halfway = self.bin(BinOp::I64Shl, one, halfway_shift);
++        let halfway_minus_one = self.bin(BinOp::I64Sub, halfway, one);
++        let shifted = self.bin(BinOp::I64ShrU, magnitude, shift);
++        let odd = self.bin(BinOp::I64And, shifted, one);
++        let bias = self.bin(BinOp::I64Add, halfway_minus_one, odd);
++        let biased = self.bin(BinOp::I64Add, bits, bias);
++        let mask = self.c64(u64::MAX);
++        let mask = self.bin(BinOp::I64Shl, mask, shift);
++        let rounded = self.bin(BinOp::I64And, biased, mask);
++        let result = self.select(round, rounded, bits);
++        self.un(UnOp::F64ReinterpretI64, result)
++    }
++
+     fn ext_op(&mut self, op: X87, a: Ext, b: Ext, option: u32) -> Ext {
++        if self.cfg.relaxed_x87 {
++            let a = a.binary64.expect("relaxed x87 operand").value;
++            let b = b.binary64.expect("relaxed x87 operand").value;
++            let value = match op {
++                X87::Add => self.fbin(BinOp::F64Add, a, b),
++                X87::Sub => self.fbin(BinOp::F64Sub, a, b),
++                X87::Mul => self.fbin(BinOp::F64Mul, a, b),
++                X87::Div => self.fbin(BinOp::F64Div, a, b),
++                X87::Sqrt => self.un(UnOp::F64Sqrt, a),
++                X87::Round => self.fround(a),
++                X87::Atan => self.emit(Ty::F64, Op::Math { op: MathOp::Atan2, a, b }),
++                _ => unreachable!("unexpected relaxed x87 opcode"),
++            };
++            let value = if matches!(op, X87::Add | X87::Sub | X87::Mul | X87::Div | X87::Sqrt) {
++                self.relaxed_precision(value)
++            } else {
++                value
++            };
++            return self.relaxed_value(value);
++        }
+         let opcode = op as u32 | option << 8;
+         let cw = self.copy(FPU_CW);
+         let args = vec![CPU, cw, a.lo, a.hi, b.lo, b.hi, FPU_SW];
+@@ -272,6 +366,24 @@
+     }
+
+     fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool) -> V {
++        if self.cfg.relaxed_x87 {
++            let a = a.binary64.expect("relaxed x87 operand").value;
++            let b = b.binary64.expect("relaxed x87 operand").value;
++            let n = self.fbin(BinOp::F64Ne, a, a);
++            let m = self.fbin(BinOp::F64Ne, b, b);
++            let unordered = self.bin(BinOp::I32Or, n, m);
++            let equal = self.fbin(BinOp::F64Eq, a, b);
++            let less = self.fbin(BinOp::F64Lt, a, b);
++            let equal = self.bini(BinOp::I32Shl, equal, 14);
++            let less = self.bini(BinOp::I32Shl, less, 8);
++            let ordered = self.bin(BinOp::I32Or, equal, less);
++            let unordered_bits = self.c32(C0 | C2 | C3);
++            if !quiet {
++                let invalid = self.bin(BinOp::I32Or, unordered, FPU_SW);
++                self.emit_to(FPU_SW, Op::Copy(invalid));
++            }
++            return self.select(unordered, unordered_bits, ordered);
++        }
+         let op = if quiet {
+             X87::QuietCompare
+         } else {
+@@ -611,6 +723,58 @@
+     fn fstore_mem(&mut self, i: &Instruction, ext: Ext) -> bool {
+         let (a, space) = self.ea(i);
+         let mem = |l: &Self, size| l.mem(size, space);
++        if self.cfg.relaxed_x87 {
++            let size = i.memory_size().size() as u32;
++            let v = ext.binary64.expect("relaxed x87 store").value;
++            let value = match i.memory_size() {
++                MemorySize::Float32 => self.un(UnOp::F32DemoteF64, v),
++                MemorySize::Float64 => v,
++                MemorySize::Float80 => {
++                    let ext = self.ext_from_f64(v, false);
++                    self.effect(Op::Store { addr: a, val: ext.lo, mem: mem(self, 8) });
++                    let hi = self.addr_add(a, 8);
++                    self.store(hi, ext.hi, 2, space);
++                    return true;
++                }
++                MemorySize::Int16 | MemorySize::Int32 | MemorySize::Int64 => {
++                    let rounded = if i.mnemonic() == Mnemonic::Fisttp {
++                        self.un(UnOp::F64Trunc, v)
++                    } else {
++                        self.fround(v)
++                    };
++                    let bound = 2f64.powi(size as i32 * 8 - 1);
++                    let min = self.f64c(-bound);
++                    let max = self.f64c(bound);
++                    let above = self.fbin(BinOp::F64Ge, rounded, min);
++                    let below = self.fbin(BinOp::F64Lt, rounded, max);
++                    let valid = self.bin(BinOp::I32And, above, below);
++                    let invalid = self.bini(BinOp::I32Xor, valid, 1);
++                    let value = self.un(UnOp::I64TruncSatF64S, rounded);
++                    let indefinite = self.c64(1u64 << (size * 8 - 1));
++                    let value = self.select(valid, value, indefinite);
++                    if size == 8 {
++                        let shadow = self.i64_shadow(0);
++                        let mask = self.i64_valid_mask();
++                        let bit = self.phys_bit(0);
++                        let tagged = self.bin(BinOp::I32And, mask, bit);
++                        let tagged = self.bini(BinOp::I32Ne, tagged, 0);
++                        let back = self.un(UnOp::F64ConvertI64S, shadow);
++                        let same = self.fbin(BinOp::F64Eq, back, v);
++                        let use_shadow = self.bin(BinOp::I32And, tagged, same);
++                        let keep_invalid = self.bini(BinOp::I32Xor, use_shadow, 1);
++                        let invalid = self.bin(BinOp::I32And, invalid, keep_invalid);
++                        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
++                        self.select(use_shadow, shadow, value)
++                    } else {
++                        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
++                        self.un(UnOp::I32WrapI64, value)
++                    }
++                }
++                _ => return false,
++            };
++            self.effect(Op::Store { addr: a, val: value, mem: mem(self, size) });
++            return true;
++        }
+         match i.memory_size() {
+             MemorySize::Float32 | MemorySize::Float64 => {
+                 let size = i.memory_size().size() as u32;
+@@ -710,7 +874,7 @@
+                     None => bail!(),
+                 };
+                 self.fpush_top();
+-                self.set_ext(0, ext);
++                self.x87_write(0, ext);
+             }
+             M::Fild => {
+                 if i.memory_size() == MemorySize::Int64 {
+@@ -724,19 +888,25 @@
+                     );
+                     let v = self.un(UnOp::F64ConvertI64S, exact);
+                     self.fpush_top();
+-                    self.set_st_mirror(0, v);
++                    if self.cfg.relaxed_x87 {
++                        self.set_st(0, v);
++                    } else {
++                        self.set_st_mirror(0, v);
++                    }
+                     // x87 loads a signed qword exactly. Retain its bits for an
+                     // integer store reached before any intervening computation.
+                     self.set_i64_shadow(0, exact);
+                     self.set_i64_valid(0, true);
+-                    let null = self.c32(0);
+-                    let raw = Ext {
+-                        lo: exact,
+-                        hi: null,
+-                        binary64: None,
+-                    };
+-                    let ext = self.ext_op(X87::FromInt, raw, raw, 0);
+-                    self.save_ext(0, ext);
++                    if !self.cfg.relaxed_x87 {
++                        let null = self.c32(0);
++                        let raw = Ext {
++                            lo: exact,
++                            hi: null,
++                            binary64: None,
++                        };
++                        let ext = self.ext_op(X87::FromInt, raw, raw, 0);
++                        self.save_ext(0, ext);
++                    }
+                 } else {
+                     let v = match self.fload_mem(i) {
+                         Some(v) => v,
+@@ -777,11 +947,11 @@
+                 self.set_i64_valid(0, true);
+             }
+             M::Fst | M::Fstp | M::Fstpnce | M::Fist | M::Fistp | M::Fisttp => {
+-                let ext = self.ext_st(0);
++                let ext = self.x87_st(0);
+                 match i.op0_kind() {
+                     OpKind::Register => {
+                         let d = sti(i.op0_register());
+-                        self.set_ext(d, ext);
++                        self.x87_write(d, ext);
+                         if d != 0 || m != M::Fst {
+                             // fst st(i) marks the target valid.
+                             self.tag_update(d, true);
+@@ -823,12 +993,17 @@
+                 let rest = self.bin(BinOp::I32And, mask, keep);
+                 let rest = self.bin(BinOp::I32Or, rest, na);
+                 let rest = self.bin(BinOp::I32Or, rest, nb);
+-                let ea = self.ext_st(0);
+-                let eb = self.ext_st(j);
+-                self.set_st_mirror(0, b);
+-                self.set_st_mirror(j, a);
+-                self.save_ext(0, eb);
+-                self.save_ext(j, ea);
++                if self.cfg.relaxed_x87 {
++                    self.set_st(0, b);
++                    self.set_st(j, a);
++                } else {
++                    let ea = self.ext_st(0);
++                    let eb = self.ext_st(j);
++                    self.set_st_mirror(0, b);
++                    self.set_st_mirror(j, a);
++                    self.save_ext(0, eb);
++                    self.save_ext(j, ea);
++                }
+                 self.set_i64_shadow(0, xb);
+                 self.set_i64_shadow(j, xa);
+                 self.store_native(rest, 1, cpu::FPU_I64_VALID);
+@@ -865,9 +1040,9 @@
+                     }
+                     sti(i.op0_register())
+                 };
+-                let a = self.ext_st(dst);
++                let a = self.x87_st(dst);
+                 let b = if i.op_count() == 0 {
+-                    self.ext_st(0)
++                    self.x87_st(0)
+                 } else {
+                     match self.ext_src(i, i.op_count() - 1) {
+                         Some(v) => v,
+@@ -883,7 +1058,7 @@
+                     _ => (X87::Div, b, a),
+                 };
+                 let ext = self.ext_op(op, a, b, 0);
+-                self.set_ext(dst, ext);
++                self.x87_write(dst, ext);
+                 if matches!(
+                     m,
+                     M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
+@@ -894,8 +1069,14 @@
+                 self.set_cc(z, C1);
+             }
+             M::Fchs | M::Fabs | M::Fsqrt | M::Frndint => {
+-                let mut ext = self.ext_st(0);
++                let mut ext = self.x87_st(0);
+                 match m {
++                    M::Fchs | M::Fabs if self.cfg.relaxed_x87 => {
++                        let op = if m == M::Fchs { UnOp::F64Neg } else { UnOp::F64Abs };
++                        let value = ext.binary64.expect("relaxed x87 operand").value;
++                        let value = self.un(op, value);
++                        ext = self.relaxed_value(value);
++                    }
+                     M::Fchs => {
+                         ext.hi = self.bini(BinOp::I32Xor, ext.hi, 0x8000);
+                         if let Some(input) = &mut ext.binary64 {
+@@ -911,14 +1092,14 @@
+                     M::Fsqrt => ext = self.ext_op(X87::Sqrt, ext, ext, 0),
+                     _ => ext = self.ext_op(X87::Round, ext, ext, 0),
+                 }
+-                self.set_ext(0, ext);
++                self.x87_write(0, ext);
+                 let z = self.c32(0);
+                 self.set_cc(z, C1);
+             }
+             M::Fcom | M::Fcomp | M::Fucom | M::Fucomp | M::Ficom | M::Ficomp => {
+-                let a = self.ext_st(0);
++                let a = self.x87_st(0);
+                 let b = if i.op_count() == 0 {
+-                    self.ext_st(1)
++                    self.x87_st(1)
+                 } else {
+                     match self.ext_src(i, i.op_count() - 1) {
+                         Some(b) => b,
+@@ -932,26 +1113,27 @@
+                 }
+             }
+             M::Fcompp | M::Fucompp => {
+-                let a = self.ext_st(0);
+-                let b = self.ext_st(1);
++                let a = self.x87_st(0);
++                let b = self.x87_st(1);
+                 let bits = self.ext_compare(a, b, m == M::Fucompp);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+                 self.fpop();
+                 self.fpop();
+             }
+             M::Ftst => {
+-                let a = self.ext_st(0);
+-                let zero = Ext {
+-                    lo: self.c64(0),
+-                    hi: self.c32(0),
+-                    binary64: None,
++                let a = self.x87_st(0);
++                let zero = if self.cfg.relaxed_x87 {
++                    let value = self.f64c(0.0);
++                    self.relaxed_value(value)
++                } else {
++                    Ext { lo: self.c64(0), hi: self.c32(0), binary64: None }
+                 };
+                 let bits = self.ext_compare(a, zero, false);
+                 self.set_cc(bits, C0 | C1 | C2 | C3);
+             }
+             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+-                let a = self.ext_st(0);
+-                let b = self.ext_st(sti(i.op1_register()));
++                let a = self.x87_st(0);
++                let b = self.x87_st(sti(i.op1_register()));
+                 let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip));
+                 let bits = self.bini(BinOp::I32ShrU, bits, 8);
+                 self.set_flags_explicit(bits);
+@@ -980,11 +1162,16 @@
+                     _ => Cc::NP,
+                 };
+                 let c = self.cond(cc);
+-                let a = self.ext_st(0);
+-                let b = self.ext_st(sti(i.op1_register()));
+-                let lo = self.select(c, b.lo, a.lo);
+-                let hi = self.select(c, b.hi, a.hi);
+-                self.set_ext(0, Ext { lo, hi, binary64: None });
++                let a = self.x87_st(0);
++                let b = self.x87_st(sti(i.op1_register()));
++                if self.cfg.relaxed_x87 {
++                    let value = self.select(c, b.binary64.unwrap().value, a.binary64.unwrap().value);
++                    self.set_st(0, value);
++                } else {
++                    let lo = self.select(c, b.lo, a.lo);
++                    let hi = self.select(c, b.hi, a.hi);
++                    self.set_ext(0, Ext { lo, hi, binary64: None });
++                }
+             }
+             M::Fxam => {
+                 let v = self.st(0);
+@@ -1069,10 +1256,10 @@
+                 let zero = self.f64c(0.0);
+                 match m {
+                     M::Fpatan => {
+-                        let a = self.ext_st(0);
+-                        let b = self.ext_st(1);
++                        let a = self.x87_st(0);
++                        let b = self.x87_st(1);
+                         let ext = self.ext_op(X87::Atan, b, a, 0);
+-                        self.set_ext(1, ext);
++                        self.x87_write(1, ext);
+                         self.fpop();
+                     }
+                     M::Fyl2x | M::Fyl2xp1 => {
+@@ -1237,7 +1424,12 @@
+                     let lo = self.emit(Ty::I64, Op::Load { addr: p, mem: mm });
+                     let p = at(self, 36 + r * 10);
+                     let hi = self.load(p, 2, sp);
+-                    self.set_ext(r, Ext { lo, hi, binary64: None });
++                    if self.cfg.relaxed_x87 {
++                        let v = self.emit(Ty::F64, Op::CallHelper(Helper::F80ToF64, vec![lo, hi]));
++                        self.set_st(r, v);
++                    } else {
++                        self.set_ext(r, Ext { lo, hi, binary64: None });
++                    }
+                 }
+             }
+         }

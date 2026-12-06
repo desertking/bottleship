@@ -41,6 +41,8 @@ import { Logger, LogCategory } from "../../../core/logger";
 import { recordGpuError } from "../../../core/gpu-error-log";
 import { WebGPUBackend } from "../webgpu-backend";
 import { D3D9BackendExecutor, UniformData } from "../d3d9/d3d9-backend-executor";
+import { GeometryUploadWindow } from "../ddraw/geometry-upload-window";
+import type { RenderFrame } from "../render-frame";
 import { D3D9CommandRecorder } from "../d3d9/d3d9-command-recorder";
 import { RenderFramePool } from "../render-frame";
 import { buildColorTargetState, computeBlendKey } from "../d3d9/d3d9-blend";
@@ -136,8 +138,59 @@ function copyPrefix(dst: Float32Array, src: Float32Array, n: number): void {
     for (let i = 0; i < n; i++) dst[i] = src[i]!;
 }
 
+const MAX_STAGED_UP_BYTES = 4 * 1024 * 1024;
+
+/** One upload window per geometry kind. A buffer belongs to the programmable
+ * frame that consumes it, independently of any DirectDraw frame/ring rotation. */
+class UpGeometryUpload {
+    private buffer: GPUBuffer | null = null;
+    private used = 0;
+    private capacity = 16 * 1024;
+    private readonly window = new GeometryUploadWindow();
+
+    constructor(private readonly kind: "vertex" | "index") {}
+
+    stage(device: GPUDevice, frame: RenderFrame, data: Uint8Array): { buffer: GPUBuffer; offset: number } {
+        if (data.byteLength > MAX_STAGED_UP_BYTES) {
+            // Large individual uploads already amortize the queue call. Avoid a
+            // second CPU copy and keep the retained staging window bounded.
+            const buffer = this.createBuffer(device, frame, data.byteLength);
+            device.queue.writeBuffer(buffer, 0, data);
+            return { buffer, offset: 0 };
+        }
+        if (!this.buffer || this.used + data.byteLength > this.buffer.size) {
+            const grown = this.buffer ? this.buffer.size * 2 : this.capacity;
+            this.finish(device.queue);
+            const size = Math.max(data.byteLength, Math.min(grown, MAX_STAGED_UP_BYTES, device.limits.maxBufferSize));
+            this.buffer = this.createBuffer(device, frame, size);
+            this.capacity = size;
+        }
+
+        const offset = this.used;
+        this.window.stage(offset, data);
+        this.used += data.byteLength;
+        return { buffer: this.buffer, offset };
+    }
+
+    private createBuffer(device: GPUDevice, frame: RenderFrame, size: number): GPUBuffer {
+        const usage = this.kind === "vertex" ? GPUBufferUsage.VERTEX : GPUBufferUsage.INDEX;
+        const buffer = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
+        frame.registerTemporaryBuffer(buffer);
+        return buffer;
+    }
+
+    finish(queue?: GPUQueue): void {
+        if (queue && this.buffer) this.window.flush(queue, this.buffer, this.used);
+        this.buffer = null;
+        this.used = 0;
+        this.window.reset();
+    }
+}
+
 export class D3D8ProgrammableRenderer {
     private commandRecorder = new D3D9CommandRecorder(new RenderFramePool(2));
+    private readonly upVertices = new UpGeometryUpload("vertex");
+    private readonly upIndices = new UpGeometryUpload("index");
     private backendExecutor: D3D9BackendExecutor;
     private progPipelineCache = new Map<string, number>();
     private samplerCache?: DxSamplerCache;
@@ -163,10 +216,25 @@ export class D3D8ProgrammableRenderer {
     /** Device loss — driven by the adapter that owns this renderer, not registered separately,
      *  so the two invalidate in one step and can never disagree about which device they are on. */
     onDeviceLost(): void {
+        this.discardPendingDraws();
         this.backendExecutor.dropDeviceResources();
         // Pipeline ids index the executor's (now empty) pipeline array.
         this.progPipelineCache.clear();
         this.samplerCache = undefined;
+    }
+
+    discardPendingDraws(): void {
+        this.upVertices.finish();
+        this.upIndices.finish();
+        const abandoned = this.commandRecorder.finalize();
+        abandoned.releaseTemporaryBuffers();
+        for (const buffer of abandoned.pooledBuffers) buffer.destroy();
+        abandoned.reset();
+    }
+
+    stageUpGeometry(device: GPUDevice, data: Uint8Array, index = false): { buffer: GPUBuffer; offset: number } {
+        const upload = index ? this.upIndices : this.upVertices;
+        return upload.stage(device, this.commandRecorder.getCurrentFrame(), data);
     }
 
     hasPendingWork(): boolean {
@@ -451,7 +519,8 @@ export class D3D8ProgrammableRenderer {
             : (ffpVertex?.projectedMask ?? 0);
         const hybridSamplers = hybridStages ? this.ffpSamplerStates(adapter, hybridStages) : null;
         const isStrip = topology === "triangle-strip" || topology === "line-strip";
-        const cacheKey = buildD3D8PipelineKey(
+        const depthFormat = adapter.renderer.getDepthFormat(adapter.activeRenderTarget);
+        const cacheKey = depthFormat + "|" + buildD3D8PipelineKey(
             adapter.renderStates,
             shaders.activeVsHandle,
             shaders.activePsHandle,
@@ -491,7 +560,6 @@ export class D3D8ProgrammableRenderer {
             const module = gpuDevice.createShaderModule({ code: link.wgsl });
             this.observeShaderCompilation(module, cacheKey, `d3d8-programmable:${shaders.activeVsHandle}`);
             const { pipelineLayout } = this.backendExecutor.getProgrammableLayout(link.cubeMask);
-            const depthFormat = adapter.renderer.getDepthFormat();
 
             const cullD3D = this.getRS(adapter, D3DRENDERSTATE_CULLMODE);
             let cullMode: GPUCullMode = "none";
@@ -722,28 +790,38 @@ export class D3D8ProgrammableRenderer {
         if (!this.commandRecorder.hasWork()) return;
 
         const frame = this.commandRecorder.finalize();
-        const rt = adapter.activeRenderTarget;
-        const renderer = adapter.renderer;
+        try {
+            const rt = adapter.activeRenderTarget;
+            const renderer = adapter.renderer;
+            const depthStencil = renderer.createDepthStencilForProgrammable(rt);
+            if (!depthStencil) {
+                Logger.warn(LogCategory.SYSTEM, "[D3D8] programmable flush: no depth attachment for RT");
+                return;
+            }
 
-        const depthStencil = renderer.createDepthStencilForProgrammable(rt);
-        if (!depthStencil) {
-            Logger.warn(LogCategory.SYSTEM, "[D3D8] programmable flush: no depth attachment for RT");
-            return;
+            const colorView = rt.gpuTextureView;
+            const queue = this.backend.getQueue();
+            if (!colorView || !queue) return;
+
+            this.upVertices.finish(queue);
+            this.upIndices.finish(queue);
+            const uniforms: UniformData = {
+                viewportWidth: rt.width,
+                viewportHeight: rt.height,
+                mvp: adapter.getMVP() ?? new Float32Array(16),
+            };
+
+            this.backendExecutor.execute(frame, uniforms, null, false, {}, {
+                colorViews: [colorView],
+                depthStencil,
+                depthFormat: renderer.getDepthFormat(rt),
+            });
+        } finally {
+            // Clear staging and retire buffers even if the frame cannot be submitted.
+            this.upVertices.finish();
+            this.upIndices.finish();
+            frame.releaseTemporaryBuffers();
         }
-
-        const colorView = rt.gpuTextureView;
-        if (!colorView) return;
-
-        const uniforms: UniformData = {
-            viewportWidth: rt.width,
-            viewportHeight: rt.height,
-            mvp: adapter.getMVP() ?? new Float32Array(16),
-        };
-
-        this.backendExecutor.execute(frame, uniforms, null, false, {}, {
-            colorViews: [colorView],
-            depthStencil,
-        });
     }
 
     getCommandRecorder(): D3D9CommandRecorder {

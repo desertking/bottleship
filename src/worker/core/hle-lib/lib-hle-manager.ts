@@ -11,18 +11,19 @@
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
 import { hypercallDataManager } from '../cpu/hypercall-data';
+import { readEip } from '../cpu/cpu-views';
 
 // Side-effect: auto-registers every libs/<id> descriptor (Vite glob barrel) —
 // the manager owning this guarantees descriptors exist before any detection.
 import './libs';
 import type { LoadedPEModule } from '../module-registry';
-import type { ThunkDispatcher, ThunkImplementation, ThunkResult } from '../thunking/thunk-dispatcher';
+import type { FastPathImplementation, ThunkDispatcher, ThunkImplementation, ThunkResult } from '../thunking/thunk-dispatcher';
 import type { ThunkGenerator } from '../thunking/thunk-generator';
 import { EmulatorConfig } from '../emulator-config-manager';
 import { runDetector } from './lib-detector';
 import { libRegistry } from './lib-registry';
 import { applyPatch, PatchContext } from './lib-patcher';
-import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices } from './native-leaves';
+import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices, DELPHI_TRUNC, NATIVE_LEAVES, applyGuardedDelphiTrunc } from './native-leaves';
 import {
     LiveShadowView,
     ScratchShadowView,
@@ -65,6 +66,8 @@ class LibHleManager {
     private patches = new Map<string, PatchHandle>();
     /** Per-(libId, functionName) hit counters — an aggregate across modules (diagnostics only). */
     private hits = new Map<string, Map<string, number>>();
+    private fastHitFlushers = new Map<string, () => void>();
+    private fastPathNames: Array<[string, string]> = [];
     /** Shadow state machines, one per PATCH (same key space as `patches`). */
     private shadowRuntimes = new Map<string, ShadowHookRuntime>();
     /** Lazily-allocated return-sentinel for the sync original-call path. */
@@ -79,12 +82,41 @@ class LibHleManager {
         this.init = init;
     }
 
+    private isIlOnlyImage(module: LoadedPEModule): boolean {
+        if ((globalThis as { __hleScanIlOnly?: boolean }).__hleScanIlOnly === true) return false;
+        const imageBytes = this.init?.getMemory();
+        if (!imageBytes) return false;
+        const base = module.baseAddress >>> 0;
+        const limit = Math.min(imageBytes.length, base + (module.size >>> 0));
+        const u16 = (a: number): number => imageBytes[a]! | (imageBytes[a + 1]! << 8);
+        const u32 = (a: number): number => (imageBytes[a]! | (imageBytes[a + 1]! << 8) | (imageBytes[a + 2]! << 16) | (imageBytes[a + 3]! << 24)) >>> 0;
+        if (base + 0x40 > limit || u16(base) !== 0x5a4d) return false;
+        const nt = base + u32(base + 0x3c);
+        if (nt + 0x18 + 0x70 > limit || u32(nt) !== 0x00004550) return false;
+        const opt = nt + 0x18;
+        const magic = u16(opt);
+        const dirs = magic === 0x10b ? opt + 0x60 : magic === 0x20b ? opt + 0x70 : 0;
+        if (!dirs) return false;
+        const count = u32(dirs - 4);
+        if (count <= 14 || dirs + 15 * 8 > limit) return false;
+        const clrRva = u32(dirs + 14 * 8);
+        const clrSize = u32(dirs + 14 * 8 + 4);
+        if (!clrRva || clrSize < 0x48) return false;
+        const clr = base + clrRva;
+        if (clr + 0x14 > limit) return false;
+        return (u32(clr + 0x10) & 0x1) !== 0;
+    }
+
     isInitialized(): boolean {
         return this.init !== null;
     }
 
     private static patchKey(libId: string, moduleName: string, functionName: string): string {
         return `${libId}|${moduleName}|${functionName}`;
+    }
+
+    patchFunctionId(libId: string, functionName: string, moduleName?: string): number {
+        return this.resolvePatch(libId, functionName, moduleName)?.functionId ?? -1;
     }
 
     /**
@@ -151,10 +183,36 @@ class LibHleManager {
     ): SyncCallResult {
         const handle = this.resolvePatch(libId, functionName, moduleName);
         if (!handle || handle.trampolineAddress === undefined) return { ok: false, reason: 'no-export' };
+        const env = this.syncEnv(noAbortRange, handle.trampolineAddress);
+        if (!env) return { ok: false, reason: 'no-export' };
+        return callGuestFunctionSync(env, handle.trampolineAddress, callArgs, convention);
+    }
+
+    callGuestSync(target: number, args: number[], convention: 'stdcall' | 'cdecl' = 'stdcall'): SyncCallResult {
         const env = this.syncEnv();
         if (!env) return { ok: false, reason: 'no-export' };
-        const effEnv = noAbortRange ? { ...env, abortLo: 0, abortHi: 0 } : env;
-        return callGuestFunctionSync(effEnv, handle.trampolineAddress, callArgs, convention);
+        return callGuestFunctionSync(env, target, args, convention);
+    }
+
+    lateScan(libId: string): boolean {
+        if (!this.init) return false;
+        if (this.matches.get(libId)?.size) return true;
+        const desc = libRegistry.get(libId);
+        if (!desc) return false;
+        const cfg = EmulatorConfig.getInstance().hleLibs;
+        if (!cfg.enable) return false;
+        const exe = System.getInstance().process?.moduleRegistry?.getExecutableModule();
+        if (!exe || !exe.sections?.length) return false;
+        const pseudo = { ...exe, sections: exe.sections.map(s => ({ ...s, name: '.text' })) } as LoadedPEModule;
+        const match = runDetector(desc, pseudo);
+        if (!match || match.confidence < desc.minConfidence || match.functionMatches.length === 0) return false;
+        if (!this.matches.has(desc.id)) this.matches.set(desc.id, new Map());
+        this.matches.get(desc.id)!.set(exe.name, match);
+        Logger.log(LogCategory.SYSTEM, `[HLE-lib] late scan: '${desc.id}' in ${exe.name} — ` +
+            match.functionMatches.map(f => `${f.name}=0x${f.address.toString(16)}`).join(' '));
+        if (cfg.logOnly) return true;
+        this.applyMatch(match);
+        return true;
     }
 
     /** Entry point from pe-loader. Safe to call before initialize — will no-op. */
@@ -165,6 +223,11 @@ class LibHleManager {
         }
         const cfg = EmulatorConfig.getInstance().hleLibs;
         if (!cfg.enable) return false;
+
+        if (this.isIlOnlyImage(module)) {
+            Logger.log(LogCategory.SYSTEM, `[HLE-lib] onModuleLoaded ${module.name}: IL-only managed image, no native code to scan`);
+            return false;
+        }
 
         this.replaceNativeLeaves(module, cfg.logOnly);
         let patched = false;
@@ -184,7 +247,7 @@ class LibHleManager {
 
             // Per-library opt-out.
             const libCfg = (cfg as any)[desc.id] as { enable?: boolean } | undefined;
-            if (libCfg && libCfg.enable === false) continue;
+            if (libCfg?.enable === false || desc.enabled?.() === false) continue;
 
             const threshold = cfg.minConfidence ?? desc.minConfidence;
             const match = runDetector(desc, module);
@@ -225,14 +288,19 @@ class LibHleManager {
         if ((globalThis as { __noNativeLeaves?: boolean }).__noNativeLeaves === true) return;
         const image = this.init?.getMemory();
         if (!image) return;
+        const delphi = this.init?.getCpu?.()?.syncGuestLeafSentinel !== undefined
+            && (globalThis as { __jitDelphiLeafFusion?: boolean }).__jitDelphiLeafFusion === true;
+        const leaves = delphi ? [...NATIVE_LEAVES, DELPHI_TRUNC] : NATIVE_LEAVES;
         if (logOnly) {
-            for (const s of findNativeLeaves(image, module)) {
+            for (const s of findNativeLeaves(image, module, leaves)) {
                 Logger.log(LogCategory.SYSTEM, `[HLE-lib] logOnly=true — native leaf ${s.crt} ${s.name} @ 0x${s.address.toString(16)} NOT replaced`);
             }
             return;
         }
+        const allocator = System.getInstance().process?.thunkMemoryManager?.stubAllocator;
         this.nativeLeafSites.push(...applyNativeLeaves(image, module));
-        this.nativeLeafSites.push(...applyNativeSplices(image, module, System.getInstance().process?.thunkMemoryManager?.stubAllocator));
+        if (delphi) this.nativeLeafSites.push(...applyGuardedDelphiTrunc(image, module, allocator));
+        this.nativeLeafSites.push(...applyNativeSplices(image, module, allocator));
     }
 
     getNativeLeafSites(): NativeLeafSite[] {
@@ -244,6 +312,7 @@ class LibHleManager {
         let patched = false;
         const { descriptor, module, functionMatches } = match;
 
+        const cpu = this.init.getCpu?.();
         const patchCtx: PatchContext = {
             dispatcher: this.init.dispatcher,
             thunkGenerator: this.init.thunkGenerator,
@@ -251,7 +320,8 @@ class LibHleManager {
         };
 
         for (const fm of functionMatches) {
-            const decl = descriptor.functions[fm.name];
+            const original = descriptor.functions[fm.name];
+            const decl = cpu?.machine && original.wwt ? { ...original, ...original.wwt } : original;
             const key = LibHleManager.patchKey(descriptor.id, module.name, fm.name);
 
             // Guarded Inner-Loop HLE: shadow-enabled hooks derive their handler
@@ -261,6 +331,11 @@ class LibHleManager {
             let handler = descriptor.handlers[fm.name];
             let runtime: ShadowHookRuntime | null = null;
             const needsTrampoline = decl.shadow?.validateInGame === true;
+            if (cpu?.machine && needsTrampoline && (decl.shadow?.allowGuestImports || cpu.syncGuestLeafSentinel === undefined)) {
+                Logger.log(LogCategory.SYSTEM,
+                    `[HLE-lib] ${descriptor.id}:${fm.name} requires unavailable WWT original-call support`);
+                continue;
+            }
             if (decl.shadow) {
                 if (needsTrampoline && decl.prologueLen === undefined) {
                     Logger.error(LogCategory.SYSTEM,
@@ -324,6 +399,15 @@ class LibHleManager {
                     continue;
                 }
                 if (runtime) this.shadowRuntimes.set(key, runtime);
+                if (runtime && decl.shadow && handle.functionId >= 0 && decl.argCount !== undefined
+                    && (globalThis as { __hleFastPath?: boolean }).__hleFastPath !== false) {
+                    const vmod = LibHleManager.virtualModuleId(descriptor.id, module.name);
+                    this.fastPathNames.push([vmod, fm.name]);
+                    this.init.dispatcher.registerFastPath(
+                        vmod, fm.name,
+                        this.buildShadowFastPath(runtime, decl.shadow, decl.argCount, descriptor.id, fm.name, module.name, fm.address, key),
+                        { trivial: true });
+                }
 
                 // Inner-loop WASM tier: bind the stub's functionId → the Rust
                 // handler so the guest OUT is served in WASM; the JS handler
@@ -356,6 +440,82 @@ class LibHleManager {
             Logger.warn(LogCategory.SYSTEM, `[HLE-lib] ${descriptor.id}.onActivated threw: ${e}`);
         }
         return patched;
+    }
+
+    /** Older WWT snapshots restore the original prologues and the older thunk layout. */
+    rebindWwtEntryFiltersAfterRestore(): void {
+        const init = this.init;
+        const cpu = init?.getCpu();
+        const restoredBytes = init?.getMemory();
+        if (!init || !cpu?.machine || !restoredBytes) return;
+        const scheduler = System.getInstance().scheduler;
+        const activeIp = readEip(cpu);
+        for (const modules of this.matches.values()) {
+            for (const match of modules.values()) {
+                const functionMatches = match.functionMatches.filter(fn => {
+                    const decl = match.descriptor.functions[fn.name];
+                    if (!decl.wwt) return false;
+                    const handle = this.resolvePatch(match.descriptor.id, fn.name, match.module.name);
+                    if (!handle) return false;
+                    const entry = handle.targetAddress;
+                    if (!handle.originalBytes.every((byte, i) => restoredBytes[entry + i] === byte)) return false;
+                    const insideJump = (ip: number) => ip > entry && ip < entry + 5;
+                    return !insideJump(activeIp) && !scheduler.hasSavedIpInRange(entry + 1, entry + 5);
+                });
+                if (functionMatches.length) this.applyMatch({ ...match, functionMatches });
+            }
+        }
+    }
+
+    private static virtualModuleId(libId: string, moduleName?: string): string {
+        return moduleName ? `${libId}-hle@${moduleName}` : `${libId}-hle`;
+    }
+
+    private buildShadowFastPath(
+        rt: ShadowHookRuntime,
+        spec: ShadowSpec,
+        argCount: number,
+        libId: string,
+        fnName: string,
+        moduleName: string,
+        targetAddress: number,
+        key: string,
+    ): FastPathImplementation {
+        const validateInGame = spec.validateInGame === true;
+        const site = { moduleName, targetAddress };
+        const args: number[] = new Array(Math.max(argCount, 32)).fill(0);
+        const guard = spec.guard;
+        const kernel = spec.kernel;
+        let viewMem: Uint8Array | null = null;
+        let view: LiveShadowView | null = null;
+        let hits = 0;
+        this.fastHitFlushers.set(key, () => {
+            if (hits === 0) return;
+            let libHits = this.hits.get(libId);
+            if (!libHits) { libHits = new Map(); this.hits.set(libId, libHits); }
+            libHits.set(fnName, (libHits.get(fnName) ?? 0) + hits);
+            hits = 0;
+        });
+        return (esp, _dataView, mem8, mem32) => {
+            if (rt.state !== 'active' && (validateInGame || rt.state === 'disabled')) return null;
+            if ((esp & 3) !== 0) return null;
+            const base = (esp >>> 2) + 1;
+            if (base + argCount > mem32.length) return null;
+            for (let i = 0; i < argCount; i++) args[i] = mem32[base + i];
+            if (viewMem !== mem8 || view === null) {
+                view = new LiveShadowView(mem8);
+                viewMem = mem8;
+            }
+            if (guard) {
+                let ok: boolean;
+                try { ok = guard(args, view); } catch { ok = false; }
+                if (!ok) return null;
+            }
+            let eax: number;
+            try { eax = kernel(view, args, site) >>> 0; } catch { return null; }
+            hits++;
+            return eax;
+        };
     }
 
     /**
@@ -398,7 +558,15 @@ class LibHleManager {
                     // an ABI whose contract includes a mutated state struct.
                     return this.completeViaRestoredOriginal(libId, fnName, moduleName, decl, targetAddress, args);
                 }
-                if (!guardOk) rt.recordGuardFail();
+                if (!guardOk) {
+                    rt.recordGuardFail();
+                    if (spec.guardDeclines && validateInGame) {
+                        const declined = this.resolvePatch(libId, fnName, moduleName);
+                        if (declined && declined.trampolineAddress !== undefined) {
+                            return this.completeViaOriginalSync(rt, spec, decl, declined, args.slice(0, decl.argCount), liveView, site, null);
+                        }
+                    }
+                }
                 try {
                     return { value: spec.kernel(liveView, args, site) >>> 0 };
                 } catch (e) {
@@ -451,7 +619,7 @@ class LibHleManager {
             const frozenRanges = ranges;
             return this.completeViaOriginalSync(rt, spec, decl, handle, callArgs, liveView, site, (guestEax) => {
                 const mismatch = compareShadowOutputs(
-                    mem, frozenRanges, scratchView.scratch, kernelEax, guestEax, spec.f32UlpTolerance);
+                    mem, frozenRanges, scratchView.scratch, spec.ignoreEax ? guestEax : kernelEax, guestEax, spec.f32UlpTolerance);
                 if (mismatch) rt.recordMismatch(mismatch);
                 else rt.recordCleanCall();
             });
@@ -533,10 +701,9 @@ class LibHleManager {
                 `re-entering would loop; returning 0`);
             return 0;
         }
-        const env = this.syncEnv();
+        const env = this.syncEnv(decl.shadow?.allowGuestImports);
         if (env) {
-            const effEnv = decl.shadow?.allowGuestImports ? { ...env, abortLo: 0, abortHi: 0 } : env;
-            const res = callGuestFunctionSync(effEnv, targetAddress, args.slice(0, decl.argCount), decl.callingConvention);
+            const res = callGuestFunctionSync(env, targetAddress, args.slice(0, decl.argCount), decl.callingConvention);
             if (res.ok) return { value: res.eax >>> 0 };
             Logger.error(LogCategory.SYSTEM,
                 `[HLE-lib] ${libId}:${fnName} (${moduleName}): could not run the restored original ` +
@@ -551,34 +718,36 @@ class LibHleManager {
 
     /** Run the hook's ORIGINAL function via its trampoline, synchronously. */
     private runOriginalSync(decl: HookedFunction, handle: PatchHandle, callArgs: number[]): SyncCallResult {
-        const env = this.syncEnv();
-        if (!env) return { ok: false, reason: 'no-export' };
-        const effEnv = decl.shadow?.allowGuestImports ? { ...env, abortLo: 0, abortHi: 0 } : env;
-        return callGuestFunctionSync(effEnv, handle.trampolineAddress!, callArgs, decl.callingConvention);
+        const env = this.syncEnv(decl.shadow?.allowGuestImports, handle.trampolineAddress);
+        if (!env || handle.trampolineAddress === undefined) return { ok: false, reason: 'no-export' };
+        return callGuestFunctionSync(env, handle.trampolineAddress, callArgs, decl.callingConvention);
     }
 
     /** Assemble the sync-call environment (lazy sentinel, live wasm export). */
-    private syncEnv(): SyncCallEnv | null {
+    private syncEnv(allowImports = false, trampoline?: number): SyncCallEnv | null {
         if (!this.init) return null;
-        const cpu = this.init.getCpu();
+        const cpu = this.init.getCpu?.();
         const mem = this.init.getMemory();
         if (!cpu || !mem) return null;
-        if (this.sentinelAddress === 0) {
+        const leafSentinel = cpu.syncGuestLeafSentinel;
+        const ex = preemptionManager.getWasmExports?.();
+        if (cpu.machine !== undefined && (allowImports || leafSentinel === undefined)) return null;
+        if (leafSentinel === undefined && this.sentinelAddress === 0) {
             this.sentinelAddress = this.init.thunkGenerator.allocateRawCodeArea(16);
             writeSentinelBytes(mem, this.sentinelAddress);
         }
-        const ex = preemptionManager.getWasmExports?.();
         const scheduler = System.getInstance().scheduler;
         return {
             cpu,
             mem,
-            runGuestUntil: ex?.run_guest_until,
-            sentinelAddress: this.sentinelAddress,
+            runGuestUntil: leafSentinel === undefined ? ex?.run_guest_until
+                : (_sentinel, _target, maxPolls, lo, hi) => cpu.runSyncGuestLeaf(maxPolls, lo, hi, trampoline),
+            sentinelAddress: leafSentinel ?? this.sentinelAddress,
             // Whole thunk/callback/spin bucket: EIP re-entering it mid-run
             // means the callee tried to call a WinAPI import (the trampoline
-            // itself is exempted by address inside run_guest_until).
-            abortLo: MEM_THUNK_CODE_BASE,
-            abortHi: MEM_ROM_BASE,
+            // itself is the only permitted entry in that region for WWT).
+            abortLo: allowImports ? 0 : MEM_THUNK_CODE_BASE,
+            abortHi: allowImports ? 0 : MEM_ROM_BASE,
             pin: () => scheduler.pinCurrentThread(),
             unpin: () => scheduler.unpinCurrentThread(),
         };
@@ -631,6 +800,9 @@ class LibHleManager {
         if (handle.functionId >= 0) {
             hypercallDataManager.unregisterRawHandler(handle.functionId);
         }
+        this.init?.dispatcher.unregisterFastPath(LibHleManager.virtualModuleId(libId, handle.moduleName), functionName);
+        this.flushFastHits();
+        this.fastHitFlushers.delete(LibHleManager.patchKey(libId, handle.moduleName, functionName));
         this.patches.delete(LibHleManager.patchKey(libId, handle.moduleName, functionName));
         Logger.log(LogCategory.SYSTEM,
             `[HLE-lib] Unpatched ${libId}:${functionName} (${handle.moduleName}) at ` +
@@ -656,8 +828,15 @@ class LibHleManager {
         libHits.set(functionName, (libHits.get(functionName) ?? 0) + 1);
     }
 
+    private flushFastHits(): void {
+        for (const flush of this.fastHitFlushers.values()) flush();
+    }
+
     /** Drop patch bookkeeping after guest memory is torn down (game switch). */
     resetOnGameSwitch(): void {
+        for (const [vmod, fn] of this.fastPathNames) this.init?.dispatcher.unregisterFastPath(vmod, fn);
+        this.fastPathNames = [];
+        this.fastHitFlushers.clear();
         this.matches.clear();
         this.patches.clear();
         this.hits.clear();
@@ -679,6 +858,7 @@ class LibHleManager {
 
     /** Snapshot for console/diagnostics. */
     getReport(): HleReportEntry[] {
+        this.flushFastHits();
         const entries: HleReportEntry[] = [];
         for (const [libId, byModule] of this.matches) {
             for (const [moduleName, match] of byModule) {

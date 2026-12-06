@@ -11,6 +11,7 @@ import { System } from "../../core/system";
 import { isValidAddress, overlapsThunkCode } from "../../core/memory/address-guard";
 import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { tryConvertPixelKernel } from "../../backends/webgpu/shared/dxt-kernel";
+import { tryGpuSwizzleUpload } from "../../backends/webgpu/shared/bgra-upload-swizzle";
 import { DDPF_FOURCC } from "./constants";
 import { lockCostProfiler, LP } from "./lock-cost-profiler";
 import type { DirectDrawSurfaceState } from "./com-objects";
@@ -1851,45 +1852,41 @@ function uploadPartialRegion(
     const textureFormat = format ?? (texture as unknown as { format?: GPUTextureFormat }).format ?? "rgba8unorm";
     const needsSwizzle = textureFormat === "bgra8unorm";
 
-    // Extract dirty rect from full RGBA data
     const dirtyBPR = w * 4;
-    const alignedDirtyBPR = (dirtyBPR + 255) & ~255;
-    const needsPadding = alignedDirtyBPR !== dirtyBPR && h > 1;
-    const dirtySize = needsPadding ? alignedDirtyBPR * h : w * h * 4;
-
-    // Allocate or reuse scratch buffer for dirty region
-    const dirtyData = scratch && scratch.length >= dirtySize
-        ? new Uint8Array(scratch.buffer, scratch.byteOffset, dirtySize)
-        : new Uint8Array(dirtySize);
-
-    // Copy dirty rows from full RGBA data
-    const fullBPR = fullWidth * 4;
-    for (let row = 0; row < h; row++) {
-        const srcOffset = ((y + row) * fullWidth + x) * 4;
-        const dstOffset = needsPadding ? row * alignedDirtyBPR : row * dirtyBPR;
-        const srcRow = rgbaData.subarray(srcOffset, srcOffset + dirtyBPR);
-
-        if (needsSwizzle) {
-            // Swizzle RGBA -> BGRA during copy
-            const rgba32 = new Uint32Array(srcRow.buffer, srcRow.byteOffset, w);
-            const bgra32 = new Uint32Array(dirtyData.buffer, dirtyData.byteOffset + dstOffset, w);
-            for (let i = 0; i < w; i++) {
-                const rgba = rgba32[i];
-                bgra32[i] = (rgba & 0xFF00FF00) | ((rgba & 0x00FF0000) >> 16) | ((rgba & 0x000000FF) << 16);
-            }
-        } else {
-            dirtyData.set(srcRow, dstOffset);
-        }
+    if (needsSwizzle && tryGpuSwizzleUpload(queue, texture, rgbaData, (y * fullWidth + x) * 4, fullWidth * 4, { x, y, w, h })) {
+        return;
     }
-
-    const bytesPerRow = needsPadding ? alignedDirtyBPR : dirtyBPR;
-    beforeQueueWrite(texture);
-    queue.writeTexture(
-        { texture, origin: { x, y, z: 0 } },
-        dirtyData as GPUAllowSharedBufferSource,
-        { bytesPerRow, rowsPerImage: h },
-        { width: w, height: h }
-    );
+    if (!needsSwizzle) {
+        beforeQueueWrite(texture);
+        queue.writeTexture(
+            { texture, origin: { x, y, z: 0 } },
+            rgbaData as GPUAllowSharedBufferSource,
+            { offset: (y * fullWidth + x) * 4, bytesPerRow: fullWidth * 4, rowsPerImage: h },
+            { width: w, height: h }
+        );
+    } else {
+        const dirtySize = w * h * 4;
+        const dirtyData = scratch && scratch.length >= dirtySize
+            ? new Uint8Array(scratch.buffer, scratch.byteOffset, dirtySize)
+            : new Uint8Array(dirtySize);
+        const bgra32 = new Uint32Array(dirtyData.buffer, dirtyData.byteOffset, w * h);
+        const rgba32 = new Uint32Array(rgbaData.buffer, rgbaData.byteOffset, fullWidth * fullHeight);
+        for (let row = 0; row < h; row++) {
+            const src = (y + row) * fullWidth + x;
+            const dst = row * w;
+            for (let i = 0; i < w; i++) {
+                const rgba = rgba32[src + i];
+                bgra32[dst + i] = (rgba & 0xFF00FF00) | ((rgba & 0x00FF0000) >> 16) | ((rgba & 0x000000FF) << 16);
+            }
+        }
+        beforeQueueWrite(texture);
+        queue.writeTexture(
+            { texture, origin: { x, y, z: 0 } },
+            dirtyData as GPUAllowSharedBufferSource,
+            { bytesPerRow: dirtyBPR, rowsPerImage: h },
+            { width: w, height: h }
+        );
+    }
 
     Logger.verbose(LogCategory.DDRAW,
         `Partial upload: rect=({${x},${y}}-{${x + w},${y + h}}) size=${w}×${h} ` +
@@ -1917,60 +1914,16 @@ export function uploadRGB565ToGPU(
     height: number,
     pitch: number
 ): void {
-    const pixels = width * height;
-    const isPacked = pitch === width * 2; // RGB565 is 2 bytes per pixel
-
-    let data: Uint16Array;
-
-    if (isPacked) {
-        // Fast path: direct Uint16Array view (zero-copy!)
-        data = new Uint16Array(mem.buffer, mem.byteOffset + surfacePtr, pixels);
-    } else {
-        // Slow path: need to copy row-by-row due to pitch padding
-        const temp = new Uint16Array(pixels);
-        const src16Base = new Uint16Array(mem.buffer, mem.byteOffset);
-
-        for (let y = 0; y < height; y++) {
-            const srcOffset = (surfacePtr + y * pitch) / 2; // Divide by 2 for Uint16 indexing
-            const dstOffset = y * width;
-            temp.set(src16Base.subarray(srcOffset, srcOffset + width), dstOffset);
-        }
-        data = temp;
-    }
-
-    // Upload RGB565 as-is (no conversion!)
-    const bytesPerRow = width * 2; // r16uint = 2 bytes per pixel
-    const alignedBPR = (bytesPerRow + 255) & ~255;
-    const needsPadding = alignedBPR !== bytesPerRow && height > 1;
-
+    const rowBytes = width * 2;
+    const bytesPerRow = pitch >= rowBytes && (pitch & 1) === 0 ? pitch : rowBytes;
+    const byteLength = height > 0 ? bytesPerRow * (height - 1) + rowBytes : 0;
+    const source = new Uint8Array(mem.buffer, mem.byteOffset + surfacePtr, byteLength);
     beforeQueueWrite(texture);
-    if (needsPadding) {
-        // Add row padding for WebGPU alignment
-        const padded = new Uint16Array(alignedBPR / 2 * height);
-        for (let y = 0; y < height; y++) {
-            padded.set(
-                data.subarray(y * width, (y + 1) * width),
-                y * (alignedBPR / 2)
-            );
-        }
-        queue.writeTexture(
-            { texture },
-            padded as unknown as GPUAllowSharedBufferSource,
-            { bytesPerRow: alignedBPR, rowsPerImage: height },
-            { width, height }
-        );
-    } else {
-        queue.writeTexture(
-            { texture },
-            data as unknown as GPUAllowSharedBufferSource,
-            { bytesPerRow, rowsPerImage: height },
-            { width, height }
-        );
-    }
-
-    const sizeKB = (pixels * 2) / 1024;
-    Logger.verbose(LogCategory.DDRAW,
-        `⚡ uploadRGB565ToGPU: ${width}x${height} (${sizeKB.toFixed(1)}KB) packed=${isPacked} padded=${needsPadding}`
+    queue.writeTexture(
+        { texture },
+        source as unknown as GPUAllowSharedBufferSource,
+        { bytesPerRow, rowsPerImage: height },
+        { width, height }
     );
 }
 
@@ -1998,6 +1951,119 @@ export function createRGB565Texture(
     }
 }
 
+/**
+ * Expand a packed BGR24 scanout directly to the texture's channel order.
+ * The legacy CPU scanout's exact black key checks the first byte of packed
+ * 24-bit pixels. Reproduce that alpha rule while leaving all RGB bytes intact.
+ */
+export function uploadPackedRgb888Scanout(
+    queue: GPUQueue,
+    texture: GPUTexture,
+    mem: Uint8Array,
+    ptr: number,
+    width: number,
+    height: number,
+    pitch: number,
+    scratch: Uint8Array,
+    exactBlackKey: boolean,
+): void {
+    mem = toPlainGuestMemory(mem);
+    const bytesPerRow = width * 4;
+    const output = new Uint32Array(scratch.buffer, scratch.byteOffset, width * height);
+    const isBgra = texture.format === "bgra8unorm";
+    let dst = 0;
+    for (let y = 0; y < height; y++) {
+        let src = ptr + y * pitch;
+        for (let x = 0; x < width; x++, src += 3) {
+            const b = mem[src], g = mem[src + 1], r = mem[src + 2];
+            const alpha = exactBlackKey && b === 0 ? 0 : 0xff000000;
+            output[dst++] = alpha | (g << 8) | (isBgra ? b | (r << 16) : r | (b << 16));
+        }
+    }
+    beforeQueueWrite(texture);
+    queue.writeTexture(
+        { texture },
+        scratch as GPUAllowSharedBufferSource,
+        { bytesPerRow, rowsPerImage: height },
+        { width, height },
+    );
+}
+
+export function nativeXrgbUploadEnabled(): boolean {
+    return (globalThis as { __ddrawNativeXrgbUpload?: boolean }).__ddrawNativeXrgbUpload === true;
+}
+
+export interface NativeXrgbUploadStats { uploads: number; bytes: number; fallbacks: number }
+
+// @transient(diagnostic counters of the native XRGB upload, read by the harness)
+export const nativeXrgbUploadStats: NativeXrgbUploadStats = { uploads: 0, bytes: 0, fallbacks: 0 };
+
+export function tryNativeXrgbUpload(
+    queue: GPUQueue,
+    texture: GPUTexture,
+    src: Uint8Array,
+    srcPtr: number,
+    width: number,
+    height: number,
+    pitch: number,
+    format: FormatInfo,
+    colorKey: { low: number; high: number } | undefined,
+    palette: Uint32Array | undefined,
+    dirtyRegion: { left: number; top: number; right: number; bottom: number } | undefined,
+    scratch: Uint8Array | undefined,
+    textureFormat: GPUTextureFormat | undefined,
+): boolean {
+    if (!nativeXrgbUploadEnabled()) return false;
+    const fourCC = (format as { fourCC?: number }).fourCC;
+    const eligible = fourCC === undefined && !colorKey && !palette && detectPixelFormat(format) === PixelFormat.XRGB8888
+        && (texture.format ?? textureFormat) === "bgra8unorm" && textureFormat === "bgra8unorm"
+        && (texture.sampleCount ?? 1) === 1 && (texture.dimension ?? "2d") === "2d"
+        && texture.width === width && texture.height === height && width > 0 && height > 0
+        && Number.isInteger(pitch) && pitch >= width * 4 && srcPtr >= 0
+        && Number.isSafeInteger(srcPtr + pitch * (height - 1) + width * 4) && srcPtr + pitch * (height - 1) + width * 4 <= src.length;
+    if (!eligible) {
+        nativeXrgbUploadStats.fallbacks++;
+        return false;
+    }
+    if (dirtyRegion) {
+        const dw = dirtyRegion.right - dirtyRegion.left, dh = dirtyRegion.bottom - dirtyRegion.top;
+        if (dw > 0 && dh > 0 && dw * dh < width * height * 0.3) {
+            nativeXrgbUploadStats.fallbacks++;
+            return false;
+        }
+    }
+    const bytesPerRow = width * 4;
+    const size = bytesPerRow * height;
+    const out = scratch && scratch.length >= size ? scratch.subarray(0, size) : new Uint8Array(size);
+    if (out.buffer === src.buffer && out.byteOffset < src.byteOffset + src.length && src.byteOffset < out.byteOffset + size) {
+        nativeXrgbUploadStats.fallbacks++;
+        return false;
+    }
+    const plain = toPlainGuestMemory(src);
+    const out32 = (out.byteOffset & 3) === 0 ? new Uint32Array(out.buffer, out.byteOffset, width * height) : null;
+    for (let y = 0; y < height; y++) {
+        const row = srcPtr + y * pitch;
+        const dst = y * bytesPerRow;
+        out.set(plain.subarray(row, row + bytesPerRow), dst);
+        if (out32) {
+            const base = dst >> 2;
+            for (let x = 0; x < width; x++) out32[base + x] = (out32[base + x]! | 0xff000000) >>> 0;
+        } else {
+            for (let x = 3; x < bytesPerRow; x += 4) out[dst + x] = 0xff;
+        }
+    }
+    beforeQueueWrite(texture);
+    queue.writeTexture(
+        { texture },
+        out as GPUAllowSharedBufferSource,
+        { bytesPerRow, rowsPerImage: height },
+        { width, height },
+    );
+    nativeXrgbUploadStats.uploads++;
+    nativeXrgbUploadStats.bytes += size;
+    return true;
+}
+
 export function uploadToGPUTexture(
     queue: GPUQueue,
     texture: GPUTexture,
@@ -2022,68 +2088,25 @@ export function uploadToGPUTexture(
         }
     }
 
-    // Full texture upload (fallback)
-    const unpaddedBPR = width * 4;
-    const alignedBPR = (unpaddedBPR + 255) & ~255;
+    const bytesPerRow = width * 4;
     const textureFormat = format ?? (texture as unknown as { format?: GPUTextureFormat }).format ?? "rgba8unorm";
-    const needsSwizzle = textureFormat === "bgra8unorm";
-    const totalPixels = width * height;
-    const needsPadding = alignedBPR !== unpaddedBPR && height > 1;
-
-    // Convert RGBA to BGRA if texture format is bgra8unorm
-    let dataToUpload: Uint8Array;
-    if (needsSwizzle) {
-        // Convert RGBA to BGRA: swap R and B channels
-        const swizzledSize = needsPadding ? alignedBPR * height : totalPixels * 4;
-        const swizzled = scratch && scratch.length >= swizzledSize
-            ? new Uint8Array(scratch.buffer, scratch.byteOffset, swizzledSize)
-            : new Uint8Array(swizzledSize);
-        
+    let dataToUpload = rgbaData;
+    if (textureFormat === "bgra8unorm") {
+        if (tryGpuSwizzleUpload(queue, texture, rgbaData, 0, bytesPerRow, { x: 0, y: 0, w: width, h: height })) return;
+        const totalPixels = width * height;
+        const size = totalPixels * 4;
+        const swizzled = scratch && scratch.length >= size
+            ? new Uint8Array(scratch.buffer, scratch.byteOffset, size)
+            : new Uint8Array(size);
         const rgbaView = new Uint32Array(rgbaData.buffer, rgbaData.byteOffset, totalPixels);
-        const bgraView = new Uint32Array(swizzled.buffer, swizzled.byteOffset, swizzledSize / 4);
-
-        if (needsPadding) {
-            // Swizzle and pad in one pass using 32-bit words
-            const wordsPerRow = width;
-            const alignedWordsPerRow = alignedBPR / 4;
-            for (let y = 0; y < height; y++) {
-                const srcRowStart = y * wordsPerRow;
-                const dstRowStart = y * alignedWordsPerRow;
-                for (let x = 0; x < width; x++) {
-                    const rgba = rgbaView[srcRowStart + x];
-                    // RGBA (0xAA_BB_GG_RR) -> BGRA (0xAA_RR_GG_BB) on little-endian
-                    // In JS Uint32Array on LE: [R, G, B, A] is 0xAABBGGRR
-                    // We need [B, G, R, A] which is 0xAARRGGBB
-                    bgraView[dstRowStart + x] = 
-                        (rgba & 0xFF00FF00) |          // Keep G and A
-                        ((rgba & 0x00FF0000) >> 16) |  // Move B to R position
-                        ((rgba & 0x000000FF) << 16);   // Move R to B position
-                }
-            }
-        } else {
-            // Fast swizzle without padding
-            for (let i = 0; i < totalPixels; i++) {
-                const rgba = rgbaView[i];
-                bgraView[i] = (rgba & 0xFF00FF00) | ((rgba & 0x00FF0000) >> 16) | ((rgba & 0x000000FF) << 16);
-            }
+        const bgraView = new Uint32Array(swizzled.buffer, swizzled.byteOffset, totalPixels);
+        for (let i = 0; i < totalPixels; i++) {
+            const rgba = rgbaView[i];
+            bgraView[i] = (rgba & 0xFF00FF00) | ((rgba & 0x00FF0000) >> 16) | ((rgba & 0x000000FF) << 16);
         }
         dataToUpload = swizzled;
-    } else if (needsPadding) {
-        // Just pad, no swizzle needed
-        const requiredBytes = alignedBPR * height;
-        const paddedData = scratch && scratch.length === requiredBytes ? scratch : new Uint8Array(requiredBytes);
-        for (let y = 0; y < height; y++) {
-            paddedData.set(
-                rgbaData.subarray(y * unpaddedBPR, (y + 1) * unpaddedBPR),
-                y * alignedBPR
-            );
-        }
-        dataToUpload = paddedData;
-    } else {
-        dataToUpload = rgbaData;
     }
 
-    const bytesPerRow = needsPadding ? alignedBPR : unpaddedBPR;
     beforeQueueWrite(texture);
     queue.writeTexture(
         { texture },

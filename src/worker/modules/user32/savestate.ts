@@ -1,6 +1,5 @@
 import { System } from '../../core/system';
-import { noteOverlayFormsRestored } from './dialog-overlay';
-import { savestateParticipants, stateKeys, type FieldPolicy } from '../../savestate/participant';
+import { savestateParticipants, schemaHash, stateKeys, type FieldPolicy } from '../../savestate/participant';
 import { CaptureRefusal } from '../../savestate/object-codecs';
 import type { SaveValue } from '../../savestate/value-codec';
 import {
@@ -11,6 +10,7 @@ import {
     LIST_CONTROL_FIELDS, TRACKBAR_FIELDS, WINDOW_INFO_FIELDS, captureUser32Windows, restoreUser32Windows,
     type CursorClipRect, type User32WindowState,
 } from './shared-state';
+import { noteOverlayFormsRestored } from './dialog-overlay';
 import { USER32_CLASS_FIELDS, captureUser32Classes, restoreUser32Classes, type User32ClassState } from './class';
 import { capturePaintRegions, restorePaintRegions, type ClientRect } from './paint-region';
 import { captureHooks, restoreHooks, type HookRegistration, type HookState } from './hooks';
@@ -31,7 +31,7 @@ import { pendingChromeDeadlineCount } from './dialog-paint';
 import { activeDialogs } from './modal-dialog-state';
 import { animateControlCount } from './animate-control';
 import { EDIT_STATE_FIELDS, captureEditControls, restoreEditControls, type SavedEditState } from './edit-control';
-import { listViewControlCount } from './list-view-control';
+import { captureListViewControls, LIST_VIEW_SCHEMA, restoreListViewControls } from './list-view-control';
 import { richEditControlCount } from './rich-edit-control';
 import { tabControlCount } from './tab-control';
 
@@ -53,6 +53,7 @@ export interface User32State {
     systemCursors: Array<[number, number]>;
     wheelScrollLines: number;
     editControls: Array<[number, SavedEditState]>;
+    listViewControls: ReturnType<typeof captureListViewControls>;
 }
 
 const keys = <T>(k: Record<keyof T, true>) => stateKeys<T>(k);
@@ -62,8 +63,8 @@ const SCROLL_BAR_FIELDS = {
     min: 'save', max: 'save', page: 'save', pos: 'save', enabled: 'save', visible: 'save', upEnabled: 'save', downEnabled: 'save',
 } as const satisfies Record<keyof ScrollBarState, FieldPolicy>;
 
-export const USER32_SCHEMA = {
-    state: keys<User32State>({
+const USER32_V3_SCHEMA = {
+    state: keys<Omit<User32State, 'listViewControls'>>({
         windows: true, classes: true, paintRegions: true, hooks: true, menus: true, scrollBars: true, placements: true,
         deviceNotify: true, powerNotify: true, dpi: true, mouseInPointer: true, drawItemScratch: true, notifyScratch: true,
         windowPos: true, systemCursors: true, wheelScrollLines: true, editControls: true,
@@ -99,6 +100,12 @@ export const USER32_SCHEMA = {
     deferredPos: keys<DeferredWindowPosEntry>({ hWnd: true, hWndInsertAfter: true, x: true, y: true, cx: true, cy: true, uFlags: true }),
 } as const;
 
+export const USER32_SCHEMA = {
+    ...USER32_V3_SCHEMA,
+    state: [...USER32_V3_SCHEMA.state, 'listViewControls'].sort(),
+    listViewControl: LIST_VIEW_SCHEMA,
+} as const;
+
 export const WINDOW_MANAGER_SCHEMA = {
     state: keys<WindowManagerState>({
         classes: true, windows: true, nextHwnd: true, activeHwnd: true, focusHwnd: true,
@@ -119,7 +126,7 @@ export const MESSAGE_QUEUE_SCHEMA = {
 function refuseUnsupported(): void {
     const controls: Array<[string, number]> = [
         ['animation', animateControlCount()], ['rich edit', richEditControlCount()],
-        ['list view', listViewControlCount()], ['tab', tabControlCount()],
+        ['tab', tabControlCount()],
     ];
     for (const [name, count] of controls) {
         if (count > 0) throw new Error(`user32: ${name} controls are not part of a v1 savestate`);
@@ -151,6 +158,7 @@ export function captureUser32State(): User32State {
         systemCursors: captureSystemCursorHandles(),
         wheelScrollLines: getWheelScrollLines(),
         editControls: captureEditControls(),
+        listViewControls: captureListViewControls(),
     };
 }
 
@@ -172,6 +180,7 @@ export function restoreUser32State(s: User32State): void {
     setWheelScrollLines(s.wheelScrollLines);
     restoreEditControls(s.editControls);
     restoreUser32Windows(s.windows);
+    restoreListViewControls(s.listViewControls);
     noteOverlayFormsRestored();
 }
 
@@ -186,7 +195,13 @@ function refusing<T>(run: () => T): T {
 
 export function registerUser32Participants(): void {
     savestateParticipants.add({
-        id: 'window-manager', version: 1, order: 30, schema: WINDOW_MANAGER_SCHEMA as unknown as SaveValue,
+        id: 'window-manager', version: 2, order: 30, schema: WINDOW_MANAGER_SCHEMA as unknown as SaveValue,
+        migrations: {
+            1: {
+                schemaHash: ['0a7d493b700e7f53', 'fe8c3365611a98f5'],
+                migrate: saved => saved,
+            },
+        },
         capture: () => refusing(() => System.getInstance().windowManager.captureState()) as unknown as SaveValue,
         restore: (s) => System.getInstance().windowManager.restoreState(s as unknown as WindowManagerState),
     });
@@ -196,7 +211,13 @@ export function registerUser32Participants(): void {
         restore: (s) => System.getInstance().windowManager.restoreQueueState(s as unknown as MessageQueueState),
     });
     savestateParticipants.add({
-        id: 'user32', version: 3, order: 40, covers: ['user32'], schema: USER32_SCHEMA as unknown as SaveValue,
+        id: 'user32', version: 4, order: 40, covers: ['user32'], schema: USER32_SCHEMA as unknown as SaveValue,
+        migrations: {
+            3: {
+                schemaHash: schemaHash(USER32_V3_SCHEMA as unknown as SaveValue),
+                migrate: s => ({ ...(s as Record<string, SaveValue>), listViewControls: [] }),
+            },
+        },
         capture: () => refusing(captureUser32State) as unknown as SaveValue,
         restore: (s) => restoreUser32State(s as unknown as User32State),
     });

@@ -1,3 +1,5 @@
+import { CaptureRefusal } from '../../../savestate/object-codecs';
+import { surfaceSyncManager } from '../../../modules/ddraw/surface-sync';
 /**
  * D3D8 Device Adapter — holds D3D8 state, delegates rendering to FFPRenderer.
  *
@@ -145,7 +147,7 @@ import { RGBA } from '../ddraw/types';
 import { computeFvfStride } from '../ddraw/compute/vertex-converter';
 import type { VertexBlendInput } from '../ddraw/compute/vertex-converter';
 import { MAX_FFP_SAMPLED_STAGES } from '../ddraw/ffp-stages';
-import { D3D8ShaderRegistry, D3D8VsObject } from './d3d8-shader-registry';
+import { D3D8ShaderRegistry, D3D8VsObject, type D3D8SavedShaders } from './d3d8-shader-registry';
 import { D3D8ProgrammableRenderer } from './d3d8-programmable-draw';
 import { retainBuffer, releaseBuffer } from "../../../modules/d3d8/buffer-lifetime";
 import { d3d8Census } from "../../../modules/d3d8/census";
@@ -188,6 +190,9 @@ const D3DTS_TEXTURE0   = 16;  // D3DTS_TEXTURE0..7 = 16..23
 // entry in the shared ddraw constants the rest of this adapter imports.
 const D3DRENDERSTATE_COLORWRITEENABLE = 168;
 const D3DRENDERSTATE_BLENDOP          = 171;
+
+const D3DFMT_D16_LOCKABLE = 70;
+const D3DFMT_D16 = 80;
 
 /**
  * Pure D3D8 default render-state table — extracted so it can be pinned by a unit test without
@@ -324,6 +329,21 @@ export function createD3D8DefaultTextureStates(): Int32Array {
 /** Formats a GPUCanvasContext can be configured with: what the frame hand-off vehicle carries. */
 // @transient(constant table)
 const HANDOFF_FORMATS: ReadonlySet<GPUTextureFormat> = new Set<GPUTextureFormat>(["bgra8unorm", "rgba8unorm", "rgba16float"]);
+
+export interface D3D8SavedDevice {
+    width: number; height: number; deviceIsWindowed: boolean; presentWindow: number;
+    renderStates: Int32Array; textureStates: Int32Array; transforms: Array<[number, Float32Array]>;
+    viewport: Viewport; fvf: number; activeVertexShaderHandle: number;
+    streamSources: Array<{ vb: number; stride: number }>; indexIB: number; baseVertexIndex: number;
+    palettes: Array<[number, Uint32Array]>; currentTexturePalette: number; textures: number[]; textureHandles: number[]; pixelShaderHandle: number;
+    shaderState: D3D8SavedShaders; depthStencilSurfacePtr: number; renderTarget: number; rtOverride: number;
+    frameIdCounter: number; presentCount: number;
+    vbData: Array<[number, { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number }]>;
+    ibData: Array<[number, { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number }]>;
+    texSurfaces: Array<[number, number]>; material: D3DMaterial7Data; lights: Array<[number, D3DLight7Data]>;
+    lightsEnabled: number[]; ffpLightingAmbient: number; presentInterval: number; presentMultiSampleType: number;
+    clipPlanes: Array<[number, Float32Array]>; stateBlocks: Array<[number, D3D8StateBlockEntry[]]>; nextStateBlockToken: number;
+}
 
 export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, SplitDevice {
     readonly suppressGdiOverlay = true;
@@ -499,7 +519,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.fanOut32;
     }
 
-    // Bound depth-stencil surface COM ptr (0 = none)
+    /** Bound depth-stencil COM pointer. Zero denotes an unbound surface. */
     depthStencilSurfacePtr = 0;
     setDepthStencilSurfacePtr(ptr: number): void { this.depthStencilSurfacePtr = ptr >>> 0; }
 
@@ -523,6 +543,20 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Harness/debug toggles of the executor this device draws through. */
     setDebugToggle(toggle: string, enabled: boolean, value?: number | string): void {
         if (this.role !== "front") this.renderer.setDebugToggle(toggle, enabled, value);
+    }
+
+    setDepthStencilSurface(ptr: number, format = 0): void {
+        const target = this.activeRenderTarget;
+        const depthFormat = ptr !== 0 && (format === D3DFMT_D16 || format === D3DFMT_D16_LOCKABLE)
+            ? "depth16unorm"
+            : undefined;
+        if (target.gpuDepthFormat !== depthFormat) {
+            // A queued draw has already selected a pipeline for the old attachment.
+            this.flushProgrammablePending();
+            this.renderer.flush();
+            target.gpuDepthFormat = depthFormat;
+        }
+        this.depthStencilSurfacePtr = ptr;
     }
 
     // Swap-chain back buffer — Present always composites THIS surface.
@@ -553,6 +587,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private material: D3DMaterial7Data = createDefaultMaterial();
     private lights = new Map<number, D3DLight7Data>();
     private lightsEnabled = new Set<number>();
+    private ffpLighting: FFPLightingState | undefined;
+    private ffpLightingAmbient = 0;
+    private ffpWorld: Float32Array | undefined;
+    private ffpView: Float32Array | undefined;
+    private ffpWorldView: Float32Array | null = null;
 
     /** `role` "front" builds a device that never touches the GPU: no executor setup, no
      *  programmable renderer, no device-loss registrations (its twin owns all of those). */
@@ -714,8 +753,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             : createTextureSurface(desc.width, desc.height, desc.format);
         const storage = this.storageAddress(guestPtr);
         if (storage) surface.surfacePtr = storage;
-        this.surfaces.set(surfaceId >>> 0, surface);
+        this.bindSurface(surfaceId, surface);
         return surface;
+    }
+
+    /** Bind the original storage when reconstructing a surface from a savestate. */
+    bindSurface(surfaceId: number, surface: DirectDrawSurfaceState): void {
+        this.surfaces.set(surfaceId >>> 0, surface);
     }
 
     /** A surface wrapper over storage another id names (a texture, BACK_BUFFER_ID). */
@@ -1353,7 +1397,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (type === D3DTS_VIEW || type === D3DTS_PROJECTION
             || (type >= D3DTS_TEXTURE0 && type < D3DTS_TEXTURE0 + 8)
             || (type >= D3DTS_WORLD && type < D3DTS_WORLD + 256)) {
-            return identityMatrix();
+            return FFP_IDENTITY;
         }
         return null;
     }
@@ -1566,8 +1610,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      * back-buffer MSAA gets it even when quality.msaa is 1. NONE/NONMASKABLE/other → 1 keeps
      * the guest-NONE default byte-identical. Device-global (matches our single-count backend).
      */
+    private presentMultiSampleType = 0;
+
     applyPresentMultiSampleType(multiSampleType: number): boolean {
         const t = multiSampleType >>> 0;
+        this.presentMultiSampleType = t;
         const policy = resolveDxMsaaPolicy(8, t);
         if (this.role !== "front") this.renderer.setGuestRequestedMsaa(policy.supported ? policy.sampleCount : 1);
         return policy.supported;
@@ -2297,7 +2344,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         else if (entry.op === "indices") update(this, "ib", entry.ib);
     }
 
+    discardPendingDraws(): void {
+        this.programmable?.discardPendingDraws();
+    }
+
     clearBufferReferences(): void {
+        this.discardPendingDraws();
         if (this.recordingStateBlock) {
             for (const entry of this.stateBlockRecorder.end()) this.referenceStateBlockBuffer(entry, false);
         }
@@ -2374,6 +2426,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     lightEnable(index: number, enable: boolean): void {
         d3d8Census.lightEnable++;
         if (this.recordingStateBlock) { this.recordStateBlock({ op: 'lightEnable', index, enable }); return; }
+        this.ffpLighting = undefined;
         if (enable) this.lightsEnabled.add(index);
         else this.lightsEnabled.delete(index);
     }
@@ -2383,9 +2436,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     }
 
     getFFPLightingState(): FFPLightingState | null {
-        const lightingEnabled = !!this.renderStates[D3DRENDERSTATE_LIGHTING];
-        
-        const ambientVal = this.renderStates[D3DRENDERSTATE_AMBIENT] >>> 0;
+        const states = this.renderStates;
+        const lightingEnabled = !!states[D3DRENDERSTATE_LIGHTING];
+        const ambientVal = states[D3DRENDERSTATE_AMBIENT] >>> 0;
+        const worldMatrix = this.transforms.get(D3DTS_WORLD) ?? FFP_IDENTITY;
+        const viewMatrix = this.transforms.get(D3DTS_VIEW) ?? FFP_IDENTITY;
+        const diffuseSource = states[D3DRENDERSTATE_DIFFUSEMATERIALSOURCE];
+        const ambientSource = states[D3DRENDERSTATE_AMBIENTMATERIALSOURCE];
+        const specularSource = states[D3DRENDERSTATE_SPECULARMATERIALSOURCE];
+        const emissiveSource = states[D3DRENDERSTATE_EMISSIVEMATERIALSOURCE];
+        const previous = this.ffpLighting;
+        if (previous && previous.material === this.material && previous.lightingEnabled === lightingEnabled &&
+            this.ffpLightingAmbient === ambientVal && previous.worldMatrix === worldMatrix &&
+            previous.viewMatrix === viewMatrix && previous.diffuseSource === diffuseSource &&
+            previous.ambientSource === ambientSource && previous.specularSource === specularSource &&
+            previous.emissiveSource === emissiveSource) {
+            return previous;
+        }
+
         const ambientColor: RGBA = {
             r: ((ambientVal >> 16) & 0xFF) / 255.0,
             g: ((ambientVal >> 8) & 0xFF) / 255.0,
@@ -2403,18 +2471,16 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             if (enabledLights.length >= 8) break;
         }
 
-        return {
+        this.ffpLightingAmbient = ambientVal;
+        return this.ffpLighting = {
             lightingEnabled,
             material: this.material,
             lights: enabledLights,
             ambientColor,
-            worldMatrix: this.transforms.get(D3DTS_WORLD) ?? identityMatrix(),
+            worldMatrix,
             worldViewMatrix: this.getWorldViewMatrix(),
-            viewMatrix: this.transforms.get(D3DTS_VIEW) ?? identityMatrix(),
-            diffuseSource: this.renderStates[D3DRENDERSTATE_DIFFUSEMATERIALSOURCE],
-            ambientSource: this.renderStates[D3DRENDERSTATE_AMBIENTMATERIALSOURCE],
-            specularSource: this.renderStates[D3DRENDERSTATE_SPECULARMATERIALSOURCE],
-            emissiveSource: this.renderStates[D3DRENDERSTATE_EMISSIVEMATERIALSOURCE],
+            viewMatrix,
+            diffuseSource, ambientSource, specularSource, emissiveSource,
         };
     }
 
@@ -2427,9 +2493,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     getWorldViewMatrix(): Float32Array | null {
         const world = this.transforms.get(D3DTS_WORLD);
         const view = this.transforms.get(D3DTS_VIEW);
-        if (!world && !view) return null;
-        const result = world ? new Float32Array(world) : identityMatrix();
-        return view ? multiplyMatrices(result, view) : result;
+        if (world === this.ffpWorld && view === this.ffpView) return this.ffpWorldView ?? null;
+        this.ffpWorld = world;
+        this.ffpView = view;
+        if (!world && !view) return this.ffpWorldView = null;
+        const result = world ? new Float32Array(world) : FFP_IDENTITY;
+        return this.ffpWorldView = view ? multiplyMatrices(result, view) : result;
     }
 
     // Reused world-matrix palette for fixed-function vertex blend (max 4 matrices = D3DVBF_3WEIGHTS).
@@ -2519,21 +2588,20 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const blend = this.resolveVertexBlend(activeFvf);
         let mvp = this.getMVP() ?? undefined;
         let worldView = this.getWorldViewMatrix();
-        const lighting = this.getFFPLightingState() ?? undefined;
+        let lighting = this.getFFPLightingState() ?? undefined;
         if (blend) {
             const view = this.transforms.get(D3DTS_VIEW) ?? null;
             mvp = this.getViewProjMatrix() ?? undefined;
             worldView = view ? new Float32Array(view) : null;
             if (lighting) {
-                lighting.worldMatrix = identityMatrix();
-                lighting.worldViewMatrix = view ? new Float32Array(view) : identityMatrix();
+                lighting = { ...lighting, worldMatrix: FFP_IDENTITY, worldViewMatrix: worldView ?? FFP_IDENTITY };
             }
         }
         return { blend, mvp, worldView, lighting };
     }
 
     getMVP(): Float32Array | null {
-        if (!this.mvpDirty && this.cachedMVP) return this.cachedMVP;
+        if (!this.mvpDirty) return this.cachedMVP;
 
         const world = this.transforms.get(D3DTS_WORLD);
         const view = this.transforms.get(D3DTS_VIEW);
@@ -3826,10 +3894,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             this.renderer.clear(composite, 1 /* D3DCLEAR_TARGET */, 0xff000000, 1.0);
         }
         painted.left = d.left; painted.top = d.top; painted.right = d.right; painted.bottom = d.bottom;
-        // The copy samples the finished frame: batched draws and a deferred clear of the
-        // back buffer have to be in front of it, and neither is recorded yet. The same
-        // flush carries out the composite's own clear before the copy lands on it.
-        this.renderer.flush();
+        // Shader blits encode the pending draw batch and both surfaces' deferred
+        // clears ahead of the copy. Present submits that encoder with the canvas pass.
         this.renderer.blitWithShaderCopy(this.renderTarget, composite, plan.src, plan.dst);
         return composite;
     }
@@ -3897,12 +3963,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             const device = webgpu.getDevice();
             const queue = webgpu.getQueue();
             const context = webgpu.getContext();
-            // LockRect/UnlockRect and CopyRects can write the backbuffer on the CPU
-            // without any subsequent primitive draw (native video players do this).
-            // Present must sample the current frame, not the previous GPU copy.
-            // The executor's authority/version check leaves GPU-authored frames alone.
-            if (device && queue && context) {
-                this.renderer.syncSurfaceFromMemory(this.renderTarget);
+            const target = this.renderTarget;
+            if (device && queue && context && target.surfacePtr &&
+                (!target.gpuTexture || surfaceSyncManager.needsGPUSync(target).needed)) {
+                this.renderer.syncSurfaceFromMemory(target);
             }
             const presentSource = device && queue && context
                 ? this.resolvePresentSource(region) : this.renderTarget;
@@ -3970,10 +4034,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 if (gdiShown && system.gdiContext.isOverlayDirty()) system.gdiContext.clearOverlayDirty();
                 if (videoPlan.onScreen) notifyVideoPlaneComposited(videoPlan);
             }
-
-            this.renderer.flushVertexParams();
-            this.renderer.ringBufferManager.flushUniforms();
-            this.renderer.ringBufferManager.flushStorageBuffer();
 
             const submitStart = frameProfiler.startTimer();
             queue.submit(finishDrawCommands(encoder));
@@ -4138,6 +4198,102 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     getFrameSnapshot() {
         return { ...this.frameSnapshot };
     }
+
+    savestateRefusal(): string | null {
+        if (this.stateBlockRecorder.isRecording()) return 'd3d8: a state block is being recorded';
+        return null;
+    }
+
+    async readSavestateSurface(id: number, surface: DirectDrawSurfaceState): Promise<boolean> {
+        if (surface.surfaceType !== "render_surface" || !this.gpuWrites.needsReadback(surface)) return false;
+        // The implicit back buffer is reconstructed by the next frame. Textures can
+        // be sampled for many frames before the guest renders to them again.
+        if (id === D3D8DeviceAdapter.BACK_BUFFER_ID && !surface.surfacePtr) return false;
+        if (!this.ensureSurfaceGuestStorage(id) || !await this.readbackSurface(id, null)) {
+            throw new CaptureRefusal(`d3d8: could not read render surface 0x${id.toString(16)} for the savestate`);
+        }
+        surface.cpuSyncedVersion = surface.version;
+        return true;
+    }
+
+    /** The split front stores the raw pixels but leaves RGBA decoding to the twin. */
+    restoreBitmapPixels(surface: DirectDrawSurfaceState): void {
+        if (surface.surfaceType === "bitmap_texture" && surface.contentVersion && surface.surfacePtr) {
+            const memory = this.bytes.view();
+            if (memory) decodeBitmapSurfaceFromGuest(surface, memory, true);
+        }
+    }
+
+    captureSavestate(surface: (st: DirectDrawSurfaceState) => number): D3D8SavedDevice {
+        const ref = (st: DirectDrawSurfaceState | null) => (st ? surface(st) : -1);
+        return {
+            width: this.renderTarget.width, height: this.renderTarget.height,
+            deviceIsWindowed: this.deviceIsWindowed, presentWindow: this.presentWindow,
+            renderStates: this.renderStates.slice(), textureStates: this.textureStates.slice(),
+            transforms: [...this.transforms].map(([k, m]) => [k, m.slice()]),
+            viewport: { ...this.viewport }, fvf: this.fvf, activeVertexShaderHandle: this.activeVertexShaderHandle,
+            streamSources: this.streamSources.map(x => ({ ...x })), indexIB: this.indexIB, baseVertexIndex: this.baseVertexIndex,
+            palettes: this.texturePalettes.entriesForSavestate(), currentTexturePalette: this.texturePalettes.currentTexturePalette,
+            textures: this.textures.map(ref), textureHandles: [...this.textureHandles], pixelShaderHandle: this.pixelShaderHandle,
+            shaderState: this.shaders.captureSavestate(),
+            depthStencilSurfacePtr: this.depthStencilSurfacePtr,
+            renderTarget: ref(this.renderTarget), rtOverride: ref(this.rtOverride),
+            frameIdCounter: this.frameIdCounter, presentCount: this.presentCount,
+            vbData: [...this.vbData].map(([k, v]) => [k, { ...v }]), ibData: [...this.ibData].map(([k, v]) => [k, { ...v }]),
+            texSurfaces: [...this.texSurfaces].map(([k, st]) => [k, ref(st)]),
+            material: structuredClone(this.material), lights: [...this.lights].map(([k, l]) => [k, structuredClone(l)]),
+            lightsEnabled: [...this.lightsEnabled], ffpLightingAmbient: this.ffpLightingAmbient,
+            presentInterval: this.presentInterval, presentMultiSampleType: this.presentMultiSampleType,
+            clipPlanes: [...this.clipPlanes].map(([k, v]) => [k, v.slice()]),
+            stateBlocks: [...this.stateBlocks].map(([k, v]) => [k, structuredClone(v)]), nextStateBlockToken: this.nextStateBlockToken,
+        };
+    }
+
+    restoreSavestate(d: D3D8SavedDevice, surface: (id: number) => DirectDrawSurfaceState): void {
+        const get = (id: number) => (id < 0 ? null : surface(id));
+        this.deviceIsWindowed = d.deviceIsWindowed;
+        this.presentWindow = d.presentWindow;
+        this.renderStates.set(d.renderStates);
+        this.textureStates.set(d.textureStates);
+        this.transforms = new Map(d.transforms.map(([k, m]) => [k, new Float32Array(m)]));
+        this.mvpDirty = true;
+        this.cachedMVP = null;
+        this.viewport = { ...d.viewport };
+        this.fvf = d.fvf;
+        this.activeVertexShaderHandle = d.activeVertexShaderHandle;
+        d.streamSources.forEach((x, i) => { this.streamSources[i] = { ...x }; });
+        this.indexIB = d.indexIB;
+        this.baseVertexIndex = d.baseVertexIndex;
+        this.texturePalettes.restoreFromSavestate(d.palettes);
+        this.texturePalettes.currentTexturePalette = d.currentTexturePalette;
+        d.textures.forEach((id, i) => { this.textures[i] = get(id); });
+        d.textureHandles.forEach((h, i) => { this.textureHandles[i] = h; });
+        this.pixelShaderHandle = d.pixelShaderHandle;
+        this.shaders.restoreSavestate(d.shaderState);
+        this.updateDeclOnlyMapping();
+        this.depthStencilSurfacePtr = d.depthStencilSurfacePtr;
+        this.renderTarget = get(d.renderTarget) as RenderSurface;
+        this.rtOverride = get(d.rtOverride) as RenderSurface | null;
+        this.frameIdCounter = d.frameIdCounter;
+        this.presentCount = d.presentCount;
+        for (const [k, v] of d.vbData) { this.vbData.set(k, { ...v }); this.markBufferAllDirty("vb", k, v.size); }
+        for (const [k, v] of d.ibData) { this.ibData.set(k, { ...v }); this.markBufferAllDirty("ib", k, v.size); }
+        for (const [k, id] of d.texSurfaces) this.texSurfaces.set(k, surface(id));
+        this.material = structuredClone(d.material);
+        this.lights = new Map(d.lights.map(([k, l]) => [k, structuredClone(l)]));
+        this.lightsEnabled = new Set(d.lightsEnabled);
+        this.ffpLighting = undefined;
+        this.ffpLightingAmbient = d.ffpLightingAmbient;
+        this.ffpWorld = undefined;
+        this.ffpView = undefined;
+        this.ffpWorldView = null;
+        this.presentInterval = d.presentInterval;
+        this.applyPresentMultiSampleType(d.presentMultiSampleType);
+        this.clipPlanes = new Map(d.clipPlanes.map(([k, v]) => [k, new Float32Array(v)]));
+        for (const [k, v] of d.stateBlocks) this.stateBlocks.set(k, structuredClone(v));
+        this.nextStateBlockToken = d.nextStateBlockToken;
+    }
+
 }
 
 // ---------------------------------------------------------------
@@ -4353,6 +4509,10 @@ function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uin
     // The pixels changed (BitmapTextureSurface.contentVersion). Bumped before any early
     // return: a caller that skips the decode still rewrote guest memory.
     surface.contentVersion = (surface.contentVersion ?? 0) + 1;
+    decodeBitmapSurfaceFromGuest(surface, guestMem, decode);
+}
+
+function decodeBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uint8Array, decode: boolean): void {
     if (!surface.surfacePtr) return;
 
     // DXT/BC textures hold compressed 4×4 blocks (declared 32bpp by the surface-format
@@ -4433,3 +4593,5 @@ function multiplyMatricesInto(a: Float32Array, b: Float32Array, r: Float32Array)
     }
     return r;
 }
+
+const FFP_IDENTITY = identityMatrix();

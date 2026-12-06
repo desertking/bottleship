@@ -14,6 +14,7 @@ export function actorRequestFits(args: unknown[]): boolean {
         if (depth > 8 || ++fields > 256) return false;
         if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") { bytes += 8; return bytes <= 128 * 1024; }
         if (typeof value === "string") { bytes += value.length * 2; return bytes <= 128 * 1024; }
+        if (value instanceof SharedArrayBuffer) { bytes += value.byteLength; return value.byteLength === 4 && bytes <= 128 * 1024; }
         if (value instanceof Uint8Array) { bytes += value.byteLength; return value.byteLength <= 65535 && bytes <= 128 * 1024; }
         if (!value || typeof value !== "object" || seen.has(value)) return false;
         seen.add(value); const entries = Object.entries(value);

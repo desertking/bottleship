@@ -3,7 +3,11 @@ import { readFileSync } from 'node:fs';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { registerPaintingMiscExports } from '../../src/worker/modules/gdi32/painting-misc';
-import { addFontResource, removeFontResource, registeredFontFamilies } from '../../src/worker/modules/gdi32/font-resource';
+import {
+    addFontResource, addMemoryFontResource, captureFontResources, removeFontResource, removeMemoryFontResource,
+    registeredFontFamilies, resetFontResources, restoreFontResources, type FontResourceState,
+} from '../../src/worker/modules/gdi32/font-resource';
+import { decodeValue, encodeValue, type SaveValue } from '../../src/worker/savestate/value-codec';
 import type { ThunkImplementation } from '../../src/worker/core/thunking/thunk-dispatcher';
 
 const fontBytes = new Uint8Array(readFileSync(new URL('../../public/fonts/LiberationSans-Regular.ttf', import.meta.url)));
@@ -41,9 +45,7 @@ beforeEach(() => {
     } as never;
 });
 afterEach(() => {
-    for (const path of ['c:\\fonts\\test.ttf', 'bad-font']) {
-        for (const flags of [0, 0x10, 0x20, 0x30]) while (removeFontResource(path, flags)) { /* drain references */ }
-    }
+    resetFontResources();
     system.fileSystem = oldVfs;
     globalThis.FontFace = originalFontFace;
     globalThis.self = originalSelf;
@@ -87,4 +89,28 @@ test('missing files, invalid parameters and rejected font data return failure', 
     expect(await addFontResource('bad-font', new Uint8Array([0, 1, 2]), 0x10)).toBe(0);
     expect(faces.size).toBe(0);
     expect(removeFontResource('bad-font', 0x10)).toBe(false);
+});
+
+test('restores file and memory fonts from their saved bytes and registrations', async () => {
+    const path = 'C:\\Fonts\\test.ttf';
+    const registration = call('AddFontResourceExA', path);
+    expect(await registration).toBe(1);
+    expect(await call('AddFontResourceExW', path)).toBe(1);
+    const handle = await addMemoryFontResource(fontBytes);
+    expect(handle).toBeGreaterThan(0);
+    const saved = captureFontResources();
+    const encoded = encodeValue(saved as unknown as SaveValue);
+    resetFontResources();
+    expect(faces.size).toBe(0);
+    await restoreFontResources(decodeValue(encoded) as unknown as FontResourceState);
+    expect(faces.size).toBe(2);
+    expect(registeredFontFamilies()).toEqual(['Liberation Sans']);
+    expect(captureFontResources()).toEqual(saved);
+    expect(call('RemoveFontResourceExA', path)).toBe(1);
+    expect(call('RemoveFontResourceExW', path)).toBe(1);
+    expect(registeredFontFamilies()).toEqual([]);
+    expect(faces.size).toBe(1);
+    expect(removeMemoryFontResource(handle)).toBe(true);
+    expect(faces.size).toBe(0);
+    expect(await addMemoryFontResource(fontBytes)).toBe(saved.nextMemoryHandle);
 });

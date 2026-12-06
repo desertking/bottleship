@@ -181,6 +181,7 @@ export function finalizeWindowDestroy(hwnd: number): void {
     // Handles are pool-reused: a retained client image left behind would be restored under
     // a DIFFERENT window that later gets this handle.
     System.getInstance().gdiContext?.dropWindowClientBacking?.(hwnd >>> 0);
+    System.getInstance().gdiContext?.setGLOwnedWindow?.(hwnd >>> 0, false);
     windowDestroyFinalizer?.(hwnd >>> 0);
 }
 
@@ -471,9 +472,11 @@ export function getAncestorClipRect(
 ): { x: number; y: number; w: number; h: number } | null {
     const WS_CHILD = 0x40000000;
     let clip: { x: number; y: number; w: number; h: number } | null = null;
-    const visited = new Set<number>([win.handle]);
+    let visited: Set<number> | undefined;
     let cur: WindowInfo | undefined = win;
-    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent && !visited.has(cur.parent)) {
+    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent) {
+        visited ??= new Set<number>([win.handle]);
+        if (visited.has(cur.parent)) break;
         visited.add(cur.parent);
         const parent = windows.get(cur.parent);
         if (!parent) break;
@@ -642,10 +645,11 @@ export function isFullyCoveredByGuestChild(hwnd: number): boolean {
 export function isEffectivelyVisible(win: WindowInfo | undefined): boolean {
     const WS_CHILD = 0x40000000;
     let cur = win;
-    const visited = new Set<number>();
+    let visited: Set<number> | undefined;
     while (cur) {
         if (!cur.visible) return false;
         if ((cur.style & WS_CHILD) === 0 || cur.parent === undefined) return true;
+        visited ??= new Set<number>();
         if (visited.has(cur.parent)) return true; // cycle guard
         visited.add(cur.parent);
         cur = windows.get(cur.parent);
@@ -1090,10 +1094,10 @@ export function resetUser32SharedState(): void {
 }
 
 /** Hit-test view of a window for the WindowManager — user32 owns both facts. */
-export function getWindowHitTestState(hwnd: number): { visible: boolean; disabled: boolean } | undefined {
+export function getWindowHitTestState(hwnd: number): { visible: boolean; disabled: boolean; style: number } | undefined {
     const win = windows.get(hwnd);
     if (!win) return undefined;
-    return { visible: !!win.visible, disabled: (win.style & 0x08000000 /* WS_DISABLED */) !== 0 };
+    return { visible: !!win.visible, style: win.style, disabled: (win.style & 0x08000000 /* WS_DISABLED */) !== 0 };
 }
 
 export const WINDOW_INFO_FIELDS = {

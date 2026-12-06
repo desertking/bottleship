@@ -12,6 +12,8 @@ const cached = new Set<keyof State>(["overlapped","broadcast","reuse","receiveLi
 const mutable = new Set<keyof State>([...cached,"packetType","filterPacketType","extendedAddress","receiveHeader","receiveBroadcast","headerInclude","ipTtl","ipTos","ipOptionsChanged","error","pendingError","originalLocal","acceptListener","acceptListenerObjectId","connectExCompleted"]);
 const omitted = new Set(["notify","connectTimer","packets","chunks","oobPending"]);
 const operations = new Set(["bind","listen","cancelListen","acceptError","nativeListenerSnapshot","nativeListenerCurrent","connect","cancelConnect","send","sendto","receive","recv","recvfrom","shutdown","setNonBlocking","setOobInline","setKeepAlive","setNoDelay","setUdpConnReset","setV6Only","getMulticastOption","setMulticastOption","changeMulticastMembership","readable","writable","exceptional","atMark","bytesAvailable","enumEvents","maxMessageSize","isConnected","disconnect","deferAccepted","rejectAccepted","adoptAccepted"]);
+const readOnlyCommands = new Set(["receiveSettings", "get", "isValid", "isConnected", "readable", "writable", "exceptional",
+    "atMark", "bytesAvailable", "maxMessageSize", "fileObjectId", "hasFileObject", "openForSavestate"]);
 function fail(error: number): never { throw new WsaFailure(error); }
 export class WsaActorKernel {
     private processes = new Map<number, Context>();
@@ -23,8 +25,17 @@ export class WsaActorKernel {
     private ended = new Set<string>();
     private identityKey(identity:WsaActorIdentity):string{return identity.pid+":"+identity.slot+":"+identity.epoch;}
     private selected = new Map<number, Alias>();
+    private readonly emptyUdpHints = new Map<Alias, Int32Array>();
+    private invalidateEmptyUdpHints(): void {
+        for (const hint of this.emptyUdpHints.values()) Atomics.store(hint, 0, 0);
+        this.emptyUdpHints.clear();
+    }
     constructor(readonly table: WsaSocketTable) {
-        table.subscribe(() => { for (const context of this.processes.values()) if (context.aliases.size || context.nativeIo.size) context.notify?.({ type: "changed" }); });
+        table.subscribe(() => {
+            this.invalidateEmptyUdpHints();
+            for (const context of this.processes.values())
+                if (context.aliases.size || context.nativeIo.size) context.notify?.({ type: "changed" });
+        });
     }
     register(identity: WsaActorIdentity): void {
         if (!Number.isInteger(identity.pid) || identity.pid <= 0 || !Number.isInteger(identity.slot) || identity.slot < 0 || !Number.isInteger(identity.epoch) || identity.epoch <= 0) fail(WSA.EINVAL);
@@ -44,11 +55,15 @@ export class WsaActorKernel {
         if (!context || context.slot !== identity.slot || context.epoch !== identity.epoch) fail(WSA.EACCES);
         return context;
     }
-    attach(identity: WsaActorIdentity, notify: (message: WsaActorNotification) => void): void { this.context(identity).notify = notify; }
+    attach(identity: WsaActorIdentity, notify: (message: WsaActorNotification) => void): void {
+        this.invalidateEmptyUdpHints();
+        this.context(identity).notify = notify;
+    }
     drop(identity: WsaActorIdentity, abortive = true): void {
         const context = this.processes.get(identity.pid);
         if (!context || context.slot !== identity.slot || context.epoch !== identity.epoch) return;
         this.processes.delete(identity.pid); this.ended.add(this.identityKey(identity)); context.notify = undefined;
+        this.invalidateEmptyUdpHints();
         context.nativeIo.clear();
         for (const id of [...context.udpHosts.keys()]) this.retireUdpHost(context,id);
         for (const alias of [...context.aliases.values()]) this.release(alias, abortive);
@@ -108,6 +123,7 @@ export class WsaActorKernel {
     }
     execute(identity: WsaActorIdentity, command: string, args: unknown[], nativeHandleOnly = false): unknown {
         const context = this.context(identity);
+        if (this.emptyUdpHints.size && !readOnlyCommands.has(command)) this.invalidateEmptyUdpHints();
         if (nativeHandleOnly && !["get", "isValid", "send", "receive", "readable", "writable", "closesocket", "setHandleFlags", "fileObjectId", "hasFileObject", "acquireNativeIo", "nativeIo", "releaseNativeIo"].includes(command)) fail(WSA.EINVAL);
         if (command === "startUdpHost") {
             const alias=this.alias(context,args[0] as number), listener=args[1];
@@ -283,6 +299,19 @@ export class WsaActorKernel {
         // A Winsock lookup can attach the duplicated OS handle before an explicit WSASocket import.
         if (!nativeHandleOnly) alias.imported = true;
         if (command === "get") return this.snapshot(alias);
+        if (command === "receiveSettings") {
+            const buffer = args[1];
+            if (!(buffer instanceof SharedArrayBuffer) || buffer.byteLength !== 4) fail(WSA.EINVAL);
+            const { type, af, extendedAddress, nonBlocking, receiveTimeout } = state;
+            const family = this.table.emptyNonblockingUdpFamily(alias.physical);
+            const previous = this.emptyUdpHints.get(alias);
+            if (previous) Atomics.store(previous, 0, 0);
+            const hint = new Int32Array(buffer);
+            Atomics.store(hint, 0, family);
+            if (family) this.emptyUdpHints.set(alias, hint);
+            else this.emptyUdpHints.delete(alias);
+            return { type, af, extendedAddress, nonBlocking, receiveTimeout: alias.cache.receiveTimeout ?? receiveTimeout };
+        }
         if (command === "setHandleFlags") {
             alias.handleFlags = (alias.handleFlags & ~((args[1] as number) & 3)) | ((args[2] as number) & (args[1] as number) & 3);
             return 0;

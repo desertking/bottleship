@@ -33,6 +33,7 @@ export const DISPATCH_STAT_NAMES = [
     "x87CacheHit", "x87CacheFill", "x87CacheInvalidate", "pushRunHit", "pushRunFill",
     "retMemoHit", "retMemoAlias", "retMemoCold", "retMetaHit", "retChainBudget",
     "readTlbCacheHit", "readTlbCacheFill",
+    "permMapReadHit", "permMapReadMiss", "x87RunFast", "x87RunSlow", "indirectSiteCacheHit",
 ] as const;
 
 export type DispatchCounters = Record<(typeof DISPATCH_STAT_NAMES)[number], number>;
@@ -225,7 +226,8 @@ export function summarizeDispatch(before: DispatchSnapshot, after: DispatchSnaps
         chainHit: d.retChainHit, chainMiss: d.retChainMiss,
     };
     const memoAccounted = memo.hit + memo.alias + memo.cold + memo.budget;
-    const memoProbes = memo.chainHit + memo.chainMiss;
+    const siteCacheHits = d.indirectSiteCacheHit;
+    const memoProbes = memo.chainHit + memo.chainMiss - siteCacheHits;
 
     let dominant: string, lever: string;
     const chainableShare = exits > 0 ? classes.constantTargetUnchained / exits : 0;
@@ -275,8 +277,8 @@ export function summarizeDispatch(before: DispatchSnapshot, after: DispatchSnaps
                 dispatches: abseip,
                 perKiloInsn: round((abseip / retired) * 1000, 3),
                 ...memo,
-                // In-module AbsoluteEip dispatch can succeed without probing the RET memo.
-                // Probe outcomes partition calls of the dynamic-chain resolver only.
+                siteCacheHits,
+                // In-module dispatch and site-cache hits bypass the global RET memo.
                 memoProbes,
                 probeOutcomesSumOk: memoProbes === 0 ? null : memoAccounted === memoProbes,
                 unaccounted: memoProbes - memoAccounted,

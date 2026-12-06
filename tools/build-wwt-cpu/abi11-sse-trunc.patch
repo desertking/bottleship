@@ -1,0 +1,248 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index d7e8569..fbd4201 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -3191,8 +3191,9 @@ fn vec_instr(op: &VecOp) -> W<'static> {
+             L::I16 => W::I16x8Bitmask,
+             L::I32 | L::F32 => W::I32x4Bitmask,
+             _ => W::I64x2Bitmask,
+         },
++        VecOp::Bitselect => W::V128Bitselect,
+         VecOp::Zero => W::V128Const(0),
+     }
+ }
+ 
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 9a1c321..e39b527 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -707,8 +707,9 @@ pub enum VecOp {
+     /// Small integer lanes are zero-extended.
+     Extract(Lane, u8),
+     Replace(Lane, u8),
+     Bitmask(Lane),
++    Bitselect,
+     Zero,
+ }
+ 
+ impl VecOp {
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 0625ad4..3895cb2 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -99,11 +99,9 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     /// (a & mask) | (b & !mask)
+     fn vblend(&mut self, mask: V, a: V, b: V) -> V {
+-        let x = self.vbin(VBin::V128And, a, mask);
+-        let y = self.vbin(VBin::V128AndNot, b, mask);
+-        self.vbin(VBin::V128Or, x, y)
++        self.vop(VecOp::Bitselect, &[a, b, mask])
+     }
+ 
+     /// Marks the x87 unit as in MMX mode: top 0, all registers valid.
+     fn mmx_touch(&mut self) {
+@@ -158,8 +156,21 @@ impl<'a> Lifter<'a> {
+             _ => return None,
+         })
+     }
+ 
++    /// The low floating-point lane. Memory operands can use a scalar load.
++    fn scalar_src(&mut self, i: &Instruction, n: u32, lane: Lane) -> V {
++        if i.op_kind(n) == OpKind::Memory {
++            let (addr, space) = self.ea(i);
++            let mem = self.mem(i.memory_size().size() as u32, space);
++            let ty = if lane == Lane::F32 { Ty::F32 } else { Ty::F64 };
++            self.emit(ty, Op::Load { addr, mem })
++        } else {
++            let vector = self.copy(xmm_vreg(i.op_register(n)));
++            self.vop(VecOp::Extract(lane, 0), &[vector])
++        }
++    }
++
+     /// Writes a vector result to the destination register operand.
+     fn vdst(&mut self, i: &Instruction, v: V) {
+         let r = i.op0_register();
+         if is_xmm(r) {
+@@ -664,25 +675,24 @@ impl<'a> Lifter<'a> {
+                 };
+                 self.vdst(i, r);
+             }
+             M::Cvttss2si | M::Cvtss2si | M::Cvttsd2si | M::Cvtsd2si => {
+-                let s = src!(1);
+-                let x = if matches!(m, M::Cvttss2si | M::Cvtss2si) {
+-                    let f = self.vop(VecOp::Extract(Lane::F32, 0), &[s]);
+-                    self.un(UnOp::F64PromoteF32, f)
+-                } else {
+-                    self.vop(VecOp::Extract(Lane::F64, 0), &[s])
+-                };
+-                let r = if matches!(m, M::Cvttss2si | M::Cvttsd2si) {
+-                    self.un(UnOp::F64Trunc, x)
++                let single = matches!(m, M::Cvttss2si | M::Cvtss2si);
++                let trunc = matches!(m, M::Cvttss2si | M::Cvttsd2si);
++                let wide = i.op0_register().size() == 8;
++                let lane = if single { Lane::F32 } else { Lane::F64 };
++                let x = self.scalar_src(i, 1, lane);
++                let r = if trunc {
++                    x
+                 } else {
++                    let x = if single {
++                        self.un(UnOp::F64PromoteF32, x)
++                    } else {
++                        x
++                    };
+                     self.mxcsr_round(x)
+                 };
+-                let v = if i.op0_register().size() == 8 {
+-                    self.f64_to_i64_indefinite(r)
+-                } else {
+-                    self.f64_to_i32_indefinite(r)
+-                };
++                let v = self.scalar_to_int_indefinite(r, wide);
+                 self.write_reg(i.op0_register(), v);
+             }
+             M::Cvtdq2ps => {
+                 let s = src!(1);
+@@ -691,19 +701,16 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtps2dq | M::Cvttps2dq => {
+                 let s = src!(1);
+                 let x = if m == M::Cvttps2dq {
+-                    self.vun(VUn::F32x4Trunc, s)
++                    s
+                 } else {
+                     self.vround_f32(s)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF32x4S, x);
+                 // Lanes out of range (or NaN) become 0x80000000.
+-                let lo = self.splat_f32(-2147483648.0);
+                 let hi = self.splat_f32(2147483648.0);
+-                let ge = self.vbin(VBin::F32x4Le, lo, x);
+-                let lt = self.vbin(VBin::F32x4Lt, x, hi);
+-                let ok = self.vbin(VBin::V128And, ge, lt);
++                let ok = self.vbin(VBin::F32x4Lt, x, hi);
+                 let ind = self.splat_i32(0x8000_0000);
+                 let out = self.vblend(ok, r, ind);
+                 self.vdst(i, out);
+             }
+@@ -714,18 +721,15 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtpd2dq | M::Cvttpd2dq => {
+                 let s = src!(1);
+                 let x = if m == M::Cvttpd2dq {
+-                    self.vun(VUn::F64x2Trunc, s)
++                    s
+                 } else {
+                     self.vround_f64(s)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF64x2SZero, x);
+-                let lo = self.splat_f64(-2147483648.0);
+                 let hi = self.splat_f64(2147483648.0);
+-                let ge = self.vbin(VBin::F64x2Le, lo, x);
+-                let lt = self.vbin(VBin::F64x2Lt, x, hi);
+-                let ok = self.vbin(VBin::V128And, ge, lt);
++                let ok = self.vbin(VBin::F64x2Lt, x, hi);
+                 // 64-bit masks -> 32-bit lanes 0, 1 (upper lanes zero).
+                 let z = self.vzero();
+                 let ok32 = self.shuffle(ok, z, lanes(4, &[(0, 0), (0, 2), (1, 0), (1, 0)]));
+                 let ind = self.splat_i32(0x8000_0000);
+@@ -760,35 +764,29 @@ impl<'a> Lifter<'a> {
+             }
+             M::Cvtps2pi | M::Cvttps2pi => {
+                 let s = src!(1);
+                 let x = if m == M::Cvttps2pi {
+-                    self.vun(VUn::F32x4Trunc, s)
++                    s
+                 } else {
+                     self.vround_f32(s)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF32x4S, x);
+-                let lo = self.splat_f32(-2147483648.0);
+                 let hi = self.splat_f32(2147483648.0);
+-                let ge = self.vbin(VBin::F32x4Le, lo, x);
+-                let lt = self.vbin(VBin::F32x4Lt, x, hi);
+-                let ok = self.vbin(VBin::V128And, ge, lt);
++                let ok = self.vbin(VBin::F32x4Lt, x, hi);
+                 let ind = self.splat_i32(0x8000_0000);
+                 let out = self.vblend(ok, r, ind);
+                 self.vdst(i, out);
+             }
+             M::Cvtpd2pi | M::Cvttpd2pi => {
+                 let s = src!(1);
+                 let x = if m == M::Cvttpd2pi {
+-                    self.vun(VUn::F64x2Trunc, s)
++                    s
+                 } else {
+                     self.vround_f64(s)
+                 };
+                 let r = self.vun(VUn::I32x4TruncSatF64x2SZero, x);
+-                let lo = self.splat_f64(-2147483648.0);
+                 let hi = self.splat_f64(2147483648.0);
+-                let ge = self.vbin(VBin::F64x2Le, lo, x);
+-                let lt = self.vbin(VBin::F64x2Lt, x, hi);
+-                let ok = self.vbin(VBin::V128And, ge, lt);
++                let ok = self.vbin(VBin::F64x2Lt, x, hi);
+                 let ok32 = self.shuffle(ok, ok, lanes(4, &[(0, 0), (0, 2), (0, 0), (0, 2)]));
+                 let ind = self.splat_i32(0x8000_0000);
+                 let out = self.vblend(ok32, r, ind);
+                 self.vdst(i, out);
+@@ -1140,29 +1138,37 @@ impl<'a> Lifter<'a> {
+             ],
+         )
+     }
+ 
+-    /// f64 (already rounded) to i32 with x86's out-of-range result.
+-    fn f64_to_i32_indefinite(&mut self, r: V) -> V {
+-        let lo = self.emit(Ty::F64, Op::Const((-2147483648.0f64).to_bits()));
+-        let hi = self.emit(Ty::F64, Op::Const(2147483648.0f64.to_bits()));
+-        let ge = self.bin(BinOp::F64Ge, r, lo);
+-        let lt = self.bin(BinOp::F64Lt, r, hi);
+-        let ok = self.bin(BinOp::I32And, ge, lt);
+-        let x = self.un(UnOp::I32TruncSatF64S, r);
+-        let ind = self.c32(0x8000_0000);
+-        self.select(ok, x, ind)
+-    }
+-
+-    /// f64 (already rounded) to i64 with x86's out-of-range result.
+-    fn f64_to_i64_indefinite(&mut self, r: V) -> V {
+-        let lo = self.emit(Ty::F64, Op::Const((-9223372036854775808.0f64).to_bits()));
+-        let hi = self.emit(Ty::F64, Op::Const(9223372036854775808.0f64.to_bits()));
+-        let ge = self.bin(BinOp::F64Ge, r, lo);
+-        let lt = self.bin(BinOp::F64Lt, r, hi);
+-        let ok = self.bin(BinOp::I32And, ge, lt);
+-        let x = self.un(UnOp::I64TruncSatF64S, r);
+-        let ind = self.c64(1 << 63);
++    /// Convert a rounded or unrounded scalar with x86's indefinite result.
++    fn scalar_to_int_indefinite(&mut self, value: V, wide: bool) -> V {
++        let single = self.f.ty(value) == Ty::F32;
++        let limit: f64 = if wide {
++            9223372036854775808.0
++        } else {
++            2147483648.0
++        };
++        let (ty, bits, lt) = if single {
++            (Ty::F32, (limit as f32).to_bits() as u64, BinOp::F32Lt)
++        } else {
++            (Ty::F64, limit.to_bits(), BinOp::F64Lt)
++        };
++        let trunc = match (single, wide) {
++            (true, false) => UnOp::I32TruncSatF32S,
++            (true, true) => UnOp::I64TruncSatF32S,
++            (false, false) => UnOp::I32TruncSatF64S,
++            (false, true) => UnOp::I64TruncSatF64S,
++        };
++        let hi = self.emit(ty, Op::Const(bits));
++        // Wasm already saturates negative overflow to the indefinite value.
++        // This comparison rejects positive overflow and unordered inputs.
++        let ok = self.bin(lt, value, hi);
++        let x = self.un(trunc, value);
++        let ind = if wide {
++            self.c64(1 << 63)
++        } else {
++            self.c32(1 << 31)
++        };
+         self.select(ok, x, ind)
+     }
+ 
+     /// fxsave/fxrstor with the 32-bit layout (in 64-bit code, xmm8-15 too).

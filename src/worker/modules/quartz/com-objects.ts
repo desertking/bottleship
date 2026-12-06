@@ -5,7 +5,9 @@
  * with different VTable layouts, all mapping to the same FilterGraphObject handle.
  */
 
-import { BaseComObject } from "../../core/com/base-com-object";
+import { BaseComObject, type ComBaseState } from "../../core/com/base-com-object";
+import type { Quartz } from "./index";
+import { CaptureRefusal, objectCodecs } from "../../savestate/object-codecs";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { allocateComObject } from "../../core/com/com-memory";
 import { Logger, LogCategory } from "../../core/logger";
@@ -38,14 +40,37 @@ import {
 /** One entry of the graph's event queue (IMediaEvent::GetEvent out-params). */
 export type MediaEvent = { code: number; param1: number; param2: number };
 
+interface FilterGraphState {
+    base: ComBaseState;
+    state: FilterState;
+    video: [number, number, number, number];
+    audio: {
+        bytes: string | null;
+        mime: string;
+        sampleRate: number;
+        duration: number;
+        position: number;
+        stop: number;
+        preroll: number;
+        rate: number;
+        volume: number;
+        balance: number;
+    };
+    seekFormat: string;
+    interfaces: [string, number][];
+    notify: [number, number, number];
+    owner: number;
+    notified: boolean;
+    complete: boolean;
+    events: MediaEvent[];
+}
+
 setTimerHandler(TimerKind.QUARTZ_VIDEO, (handle, _arg, wheelId) => {
     const graph = SystemResourceProvider.getInstance().getComObject(handle);
     if (graph instanceof FilterGraphObject) graph.onPlaybackTimer(wheelId);
 });
 
 export class FilterGraphObject extends BaseComObject {
-    private static nextAudioId = 0x51000000;
-
     state: FilterState = FilterState.STOPPED;
 
     // Video engine session
@@ -107,6 +132,59 @@ export class FilterGraphObject extends BaseComObject {
 
     constructor(vtableAddress: number) {
         super(IID_IGraphBuilder, vtableAddress);
+    }
+
+    static registerSavestateCodec(): void {
+        objectCodecs.add<FilterGraphObject>({
+            tag: "quartz-filter-graph-v1",
+            matches: (value): value is FilterGraphObject => value instanceof FilterGraphObject,
+            capture: (graph, _ref, blob): FilterGraphState => {
+                if (graph.playbackTimer || graph.completionResolvers.length || graph.audioHostActive ||
+                    (graph.engineHandle && graph.state !== FilterState.COMPLETED)) {
+                    throw new CaptureRefusal("quartz: a media session or completion wait is active");
+                }
+                return {
+                    base: BaseComObject.captureComBase(graph),
+                    state: graph.state,
+                    video: [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount],
+                    audio: {
+                        bytes: graph.audioBytes && blob(graph.audioBytes.slice()), mime: graph.audioMimeType,
+                        sampleRate: graph.audioSampleRate, duration: graph.audioDuration, position: graph.audioCurrentPosition,
+                        stop: graph.audioStopTime, preroll: graph.audioPrerollTime, rate: graph.audioRate,
+                        volume: graph.audioVolume, balance: graph.audioBalance,
+                    },
+                    seekFormat: graph.seekTimeFormat,
+                    interfaces: [...graph.subObjects],
+                    notify: [graph.notifyHwnd, graph.notifyMsg, graph.notifyInstanceData],
+                    owner: graph.videoOwnerHwnd, notified: graph.completionNotified,
+                    complete: graph.completionEventRaised, events: graph.eventQueue.map(event => ({ ...event })),
+                };
+            },
+            restore: (saved: FilterGraphState, io) => {
+                const graph = BaseComObject.restoreComBase(() => new FilterGraphObject(saved.base.vtable), saved.base);
+                graph.state = saved.state;
+                [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount] = saved.video;
+                const audio = saved.audio;
+                graph.audioBytes = audio.bytes === null ? null : io.blob(audio.bytes).slice();
+                graph.audioMimeType = audio.mime;
+                graph.audioSampleRate = audio.sampleRate;
+                graph.audioDuration = audio.duration;
+                graph.audioCurrentPosition = audio.position;
+                graph.audioStopTime = audio.stop;
+                graph.audioPrerollTime = audio.preroll;
+                graph.audioRate = audio.rate;
+                graph.audioVolume = audio.volume;
+                graph.audioBalance = audio.balance;
+                graph.seekTimeFormat = saved.seekFormat;
+                graph.subObjects = new Map(saved.interfaces);
+                [graph.notifyHwnd, graph.notifyMsg, graph.notifyInstanceData] = saved.notify;
+                graph.videoOwnerHwnd = saved.owner;
+                graph.completionNotified = saved.notified;
+                graph.completionEventRaised = saved.complete;
+                graph.eventQueue = saved.events.map(event => ({ ...event }));
+                return graph;
+            },
+        });
     }
 
     /**
@@ -273,7 +351,7 @@ export class FilterGraphObject extends BaseComObject {
 
     prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {
         this.stopAudio(true);
-        this.audioId = FilterGraphObject.nextAudioId++;
+        this.audioId = 0;
         this.audioBytes = bytes;
         this.audioMimeType = mimeType;
         this.audioSampleRate = sampleRate > 0 ? sampleRate : 44100;
@@ -614,9 +692,18 @@ export class FilterGraphObject extends BaseComObject {
     }
 
     private startAudioPlayback(): void {
-        if (!this.audioBytes || !this.audioId) {
+        if (!this.audioBytes) {
             this.markCompleted();
             return;
+        }
+
+        if (!this.audioId) {
+            const quartz = System.getInstance().process?.getModule("quartz") as Quartz | undefined;
+            if (!quartz) {
+                this.markCompleted();
+                return;
+            }
+            this.audioId = quartz.allocateAudioId();
         }
 
         if (this.audioHostActive) {
@@ -783,6 +870,8 @@ export class FilterGraphObject extends BaseComObject {
     private finishVideoPlayback(): void {
         this.markCompleted();
         this.closeVideoRouting();
+        videoEngine.close(this.engineHandle);
+        this.engineHandle = 0;
         (self as any).postMessage({ type: "video_end" });
         if (this.playbackTimer !== 0) {
             System.getInstance().scheduler?.timerWheel.cancel(this.playbackTimer);

@@ -94,6 +94,8 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("CharUpperW", 1),
         makeFunc("CharLowerA", 1),
         makeFunc("CharLowerW", 1),
+        makeFunc("CharUpperBuffW", 2),
+        makeFunc("CharLowerBuffW", 2),
         makeFunc("IsCharLowerA", 1),
         makeFunc("IsCharLowerW", 1),
         makeFunc("IsCharUpperA", 1),
@@ -390,8 +392,6 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("ChangeDisplaySettingsExA", 5),
         makeFunc("GetGuiResources", 2),
         makeFunc("RegisterRawInputDevices", 3),
-        // Raw input (modern WinDrv.dll, e.g. OldUnreal 227, imports these). Stubs are enough
-        // to load the DLL; GetRawInputData returning 0 = "no raw input" is benign for input.
         makeFunc("GetRawInputData", 5),
         makeFunc("GetRawInputBuffer", 3),
         makeFunc("GetRawInputDeviceList", 3),
@@ -463,6 +463,7 @@ export const user32Module: ModuleDescriptor = {
         // String functions
         makeFunc("CharLowerBuffA", 2),
         makeFunc("CharToOemBuffA", 3),
+        makeFunc("OemToCharBuffA", 3),
         makeFunc("CharToOemA", 2),
         makeFunc("OemToCharA", 2),
         makeFunc("SwapMouseButton", 1),
@@ -515,6 +516,9 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("CreateMDIWindowW", 10),
         makeFunc("CreateWindowStationA", 4),
         makeFunc("CreateWindowStationW", 4),
+        makeFunc("GetProcessWindowStation", 0),
+        makeFunc("GetUserObjectInformationA", 5),
+        makeFunc("GetUserObjectInformationW", 5),
         makeFunc("DestroyIcon", 1),
         makeFunc("DrawMenuBarTemp", 5),
         makeFunc("EndMenu", 0),

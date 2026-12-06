@@ -1,3 +1,4 @@
+import { resolveWindowedBackBufferExtent } from '../../runtime/windowing/fullscreen-window';
 /**
  * D3D8 State methods — SetRenderState, SetTransform, SetVertexShader,
  * SetStreamSource, SetIndices, SetTexture, SetTextureStageState, SetViewport + COM stubs
@@ -11,7 +12,6 @@ import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
 import { addComRef, createComObject, devices, deviceBoundDepthStencil, deviceClipStatus, deviceCreationParams, deviceRenderTargetOverride, deviceWindowed, getVTables, releaseComRef, resourceToDevice, surfaceInfo, textureD3DFormat, isComObjectLive } from './shared-state';
 import { bindAutoDepthStencil, invalidateDevicePresentationSurfaces, readD3D8ResetParams, resizeFullscreenDeviceWindow } from './device-lifecycle';
 import { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
-import { resolveWindowedBackBufferExtent } from '../../runtime/windowing/fullscreen-window';
 import { isBitmapTexture } from '../ddraw/com-objects';
 import { D3DMaterial7Data, D3DLight7Data } from '../ddraw/d3d/types';
 import { gammaService } from '../../core/gamma-service';
@@ -180,6 +180,7 @@ const lightScratch = blankD3DLight();
  *  render target (see the handler below) instead of silently clamping it. That can newly
  *  surface a guest-side assert that expected native's D3DERR_INVALIDCALL here — this flag
  *  makes sure the FIRST occurrence is loud instead of the guest just asserting cold. */
+// @transient(log-once flag)
 let loggedViewportOverflow = false;
 
 /**
@@ -608,17 +609,12 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         // No GPU device yet: a Reset cannot succeed, and real D3D8 says so rather than
         // pretending — that answer is what keeps the app's poll loop honest.
         if (!acknowledgeDeviceReset(devicePtr)) return D3DERR_DEVICELOST;
-        // A zero dimension of a windowed back buffer is resolved before the backend, the
-        // presentation surfaces and the auto depth-stencil read the struct.
-        if (args[1] && isValidAddress(mem, args[1] >>> 0, 32)) {
-            const rv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const pp = args[1] >>> 0;
-            resolveWindowedBackBufferExtent(
-                mem, pp,
-                (rv.getUint32(pp + 24, true) || deviceCreationParams.get(devicePtr)?.hFocusWindow || 0) >>> 0,
-                rv.getUint32(pp + 28, true) === 0, 'D3D8 Reset', LogCategory.SYSTEM);
+        const params = readD3D8ResetParams(mem, args[1]);
+        if (params?.windowed && (!params.width || !params.height)) {
+            const href = params.deviceWindow || deviceCreationParams.get(devicePtr)?.hFocusWindow || device.presentWindow || 0;
+            Object.assign(params, resolveWindowedBackBufferExtent(mem, args[1], href, false, "D3D8 Reset", LogCategory.D3D9));
         }
-        const hr = device.reset(readD3D8ResetParams(mem, args[1]));
+        const hr = device.reset(params);
         if (hr !== D3D_OK) return hr;
         invalidateDevicePresentationSurfaces(args[0]);
         bindAutoDepthStencil(args[0], mem, args[1]);
@@ -874,8 +870,8 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         // target it will be paired with is rejected before either is bound. Resolve the
         // target dims BEFORE the RT switch below: pRenderTarget==0 means the color target
         // is left unchanged, so the check must run against whichever RT is about to be live.
+        const dsInfo = pZStencil ? surfaceInfo.get(pZStencil) : undefined;
         if (pZStencil !== 0) {
-            const dsInfo = surfaceInfo.get(pZStencil);
             if (!dsInfo) return D3DERR_INVALIDCALL;
             const rtDims = pRenderTarget !== 0
                 ? (surfaceInfo.get(pRenderTarget)?.surface ?? device.activeRenderTarget)

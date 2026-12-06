@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
 import {
     mmioFillGuestWindow,
     mmioWriteInfoStruct,
@@ -9,6 +10,7 @@ import {
     mmioResolveSource,
     mmioArraySource,
     VfsMmioSource,
+    WinMM,
     type MmioBufState,
     type MmioByteSource,
 } from "../../src/worker/modules/winmm";
@@ -135,6 +137,35 @@ describe("winmm MMIO direct-I/O buffering", () => {
 describe("winmm mmioOpen I/O-proc selection", () => {
     const FCC_MEM = 0x204d454d; // 'MEM '
     const FCC_DOS = 0x20534f44; // 'DOS '
+
+    test("mmioOpenW reads a guest memory file without a filename", () => {
+        const memory = new Uint8Array(0x5000);
+        const sample = Uint8Array.of(0x52, 0x49, 0x46, 0x46);
+        memory.set(sample, GUEST_BUF);
+        const fields = new DataView(memory.buffer);
+        fields.setUint32(INFO + 4, FCC_MEM, true);
+        fields.setUint32(INFO + CCHBUFFER, sample.length, true);
+        fields.setUint32(INFO + PCHBUFFER, GUEST_BUF, true);
+        const saved = Mem.memoryGetter;
+        const system = System.getInstance();
+        const process = system.process;
+        Mem.bind(() => memory);
+        system.process = { getCurrentMemory: () => memory } as typeof process;
+        try {
+            const winmm = new WinMM();
+            winmm.initialize({} as never);
+            const call = (name: string, args: number[]) => winmm.exports[name]!({ esp: 0 } as never, memory, args);
+            const handle = call("mmioOpenW", [0, INFO, 0x10000]) as number;
+            expect(handle).toBeGreaterThan(0);
+            expect(fields.getUint32(INFO + HMMIO, true)).toBe(handle);
+            expect(call("mmioRead", [handle, 0x3000, sample.length])).toBe(sample.length);
+            expect(memory.slice(0x3000, 0x3000 + sample.length)).toEqual(sample);
+            expect(call("mmioClose", [handle, 0])).toBe(0);
+        } finally {
+            system.process = process;
+            Mem.bind(saved);
+        }
+    });
 
     test("'MEM ' selects the memory proc even when szFilename names the asset", () => {
         // THPS2's shape: it reads the WAV out of its .pkr, then hands mmio the buffer AND

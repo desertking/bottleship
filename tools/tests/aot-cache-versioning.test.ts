@@ -91,6 +91,25 @@ try {
         }
     }
 
+    {
+        installFakeOpfs();
+        const memory = new Uint8Array(PAGE * 4);
+        hostScript.bytes = new Uint8Array([0x51, 0x01]);
+        install(memory);
+        deferEngineHash().resolve("engine");
+        assert((await aotCache.snapshot()).units === 1, "codegen-key fixture not captured");
+        const saved = await aotCache.save("app:codegen-key");
+        assert("saved" in saved, "codegen-key fixture not persisted");
+        hostScript.bytes = new Uint8Array([0x52, 0x02]);
+        install(memory);
+        deferEngineHash().resolve("engine");
+        const other = await aotCache.load("app:codegen-key");
+        console.log(`codegen key: other host -> ${JSON.stringify(other)}`);
+        assert("loaded" in other && other.loaded === 1, "a kernel differing only outside codegen did not load the pack");
+        assert("key" in other && "key" in saved && other.key === saved.key, "a worker-only change moved the codegen key");
+        hostScript.bytes = new Uint8Array([0x41, 0x01]);
+    }
+    (globalThis as any).__aotCodegenKey = false;
     // The same engine under a different host build is a different identity: units saved by
     // one worker script must not load into another, and still load into the one that saved them.
     {
@@ -157,6 +176,7 @@ try {
         hostScript.status = 200;
         hostScript.bytes = new Uint8Array([0x48, 0x41]);
     }
+    delete (globalThis as any).__aotCodegenKey;
 
     // snapshot must copy both pages before awaiting the capture-time engine hash.
     {

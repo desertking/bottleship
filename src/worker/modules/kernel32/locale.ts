@@ -1,7 +1,7 @@
 // Locale and string conversion functions for kernel32
 // GetACP, GetOEMCP, WideCharToMultiByte, MultiByteToWideChar, etc.
 
-import { type HleDispatcher, ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
+import { type ThunkDispatcher, type HleDispatcher, ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -129,6 +129,14 @@ function enumCalendarInfo(
     };
 }
 
+function getThreadLocale(): number {
+    return EmulatorConfig.getInstance().lcid;
+}
+
+export function registerWin32LocaleFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("kernel32", "GetThreadLocale", 0, getThreadLocale);
+}
+
 export const exports: Record<string, ThunkImplementation> = {
     'GetSystemDefaultLangID': (ctx, mem, args) => {
         // LANGID = low word of LCID
@@ -147,9 +155,7 @@ export const exports: Record<string, ThunkImplementation> = {
         return EmulatorConfig.getInstance().lcid & 0xFFFF;
     },
 
-    'GetThreadLocale': (_ctx, _mem, _args) => {
-        return EmulatorConfig.getInstance().lcid;
-    },
+    'GetThreadLocale': (_ctx, _mem, _args) => getThreadLocale(),
 
     'GetUserDefaultLCID': (ctx, mem, args) => {
         return EmulatorConfig.getInstance().lcid;
@@ -1217,7 +1223,7 @@ const SIMPLE_CASE_EXCEPTIONS: ReadonlyArray<readonly [number, number, number]> =
 
 const _caseLut: (Uint16Array | null)[] = [null, null];
 
-function caseMapLut(upper: boolean): Uint16Array {
+export function caseMapLut(upper: boolean): Uint16Array {
     const idx = upper ? 1 : 0;
     let lut = _caseLut[idx];
     if (lut) return lut;

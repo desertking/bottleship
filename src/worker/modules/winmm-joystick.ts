@@ -12,7 +12,7 @@
  * MM_JOY*BUTTONDOWN / MM_JOY*BUTTONUP to the captured window, which is the only
  * way message-driven (non-polling) games see the stick at all.
  */
-import { ThunkImplementation } from '../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type ThunkDispatcher, type ThunkImplementation } from '../core/thunking/thunk-dispatcher';
 import { System } from '../core/system';
 import { TimerKind } from '../core/scheduler/types';
 import { setTimerHandler } from '../core/scheduler/timer-wheel';
@@ -205,6 +205,45 @@ function pollCapture(joyId: number): void {
     cap.primed = false;
 }
 
+function joyGetPosEx(uJoyID: number, pji: number, mem: Uint8Array, view?: DataView): number {
+    if (uJoyID >= JOY_PORTS) return JOYERR_PARMS;
+    if (!pji || pji + JOYINFOEX_SIZE > mem.length) {
+        return MMSYSERR_INVALPARAM;
+    }
+    view ??= new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    const size = view.getUint32(pji, true);
+    if (size < JOYINFOEX_SIZE) {
+        return MMSYSERR_INVALPARAM;
+    }
+
+    const pos = readJoystick(uJoyID, true);
+    if (!pos.connected) {
+        return JOYERR_UNPLUGGED;
+    }
+
+    view.setUint32(pji + 8, pos.x, true);  // dwXpos
+    view.setUint32(pji + 12, pos.y, true); // dwYpos
+    view.setUint32(pji + 16, pos.z, true); // dwZpos
+    view.setUint32(pji + 20, pos.r, true); // dwRpos
+    view.setUint32(pji + 24, 0, true); // dwUpos
+    view.setUint32(pji + 28, 0, true); // dwVpos
+    view.setUint32(pji + 32, pos.buttons, true); // dwButtons
+    view.setUint32(pji + 36, popcount(pos.buttons), true); // dwButtonNumber
+    view.setUint32(pji + 40, joyPov(pos.buttons), true); // dwPOV
+    view.setUint32(pji + 44, 0, true); // dwReserved1
+    view.setUint32(pji + 48, 0, true); // dwReserved2
+
+    return JOYERR_NOERROR;
+}
+
+export function registerWin32JoystickFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("winmm", "joyGetPosEx", 2, (esp, view, mem) => {
+        const info = view.getUint32(esp + 8, true);
+        if (overlapsThunkReturn(esp, info, JOYINFOEX_SIZE)) return null;
+        return joyGetPosEx(view.getUint32(esp + 4, true), info, mem, view);
+    });
+}
+
 export function registerWinmmJoystickExports(exports: Record<string, ThunkImplementation>): void {
         exports["joyGetNumDevs"] = () => {
             return JOY_PORTS;
@@ -281,38 +320,7 @@ export function registerWinmmJoystickExports(exports: Record<string, ThunkImplem
             return JOYERR_NOERROR;
         };
 
-        exports["joyGetPosEx"] = (ctx, mem, args) => {
-            const uJoyID = args[0];
-            const pji = args[1];
-            if (uJoyID >= JOY_PORTS) return JOYERR_PARMS;
-            if (!pji || pji + JOYINFOEX_SIZE > mem.length) {
-                return MMSYSERR_INVALPARAM;
-            }
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const size = view.getUint32(pji, true);
-            if (size < JOYINFOEX_SIZE) {
-                return MMSYSERR_INVALPARAM;
-            }
-
-            const pos = readJoystick(uJoyID, true);
-            if (!pos.connected) {
-                return JOYERR_UNPLUGGED;
-            }
-
-            view.setUint32(pji + 8, pos.x, true);  // dwXpos
-            view.setUint32(pji + 12, pos.y, true); // dwYpos
-            view.setUint32(pji + 16, pos.z, true); // dwZpos
-            view.setUint32(pji + 20, pos.r, true); // dwRpos
-            view.setUint32(pji + 24, 0, true); // dwUpos
-            view.setUint32(pji + 28, 0, true); // dwVpos
-            view.setUint32(pji + 32, pos.buttons, true); // dwButtons
-            view.setUint32(pji + 36, popcount(pos.buttons), true); // dwButtonNumber
-            view.setUint32(pji + 40, joyPov(pos.buttons), true); // dwPOV
-            view.setUint32(pji + 44, 0, true); // dwReserved1
-            view.setUint32(pji + 48, 0, true); // dwReserved2
-
-            return JOYERR_NOERROR;
-        };
+        exports["joyGetPosEx"] = (_ctx, mem, args) => joyGetPosEx(args[0], args[1], mem);
 
         exports["joyGetThreshold"] = (ctx, mem, args) => {
             const uJoyID = args[0];

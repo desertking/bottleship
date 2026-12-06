@@ -16,14 +16,14 @@ async function until(predicate: () => boolean) {
     expect(predicate()).toBe(true);
 }
 
-function filesystem(bytes = Uint8Array.from([0x4d, 0x5a, 3, 4, 5])) {
-    const entry = { name: 'rom/helper.exe', uncompressedSize: bytes.length, compressedSize: bytes.length,
+function filesystem(bytes = Uint8Array.from([0x4d, 0x5a, 3, 4, 5]), path = 'helper.exe') {
+    const entry = { name: 'rom/' + path, uncompressedSize: bytes.length, compressedSize: bytes.length,
         compression: 0, localHeaderOffset: 0, isDirectory: false } as ZipEntry;
     const vfs = new VirtualFileSystem();
     vfs.mountRom({
         readEntryRangeSync: (_entry: ZipEntry, offset: number, length: number) => bytes.slice(offset, offset + length),
         readEntryRange: async (_entry: ZipEntry, offset: number, length: number) => bytes.slice(offset, offset + length),
-    } as unknown as ZipArchive, 'rom', new Map([['helper.exe', entry]]));
+    } as unknown as ZipArchive, 'rom', new Map([[path, entry]]));
     return vfs;
 }
 
@@ -427,6 +427,29 @@ describe('child filesystem ownership', () => {
             expect(result).toEqual({ type: 'done', isPromise: true, size: 140_000, mismatch: -1,
                 position: 140_000, duplicatePosition: 50, read: 8, cwd: 'C:\\',
                 target: [0xee, 0xee, 42, 43, 44, 45, 46, 47, 48, 49, 0xee, 0xee] });
+        } finally { worker.terminate(); }
+    });
+
+    test('a restored child reopens handles against its new launcher extraction', async () => {
+        const saved = 'C:\\TEMP\\OLD\\helper.exe';
+        const boot = 'C:\\TEMP\\NEW\\helper.exe';
+        const parent = filesystem(undefined, 'TEMP/NEW/helper.exe');
+        expect(parent.fileExists(saved)).toBe(false);
+        const buffer = new SharedArrayBuffer(CHILD_IO_BYTES);
+        const serve = createChildVfsServer(parent, buffer);
+        const worker = new Worker(new URL('./fixtures/child-vfs-worker.ts', import.meta.url).href);
+        try {
+            const result = await new Promise((resolve, reject) => {
+                worker.onerror = event => reject(new Error(event.message));
+                worker.onmessage = event => {
+                    if (event.data.type === 'io') void serve(event.data.request);
+                    else if (event.data.type === 'failed') reject(new Error(event.data.error));
+                    else resolve(event.data);
+                };
+                worker.postMessage({ buffer, restored: { saved, boot } });
+            });
+            expect(result).toEqual({ type: 'done', bytes: [3, 4], position: 4, path: saved,
+                reopened: saved, sibling: false });
         } finally { worker.terminate(); }
     });
 

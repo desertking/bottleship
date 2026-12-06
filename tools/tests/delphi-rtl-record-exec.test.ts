@@ -19,6 +19,7 @@ import {
 import { OUT_DX_EAX } from '../../src/worker/core/thunking/thunk-constants';
 import { applyPatch, validatePrologueBytes, type PatchContext } from '../../src/worker/core/hle-lib/lib-patcher';
 import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
+import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { delphiRtlDescriptor } from '../../src/worker/core/hle-lib/libs/delphi-rtl/descriptor';
 import { System } from '../../src/worker/core/system';
 import { savestateParticipants } from '../../src/worker/savestate/participant';
@@ -337,7 +338,8 @@ async function runArmIsolated(opts: ArmOptions): Promise<Arm> {
             cpu.mem8.set(image, BASE);
             restored = new ThunkGenerator();
             const target = restored;
-            withProcess({ thunkGenerator: target }, () => thunkParticipant().restore(decodeValue(encoded), undefined as never));
+            const dispatcher = new ThunkDispatcher({ add_listener() {} }, target);
+            withProcess({ thunkGenerator: target, dispatcher }, () => thunkParticipant().restore(decodeValue(encoded), undefined as never));
             listen();
             cpu.reg32[4] = STACK; cpu.instruction_pointer[0] = RESUME; cpu.flags[0] = 2;
             end = await go(false);

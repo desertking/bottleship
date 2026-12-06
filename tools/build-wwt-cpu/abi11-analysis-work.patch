@@ -1,0 +1,68 @@
+--- a/crates/wwt/src/opt.rs
++++ b/crates/wwt/src/opt.rs
+@@ -677,12 +677,17 @@
+     // Forward: dirty state.
+     let mut dirty_in = vec![0 as StateMask; n];
+     let mut dirty_end = vec![0 as StateMask; n];
++    // A block only adds dirty registers until its terminator.
++    let writes: Vec<StateMask> = f.blocks.iter().map(|block| {
++        block.insts.iter().filter_map(|inst| inst.dst)
++            .fold(0, |mask, v| mask | (state_bit(v) & ALL_STATE))
++    }).collect();
+     let mut changed = true;
+     while changed {
+         changed = false;
+         for &b in &order {
+             let blk = &f.blocks[b as usize];
+-            let end = *dirty_trace(blk, dirty_in[b as usize]).last().unwrap();
++            let end = dirty_in[b as usize] | writes[b as usize];
+             dirty_end[b as usize] = end;
+             let out = if blk.term.clobbers_state() { 0 } else { end };
+             for s in blk.term.successors() {
+@@ -700,34 +705,25 @@
+     for v in 0..NUM_STATE {
+         dense[v as usize] = v;
+     }
+-    let mut ue_list: Vec<Vec<V>> = Vec::with_capacity(n);
+-    for blk in &f.blocks {
+-        let mut defined: Vec<V> = vec![];
+-        let mut ue = vec![];
+-        let mut def_set = std::collections::HashSet::new();
++    let mut defined_in = vec![usize::MAX; f.vtypes.len()];
++    for (block_id, blk) in f.blocks.iter().enumerate() {
++        let mut use_before_def = |u: V, defined_in: &[usize]| {
++            if defined_in[u as usize] != block_id && dense[u as usize] == u32::MAX {
++                dense[u as usize] = global.len() as u32;
++                global.push(u);
++            }
++        };
+         for inst in &blk.insts {
+             for u in inst.op.uses() {
+-                if !def_set.contains(&u) {
+-                    ue.push(u);
+-                }
++                use_before_def(u, &defined_in);
+             }
+             if let Some(d) = inst.dst {
+-                def_set.insert(d);
+-                defined.push(d);
++                defined_in[d as usize] = block_id;
+             }
+         }
+         for u in blk.term.uses() {
+-            if !def_set.contains(&u) {
+-                ue.push(u);
+-            }
+-        }
+-        for &u in &ue {
+-            if dense[u as usize] == u32::MAX {
+-                dense[u as usize] = global.len() as u32;
+-                global.push(u);
+-            }
+-        }
+-        ue_list.push(ue);
++            use_before_def(u, &defined_in);
++        }
+     }
+     let ng = global.len();
+     let mut live_in = vec![BitSet::new(ng); n];

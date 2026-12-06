@@ -21,6 +21,7 @@ import { dpnlobbyModule } from '../api/dpnlobby.api';
 import { d3dim700Module } from "../api/d3dim700.api";
 import { kernel32VistaSupplement } from "../api/kernel32-vista-supplement";
 import { REFERENCE_ARG_COUNTS } from "../reference-argcounts.generated";
+import { urlmonFallbackExports } from "../api/urlmon-fallback";
 import { Logger, LogCategory } from "./logger";
 
 /**
@@ -136,6 +137,9 @@ export class APIRegistry {
 
         // After glob: merge GetProcAddress-only exports (static import survives stale Vite glob).
         this.mergeModuleFunctions(kernel32VistaSupplement);
+
+        // Supply ABI and failure results when the loader cannot find a native URLMON.
+        for (const func of urlmonFallbackExports) this.cacheFunction("urlmon", func);
     }
 
     /** Add exports to an existing module descriptor (deduped by function name). */
@@ -439,15 +443,14 @@ export class APIRegistry {
         return undefined;
     }
 
-    /** True when this module, rather than some other descriptor, owns the function signature. */
+    /** Whether this module owns the export name or a supported stdcall spelling. */
     public hasModuleFunctionSignature(dllName: string, functionName: string): boolean {
         const dll = dllName.toLowerCase().replace(/\.dll$/, "");
         const func = functionName.toLowerCase();
         if (this.argCountCache.has(`${dll}:${func}`)) return true;
 
-        const baseName = functionName.replace(/[WA]$/, "").toLowerCase();
-        if (this.argCountCache.has(`${dll}:${baseName}`)) return true;
-
+        // A/W suffix inference can recover an import's ABI, but cannot establish
+        // export ownership. P/Invoke probes FooWW before falling back to FooW.
         if (!/@\d+$/i.test(functionName)) {
             if (this.baseNameToKeys.get(`${dll}:${func}`)?.length === 1) return true;
             if (this.baseNameToKeys.get(`${dll}:_${func}`)?.length === 1) return true;

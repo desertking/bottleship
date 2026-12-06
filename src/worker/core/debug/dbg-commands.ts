@@ -43,6 +43,7 @@ import { hpFreezeWatchdog } from './hp-freeze-watchdog';
 import { setGuestMemoryStaleGuard, isGuestMemoryStaleGuardEnabled, setGuestMemoryBorrowBypass, isGuestMemoryBorrowBypassed } from '../memory/guest-memory';
 import { MEM_GUARD_BASE, MEM_GUARD_SIZE } from '../cpu/emulator-config';
 import { aotCache } from '../cpu/aot-cache';
+import { aotPageSeed } from '../cpu/aot-page-seed';
 
 type QueryManagerCounterSeam = {
     getCounters?: () => QueryManagerCounters;
@@ -1014,7 +1015,16 @@ export const dbg = {
                 (globalThis as Record<string, any>).__jitCompileStats = { count: 0, bytes: 0 };
                 return { reset: true };
             }
+            case "seedStatus": return aotPageSeed.status();
             case "bootStats": return (globalThis as Record<string, any>).__aotBoot ?? null;
+            case "retry": return { pending: aotCache.pendingRetries(), ...aotCache.retryStats };
+            case "pack": {
+                const bytes = aotCache.pack();
+                if (!bytes) return { error: "no units" };
+                let bin = "";
+                for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                return { bytes: bytes.length, base64: btoa(bin) };
+            }
             case "save": return aotCache.save(aotGameId());
             case "load": return aotCache.load(aotGameId());
             case "clear": aotCache.clear(); return { cleared: true };

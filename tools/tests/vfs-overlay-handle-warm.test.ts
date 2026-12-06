@@ -94,6 +94,41 @@ describe("§4.2 — the first read of an overlay file does not park", () => {
         expect(Array.from(got!)).toEqual(Array.from(payload));
     });
 
+    test("adjacent small reads reuse OPFS bytes and writes invalidate the window", async () => {
+        const payload = new Uint8Array(128 * 1024).map((_, i) => i % 251);
+        const { vfs, root } = await seedAndRelaunch("cache.bin", payload);
+        const file = findHandle(root, "cache.bin")!;
+        const open = file.createSyncAccessHandle.bind(file);
+        let physicalReads = 0;
+        file.createSyncAccessHandle = async () => {
+            const handle = await open();
+            const read = handle.read.bind(handle);
+            handle.read = (buffer, options) => {
+                physicalReads++;
+                return read(buffer, options);
+            };
+            return handle;
+        };
+
+        const reader = vfs.openSync("C:\\cache.bin", GENERIC_READ, OPEN_EXISTING)!;
+        await settle();
+        for (let offset = 0; offset < 1024; offset += 64) {
+            expect(vfs.readSync(reader, 64)).toEqual(payload.slice(offset, offset + 64));
+        }
+        expect(physicalReads).toBe(2);
+
+        const writer = vfs.openSync("C:\\cache.bin", GENERIC_WRITE, OPEN_EXISTING)!;
+        vfs.setPosition(writer, 1024, 0);
+        const update = new Uint8Array(64).fill(0xff);
+        expect(vfs.writeSync(writer, update)).toBe(update.length);
+        expect(vfs.readSync(reader, 64)).toEqual(update);
+        await vfs.flushAll();
+
+        vfs.setPosition(reader, payload.length - 4, 0);
+        expect(vfs.readSync(reader, 16)).toEqual(payload.slice(-4));
+        expect(vfs.readSync(reader, 1)).toEqual(new Uint8Array());
+    });
+
     test("a write-only open takes no read handle", async () => {
         const { vfs } = await seedAndRelaunch("log.txt", new Uint8Array([1, 2, 3, 4]));
 

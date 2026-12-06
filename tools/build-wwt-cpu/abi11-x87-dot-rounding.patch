@@ -1,0 +1,167 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 8d5f2d1..843c125 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -754,6 +754,11 @@ struct FnGen<'g, 'a> {
+     tmp_i64: u32,
+     tmp_i64b: u32,
+     x87_locals: Option<x87::Locals>,
++    // Finite values known to be integer multiples of a power of two.
++    x87_grid: HashMap<V, i32>,
++    x87_pc24_local: Option<u32>,
++    x87_pc24_cached: bool,
++    x87_cw_stable: bool,
+     /// Scratch address in the memory's address type.
+     tmp_ma: u32,
+     label_local: u32,
+@@ -826,6 +831,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             tmp_i64: 0,
+             tmp_i64b: 0,
+             x87_locals: None,
++            x87_grid: HashMap::new(),
++            x87_pc24_local: None,
++            x87_pc24_cached: false,
++            x87_cw_stable: false,
+             tmp_ma: 0,
+             label_local: 0,
+             lifted: n,
+@@ -1875,6 +1884,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.facts_local.clear();
+         self.alias.clear();
+         self.cur_block = b;
++        self.x87_prepare_block(blk);
+         let deferred = self.stackify(blk);
+         for (k, inst) in blk.insts.iter().enumerate() {
+             if deferred[k] {
+@@ -2772,6 +2782,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     fn stack_operands(op: &Op) -> (Vec<V>, bool) {
+         match op {
+             Op::Copy(a) | Op::Un(_, a) => (vec![*a], true),
++            Op::X87Round24 { value, .. } => (vec![*value], false),
+             Op::Bin(_, a, b) => (vec![*a, *b], true),
+             Op::Select { cond, t, f } => (vec![*t, *f, *cond], true),
+             // The value is read after the address checks.
+diff --git a/crates/wwt/src/codegen/x87.rs b/crates/wwt/src/codegen/x87.rs
+index a1fa365..a8dba92 100644
+--- a/crates/wwt/src/codegen/x87.rs
++++ b/crates/wwt/src/codegen/x87.rs
+@@ -3,7 +3,7 @@
+ 
+ use super::{F_X87, FnGen, memarg};
+ use crate::abi::cpu;
+-use crate::ir::{V, X87BinaryInput};
++use crate::ir::{BinOp, Block, FPU_CW, Op, UnOp, V, X87BinaryInput};
+ use wasm_encoder::{BlockType, Instruction as W, ValType};
+ 
+ const BIAS64: i32 = 16383 - 1023;
+@@ -52,6 +52,69 @@ impl FnGen<'_, '_> {
+         }
+     }
+ 
++    pub(super) fn x87_prepare_block(&mut self, block: &Block) {
++        self.x87_grid.clear();
++        self.x87_pc24_cached = false;
++        self.x87_cw_stable = false;
++        let rounds = block.insts.iter().filter(|inst| matches!(inst.op, Op::X87Round24 { .. }));
++        let mut rounds = rounds.take(2);
++        if rounds.next().is_none() {
++            return;
++        }
++
++        // x87 operations retain their individual rounding points. In a
++        // dot product using m32 operands, each product and partial sum is
++        // still a multiple of at least 2^-298. A finite nonzero result
++        // therefore cannot take the binary64 subnormal path.
++        self.x87_cw_stable = rounds.next().is_some()
++            && !block.insts.iter().any(|inst| inst.dst == Some(FPU_CW));
++        for inst in &block.insts {
++            let Some(dst) = inst.dst else { continue };
++            if self.def_block[dst as usize] != self.cur_block {
++                continue;
++            }
++            let exponent = match inst.op {
++                Op::Un(UnOp::F64PromoteF32, _) => Some(-149),
++                Op::Copy(value) | Op::X87Round24 { value, .. }
++                | Op::Un(UnOp::F64Neg | UnOp::F64Abs, value) => {
++                    self.x87_grid.get(&value).copied()
++                }
++                Op::Bin(op @ (BinOp::F64Add | BinOp::F64Sub | BinOp::F64Mul), a, b) => {
++                    self.x87_grid.get(&a).zip(self.x87_grid.get(&b)).map(|(&a, &b)| {
++                        if op == BinOp::F64Mul { a + b } else { a.min(b) }
++                    })
++                }
++                _ => None,
++            };
++            if let Some(exponent) = exponent.filter(|&exponent| exponent >= -1022) {
++                self.x87_grid.insert(dst, exponent);
++            }
++        }
++    }
++
++    fn x87_pc24(&mut self, cw: V) {
++        if !self.x87_cw_stable || cw != FPU_CW {
++            self.get(cw);
++            self.x87_emit([W::I32Const(0x0300), W::I32And, W::I32Eqz]);
++            return;
++        }
++        let local = match self.x87_pc24_local {
++            Some(local) => local,
++            None => {
++                let local = self.new_local(ValType::I32);
++                self.x87_pc24_local = Some(local);
++                local
++            }
++        };
++        if self.x87_pc24_cached {
++            self.emit(W::LocalGet(local));
++        } else {
++            self.get(cw);
++            self.x87_emit([W::I32Const(0x0300), W::I32And, W::I32Eqz, W::LocalTee(local)]);
++            self.x87_pc24_cached = true;
++        }
++    }
++
+     /// Keep the rounding for PC=24 while avoiding all exponent and denormal
+     /// work at other precisions. The normal PC=24 path uses a fixed shift.
+     pub(super) fn x87_relaxed_round24(&mut self, value: V, cw: V) {
+@@ -63,17 +126,34 @@ impl FnGen<'_, '_> {
+         let result = BlockType::Result(ValType::I64);
+         self.get(value);
+         self.x87_emit([W::I64ReinterpretF64, W::LocalSet(bits)]);
+-        self.get(cw);
++        self.x87_pc24(cw);
++        self.emit(W::If(result));
++        self.x87_emit([W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And]);
++        let bounded = self.x87_grid.contains_key(&value);
++        if bounded {
++            self.x87_emit([W::I64Const(INFINITY), W::I64LeU]);
++        } else {
++            self.x87_emit([
++                W::I64Const(MIN_NORMAL), W::I64Sub,
++                W::I64Const(INFINITY - MIN_NORMAL), W::I64LeU,
++            ]);
++        }
+         self.x87_emit([
+-            W::I32Const(0x0300), W::I32And, W::I32Eqz, W::If(result),
+-            // One unsigned range check covers normal values and infinities.
+-            W::LocalGet(bits), W::I64Const(i64::MAX), W::I64And,
+-            W::I64Const(MIN_NORMAL), W::I64Sub,
+-            W::I64Const(INFINITY - MIN_NORMAL), W::I64LeU, W::If(result),
++            W::If(result),
+             W::LocalGet(bits), W::LocalGet(bits), W::I64Const(SHIFT), W::I64ShrU,
+             W::I64Const(1), W::I64And, W::I64Add,
+             W::I64Const((1 << (SHIFT - 1)) - 1), W::I64Add,
+             W::I64Const(-1i64 << SHIFT), W::I64And,
++        ]);
++        if bounded {
++            // Zero rounds to the same signed zero. Preserve NaN bits.
++            self.x87_emit([
++                W::Else, W::LocalGet(bits), W::End,
++                W::Else, W::LocalGet(bits), W::End, W::F64ReinterpretI64,
++            ]);
++            return;
++        }
++        self.x87_emit([
+             W::Else,
+             // Subnormals have fewer than 24 significant bits when
+             // 40 - clz(magnitude) is nonpositive. NaNs retain their payload.

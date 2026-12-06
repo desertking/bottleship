@@ -99,8 +99,8 @@ export class DepthManager {
     /**
      * Get depth texture format
      */
-    getDepthFormat(): GPUTextureFormat {
-        return this.depthFormat;
+    getDepthFormat(target?: DirectDrawSurfaceState): GPUTextureFormat {
+        return target?.gpuDepthFormat ?? this.depthFormat;
     }
 
     /**
@@ -133,13 +133,14 @@ export class DepthManager {
     ensureDepthForTarget(target: DirectDrawSurfaceState): boolean {
         const surfacePtr = this.depthKeyFor(target);
         const entry = this.depthBySurface.get(surfacePtr);
+        const format = this.getDepthFormat(target);
 
         // Check if existing entry matches required size and format
         if (
             entry &&
             entry.width === target.width &&
             entry.height === target.height &&
-            entry.format === this.depthFormat &&
+            entry.format === format &&
             entry.sampleCount === this.sampleCount
         ) {
             return false; // Already exists and matches
@@ -162,7 +163,7 @@ export class DepthManager {
         // MUST match the color attachment + pipeline sampleCount (WebGPU rejects a mismatch).
         const depthTexture = this.device.createTexture({
             size: [target.width, target.height],
-            format: this.depthFormat,
+            format,
             sampleCount: this.sampleCount,
             usage,
         });
@@ -174,7 +175,7 @@ export class DepthManager {
             view: depthView,
             width: target.width,
             height: target.height,
-            format: this.depthFormat,
+            format,
             sampleCount: this.sampleCount,
             frameDirty: false, // New texture starts clean
             // New depth/stencil attachments must not be loaded before first clear/write.
@@ -286,8 +287,6 @@ export class DepthManager {
             view: entry.view,
             depthLoadOp: effectiveDepthLoadOp,
             depthStoreOp: storeOp,
-            stencilLoadOp: effectiveStencilLoadOp,
-            stencilStoreOp: storeOp,
         };
 
         if (effectiveDepthLoadOp === "clear") {
@@ -297,7 +296,12 @@ export class DepthManager {
             attachment.depthClearValue = clearValue;
         }
 
-        if (effectiveStencilLoadOp === "clear") {
+        if (entry.format.includes("stencil")) {
+            attachment.stencilLoadOp = effectiveStencilLoadOp;
+            attachment.stencilStoreOp = storeOp;
+        }
+
+        if (attachment.stencilLoadOp === "clear") {
             const clearValue = stencilClearValue !== undefined && !isNaN(stencilClearValue)
                 ? stencilClearValue
                 : (entry.lastClearStencil !== undefined ? entry.lastClearStencil : 0);

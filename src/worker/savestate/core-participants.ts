@@ -1,5 +1,6 @@
 import { System } from '../core/system';
-import { loadedHleModules } from '../core/hle-module-images';
+import { dispatchFrameSavestates } from '../core/thunking/callback-resume';
+import { loadedHleModules, restoreHleImageExportIndexes } from '../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { TimeService, type ClockState } from '../runtime/time';
 import type { AddressSpace, RegionEntry } from '../core/memory/address-space';
@@ -7,11 +8,10 @@ import type { TimerWheel } from '../core/scheduler/timer-wheel';
 import type { ThunkDispatcher } from '../core/thunking/thunk-dispatcher';
 import type { CallbackManager } from '../core/thunking/callback-manager';
 import { hypercallDataManager, type HypercallState } from '../core/cpu/hypercall-data';
-import { cpuViews } from '../core/cpu/cpu-views';
 import { ThreadState, WaitReason, type KernelEventObject, type KernelMutexObject, type KernelSemaphoreObject, type KernelThreadObject } from '../core/scheduler/types';
 import { THREAD_FIELDS, type SchedulerState } from '../core/scheduler/scheduler';
 import type { ResourceProviderState } from '../core/resources/system-resource-provider';
-import type { MemoryManagerState } from '../core/process';
+import type { MemoryManagerState, Process } from '../core/process';
 import type { ThunkGeneratorState, ThunkStub } from '../core/thunking/thunk-generator';
 import { captureKernel32Memory, restoreKernel32Memory, type Kernel32MemoryState } from '../modules/kernel32/memory';
 import { pickSaved, savestateParticipants, schemaHash, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
@@ -20,6 +20,7 @@ import { CPU_FIELDS, captureCpu, restoreCpu, type V86Cpu } from './participants/
 import { MODULE_IMAGES_SCHEMA, moduleImagesHooks } from './participants/module-images';
 import { CaptureRefusal, objectCodecs } from './object-codecs';
 import { registerKernel32Participant } from '../modules/kernel32/savestate';
+import { clearGetProcAddressCache } from '../modules/kernel32/module/module';
 import { captureFileMappings, restoreFileMappings, type FileMappingState } from '../modules/kernel32/file-io';
 import { registerUser32Participants } from '../modules/user32/savestate';
 import { registerGdi32Participants } from '../modules/gdi32/savestate';
@@ -163,7 +164,8 @@ const SCHEMAS = {
     scheduler: { state: stateKeys<SchedulerState>({ threads: true, currentThreadId: true, nextThreadId: true, mainThreadId: true, runQueue: true, bootstrapUntilFirstWait: true, tlsSlots: true, nextTlsIndex: true, criticalSectionOwners: true, csLockSemaphores: true, stackPool: true, stackBytesPooled: true, stackBytesReserved: true, ownedStackBases: true, mainStack: true, threadExitStubAddr: true, apcDispatchStub: true, apcDispatchGeneration: true, alertedWaitResults: true, reapQueue: true, reapRetryQueue: true, teb: true, sync: true, dllNotify: true, threadStartStubAddr: true }), thread: THREAD_FIELDS },
     timerWheel: stateKeys<ReturnType<TimerWheel['captureState']>>({ nextId: true, entries: true }),
     dispatcher: {
-        state: stateKeys<ReturnType<ThunkDispatcher['captureState']>>({ wbufTail: true, asyncEpoch: true, uef: true, callbacks: true }),
+        state: stateKeys<ReturnType<ThunkDispatcher['captureState']>>({ wbufTail: true, asyncEpoch: true, uef: true, veh: true, callbacks: true }),
+        veh: { nextHandle: 'number', entries: ['handle', 'handler'] },
         callbacks: stateKeys<ReturnType<CallbackManager['captureState']>>({ nextCallbackId: true, nextFrameId: true, stubs: true }),
     },
     cpu: CPU_FIELDS,
@@ -175,7 +177,37 @@ interface SavedResources extends ResourceProviderState {
 
 const schema = (v: unknown) => v as SaveValue;
 
-export function registerCoreParticipants(): void {
+interface SavedChildInvocation {
+  cwd: string;
+  executable: string;
+  args: string;
+  commandLine: string | null;
+  environment: [string, string][];
+}
+
+export function registerChildWorkingDirectory(process: Process): void {
+    const system = System.getInstance();
+    // File objects are reopened by resources (order 10), using the saved invocation.
+    savestateParticipants.add({
+      id: 'child-working-directory', version: 2, order: 9,
+      schema: stateKeys<SavedChildInvocation>({ cwd: true, executable: true, args: true, commandLine: true, environment: true }),
+      capture: () => ({
+        cwd: system.fileSystem.currentDir, executable: system.executablePath,
+        args: system.executableArgs, commandLine: system.executableCommandLine,
+        environment: [...process.environment],
+      }),
+      restore: value => {
+        const state = value as unknown as SavedChildInvocation;
+        system.fileSystem.currentDir = state.cwd;
+        system.executablePath = state.executable;
+        system.executableArgs = state.args;
+        system.executableCommandLine = state.commandLine;
+        process.environment = new Map(state.environment);
+      },
+    });
+}
+
+export function registerCoreParticipants(childExecutable?: string): void {
     for (const [module, reason] of Object.entries(STATELESS_MODULES)) savestateParticipants.stateless(module, reason);
     savestateParticipants.add({
         id: 'mscoree', version: 1, order: 75, covers: ['mscoree'], schema: null,
@@ -201,9 +233,8 @@ export function registerCoreParticipants(): void {
         restore: (s) => {
             const p = process();
             p.addressSpace.restoreState(as(s));
-            if (p.v86 instanceof WwtEmulator) {
-                p.pageTableManager?.rebuildWriteMap(p.addressSpace.getFastWritableRanges());
-            }
+            p.pageTableManager?.adoptRestoredPaging(p.v86 instanceof WwtEmulator ? p.v86.cpu : undefined);
+            p.pageTableManager?.rebuildWriteMap(p.addressSpace.getFastWritableRanges());
         },
     });
     savestateParticipants.add({
@@ -221,9 +252,14 @@ export function registerCoreParticipants(): void {
     savestateParticipants.add({
         id: 'thunk-generator', version: 1, order: 5, schema: schema(SCHEMAS.thunkGenerator),
         capture: () => save(process().thunkGenerator.captureState()),
-        restore: (s) => process().thunkGenerator.restoreState(as<ThunkGeneratorState>(s)),
+        restore: (s) => {
+            const p = process();
+            if (!p.dispatcher.restoreThunkLayout(as<ThunkGeneratorState>(s))) return;
+            restoreHleImageExportIndexes(p);
+            clearGetProcAddressCache();
+        },
     });
-    const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader }));
+    const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader, childExecutable }));
     savestateParticipants.add({
         id: 'module-images', version: 2, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
         capture: (ctx) => refusing('module images', () => moduleImages.capture(ctx)),
@@ -266,7 +302,12 @@ export function registerCoreParticipants(): void {
     // including allocator-owned expansion/FLS blocks. Older guest layouts are incompatible.
     // v5/v6: transient anti-starvation and wait-boost fields on Thread; the saved record is unchanged.
     savestateParticipants.add({
-        id: 'scheduler', version: 6, order: 20, schema: schema(SCHEMAS.scheduler),
+        id: 'scheduler', version: 7, order: 20, schema: schema(SCHEMAS.scheduler),
+        migrations: {
+            4: { schemaHash: 'fdd4fb1af912be88', migrate: state => state },
+            5: { schemaHash: '6e63a2c8bf374ef0', migrate: state => state },
+            6: { schemaHash: 'b9dd925ec6c3f638', migrate: state => state },
+        },
         capture: (ctx) => {
             const state = refusing('scheduler', () => System.getInstance().scheduler.captureState((o, w) => ctx.ref(o, w)));
             refusing('scheduler', () => rewindRestartableParks(state, ctx));
@@ -280,10 +321,26 @@ export function registerCoreParticipants(): void {
         restore: (s) => System.getInstance().scheduler.timerWheel.restoreState(as<{ nextId: number; entries: number[][] }>(s)),
     });
     savestateParticipants.add({
-        id: 'dispatcher', version: 1, order: 90, schema: schema(SCHEMAS.dispatcher),
+        id: 'dispatcher', version: 2, order: 90, schema: schema(SCHEMAS.dispatcher),
+        migrations: {
+            1: {
+                schemaHash: '88687a30dd0036f2',
+                migrate: state => ({ ...(state as Record<string, SaveValue>), veh: { nextHandle: 1, entries: [] } }),
+            },
+        },
         capture: () => save(refusing('dispatcher', () => process().dispatcher.captureState())),
         restore: (s) => process().dispatcher.restoreState(as(s)),
     });
+    if (dispatchFrameSavestates()) {
+        savestateParticipants.add({
+            id: 'callback-frames', version: 1, order: 91,
+            schema: { frames: ['calleeSaved', 'calleeSavedValid', 'callbackId', 'espEntry', 'expectedPostEsp', 'frameId', 'returnAddr', 'slot', 'source', 'threadId', 'thunkCleanup'],
+                callbacks: ['args', 'callbackAddress', 'callerCleanup', 'espBeforeInvoke', 'frameId', 'id', 'isCdecl', 'ownerThreadId', 'resume', 'source', 'stubId', 'syntheticReturnEip', 'thunkContext'],
+                state: ['callbacks', 'frameWriteIdx', 'frames', 'stack'] },
+            capture: () => save(refusing('callback-frames', () => process().dispatcher.callbackManager.captureInFlight())),
+            restore: (s) => process().dispatcher.callbackManager.restoreInFlight(as(s)),
+        });
+    }
     savestateParticipants.add({
         id: 'loaded-modules', version: 1, order: 98, schema: { modules: ['name'] },
         capture: () => touchedModules().sort(),
@@ -292,7 +349,13 @@ export function registerCoreParticipants(): void {
     const engine = System.getInstance().process?.v86;
     if (engine instanceof WwtEmulator) {
         savestateParticipants.add({
-            id: 'cpu', version: 2, order: 99, schema: { logical: ['format', 'memorySize', 'registers'] },
+            id: 'cpu', version: 3, order: 99, schema: { format: 'wwt-i386-2', logical: ['format', 'memorySize', 'registers', 'tsc'] },
+            migrations: {
+                2: {
+                    schemaHash: schemaHash({ logical: ['format', 'memorySize', 'registers'] }),
+                    migrate: (s) => engine.cpu.migrateRegisterSnapshot(s),
+                },
+            },
             capture: (ctx) => engine.cpu.saveRegisters(ctx.cpuOverride()),
             verify: (s) => { engine.cpu.validateRegisterSnapshot(s); },
             restore: (s) => engine.cpu.restoreRegisters(s),
@@ -301,15 +364,7 @@ export function registerCoreParticipants(): void {
         savestateParticipants.add({
             id: 'cpu', version: 1, order: 99, schema: schema(SCHEMAS.cpu),
             capture: (ctx) => captureCpu(v86Cpu(), ctx.cpuOverride()),
-            restore: (s) => {
-                const cpu = v86Cpu();
-                restoreCpu(cpu, s);
-                const { addressSpace, pageTableManager } = process();
-                if (pageTableManager) {
-                    pageTableManager.syncPagingFromCr0(cpuViews(cpu).cr[0]!);
-                    pageTableManager.rebuildWriteMap(addressSpace.getFastWritableRanges());
-                }
-            },
+            restore: (s) => restoreCpu(v86Cpu(), s),
         });
     }
 }

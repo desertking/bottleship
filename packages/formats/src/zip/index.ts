@@ -10,8 +10,12 @@ import { AudioMemberDecoder, planAudio, type AudioPlan } from './audio-member';
 export { WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, encodeBlockIndex, decodeBlockIndex } from './block-index';
 export type { ZipBlockMap, BlockIndexRow, WgbBlockIndexRef } from './block-index';
 export { inflateRawBlock, deflateRawBlock, BLOCK_STREAM_END } from './block-codec';
-export { WGB_AUDIO_INDEX_ENTRY, WGB_AUDIO_INDEX_VERSION, WGB_AUDIO_METHOD, audioUnitEnd } from './audio-index';
-export type { WgbAudioIndexRef } from './audio-index';
+export {
+    WGB_AUDIO_INDEX_ENTRY, WGB_AUDIO_INDEX_VERSION, WGB_AUDIO_METHOD, WGB_AUDIO_CODEC_VORBIS,
+    encodeAudioIndex, decodeAudioIndex, validAudioRow, audioBlockAlign, audioHeadBytes, audioChunkAt, audioChunkRange, audioUnitEnd,
+} from './audio-index';
+export type { ZipAudioMap, AudioIndexRow, WgbAudioIndexRef } from './audio-index';
+export { AudioMemberDecoder } from './audio-member';
 export { dosDateTimeToUnix, unixToDosDateTime, wallClockToInstant, instantToWallClock } from './dos-time';
 
 // Synchronous inflate — usable where DecompressionStream is not (guest traps).
@@ -294,7 +298,6 @@ export class SyncAccessHandleSource implements ZipSource {
 export class ZipArchive {
     private source: ZipSource;
     private entries: Map<string, ZipEntry> = new Map();
-    private readonly duplicateNames = new Set<string>();
     private localDataOffsets: Map<string, number> = new Map();
     /**
      * Byte offset of the actual ZIP data from the start of the source. Non-zero for a
@@ -321,8 +324,6 @@ export class ZipArchive {
     getEntry(name: string): ZipEntry | undefined {
         return this.entries.get(name);
     }
-
-    hasDuplicateEntry(name: string): boolean { return this.duplicateNames.has(name); }
 
     listEntries(): ZipEntry[] {
         return Array.from(this.entries.values());
@@ -426,8 +427,6 @@ export class ZipArchive {
     }
 
     private parseCentralDirectory(cd: Uint8Array): void {
-        this.duplicateNames.clear();
-        const encounteredNames = new Set<string>();
         const view = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
         const decoderUtf8 = new TextDecoder("utf-8");
         let offset = 0;
@@ -473,8 +472,6 @@ export class ZipArchive {
             const name = (flags & 0x0800) ? decoderUtf8.decode(nameBytes) : decoderUtf8.decode(nameBytes);
             const isDirectory = name.endsWith("/");
 
-            if (encounteredNames.has(name)) this.duplicateNames.add(name);
-            encounteredNames.add(name);
             this.entries.set(name, {
                 name,
                 compressedSize,

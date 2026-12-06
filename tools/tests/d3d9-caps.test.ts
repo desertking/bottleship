@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
+import { createTextureRequirementExports } from "../../src/worker/modules/d3dx9/texture-requirements";
+import { devices } from "../../src/worker/modules/d3d9/shared-state";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { writeDeviceCaps9 } from "../../src/worker/modules/d3d9/caps";
 import { writeDeviceCaps8 } from "../../src/worker/modules/d3d8/caps";
@@ -110,6 +113,33 @@ describe("D3DCAPS9 shader capability patch", () => {
         expect(caps.getUint32(88, true)).toBe(1024);
         expect(caps.getUint32(92, true)).toBe(1024);
         expect(caps.getUint32(104, true)).toBe(1024);
+    });
+
+    test("D3DX uses the advertised WGB texture limit and treats zero dimensions as one", () => {
+        const config = EmulatorConfig.getInstance();
+        const device = 0x300;
+        setD3D9WebGpuCapabilityLimits({ maxTextureDimension2D: 8192, maxTextureDimension3D: 256 });
+        config.applyFromManifest({
+            formatVersion: 2, name: "test", entrypoint: "rom/test.exe",
+            emulator: { d3dCaps: { dwMaxTextureWidth: 4096, dwMaxTextureHeight: 4096 } },
+        });
+        devices.set(device, {} as never);
+        try {
+            expect(readPatchedCaps().getUint32(88, true)).toBe(4096);
+            const memory = new Uint8Array(0x1000);
+            const view = new DataView(memory.buffer);
+            Mem.bind(() => memory);
+            view.setUint32(0x200, 0, true);
+            view.setUint32(0x204, 5000, true);
+            const check = createTextureRequirementExports().D3DXCheckTextureRequirements;
+            expect(check({} as never, memory, [device, 0x200, 0x204, 0, 0, 0, 1])).toBe(0);
+            expect(view.getUint32(0x200, true)).toBe(1);
+            expect(view.getUint32(0x204, true)).toBe(4096);
+        } finally {
+            devices.delete(device);
+            config.reset();
+        }
+        expect(readPatchedCaps().getUint32(88, true)).toBe(8192);
     });
 
     test("does not advertise unsupported fixed-function or declaration paths", () => {

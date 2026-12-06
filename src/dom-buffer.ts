@@ -7,6 +7,10 @@
  * `createImageData` accept only `ArrayBuffer`-backed views, explicitly
  * excluding `SharedArrayBuffer`.
  *
+ * WWT guest memory can be SharedArrayBuffer-backed. Browser APIs that reject
+ * shared memory need an ordinary copy of the requested bytes. Other sinks
+ * have separate adapters for their runtime contracts.
+ *
  * Keep these casts localized to the DOM boundary; do not widen them into
  * general `any` usage.
  */
@@ -17,10 +21,8 @@ export function asBufferSource(v: ArrayBufferView): BufferSource {
   return new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
 }
 
-export const asBlobPart = (v: ArrayBufferView): BlobPart =>
-  v.buffer instanceof ArrayBuffer
-    ? asBufferSource(v)
-    : new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
+/** The Blob constructor requires an ArrayBuffer-backed view. */
+export const asBlobPart = (v: ArrayBufferView): BlobPart => asBufferSource(v);
 
 export const asWriteChunk = (v: ArrayBufferView): FileSystemWriteChunkType =>
   v as unknown as FileSystemWriteChunkType;

@@ -20,6 +20,7 @@ import { sehOnCatchCompletion, dispatchCxxException, recordSehUnwindTrace } from
 import { JMP_REL8, JMP_LOOP, HLT } from './thunk-constants';
 import { parseStdcallCleanup, normalizeApiName } from './thunk-utils';
 import { BusyWaitDetector } from './busy-wait-detector';
+import { PollKind, PollSpinDetector } from './poll-spin-detector';
 import { WinApiCallRing } from './winapi-call-ring';
 import { dumpExceptionContext } from './exception-context-dumper';
 import { guardStackWrite } from '../memory/stack-write-guard';
@@ -32,6 +33,7 @@ import {
 } from './unimplemented-return';
 import { thunkChecksumManager } from '../memory/thunk-checksum';
 import { invalidateGuestCode } from '../memory/guest-code';
+import { writeBufRunOf, type WriteBufRunConsumer } from './wbuf-run';
 import { hypercallDataManager } from '../cpu/hypercall-data';
 import { preemptionManager } from '../cpu/preemption-manager';
 import {
@@ -55,9 +57,11 @@ import { apiBreaks as harnessApiBreaks } from '../../harness/api-breaks';
 import { memWriteTrap } from '../memory/mem-write-trap';
 import {
     SEH_SCRATCH_LAYOUT,
+    VEH_STUB_OFFSET,
     EH3_FILTER_CTX_LAYOUT,
     SEH_FRAME_LIST_MAX,
 } from './seh-layout';
+import { VectoredExceptions } from './vectored-exceptions';
 import { type SehFrameSnapshot } from '../tools/seh-postmortem';
 
 export interface X86Context {
@@ -84,13 +88,22 @@ export type ThunkImplementation = (
  * Return `null` to decline (the JS thunk runs instead) or `undefined` to signal that a
  * context switch has been arranged.
  */
-export type FastPathImplementation = (
+export type FastPathImplementation = ((
     esp: number,
     dataView: DataView,
     mem8: Uint8Array,
     mem32: Uint32Array,
     cpu: any,
-) => number | null | undefined;
+) => number | null | undefined) & { win32Args?: number };
+
+export type Win32FastPath = (
+    esp: number, view: DataView, mem: Uint8Array,
+) => number | null;
+
+/** True when an API's output would overwrite the live RET address. */
+export function overlapsThunkReturn(esp: number, address: number, size: number): boolean {
+    return address < esp + 4 && address + size > esp;
+}
 
 /**
  * The dispatcher as an HLE module's `registerFastPath*` entry point sees it.
@@ -107,7 +120,7 @@ export interface FastPathRegistrar {
         dllName: string,
         functionName: string,
         impl: FastPathImplementation,
-        options?: { trivial?: boolean },
+        options?: { trivial?: boolean; poll?: PollKind },
     ): void;
 }
 
@@ -323,6 +336,8 @@ interface SehDispatchContext {
     access?: { thunkEsp: number; returnAddr: number };
     /** The same bounded dispatch owns the UEF call and its return. */
     awaitingUef?: boolean;
+    veh?: { handles: number[]; index: number };
+    awaitingVeh?: boolean;
     /** For 'cxx': what the throw carried, so an exhausted x86 chain can still be
      *  re-walked in JS for a catch the native handlers could not serve. */
     cxx?: { pObj: number; pThrow: number; cleanupBytes: number; throwEsp: number; returnAddr: number };
@@ -466,6 +481,8 @@ export class ThunkDispatcher {
     // Trivial fast-path flag: 1 = skip scheduler boundary (state-setting thunks like SetRenderState).
     // Boundary still fires every TRIVIAL_BOUNDARY_INTERVAL calls or on Draw*/async thunks.
     private trivialFastPathTable: Uint8Array = new Uint8Array(MAX_THUNK_ID);
+    private pollFastPathTable: Uint8Array = new Uint8Array(MAX_THUNK_ID);
+    private pollSpin = new PollSpinDetector();
     private fastPathSinceLastBoundary = 0;
 
     // --- Tier-0 Write-Buffer Tables (parallel to fastPathTable) ---
@@ -478,6 +495,11 @@ export class ThunkDispatcher {
     private writeBufBarrierTable: Uint8Array = new Uint8Array(MAX_THUNK_ID);
     private writeBufPairRuns: WriteBufPairRunRegistration[] = [];
     private writeBufPairRunByFirst: Array<WriteBufPairRunBinding[] | null> = new Array(MAX_THUNK_ID).fill(null);
+    private readonly writeBufRunTables: { owners: Array<WriteBufRunConsumer | null>; ops: Uint8Array; argCounts: Uint8Array } = {
+        owners: new Array(MAX_THUNK_ID).fill(null),
+        ops: new Uint8Array(MAX_THUNK_ID),
+        argCounts: this.writeBufArgCountTable,
+    };
     // Write-buffer ring addresses (populated from thunkMemoryManager regions)
     private writeBufControlAddr = 0;
     private writeBufDataBase = 0;
@@ -571,7 +593,7 @@ export class ThunkDispatcher {
 
     // Pending registrations for stubs that aren't created yet
     private pendingRegistrations: Map<string, { impl: ThunkImplementation; dllName: string; functionName: string }> = new Map();
-    private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean }> = new Map();
+    private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean; poll?: PollKind }> = new Map();
     private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; ownerDisarm?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
@@ -645,6 +667,7 @@ export class ThunkDispatcher {
     private sehStackTop = 0;
     private sehDispatchStack: SehDispatchContext[] = [];
     private sehDispatchGeneration = 0;
+    readonly vectoredExceptions = new VectoredExceptions();
     private sehRuntimePinned = false;
     /** Thread that took the SEH pin — the pin must be released on IT, not on whoever is
      *  current when the dispatch unwinds. */
@@ -1090,6 +1113,9 @@ export class ThunkDispatcher {
         this.recordShadowStackAtEntry(functionId, espAtEntry);
         this.boundaryKind = ThunkBoundaryKind.THUNK_STUB;
         this.boundaryCleanup = cleanupBytes;
+        const pollKind = this.pollFastPathTable[functionId];
+        if (pollKind === PollKind.None) this.pollSpin.other();
+        else if (pollKind !== PollKind.Neutral) this.notePollFastPath(pollKind, cpu);
 
         // Deferred boundary: trivial state-setting thunks skip the scheduler boundary
         // unless we've accumulated enough calls. Draw* and async thunks always notify.
@@ -1098,6 +1124,14 @@ export class ThunkDispatcher {
         }
         this.fastPathSinceLastBoundary = 0;
         this.notifySchedulerBoundary(cpu);
+    }
+
+    private notePollFastPath(kind: number, cpu: any): void {
+        if (!this.pollSpin.poll(readRetiredInsns(cpu))) return;
+        if ((globalThis as { __noPollSpinYield?: boolean }).__noPollSpinYield) return;
+        if (this.ensureScheduler().yieldForPollSpin(kind === PollKind.WallClock)) {
+            preemptionManager.requestImmediateExit();
+        }
     }
 
     /**
@@ -1528,6 +1562,26 @@ export class ThunkDispatcher {
         return out;
     }
 
+    private trapBarrier: ((functionId: number, ringPending: boolean) => void) | null = null;
+
+    setTrapBarrier(barrier: ((functionId: number, ringPending: boolean) => void) | null): void {
+        this.trapBarrier = barrier;
+    }
+
+    private runTrapBarrier(functionId: number): void {
+        const mem32 = this.cachedMem32;
+        const headWordIdx = this.writeBufControlAddr >> 2;
+        let ringPending = false;
+        if (this.writeBufControlAddr !== 0) {
+            if (!mem32 || headWordIdx >= mem32.length) ringPending = true;
+            else {
+                const head = mem32[headWordIdx]!;
+                ringPending = head !== 0 && head !== this.wbufTail;
+            }
+        }
+        this.trapBarrier!(functionId, ringPending);
+    }
+
     wbufDeferring(): boolean {
         return (globalThis as { __wbufDefer?: boolean }).__wbufDefer === true && this.writeBufCapacity > 0
             && !this.wbufSplitting();
@@ -1595,8 +1649,15 @@ export class ThunkDispatcher {
         return id;
     }
 
-    private bindQueuePayloadHandler(id: number, handler: WriteBufHandler): void {
+    private setWriteBufHandler(id: number, handler: WriteBufHandler): void {
         this.writeBufHandlerTable[id] = handler;
+        const run = writeBufRunOf(handler);
+        this.writeBufRunTables.owners[id] = run ? run.consumer : null;
+        this.writeBufRunTables.ops[id] = run ? run.op : 0;
+    }
+
+    private bindQueuePayloadHandler(id: number, handler: WriteBufHandler): void {
+        this.setWriteBufHandler(id, handler);
         this.writeBufArgCountTable[id] = WBUF_ARG_PAYLOAD;
         // A recorded call may read state the ring set around it: the coalescer must not merge
         // two setters across it (the front applied them one trap at a time).
@@ -1632,7 +1693,12 @@ export class ThunkDispatcher {
         q32[w + 3] = h2 >>> 0;
         q32[w + 4] = h3 >>> 0;
         q32[w + 5] = byteCount >>> 0;
-        if (headBytes > 0) this.wbufQueueU8!.set(src.subarray(srcOffset, srcOffset + headBytes), this.wbufQueueEnd + 24);
+        if (headBytes > 64) this.wbufQueueU8!.set(src.subarray(srcOffset, srcOffset + headBytes), this.wbufQueueEnd + 24);
+        else if (headBytes > 0) {
+            const q8 = this.wbufQueueU8!;
+            const at = this.wbufQueueEnd + 24;
+            for (let i = 0; i < headBytes; i++) q8[at + i] = src[srcOffset + i]!;
+        }
         if (tail !== null) this.wbufQueueU8!.set(tail, this.wbufQueueEnd + 24 + headBytes);
         this.wbufQueueEnd += stride;
         this.wbufDeferStats.enqueuedCalls++;
@@ -1646,7 +1712,7 @@ export class ThunkDispatcher {
         const sep = key.indexOf(":");
         id = this.findStubsByName(key.slice(0, sep), key.slice(sep + 1))[0]?.functionId ?? 0;
         if (id > 0 && id < MAX_THUNK_ID) {
-            this.writeBufHandlerTable[id] = reg.handler;
+            this.setWriteBufHandler(id, reg.handler);
             this.writeBufArgCountTable[id] = reg.argCount;
             this.wbufQueueOnly[id] = 1;
             this.noteWriteBufTransportSafety(id, reg.dllName);
@@ -1768,28 +1834,66 @@ export class ThunkDispatcher {
     private appendRingBytes(base: number, from: number, to: number): void {
         const bytes = to - from;
         this.ensureWbufQueue(this.wbufQueueEnd + bytes);
-        this.wbufQueueU8!.set(this.cachedMem8!.subarray(base + from, base + to), this.wbufQueueEnd);
+        const src = toPlainGuestMemory(this.cachedMem8!);
+        const dst = this.wbufQueueU8!;
+        const at = this.wbufQueueEnd;
+        if (bytes <= 64) {
+            const lo = base + from;
+            for (let i = 0; i < bytes; i++) dst[at + i] = src[lo + i]!;
+        } else {
+            dst.set(src.subarray(base + from, base + to), at);
+        }
         this.wbufQueueEnd += bytes;
         this.wbufDeferStats.transports++;
         this.wbufDeferStats.bytesQueued += bytes;
         if (this.wbufQueueEnd > this.wbufDeferStats.peakQueueBytes) this.wbufDeferStats.peakQueueBytes = this.wbufQueueEnd;
     }
 
-    captureState(): { wbufTail: number; asyncEpoch: number; uef: number; callbacks: ReturnType<CallbackManager['captureState']> } {
+    captureState(): { wbufTail: number; asyncEpoch: number; uef: number; veh: ReturnType<VectoredExceptions['captureState']>; callbacks: ReturnType<CallbackManager['captureState']> } {
         if (this.writeBufferPendingBytes() > 0) throw new Error('dispatcher: write-buffer entries are not flushed');
         if (this.activeAsyncThunks.size > 0 && [...this.activeAsyncThunks.values()].some(i => i.restartable?.() !== true)) {
             throw new Error('dispatcher: a thread waits on host work');
         }
         if (this.pendingAsyncRestores.length > 0 || this.sehDispatchStack.length > 0) throw new Error('dispatcher: not at a safe point');
-        return { wbufTail: this.wbufTail, asyncEpoch: this.asyncEpoch, uef: this.unhandledExceptionFilterAddr, callbacks: this.callbackManager.captureState() };
+        return { wbufTail: this.wbufTail, asyncEpoch: this.asyncEpoch, uef: this.unhandledExceptionFilterAddr, veh: this.vectoredExceptions.captureState(), callbacks: this.callbackManager.captureState() };
     }
 
-    restoreState(state: { wbufTail: number; asyncEpoch: number; uef: number; callbacks: ReturnType<CallbackManager['captureState']> }): void {
+    restoreThunkLayout(state: Parameters<ThunkGenerator['restoreState']>[0]): boolean {
+        const old = this.thunkGenerator.getAllStubs();
+        const moved = old.some((stub, i) => {
+            const saved = state.stubs[i];
+            return saved?.functionId !== stub.functionId || saved.address !== stub.address ||
+                saved.dllName !== stub.dllName || saved.functionName !== stub.functionName;
+        });
+        if (!moved) {
+            this.thunkGenerator.restoreState(state);
+            return false;
+        }
+        const windowProcedures = old.filter(stub => this.wndProcThunkFlags[stub.functionId]);
+        for (const { functionId, dllName, functionName } of old) {
+            const impl = this.dispatchTable[functionId];
+            if (!impl) continue;
+            const key = `${dllName}:${functionName}`.toLowerCase();
+            if (!this.pendingRegistrations.has(key)) this.pendingRegistrations.set(key, { impl, dllName, functionName });
+        }
+        this.clearThunkBindings();
+        this.trivialFastPathTable.fill(0);
+        this.wndProcThunkFlags.fill(0);
+        this.stackCleanupTable.fill(-1);
+        this.thunkGenerator.restoreState(state);
+        for (const { dllName, functionName } of windowProcedures) {
+            for (const stub of this.findStubsByName(dllName, functionName)) this.markWndProcStub(stub.address);
+        }
+        return true;
+    }
+
+    restoreState(state: { wbufTail: number; asyncEpoch: number; uef: number; veh: ReturnType<VectoredExceptions['captureState']>; callbacks: ReturnType<CallbackManager['captureState']> }): void {
         this.applyPendingRegistrations();
         this.wbufTail = state.wbufTail;
         this.wbufQueueEnd = 0;
         this.asyncEpoch = state.asyncEpoch;
         this.unhandledExceptionFilterAddr = state.uef;
+        this.vectoredExceptions.restoreState(state.veh);
         this.callbackManager.restoreState(state.callbacks);
     }
 
@@ -1887,8 +1991,41 @@ export class ThunkDispatcher {
         // would have to match, which is why this is a separate, separately-armed tier.
         if (this.wbufSequenceWant > 0) this.recordWriteBufSequence(rMem32, rBase, offset, head);
         const coalescing = this.wbufCoalescingEnabled && this.buildWbufCoalesceIndex(rMem32, rBase, offset, head);
+        const plain = !coalescing && !transport && !verbose;
+        const handlers = this.writeBufHandlerTable;
+        const argCounts = this.writeBufArgCountTable;
+        const pairRuns = this.writeBufPairRunByFirst;
+        const barriers = this.writeBufBarrierTable;
+        const transportSafe = this.wbufTransportSafe;
+        const runTables = this.writeBufRunTables;
+        const runOwners = runTables.owners;
         while (offset < head) {
             const funcId: number = rMem32[(rBase + offset) >> 2] >>> 0;
+            if (plain && funcId > 0 && funcId < MAX_THUNK_ID) {
+                const run = runOwners[funcId];
+                if (run !== null) {
+                    const next = run.run(rMem8, rMem32, rBase, offset, head, runTables);
+                    if (next > offset) {
+                        if (transportSafe[funcId] !== 1) this.drainUnsafeSeen++;
+                        this.wbufHitsTotal++;
+                        offset = next;
+                        continue;
+                    }
+                }
+                const argCount = argCounts[funcId];
+                const handler = handlers[funcId];
+                if (argCount > 0 && argCount <= 8 && handler && pairRuns[funcId] === null) {
+                    if (barriers[funcId]) {
+                        segment++;
+                        this.wbufBarrierEntriesTotal++;
+                    }
+                    if (transportSafe[funcId] !== 1) this.drainUnsafeSeen++;
+                    handler(rMem8, rMem32, rBase + offset + 4);
+                    offset += (argCount + 1) * 4;
+                    this.wbufHitsTotal++;
+                    continue;
+                }
+            }
             if (funcId > 0 && funcId < MAX_THUNK_ID) {
                 // Exact pair fusion is attempted before either ordinary handler mutates state.
                 // A decline is therefore a strict rollback point: resume at the same offset.
@@ -2198,14 +2335,21 @@ export class ThunkDispatcher {
     private tryResetWbufHead(mem32: Uint32Array, headWordIdx: number, head: number): void {
         if (!head || this.wbufTail !== head) return; // not fully drained yet
         if (this.wbufTrampLo !== 0) {
-            const sched = System.getInstance().scheduler;
-            if (sched && (sched as any).hasParkedThreadInRange?.(this.wbufTrampLo, this.wbufTrampHi)) {
+            if (this.ensureScheduler().hasParkedThreadInRange(this.wbufTrampLo, this.wbufTrampHi)) {
                 this.wbufResetDeferredTotal++;
                 return;
             }
         }
         mem32[headWordIdx] = 0;
         this.wbufTail = 0;
+    }
+
+    bindEmulator(v86: unknown): void {
+        this.v86 = v86;
+        this._callbackManager?.bindEmulator(v86);
+        this.cachedWasmBuffer = null;
+        this.setupPortHook();
+        this.updateMemoryCache();
     }
 
     private setupPortHook(): void {
@@ -2215,7 +2359,7 @@ export class ThunkDispatcher {
             return;
         }
 
-        // Cache CPU reference (never changes after init)
+        // Cache the active CPU reference.
         this.cachedCpu = cpu;
         // Cache typed-array references — avoids repeated property lookup on every thunk.
         // Note: cpu.reg32 / cpu.instruction_pointer / cpu.flags are Proxy objects
@@ -2320,6 +2464,7 @@ export class ThunkDispatcher {
         // The ring is drained here so that all pending state changes are applied before
         // the flush trigger (DrawPrimitive, glEnd, wglSwapBuffers) executes.
         // Cost when ring is empty: ~2 ns (one branch + one u32 read).
+        if (this.trapBarrier !== null) this.runTrapBarrier(functionId);
         if (this.wbufDeferring()) this.deferredTrapBoundary(functionId);
         else if (this.wbufSplitting()) this.drainWriteBuffer();
         else {
@@ -2357,8 +2502,14 @@ export class ThunkDispatcher {
         // Normal thunk IDs are small positive numbers (< MAX_THUNK_ID).
         // Magic markers have high bits set (0xDEADxxxx, 0x80xxxxxx, 0xFFFFFFFF).
         if (functionId > 0 && functionId < MAX_THUNK_ID) {
+            if (this.cachedScheduler?.config?.pollBackoff) this.cachedScheduler.noteThunkWork(this.namesTable[functionId]);
             const fastImpl = this.fastPathTable[functionId];
             if (fastImpl) {
+                const win32Args = fastImpl.win32Args;
+                if (win32Args !== undefined && !this.canDispatchWin32Fast(functionId, win32Args)) {
+                    this._handlePortWriteSlow(functionId, false);
+                    return;
+                }
                 // Census for THIS tier. apiCensus.record() only runs on the JS-dispatch path
                 // below, so without this the busiest and most diagnostic calls a game makes —
                 // every d3d8/d3d9/ddraw draw and render-state setter is fast-pathed — read as
@@ -2407,7 +2558,9 @@ export class ThunkDispatcher {
                 if (doProfile) {
                     frameProfiler.markThunkStart();
                     const thunkStart = frameProfiler.startTimer();
-                    const res = fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu);
+                    const res = win32Args === undefined
+                        ? fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu)
+                        : this.invokeWin32Fast(fastImpl, functionId, win32Args, espArg, mem8Plain, cpu);
                     const grew = mem8Plain.length === 0;
                     if (grew) this.reportFastPathGrewMemory(functionId);
 
@@ -2435,6 +2588,7 @@ export class ThunkDispatcher {
                         const cachedCleanup = this.stackCleanupTable[functionId];
                         const fastArgCount = this.argCountsTable[functionId];
                         const cleanupBytes = cachedCleanup >= 0 ? cachedCleanup : ((fastArgCount >= 0 ? fastArgCount : 0) * 4);
+                        if (win32Args !== undefined) this.finishWin32Fast(functionId, cpu);
                         this.completeFastPathSync(functionId, espAtEntry, cleanupBytes, cpu);
                         return;
                     }
@@ -2442,7 +2596,9 @@ export class ThunkDispatcher {
                     frameProfiler.markThunkEnd();
                 } else {
                     // ZERO OVERHEAD PATH (no profiling)
-                    const res = fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu);
+                    const res = win32Args === undefined
+                        ? fastImpl(espArg, this.cachedDataView!, mem8Plain, this.cachedMem32!, cpu)
+                        : this.invokeWin32Fast(fastImpl, functionId, win32Args, espArg, mem8Plain, cpu);
                     const grew = mem8Plain.length === 0;
                     if (grew) this.reportFastPathGrewMemory(functionId);
 
@@ -2456,6 +2612,7 @@ export class ThunkDispatcher {
                         const cachedCleanup = this.stackCleanupTable[functionId];
                         const fastArgCount = this.argCountsTable[functionId];
                         const cleanupBytes = cachedCleanup >= 0 ? cachedCleanup : ((fastArgCount >= 0 ? fastArgCount : 0) * 4);
+                        if (win32Args !== undefined) this.finishWin32Fast(functionId, cpu);
                         this.completeFastPathSync(functionId, espAtEntry, cleanupBytes, cpu);
                         return;
                     }
@@ -2513,6 +2670,7 @@ export class ThunkDispatcher {
      */
     private _handlePortWriteSlow(functionId: number, schedulerEnterAlreadyCalled: boolean): void {
         const system = System.getInstance();
+        this.pollSpin.other();
 
         // 0. Exit check (a pause is handled in handlePortWrite: the call completes)
         if (system.isExiting) {
@@ -2938,14 +3096,7 @@ export class ThunkDispatcher {
             // virtual time by the deficit (capped at 16ms to avoid large jumps).
             // Also refresh the hypercall page so the WASM GetTickCount hypercall sees the
             // updated value within the same tick (it reads OFF_HC_TICK_COUNT directly).
-            const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());
-            const deficit = ts.wallMs() - ts.nowMs();
-            if (deficit > 0.5) {
-                ts.advanceVirtualTime(Math.min(deficit, 16));
-            }
-            // Always refresh the hypercall page so WASM GetTickCount sees current
-            // virtual time — even when deficit ≈ 0 (e.g. right after reanchorToWallClock).
-            hypercallDataManager.refreshTimeAfterThunk(cpu);
+            this.refreshTimeAfterSyncThunk(cpu);
         }
 
         if (isAsync || (typeof result === 'object' && result !== null && result.suspendedForCallback)) {
@@ -2961,6 +3112,70 @@ export class ThunkDispatcher {
         }
     }
 
+
+    private refreshTimeAfterSyncThunk(cpu: any): void {
+        const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());
+        // A wall-paced clock already advances during the thunk.
+        if (ts.isVirtualTimeActive()) {
+            const deficit = ts.wallMs() - ts.nowMs();
+            if (deficit > 0.5) ts.advanceVirtualTime(Math.min(deficit, 16));
+        }
+        // Keep clocks served by the WASM hypercall page in step with JS thunks.
+        hypercallDataManager.refreshTimeAfterThunk(cpu);
+    }
+
+    private canDispatchWin32Fast(id: number, argCount: number): boolean {
+        if (System.getInstance().isExiting || this.isWaitingForEipDump || this.checkCalleeSaved ||
+            this.profileSlowPathEnabled || debugSession.isEnabled() || harnessApiBreaks.active) return false;
+        if (!this.ensureValidMemory() || !this.cachedCpu || !this.dispatchTable[id]) return false;
+        const regs = this.cachedReg32Raw ?? this.cachedReg32 ?? this.cachedCpu.reg32;
+        const esp = regs[4];
+        if (esp < 0 || esp + 4 + 4 * argCount > this.memLength ||
+            this.argCountsTable[id] !== argCount ||
+            this.stackCleanupTable[id] !== 4 * argCount) return false;
+
+        // Preserve the slow dispatcher's repair when a caller jumps to the middle of a stub.
+        const eip = (this.cachedIpRaw ?? this.cachedCpu.instruction_pointer)?.[0] >>> 0;
+        const view = this.cachedDataView!;
+        const start = eip - 11;
+        if (start >= 0 && eip < this.memLength && view.getUint8(start) === 0xB8 &&
+            view.getUint8(start + 5) === 0xBA && view.getUint8(start + 10) === 0xEF &&
+            view.getUint32(start + 1, true) !== id) return false;
+
+        const ret = view.getUint32(esp, true);
+        return !(ret >= STACK_REGION_START && ret < STACK_REGION_END) && this.validateReturnAddrFast(esp);
+    }
+
+    private invokeWin32Fast(
+        handler: FastPathImplementation, id: number, argCount: number, esp: number, mem: Uint8Array, cpu: any,
+    ): number | null | undefined {
+        // A thrown handler has already started executing. Complete the error as a single
+        // failed call, since running the generic implementation could repeat a guest write.
+        const view = this.cachedDataView!;
+        try {
+            const ret = view.getUint32(esp, true);
+            const arg0 = argCount ? view.getUint32(esp + 4, true) : 0;
+            const value = handler(esp, view, mem, this.cachedMem32!, cpu);
+            if (value !== null && value !== undefined) {
+                this.winApiRing.record(id, esp, arg0, ret, this.currentThreadId);
+                this.winApiRing.recordReturnValue(value >>> 0);
+            }
+            return value;
+        } catch (error) {
+            const name = this.namesTable[id] ?? "unknown";
+            this._slowPathHandleThunkError(id, name, error, cpu);
+            this.completeFailedSyncCall(id, name, cpu, esp, argCount);
+            return undefined;
+        }
+    }
+
+    private finishWin32Fast(id: number, cpu: any): void {
+        const name = this.namesTable[id] ?? "unknown";
+        this.lastThunkId = id;
+        this.lastThunkName = name;
+        this.lastThunkNameAfterReturn = name;
+        this.refreshTimeAfterSyncThunk(cpu);
+    }
 
     private shouldProfileThunk(thunkName: string): boolean {
         const key = thunkName.toLowerCase();
@@ -4645,12 +4860,12 @@ export class ThunkDispatcher {
         }
     }
 
-    registerFastPath(dllName: string, functionName: string, impl: FastPathImplementation, options?: { trivial?: boolean }): void {
+    registerFastPath(dllName: string, functionName: string, impl: FastPathImplementation, options?: { trivial?: boolean; poll?: PollKind }): void {
         // Always record in pendingFastPathRegistrations so applyPendingRegistrations can
         // re-bind this to the new stub IDs after Process.reset() regenerates stubs.
         // Without this, fast-paths registered once at worker boot are lost on game load.
         const key = `${dllName}:${functionName}`.toLowerCase();
-        this.pendingFastPathRegistrations.set(key, { impl, dllName, functionName, trivial: options?.trivial });
+        this.pendingFastPathRegistrations.set(key, { impl, dllName, functionName, trivial: options?.trivial, poll: options?.poll });
 
         const matchingStubs = this.findStubsByName(dllName, functionName);
         if (matchingStubs.length === 0) {
@@ -4661,7 +4876,30 @@ export class ThunkDispatcher {
             if (stub.functionId < MAX_THUNK_ID) {
                 this.fastPathTable[stub.functionId] = impl;
                 if (options?.trivial) this.trivialFastPathTable[stub.functionId] = 1;
+                this.pollFastPathTable[stub.functionId] = options?.poll ?? PollKind.None;
                 Logger.verbose(LogCategory.THUNK, `Registered fast-path [${stub.functionId}] ${dllName}:${functionName}${options?.trivial ? ' (trivial)' : ''}`);
+            }
+        }
+    }
+
+    /** Session opt-in for fixed-arity stdcall handlers with a synchronous numeric result. */
+    registerWin32FastPath(dllName: string, name: string, argCount: number, impl: Win32FastPath): void {
+        if ((globalThis as { __win32FastDispatch?: boolean }).__win32FastDispatch !== false) {
+            const handler: FastPathImplementation = (esp, view, mem) => impl(esp, view, mem);
+            handler.win32Args = argCount;
+            this.registerFastPath(dllName, name, handler);
+        } else {
+            this.unregisterFastPath(dllName, name);
+        }
+    }
+
+    unregisterFastPath(dllName: string, functionName: string): void {
+        this.pendingFastPathRegistrations.delete(`${dllName}:${functionName}`.toLowerCase());
+        for (const stub of this.findStubsByName(dllName, functionName)) {
+            if (stub.functionId < MAX_THUNK_ID) {
+                this.fastPathTable[stub.functionId] = null;
+                this.trivialFastPathTable[stub.functionId] = 0;
+                this.pollFastPathTable[stub.functionId] = PollKind.None;
             }
         }
     }
@@ -4788,7 +5026,7 @@ export class ThunkDispatcher {
 
             // Register the drain handler
             const id = stub.functionId;
-            this.writeBufHandlerTable[id]  = handler;
+            this.setWriteBufHandler(id, handler);
 
             this.noteWriteBufTransportSafety(id, dllName);
             this.writeBufArgCountTable[id] = argCount;
@@ -4848,7 +5086,7 @@ export class ThunkDispatcher {
     private registerWbufDynarecIntrinsic(
         stubAddr: number,
         functionId: number,
-        kind: 0 | 1,
+        kind: 0 | 1 | 2,
         argCount: number,
         isStdcall: boolean,
         hotSlot?: 0 | 1 | 2,
@@ -5218,7 +5456,7 @@ export class ThunkDispatcher {
 
             // Register drain handler — floatCount is the argCount for stride calculation
             const id = stub.functionId;
-            this.writeBufHandlerTable[id]  = handler;
+            this.setWriteBufHandler(id, handler);
 
             this.noteWriteBufTransportSafety(id, dllName);
             this.writeBufArgCountTable[id] = floatCount;
@@ -5294,7 +5532,7 @@ export class ThunkDispatcher {
         invalidateGuestCode(stubAddr, 16);
 
         const id = stub.functionId;
-        this.writeBufHandlerTable[id]  = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = WBUF_ARG_SHADER_CONSTANT;
@@ -5333,11 +5571,12 @@ export class ThunkDispatcher {
             mem8[stubAddr + 9] = (rel32 >> 24) & 0xFF;
             invalidateGuestCode(stubAddr, 16);
             const id = stub.functionId;
-            this.writeBufHandlerTable[id] = handler;
+            this.setWriteBufHandler(id, handler);
             this.noteWriteBufTransportSafety(id, dllName);
             this.writeBufArgCountTable[id] = 1;
             this.writeBufCoalesceMaskTable[id] = 0;
             this.writeBufBarrierTable[id] = 0;
+            this.registerWbufDynarecIntrinsic(stubAddr, id, 2, 0, true);
             patched++;
         }
         return patched > 0;
@@ -5394,7 +5633,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `StructCapture stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         // Standard stride formula (n+1)*4 with n = scalars + payload dwords.
@@ -5446,7 +5685,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `MultiStructCapture stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = argCount + ptrArgIndices.length * payloadDwords;
@@ -5479,7 +5718,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `UpDraw stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = WBUF_ARG_UP_DRAW;
@@ -6119,7 +6358,7 @@ export class ThunkDispatcher {
     private _registerSehTransientRanges(): void {
         const sched = this.ensureScheduler();
         if (this.sehDispatchStubAddress) {
-            sched.registerTransientExecRange('seh_dispatch_stub', this.sehDispatchStubAddress >>> 0, (this.sehDispatchStubAddress + 0x100) >>> 0);
+            sched.registerTransientExecRange('seh_dispatch_stub', this.sehDispatchStubAddress >>> 0, (this.sehDispatchStubAddress + 0x200) >>> 0);
         }
         if (this.sehFilterStubAddress) {
             sched.registerTransientExecRange('seh_filter_stub', this.sehFilterStubAddress >>> 0, (this.sehFilterStubAddress + 0x100) >>> 0);
@@ -6368,6 +6607,7 @@ export class ThunkDispatcher {
      * legit FPO pointer and is NOT caught, and a wedge that never reaches another thunk is only
      * caught by the hang watchdog.
      */
+    private lastOddEbp = -1;
     private checkEbpSanity(ebp: number, thunkName: string): void {
         const base = this.curStackBase, top = this.curStackTop;
         if (top <= base) return;                        // bounds unknown for this thread → skip
@@ -6384,6 +6624,8 @@ export class ThunkDispatcher {
         // so the real catch below is preserved.
         if (ebp >= MEM_THUNK_CODE_BASE && ebp < (MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE)) return;
         // FPO/alt-stack tolerance: EBP into committed writable memory is not corruption.
+        if (ebp === this.lastOddEbp) return;
+        this.lastOddEbp = ebp;
         const as: any = System.getInstance().process?.addressSpace;
         if (as?.validateRange?.(ebp >>> 0, 4, "rw")) return;
         const note =
@@ -6720,6 +6962,45 @@ export class ThunkDispatcher {
             view.setUint32(base + offset, (segments?.[index] ?? 0) & 0xffff, true);
     }
 
+    private _nextVectoredHandler(ctx: SehDispatchContext, cpu: any, view: DataView): number {
+        const pending = ctx.veh;
+        if (pending) {
+            while (pending.index < pending.handles.length) {
+                const handler = this.vectoredExceptions.get(pending.handles[pending.index++]!);
+                if (!handler) continue;
+                view.setUint32(ctx.scratchAddr + SEH_SCRATCH_LAYOUT.LAST_HANDLER_ADDR, handler, true);
+                cpuViews(cpu).reg32[7] = ctx.scratchAddr | 0;
+                ctx.awaitingVeh = true;
+                return this.sehDispatchStubAddress + VEH_STUB_OFFSET;
+            }
+        }
+        if (pending) {
+            // VEH may have changed the thread's SEH chain. Search the current chain,
+            // not registrations captured before the vectored callbacks ran.
+            const teb = cpuViews(cpu).segmentOffsets[4] ?? 0;
+            let frame = teb && teb + 4 <= this.memLength ? view.getUint32(teb, true) : 0xffffffff;
+            let slot = ctx.scratchAddr + SEH_SCRATCH_LAYOUT.FRAME_LIST;
+            const seen = new Set<number>();
+            while (frame && frame !== 0xffffffff && frame + 8 <= this.memLength
+                && seen.size < SEH_FRAME_LIST_MAX && !seen.has(frame)) {
+                seen.add(frame);
+                view.setUint32(slot, frame, true); slot += 4;
+                frame = view.getUint32(frame, true);
+            }
+            view.setUint32(slot, 0xffffffff, true);
+        }
+        ctx.veh = undefined;
+        ctx.awaitingVeh = false;
+        cpuViews(cpu).reg32[7] = ctx.scratchAddr | 0;
+        return this.sehDispatchStubAddress;
+    }
+
+    private _startVectoredHandlers(ctx: SehDispatchContext, cpu: any, view: DataView, targetSlot: number): void {
+        if (!this.vectoredExceptions.size) return;
+        ctx.veh = { handles: this.vectoredExceptions.snapshot(), index: 0 };
+        view.setUint32(targetSlot, this._nextVectoredHandler(ctx, cpu, view), true);
+    }
+
     private _handleSehDispatchResult(cpu: any): void {
         const ctx = this.sehDispatchStack[this.sehDispatchStack.length - 1];
         const finishDispatch = () => {
@@ -6734,6 +7015,18 @@ export class ThunkDispatcher {
             Logger.error(LogCategory.SYSTEM,
                 `SEH dispatch result: no scratch area or DataView`);
             return;
+        }
+
+        if (ctx?.awaitingVeh) {
+            const disposition = view.getUint32(scratchAddr + SEH_SCRATCH_LAYOUT.LAST_HANDLER_RESULT, true);
+            if (disposition !== 0xffffffff) {
+                // CONTINUE_SEARCH is zero for VEH (unlike the SEH disposition).
+                view.setUint32(cpuViews(cpu).reg32[4] >>> 0, this._nextVectoredHandler(ctx, cpu, view), true);
+                return;
+            }
+            ctx.awaitingVeh = false;
+            ctx.veh = undefined;
+            view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.DISPATCH_RESULT, 0, true);
         }
 
         const result = ctx?.awaitingUef
@@ -6753,6 +7046,29 @@ export class ThunkDispatcher {
             + `frame=0x${lastHandlerFrame.toString(16)} CONTEXT eip=0x${view.getUint32(ctxBase + 0xb8, true).toString(16)} `
             + `esp=0x${view.getUint32(ctxBase + 0xc4, true).toString(16)}`,
         );
+
+        if (result === 0 && (view.getUint32(scratchAddr + 4, true) & 1)) {
+            // Continuing a noncontinuable exception raises STATUS_NONCONTINUABLE_EXCEPTION.
+            // Preserve the original record as the chained cause in unused scratch space.
+            // A handler repeatedly trying to continue that status cannot resume the guest.
+            if (ctx && view.getUint32(scratchAddr, true) !== 0xc0000025) {
+                const cause = scratchAddr + 0x700;
+                for (let i = 0; i < 0x50; i += 4)
+                    view.setUint32(cause + i, view.getUint32(scratchAddr + i, true), true);
+                view.setUint32(scratchAddr, 0xc0000025, true);
+                view.setUint32(scratchAddr + 8, cause, true);
+                view.setUint32(scratchAddr + 16, 0, true);
+                view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.DISPATCH_RESULT, 1, true);
+                ctx.awaitingUef = false;
+                cpuViews(cpu).reg32[7] = scratchAddr | 0;
+                view.setUint32(esp, this.sehDispatchStubAddress, true);
+                this._startVectoredHandlers(ctx, cpu, view, esp);
+            } else {
+                finishDispatch();
+                view.setUint32(esp, PF_HALT_TARGET, true);
+            }
+            return;
+        }
 
         if (result === 0) {
             finishDispatch();
@@ -6829,7 +7145,8 @@ export class ThunkDispatcher {
             // JS with the defer verdict suppressed before declaring the throw unhandled.
             // emitCatchDispatch leaves ESP on the trampoline's return slot, which is
             // exactly what this stub's own RET pops.
-            if (!ctx?.awaitingUef && ctx?.kind === 'cxx' && ctx.cxx && this.cachedMem8) {
+            if (!ctx?.awaitingUef && ctx?.kind === 'cxx' && ctx.cxx && this.cachedMem8
+                && view.getUint32(scratchAddr, true) === 0xe06d7363) {
                 const savedEsp = cpu.reg32[4];
                 cpu.reg32[4] = ctx.cxx.throwEsp | 0;
                 const retry = dispatchCxxException(
@@ -6938,7 +7255,7 @@ export class ThunkDispatcher {
         view: DataView,
         exceptionCode: number = 0xC0000005,
     ): boolean {
-        if (!this.cachedMem8 || !this.sehDispatchStubAddress || !this.unhandledExceptionFilterAddr) return false;
+        if (!this.cachedMem8 || !this.sehDispatchStubAddress || (!this.unhandledExceptionFilterAddr && !this.vectoredExceptions.size)) return false;
         // An empty hardware chain uses the same bounded result/UEF continuation as
         // an exhausted chain; a direct UEF->HALT call cannot implement -1.
         return this._setupSehDispatchStub(cpu, faultAddr, faultingEip, isWrite, esp,
@@ -7526,6 +7843,10 @@ export class ThunkDispatcher {
         }
 
         const sehHead = view.getUint32(tebAddr, true);
+        if (this.vectoredExceptions.size) {
+            return this._setupSehDispatchStub(cpu, faultAddr, faultingEip, isWrite, esp,
+                savedEax, savedEdx, view, tebAddr, sehHead, exceptionCode);
+        }
 
         Logger.warn(LogCategory.SYSTEM,
             `SEH AV dispatch: TEB=0x${tebAddr.toString(16)} sehHead=0x${(sehHead >>> 0).toString(16)} ` +
@@ -7788,7 +8109,7 @@ export class ThunkDispatcher {
         // Use the GAME's stack for dispatch (512 bytes below fault point), not the safe
         // THUNK_DATA stack. On real Windows, SEH dispatch runs on the faulting thread's stack.
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.FAULT_EIP, faultingEip, true);
-        const dispatchEsp = (preFaultEsp - 0x200) >>> 0;
+        const dispatchEsp = (isNested ? scratchAddr - 0x10 : preFaultEsp - 0x200) >>> 0;
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.SAFE_ESP, dispatchEsp, true);
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.DISPATCH_RESULT, 1, true);
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.LAST_HANDLER_RESULT, 0, true);
@@ -7845,6 +8166,7 @@ export class ThunkDispatcher {
         };
         this.sehDispatchStack.push(dispatchCtx);
         this._enterSehCriticalRuntime(this.sehDispatchGeneration);
+        this._startVectoredHandlers(dispatchCtx, cpu, view, esp + 12);
 
         Logger.warn(LogCategory.SYSTEM,
             `SEH dispatch: static stub at 0x${this.sehDispatchStubAddress.toString(16)}, ` +
@@ -7957,9 +8279,9 @@ export class ThunkDispatcher {
         view.setUint32(excRec + 4, exceptionFlags, true);   // ExceptionFlags (NONCONTINUABLE=1)
         view.setUint32(excRec + 8, 0, true);                // ExceptionRecord* (chained)
         view.setUint32(excRec + 12, eip, true);              // ExceptionAddress = EIP
-        view.setUint32(excRec + 16, nArgs, true);            // NumberParameters
+        view.setUint32(excRec + 16, Math.min(nArgs, 15), true);            // NumberParameters
         // Copy ExceptionInformation from lpArguments
-        for (let i = 0; i < Math.min(nArgs, 4); i++) {
+        for (let i = 0; i < Math.min(nArgs, 15); i++) {
             const param = accessFault
                 ? (i === 0 ? (accessFault.write ? 1 : 0) : accessFault.address)
                 : (lpArguments ? view.getUint32(lpArguments + i * 4, true) : 0);
@@ -8023,7 +8345,7 @@ export class ThunkDispatcher {
         }
         view.setUint32(frameListOff, 0xFFFFFFFF, true);
 
-        if (frameCount === 0 && !accessFault) {
+        if (frameCount === 0 && !accessFault && !this.vectoredExceptions.size && !this.unhandledExceptionFilterAddr) {
             Logger.error(LogCategory.SYSTEM, `CxxException x86 dispatch: empty SEH chain`);
             return null;
         }
@@ -8049,8 +8371,8 @@ export class ThunkDispatcher {
             kind: accessFault ? 'hle-access' : 'cxx',
             access: accessFault ? { thunkEsp: thunkEsp >>> 0, returnAddr: raiseReturnAddr } : undefined,
             cxx: accessFault ? undefined : {
-                pObj: lpArguments ? view.getUint32(lpArguments + 4, true) >>> 0 : 0,
-                pThrow: lpArguments ? view.getUint32(lpArguments + 8, true) >>> 0 : 0,
+                pObj: exceptionCode === 0xe06d7363 && nArgs >= 3 && lpArguments ? view.getUint32(lpArguments + 4, true) >>> 0 : 0,
+                pThrow: exceptionCode === 0xe06d7363 && nArgs >= 3 && lpArguments ? view.getUint32(lpArguments + 8, true) >>> 0 : 0,
                 cleanupBytes: thunkCleanupBytes,
                 throwEsp: thunkEsp >>> 0,
                 returnAddr: raiseReturnAddr,
@@ -8058,6 +8380,7 @@ export class ThunkDispatcher {
         };
         this.sehDispatchStack.push(dispatchCtx);
         this._enterSehCriticalRuntime(this.sehDispatchGeneration);
+        this._startVectoredHandlers(dispatchCtx, cpu, view, thunkEsp);
 
         Logger.warn(LogCategory.SYSTEM,
             `CxxException x86 dispatch: stub at 0x${this.sehDispatchStubAddress.toString(16)}, ` +
@@ -8317,6 +8640,7 @@ export class ThunkDispatcher {
                 if (this.trivialFastPathTable[s.functionId]) {
                     this.trivialFastPathTable[functionId] = 1;
                 }
+                this.pollFastPathTable[functionId] = this.pollFastPathTable[s.functionId];
 
                 hypercallDataManager.registerFunction(stub.dllName, funcName, functionId);
 
@@ -8366,6 +8690,7 @@ export class ThunkDispatcher {
                     const targetFastPath = this.fastPathTable[s.functionId];
                     if (targetFastPath) {
                         this.fastPathTable[functionId] = targetFastPath;
+                        this.pollFastPathTable[functionId] = this.pollFastPathTable[s.functionId];
                     }
                     // Register with WASM hypercall dispatch
                     hypercallDataManager.registerFunction(stub.dllName, funcName, functionId);
@@ -8432,6 +8757,7 @@ export class ThunkDispatcher {
 
         this.fastPathTable[functionId] = pending.impl;
         if (pending.trivial) this.trivialFastPathTable[functionId] = 1;
+        this.pollFastPathTable[functionId] = pending.poll ?? PollKind.None;
     }
 
     private applyPendingConstStubForStub(stub: ThunkStub): void {
@@ -8818,6 +9144,7 @@ export class ThunkDispatcher {
                 if (stub.functionId < MAX_THUNK_ID) {
                     this.fastPathTable[stub.functionId] = pending.impl;
                     if (pending.trivial) this.trivialFastPathTable[stub.functionId] = 1;
+                    this.pollFastPathTable[stub.functionId] = pending.poll ?? PollKind.None;
                     Logger.verbose(LogCategory.THUNK, `Applied pending fast-path [${stub.functionId}] ${pending.dllName}:${pending.functionName}${pending.trivial ? ' (trivial)' : ''}`);
                     applied++;
                 }
@@ -9019,31 +9346,19 @@ export class ThunkDispatcher {
         this.slowPathHitCounts.clear();
     }
 
-    reset(): void {
-        this.asyncEpoch++;
-        // The pending registrations below intentionally survive reset and will publish the
-        // regenerated stub addresses. First remove descriptors for the old thunk arena.
+    private clearThunkBindings(): void {
         this.clearWbufDynarecIntrinsicRegistry();
-        this.isWaitingForEipDump = false;
-        this.activeAsyncThunks.clear();
-        this.pendingAsyncRestores.length = 0;
-        this.pendingRegistrations.clear();
         this.noteRegistrationChanged();
         this.implLookupMissGen.fill(0);
         this.defWndProcCache.fill(0);
         this.unimplementedLogCount.fill(0);
-        // NOTE: pendingFastPathRegistrations and pendingWriteBufRegistrations are
-        // intentionally NOT cleared on reset. Both are populated once from
-        // module.initialize() (which runs exactly once at worker boot) and must survive
-        // Process.reset() so applyPendingRegistrations() can re-bind them against the
-        // new stub IDs after thunkGenerator.reset() regenerates stubs on PE reload.
-        //
-        // Without this, fast-paths / WBUF trampolines registered at boot are lost the
-        // first time the user loads a game — slow-path hits soar for D3D state setters.
         this.dispatchTable.fill(null);
         this.fastPathTable.fill(null);
+        this.pollFastPathTable.fill(PollKind.None);
         this.writeBufHandlerTable.fill(null);
         this.writeBufArgCountTable.fill(0);
+        this.writeBufRunTables.owners.fill(null);
+        this.writeBufRunTables.ops.fill(0);
         this.writeBufCoalesceMaskTable.fill(0);
         this.writeBufPairRunByFirst.fill(null);
         this.wbufCoalescingEnabled = false;
@@ -9063,6 +9378,15 @@ export class ThunkDispatcher {
         this.argCountsTable.fill(-1);
         this.unimplementedReturnCache.clear();
         this.namesTable.fill(null);
+    }
+
+    reset(): void {
+        this.asyncEpoch++;
+        this.isWaitingForEipDump = false;
+        this.activeAsyncThunks.clear();
+        this.pendingAsyncRestores.length = 0;
+        this.pendingRegistrations.clear();
+        this.clearThunkBindings();
         if (this._callbackManager) this._callbackManager.reset();
         this.winApiRing.reset();
         this.profilerSampleCounter = 0;
@@ -9083,5 +9407,6 @@ export class ThunkDispatcher {
         } catch { }
         this.sehDispatchStack = [];
         this.sehDispatchGeneration = 0;
+        this.vectoredExceptions.reset();
     }
 }

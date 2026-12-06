@@ -10,7 +10,7 @@
  *
  * The container layout is owned by container-store.ts (worker), imported here for one source of truth.
  */
-import { BOTTLESHIP_ROOT, GAMES_DIR, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./worker/runtime/filesystem/container-store";
+import { BOTTLESHIP_ROOT, collectPersistentFiles, GAMES_DIR, SHADOW_INDEX_FILE } from "./worker/runtime/filesystem/container-store";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
 import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
 import { asWriteChunk } from "./dom-buffer";
@@ -167,21 +167,6 @@ export async function evictCachedBundle(key: string): Promise<void> {
     } catch (e: any) { if (e?.name !== "NotFoundError") throw e; }
 }
 
-/** Recursively collect every file under a dir into `out`, keyed by posix relpath (locked files skipped). */
-async function collectDir(dir: FileSystemDirectoryHandle, prefix: string, out: Map<string, Uint8Array>): Promise<void> {
-    for await (const [name, handle] of (dir as any).entries()) {
-        const rel = prefix ? `${prefix}/${name}` : name;
-        if (handle.kind === "file") {
-            try {
-                const file = await (handle as FileSystemFileHandle).getFile();
-                out.set(rel, new Uint8Array(await file.arrayBuffer()));
-            } catch { /* locked by a running game — skip */ }
-        } else {
-            await collectDir(handle as FileSystemDirectoryHandle, rel, out);
-        }
-    }
-}
-
 /**
  * Export a game's persistent save layer (overlay/** + registry.json + meta.json + CoW tombstones) as a store-only ZIP.
  * Returns null if the container is empty / missing. The ROM (.wgb) is deliberately excluded — saves
@@ -195,17 +180,12 @@ export async function exportGameContainer(containerDir: string): Promise<Uint8Ar
     try {
         const games = await bs.getDirectoryHandle(GAMES_DIR);
         container = await games.getDirectoryHandle(containerDir);
-    } catch { return null; }
-
-    const files = new Map<string, Uint8Array>();
-    for (const name of PERSISTENT_ROOT_FILES) {
-        try {
-            const f = await (await container.getFileHandle(name)).getFile();
-            files.set(name, new Uint8Array(await f.arrayBuffer()));
-        } catch { /* absent — skip */ }
+    } catch (error) {
+        if ((error as DOMException).name === "NotFoundError") return null;
+        throw error;
     }
-    try { await collectDir(await container.getDirectoryHandle("overlay"), "overlay", files); } catch { /* none */ }
 
+    const files = await collectPersistentFiles(container);
     if (files.size === 0) return null;
     return buildZip(files);
 }

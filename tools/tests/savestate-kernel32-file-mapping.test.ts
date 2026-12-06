@@ -45,11 +45,8 @@ function roundTrip(migrateFromV1 = false): void {
     if (migrateFromV1) {
         const { fileMappings, ...previous } = state as Record<string, SaveValue>;
         expect(fileMappings).toEqual({ names: [], views: [] });
-        const migration = savestateParticipants.migrationFor('resources', {
-            version: 1, schemaHash: 'de537d8b445269ef',
-        });
-        expect(migration).toBeDefined();
-        state = migration!.migrate(previous);
+        expect(savestateParticipants.canMigrate('resources', 1, 2, 'de537d8b445269ef')).toBe(true);
+        state = savestateParticipants.migrate('resources', 1, previous);
     }
     const snapshot = encodeValue([state, graph.objects] as SaveValue);
     const savedAddressSpace = addressSpace.captureState();

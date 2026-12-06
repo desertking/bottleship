@@ -1,3 +1,4 @@
+import { REFERENCE_ARG_COUNTS } from "../reference-argcounts.generated";
 // pe-loader.ts
 // Portably parses Win32 PE files and loads them into emulator memory
 
@@ -16,6 +17,7 @@ import { libHleManager } from './hle-lib/lib-hle-manager';
 import { hookRegistry } from './hooks';
 import { runNativeModulePatchers } from '../modules/native-patchers';
 import { savestatesEnabled } from '../savestate/participant';
+import { temporaryChildDirectory } from '../savestate/child-image-path';
 import { sha256HexSync } from '../savestate/sha256';
 import { findDllRule, normalizeDllPathToken } from './dll-rules';
 import { isUnderSystemDirectory } from './hle-system-catalog';
@@ -84,6 +86,11 @@ export interface InlineStubState {
 }
 
 export class PELoader {
+    // @transient(recomputed when the executable is loaded)
+    readonly legacyMprImports = new Map<number, string[]>();
+    // @transient(recomputed when the executable is loaded)
+    private readonly seenLegacyMprImports = new Set<string>();
+
     /**
      * The name an import binds under: its declared name, else the canonical export name
      * our descriptors publish for that ordinal, else the `ord_N` placeholder. Every lookup
@@ -125,6 +132,8 @@ export class PELoader {
     private apiRegistry: APIRegistry;
     private moduleRegistry: ModuleRegistry | null = null;
     private vfs: VirtualFileSystem | null = null;
+    // @transient(imports resolved before executable entry)
+    private processSxSDlls = new Map<string, string>();
 
     /**
      * DLLs that must NOT be loaded as real x86 code. Their native code uses OS features
@@ -136,8 +145,6 @@ export class PELoader {
         'ifc21',   // IFC20's native code throws C++ exceptions on init failure instead
         'ifc22',   // of returning error codes; heroes3 catch blocks don't set "no FF"
                    // flag properly, breaking mouse input on the adventure map.
-        'mscoree', // .NET runtime host — games link it for _CorDllMain managed-DLL detection.
-                   // Native code needs full CLR; safe to stub (returns 0).
     ]);
 
     /**
@@ -380,6 +387,8 @@ export class PELoader {
     /** Clear per-process caches (heap inline stubs, etc.) tied to specific guest
      *  memory addresses. Called from Process.reset() before thunk memory is regenerated. */
     resetCaches(): void {
+        this.legacyMprImports.clear();
+        this.seenLegacyMprImports.clear();
         this.heapInlineStubs = null;
         this.crtInlineStubs = null;
         this.caseFoldInlineStubs = null;
@@ -562,6 +571,14 @@ export class PELoader {
         const v86 = System.getInstance().process?.v86;
         const cpu = v86?.cpu ?? v86?.v86?.cpu;
         if (!cpu?.registerCodeRange) return;
+        this.registerWwtExecutableRanges(cpu, baseAddress, imageSize, sections);
+        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile, false, true);
+    }
+
+    private registerWwtExecutableRanges(
+        cpu: Pick<import('../wwt/cpu').WwtCpu, 'registerCodeRange'>, baseAddress: number, imageSize: number,
+        sections: readonly import('./module-registry').PESection[],
+    ): void {
         for (const section of sections) {
             if (!(section.characteristics & 0x20000000)) continue; // IMAGE_SCN_MEM_EXECUTE
             const size = Math.min(Math.max(section.virtualSize, section.rawSize), imageSize - section.virtualAddress);
@@ -570,7 +587,32 @@ export class PELoader {
                 cpu.registerCodeRange(start, start + size, Boolean(section.characteristics & 0x80000000));
             }
         }
-        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile);
+    }
+
+    restoreWwtExecutableRanges(cpu: import('../wwt/cpu').WwtCpu) {
+        const images = (this.moduleRegistry?.getAllModules() ?? []).filter(m => m.sections?.length);
+        cpu.clearPeCodeRanges();
+        for (const m of images) this.registerWwtExecutableRanges(cpu, m.baseAddress, m.size, m.sections!);
+        const space = System.getInstance().process?.addressSpace;
+        for (const m of images) {
+            for (const region of space?.findRegionsIntersecting(m.baseAddress, m.size) ?? []) {
+                if (region.protection !== undefined) cpu.updateCodePermissions(region.base, region.size);
+            }
+        }
+        return images;
+    }
+
+    async replayWwtPeImages(cpu: import('../wwt/cpu').WwtCpu, executable: Uint8Array): Promise<void> {
+        const images = this.restoreWwtExecutableRanges(cpu);
+        for (const m of images) {
+            try {
+                const file = m.isExecutable ? executable : m.imageBytes ?? await this.readImageFile(m.path);
+                const name = m.isExecutable ? System.getInstance().executableName : `${normalizeDllBaseName(m.path)}.dll`;
+                if (file) await cpu.registerPeImage(name, m.baseAddress, m.size, file, true, true);
+            } catch (error) {
+                Logger.warn(LogCategory.SYSTEM, `[WWT AOT] ${m.name}: ${String(error)}`);
+            }
+        }
     }
 
     async loadExecutable(peData: Uint8Array): Promise<LoadedModule> {
@@ -597,11 +639,20 @@ export class PELoader {
             peView.getUint32(optHeaderPtr + 56, true), 'EXE');
         const entryPointRVA = peView.getUint32(optHeaderPtr + 16, true);
 
-        // Use the PE's ImageBase as the load address. On real Windows, EXEs always
-        // load at their preferred base (they're the first module, no conflicts).
-        // Many EXEs (especially older ones like UE1 games) have no .reloc section
-        // and CANNOT be relocated — loading at the wrong base breaks all absolute addresses.
-        const baseAddress = imageBase;
+        // Keep the preferred base of fixed executables. A zero base is unusable
+        // because the null address lies in reserved low memory. Map relocatable
+        // images with that preference at the usual Win32 executable base.
+        const baseAddress = imageBase || 0x00400000;
+        if (imageBase === 0) {
+            const relocsStripped = (peView.getUint16(e_lfanew + 22, true) & 0x0001) !== 0;
+            const hasRelocations = sizeOfOptionalHeader >= 144 &&
+                peView.getUint32(optHeaderPtr + 92, true) > 5 &&
+                peView.getUint32(optHeaderPtr + 136, true) !== 0 &&
+                peView.getUint32(optHeaderPtr + 140, true) !== 0;
+            if (relocsStripped || !hasRelocations) {
+                throw new Error('PE executable has a zero image base without relocations');
+            }
+        }
 
         // Register the image range so AddressGuard accepts app reads/writes.
         const system = System.getInstance();
@@ -678,6 +729,8 @@ export class PELoader {
 
         // Process Imports (now async to support real DLL loading)
         const importDirRVA = peView.getUint32(optHeaderPtr + 104, true);
+        const { resolveProcessSxSDlls } = await import('../modules/kernel32/process/actctx');
+        this.processSxSDlls = await resolveProcessSxSDlls(this.memory, baseAddress);
         // One C runtime for the whole process, decided before the first import is bound.
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
         if (importDirRVA !== 0) {
@@ -825,8 +878,10 @@ export class PELoader {
             return { kind: "none" }; // IAT will be resolved to HLE thunk stubs
         }
 
-        // D3DX9 versioned redist DLLs (d3dx9_24 … d3dx9_43) — always HLE via canonical d3dx9 module.
-        if (isD3dx9VersionedDll(dllNameLower)) {
+        // The helper library defaults to HLE. An explicit app-directory rule
+        // selects the shipped DLL, just as for other DirectX helper libraries.
+        const versionedD3dx = isD3dx9VersionedDll(dllNameLower);
+        if (versionedD3dx && findDllRule(EmulatorConfig.getInstance().appDirDlls, dllName) === null) {
             Logger.log(LogCategory.SYSTEM, `[PE] Skipping native load of "${dllName}" — d3dx9 HLE active`);
             return { kind: "none" };
         }
@@ -845,9 +900,13 @@ export class PELoader {
             return { kind: "none" };
         }
 
-        // Find DLL in VFS
-        const dllPath = this.findDllPath(dllNameLower, loadFlags, searchDirectories);
+        // Keep the requested suffix. Stripping .dll first would turn a probe
+        // for an absent foo.dll.dll into a load of the existing foo.dll.
+        const dllPath = this.findDllPath(dllName, loadFlags, searchDirectories);
         if (!dllPath) return { kind: "none" };
+        if (versionedD3dx && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
+            return { kind: "none" };
+        }
         if (!EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(dllNameLower)
             && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
             return { kind: "none" };
@@ -1036,6 +1095,9 @@ export class PELoader {
                     module.contentHash = sha256HexSync(peData);
                     if (handle.source !== 'rom') module.imageBytes = peData.slice();
                 }
+            } else if (savestatesEnabled() && temporaryChildDirectory(dllPath)) {
+                // A launcher can remove this DLL before another boot extracts it under a new name.
+                module.contentHash = sha256HexSync(peData);
             }
 
             Logger.warn(LogCategory.SYSTEM,
@@ -1170,7 +1232,9 @@ export class PELoader {
                 return preferredBase;
             }
         }
-        return registry.allocateBase(sizeOfImage);
+        return registry.allocateBase(sizeOfImage, () => memory?.findImageBaseInHeap(sizeOfImage, region =>
+            region.kind === 'ROM' && region.owner === 'PELoader' &&
+            !registry.getByBase(region.allocationBase ?? region.base)));
     }
 
     /**
@@ -1457,6 +1521,19 @@ export class PELoader {
             return null;
         }
 
+        const assemblyPath = this.processSxSDlls.get(dllFileName);
+        if (assemblyPath) return assemblyPath;
+        const appRule = findDllRule(EmulatorConfig.getInstance().appDirDlls, dllFileName);
+        if (appRule) {
+            const parts = normalizeDllPathToken(appRule).split("\\");
+            if (parts.length > 1 && parts.every(part => part && part !== "." && part !== ".." && !/[:*?]/.test(part))) {
+                const exePath = System.getInstance().executablePath;
+                const appDir = exePath.slice(0, exePath.lastIndexOf("\\") + 1);
+                const bundled = this.statDllFile(this.vfs.resolvePath(appDir + parts.join("\\")));
+                if (bundled) return bundled;
+            }
+        }
+
         const searchPaths = (searchDirectories ?? this.getDllSearchDirectories(loadFlags))
             .map((dir) => `${dir}${dllFileName}`);
 
@@ -1475,10 +1552,11 @@ export class PELoader {
     }
 
     private getDllSearchDirectories(loadFlags = 0, loadDir?: string): string[] {
-        const exePath = System.getInstance().executablePath;
+        const system = System.getInstance();
+        const exePath = system.executablePath;
         const lastSlash = exePath.lastIndexOf('\\');
         const appDir = lastSlash > 2 ? exePath.slice(0, lastSlash + 1) : 'C:\\';
-        return dllSearchDirectories({ appDir, currentDir: this.vfs?.currentDir ?? 'C:\\', loadFlags, loadDir });
+        return dllSearchDirectories({ appDir, currentDir: this.vfs?.currentDir ?? 'C:\\', pathEnv: system.process?.environment?.get('PATH'), loadFlags, loadDir });
     }
 
     /**
@@ -1662,6 +1740,22 @@ export class PELoader {
 
             // Log ALL DLLs and their functions
             const importedNames = functions.map(f => this.resolveImportName(dllName, f));
+            // Before MPR had a synthetic image, its known imports acquired thunks
+            // here, in PE order. Preserve that order when looking up old snapshots.
+            if (dllName === "mpr" && isThunked) {
+                const names: string[] = [];
+                for (const name of importedNames) {
+                    const key = name.toLowerCase();
+                    if (!Object.hasOwn(REFERENCE_ARG_COUNTS.mpr!, key) || this.seenLegacyMprImports.has(key)) continue;
+                    this.seenLegacyMprImports.add(key);
+                    names.push(`mpr:${name}`);
+                }
+                const after = this.thunkGenerator.getAllStubs().at(-1)?.functionId;
+                if (names.length && after !== undefined) {
+                    this.legacyMprImports.set(after, [...(this.legacyMprImports.get(after) ?? []), ...names]);
+                }
+            }
+
             const thunkedStatus = isThunked ? "THUNKED" : "NOT THUNKED";
             Logger.log(LogCategory.SYSTEM, `[PE] DLL: ${dllNameRaw} (${thunkedStatus}) - ${functions.length} functions`);
 

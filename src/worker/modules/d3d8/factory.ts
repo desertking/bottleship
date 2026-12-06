@@ -67,6 +67,7 @@ const d3d8FormatForBpp = (bpp: number): number =>
 
 type D3D8Mode = { width: number; height: number; refreshRate: number; format: number };
 
+// @transient(log-once flag)
 let loggedD3D8AdapterIdentifier = false;
 
 export function createFactoryExports(): Record<string, ThunkImplementation> {

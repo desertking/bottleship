@@ -173,9 +173,9 @@ describe('D3D8 Present with rectangles', () => {
         expect(r.shown[0].name).toBe('back');
     });
 
-    test('a source rectangle is composed at client size, after the pending draws', async () => {
+    test('a source rectangle is composed at client size in the Present submit', async () => {
         const r = await presentWith([region(rect(0, 0, 560, 400), rect(0, 0, 560, 400), 560, 400)]);
-        expect(r.events).toEqual(['flush', 'blit', 'display', 'submit']);
+        expect(r.events).toEqual(['blit', 'display', 'submit']);
         expect(r.blits[0]).toEqual({ src: rect(0, 0, 560, 400), dst: rect(0, 0, 560, 400), to: 'composite1' });
         expect(r.shown).toEqual([{ name: 'composite1', srcW: 560, srcH: 400 }]);
     });
@@ -212,17 +212,17 @@ describe('D3D8 Present with rectangles', () => {
         const r = await presentWith([sub, sub, moved, moved]);
         expect(r.made()).toBe(1);
         expect(r.destroyed).toEqual([]);
-        expect(frame(r.events, 1)).toEqual(['flush', 'blit', 'display', 'submit']);
-        expect(frame(r.events, 2)).toEqual(['clear', 'flush', 'blit', 'display', 'submit']);
-        expect(frame(r.events, 3)).toEqual(['flush', 'blit', 'display', 'submit']);
+        expect(frame(r.events, 1)).toEqual(['blit', 'display', 'submit']);
+        expect(frame(r.events, 2)).toEqual(['clear', 'blit', 'display', 'submit']);
+        expect(frame(r.events, 3)).toEqual(['blit', 'display', 'submit']);
     });
 
     test('an uncovered rectangle after a covering one starts from black again', async () => {
         const r = await presentWith([sub, full, sub, sub]);
         expect(r.made()).toBe(1);
-        expect(frame(r.events, 1)).toEqual(['flush', 'blit', 'display', 'submit']);
-        expect(frame(r.events, 2)).toEqual(['clear', 'flush', 'blit', 'display', 'submit']);
-        expect(frame(r.events, 3)).toEqual(['flush', 'blit', 'display', 'submit']);
+        expect(frame(r.events, 1)).toEqual(['blit', 'display', 'submit']);
+        expect(frame(r.events, 2)).toEqual(['clear', 'blit', 'display', 'submit']);
+        expect(frame(r.events, 3)).toEqual(['blit', 'display', 'submit']);
     });
 
     test('a present that lands nowhere shows a black client area, cleared once', async () => {
@@ -230,7 +230,7 @@ describe('D3D8 Present with rectangles', () => {
         expect(r.made()).toBe(1);
         expect(frame(r.events, 0)).toEqual(['clear', 'display', 'submit']);
         expect(frame(r.events, 1)).toEqual(['display', 'submit']);
-        expect(frame(r.events, 2)).toEqual(['flush', 'blit', 'display', 'submit']);
+        expect(frame(r.events, 2)).toEqual(['blit', 'display', 'submit']);
         expect(frame(r.events, 3)).toEqual(['clear', 'display', 'submit']);
         expect(frame(r.events, 4)).toEqual(['display', 'submit']);
         expect(r.shown.map(x => x.name)).toEqual(Array(5).fill('composite1'));

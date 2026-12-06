@@ -18,6 +18,9 @@ import { resetGuestCodeInvalidationState } from "../../src/worker/core/memory/gu
 import { MEM_HLE_IMAGE_BASE, MEM_HLE_IMAGE_SIZE } from "../../src/worker/core/cpu/emulator-config";
 import { APIRegistry } from "../../src/worker/core/api-registry";
 import { System } from "../../src/worker/core/system";
+import {
+    EmulatorConfig, VER_PLATFORM_WIN32_NT, VER_PLATFORM_WIN32_WINDOWS,
+} from "../../src/worker/core/emulator-config-manager";
 import { kernel32Module } from "../../src/worker/api/kernel32.api";
 import { msvcrtModule } from "../../src/worker/api/msvcrt.api";
 import { exports as kernel32, prePopulateGetProcAddressCache } from "../../src/worker/modules/kernel32/module/module";
@@ -62,7 +65,7 @@ afterAll(() => {
 beforeEach(() => {
     gen = new ThunkGenerator();
     gen.setBaseAddress(0x21046000);
-    dispatcher = { thunkGenerator: gen, pendingRegistrations: new Map() };
+    dispatcher = { thunkGenerator: gen, pendingRegistrations: new Map(), applyPendingRegistrations: () => {} };
     const process: any = {
         thunkGenerator: gen, resetGeneration: Math.random(), lastError: 0, dispatcher,
         getCurrentMemory: () => mem,
@@ -74,6 +77,35 @@ beforeEach(() => {
 });
 
 describe("pre-populated GetProcAddress cache", () => {
+    test("a charset suffix probe only resolves names actually exported by the DLL", () => {
+        const kernel = hleImageBase("kernel32")!;
+        for (const name of ["GetFileAttributesExW", "FindFirstFileExW"]) {
+            expect(getProcAddress(kernel, name + "W")).toBe(0);
+            expect(System.getInstance().scheduler.getLastError()).toBe(127);
+            expect(getProcAddress(kernel, name)).not.toBe(0);
+        }
+    });
+
+    test("activation context feature probes follow the configured Windows version", () => {
+        const kernel = hleImageBase("kernel32")!;
+        const config = EmulatorConfig.getInstance();
+        const saved = config.osVersion;
+        const setVersion = (platformId: number, major: number, minor: number) => {
+            config.osVersion = { ...saved, platformId, major, minor };
+        };
+        try {
+            setVersion(VER_PLATFORM_WIN32_WINDOWS, 4, 10);
+            expect(getProcAddress(kernel, "FindActCtxSectionStringW")).toBe(0);
+            expect(System.getInstance().scheduler.getLastError()).toBe(127);
+            setVersion(VER_PLATFORM_WIN32_NT, 5, 0);
+            expect(getProcAddress(kernel, "FindActCtxSectionStringW")).toBe(0);
+            setVersion(VER_PLATFORM_WIN32_NT, 5, 1);
+            expect(getProcAddress(kernel, "FindActCtxSectionStringW")).not.toBe(0);
+        } finally {
+            config.osVersion = saved;
+        }
+    });
+
     test("warming cannot expose debug-only symbols on a release CRT", () => {
         const msvcrt = hleImageBase("msvcrt")!;
         for (const name of ["_msize_dbg", "_malloc_dbg", "_CrtDbgReport"]) {

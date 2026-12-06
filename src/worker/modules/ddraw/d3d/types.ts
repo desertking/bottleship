@@ -118,6 +118,7 @@ export interface D3DStateBlock {
         world: Float32Array | null;
         view: Float32Array | null;
         projection: Float32Array | null;
+        texture?: (Float32Array | null)[];
     };
     material: D3DMaterial7Data | null;       // Material state
     lights: Map<number, D3DLight7Data>;      // Light configurations

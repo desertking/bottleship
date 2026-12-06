@@ -30,6 +30,7 @@ import { ddrawGpuWrites } from "./ddraw-gpu-writes";
 interface SurfaceStorage {
     surfacePtr: number;
     surfacePtrAllocated?: boolean;
+    spriteBatchEligible?: boolean;
     vidMemSize?: number;
     gpuTexture?: GPUTexture;
     gpuTextureView?: GPUTextureView;
@@ -61,6 +62,7 @@ function takeStorage(s: DirectDrawSurfaceState): SurfaceStorage {
     const st: SurfaceStorage = {
         surfacePtr: s.surfacePtr,
         surfacePtrAllocated: s.surfacePtrAllocated,
+        spriteBatchEligible: s.spriteBatchEligible,
         vidMemSize: s.vidMemSize,
         gpuTexture: s.gpuTexture,
         gpuTextureView: s.gpuTextureView,
@@ -91,6 +93,7 @@ function takeStorage(s: DirectDrawSurfaceState): SurfaceStorage {
 function putStorage(s: DirectDrawSurfaceState, st: SurfaceStorage): void {
     s.surfacePtr = st.surfacePtr;
     s.surfacePtrAllocated = st.surfacePtrAllocated;
+    s.spriteBatchEligible = st.spriteBatchEligible;
     s.vidMemSize = st.vidMemSize;
     s.gpuTexture = st.gpuTexture;
     s.gpuTextureView = st.gpuTextureView;

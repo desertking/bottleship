@@ -52,7 +52,7 @@ describe("savestate slots", () => {
         const slots = new SlotStore(new MemoryDir(), chunks);
         await slots.save("slot1", await state(chunks, [1]), 123);
         await slots.save("slot2", await state(chunks, [1], "old"), 0);
-        const list = await slots.list((s) => incompatibilities(s.header.key, key()));
+        const list = await slots.list((s) => incompatibilities(s.header.key, key(), "build"));
         expect(list.map(s => [s.slot, s.compatible])).toEqual([["slot1", true], ["slot2", false]]);
         expect(list[0]!.chunkBytes).toBe(123);
         expect(list[1]!.reasons).toEqual(["buildSha differs"]);

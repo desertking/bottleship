@@ -276,6 +276,8 @@ describe("ordinary multi-texture bind groups", () => {
         const { MAX_FFP_SAMPLED_STAGES } = await import("../../src/worker/backends/webgpu/ddraw/ffp-stages");
         const { device, made } = fakeDevice();
         const bound: Array<{ group: GPUBindGroup; offsets: number[] }> = [];
+        const pipelines: GPURenderPipeline[] = [];
+        const stencilReferences: number[] = [];
         const uniform = buffer("uniform"), lights = buffer("lights");
         const executor = Object.assign(Object.create(DDrawWebGPUExecutor.prototype), {
             bindGroupManager: new BindGroupManager(device),
@@ -283,8 +285,8 @@ describe("ordinary multi-texture bind groups", () => {
             clipPlanesBuffer: buffer("clip"),
             dummyTextureView: DUMMY,
             currentRenderPass: {
-                setPipeline() {},
-                setStencilReference() {},
+                setPipeline(pipeline: GPURenderPipeline) { pipelines.push(pipeline); },
+                setStencilReference(reference: number) { stencilReferences.push(reference); },
                 setBindGroup(_binding: number, group: GPUBindGroup, offsets: number[]) { bound.push({ group, offsets }); },
             },
             lastPipeline: null,
@@ -299,8 +301,8 @@ describe("ordinary multi-texture bind groups", () => {
         const a = view("a"), b = view("b"), c = view("c");
         const stageViews = [a, b, null, null];
         const stageSamplers = [sampler(), sampler()];
-        const draw = (uniformOffset: number, lightsOffset: number) => executor.setupPipelineAndBindings({
-            pipeline, stencilRef: 0, sampledMask: 3, stageViews, stageSamplers, uniformOffset, lightsOffset,
+        const draw = (uniformOffset: number, lightsOffset: number, stencilRef = 0) => executor.setupPipelineAndBindings({
+            pipeline, stencilRef, sampledMask: 3, stageViews, stageSamplers, uniformOffset, lightsOffset,
         });
         draw(0, 256);
         stageViews[1] = c;
@@ -311,5 +313,17 @@ describe("ordinary multi-texture bind groups", () => {
         expect(bound[2]!.group).toBe(bound[0]!.group);
         expect(bound[1]!.group).not.toBe(bound[0]!.group);
         expect(bound.map(row => row.offsets)).toEqual([[0, 256], [256, 512], [512, 1024]]);
+        expect(pipelines).toEqual([pipeline]);
+        expect(stencilReferences).toEqual([0]);
+
+        draw(512, 1024, 3);
+        expect(pipelines).toEqual([pipeline]);
+        expect(stencilReferences).toEqual([0, 3]);
+
+        executor.currentRenderPass = { ...executor.currentRenderPass };
+        executor.resetBindFastPath();
+        draw(512, 1024, 3);
+        expect(pipelines).toEqual([pipeline, pipeline]);
+        expect(stencilReferences).toEqual([0, 3, 3]);
     });
 });

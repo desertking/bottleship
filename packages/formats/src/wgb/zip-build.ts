@@ -25,10 +25,12 @@ interface ZipEntry {
     data: Uint8Array;
     crc: number;
     offset: number;
+    flags: number;
 }
 
 const ZIP_MAX_U32 = 0xffffffff;
 const ZIP_MAX_U16 = 0xffff;
+const ZIP_FLAG_UTF8 = 0x0800;
 
 export function buildZip(files: Map<string, Uint8Array>): Uint8Array {
     if (files.size > ZIP_MAX_U16) {
@@ -44,6 +46,7 @@ export function buildZip(files: Map<string, Uint8Array>): Uint8Array {
             throw new Error(`WGB zip: file "${name}" exceeds 4 GiB`);
         }
         const nameBytes = new TextEncoder().encode(name);
+        const flags = nameBytes.length === name.length ? 0 : ZIP_FLAG_UTF8;
         const entrySize = 30 + nameBytes.length + data.length;
         if (offset > ZIP_MAX_U32 || entrySize > ZIP_MAX_U32 - offset) {
             throw new Error(`WGB zip: archive exceeds 4 GiB (local header offset overflow)`);
@@ -52,13 +55,14 @@ export function buildZip(files: Map<string, Uint8Array>): Uint8Array {
         const lv = new DataView(lfh.buffer);
         lv.setUint32(0, 0x04034b50, true);
         lv.setUint16(4, 20, true);
+        lv.setUint16(6, flags, true);
         lv.setUint16(8, 0, true);
         const fileCrc = crc32(data);
         lv.setUint32(14, fileCrc, true);
         lv.setUint32(18, data.length, true);
         lv.setUint32(22, data.length, true);
         lv.setUint16(26, nameBytes.length, true);
-        entries.push({ nameBytes, data, crc: fileCrc, offset });
+        entries.push({ nameBytes, data, crc: fileCrc, offset, flags });
         parts.push(lfh, nameBytes, data);
         offset += entrySize;
     }
@@ -81,6 +85,7 @@ export function buildZip(files: Map<string, Uint8Array>): Uint8Array {
         dv.setUint32(0, 0x02014b50, true);
         dv.setUint16(4, 20, true);
         dv.setUint16(6, 20, true);
+        dv.setUint16(8, e.flags, true);
         dv.setUint32(16, e.crc, true);
         dv.setUint32(20, e.data.length, true);
         dv.setUint32(24, e.data.length, true);

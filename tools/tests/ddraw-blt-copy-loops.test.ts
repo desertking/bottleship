@@ -31,6 +31,21 @@ describe("a 1:1 Blt validates the guest range once, not once per row", () => {
     });
 });
 
+test("contiguous copy keeps the existing row order for self-blits and aliases", () => {
+    const pixels = Uint8Array.of(1, 1, 2, 2, 3, 3, 4, 4);
+    const mem = new Uint8Array(128);
+    const src = surface(32, 2, 4, 8);
+    const srcRect = { left: 0, top: 0, right: 2, bottom: 3 };
+    mem.set(pixels, 32);
+    copySurfaceRegion(mem, src, src, srcRect, { ...srcRect, top: 1, bottom: 4 });
+    expect([...mem.subarray(32, 40)]).toEqual([1, 1, 1, 1, 2, 2, 3, 3]);
+
+    mem.set(pixels, 32);
+    const alias = surface(34, 2, 3, 8);
+    copySurfaceRegion(mem, src, alias, srcRect, srcRect);
+    expect([...mem.subarray(32, 40)]).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+});
+
 describe("colour-keyed Blt gives the per-byte result at every pixel size and alignment", () => {
     function reference(mem: Uint8Array, src: any, dst: any, w: number, h: number, bpp: number, low: number, high: number) {
         const bytes = bpp >> 3;

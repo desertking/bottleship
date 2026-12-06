@@ -670,6 +670,20 @@ function isTransformState(state: number): boolean {
         || (state >= D3DTS_TEXTURE0 && state < D3DTS_TEXTURE0 + FFP_TEXTURE_TRANSFORM_COUNT);
 }
 
+export function asyncPipelinesEnabled(): boolean {
+    return (globalThis as { __d3d9AsyncPipelines?: boolean }).__d3d9AsyncPipelines !== false;
+}
+
+export function createRenderPipelineMaybeAsync(
+    gpuDevice: GPUDevice,
+    descriptor: GPURenderPipelineDescriptor,
+): GPURenderPipeline | Promise<GPURenderPipeline> {
+    if (asyncPipelinesEnabled() && typeof gpuDevice.createRenderPipelineAsync === "function") {
+        return gpuDevice.createRenderPipelineAsync(descriptor);
+    }
+    return gpuDevice.createRenderPipeline(descriptor);
+}
+
 export function d3d9BufferAlignment(): number {
     const v = (globalThis as { __d3d9BufferAlign?: number }).__d3d9BufferAlign;
     return v === 8 || v === 32 ? v : 16;
@@ -913,6 +927,7 @@ export class D3D9Device {
     /** Per-GPU-texture sRGB views, keyed by dimension. WebGPU requires the
      *  compatible sRGB format in the texture's viewFormats at creation time. */
     private srgbTextureViews = new WeakMap<GPUTexture, Map<string, GPUTextureView>>();
+    private readonly depthSamplingViews = new WeakMap<GPUTexture, GPUTextureView>();
     // Per-face 2D render views into cube RTs, cached by "index:face:level".
     private cubeFaceRenderViews: Map<string, GPUTextureView> = new Map();
     // Depth attachments for RT passes, cached by "WxH:format:samples" (most RTs share the screen size).
@@ -1991,6 +2006,8 @@ export class D3D9Device {
     private activeVertexShaderComPtr: number = 0;
     private activePixelShaderComPtr: number = 0;
     private boundIndexPtr: number = 0;
+    private boundIndexSlot = -1;
+    private boundIndexFormat = 0;
 
     // Fixed-function state commonly touched by older D3D9 games
     private textureStageStates = new Map<number, number>();
@@ -4336,6 +4353,14 @@ export class D3D9Device {
         return ptr >= 0 ? ptr : 0;
     }
 
+    restoreVertexBufferLock(vbPtr: number, offset: number, size: number, nested: number, flags: number, discarded: boolean): void {
+        const index = this.vertexBuffers.getIndex(vbPtr);
+        if (index === null) throw new Error("d3d9: saved vertex buffer is missing");
+        this.vertexBuffers.restoreLock(index, offset, size, nested);
+        this.vbLastLockFlags.set(index, flags);
+        if (discarded) this.discardedVb.add(index);
+    }
+
     unlockVertexBuffer(vbPtr: number, memory: Uint8Array): number {
         const index = this.vertexBuffers.getIndex(vbPtr);
         if (index === null) return 0;
@@ -4422,10 +4447,13 @@ export class D3D9Device {
         return 0;
     }
 
-    captureLockedTextureBytes(texPtr: number, level: number): Uint8Array | null {
+    captureLockedTextureBytes(texPtr: number, level: number, borrowLevel0 = false): Uint8Array | null {
         const index = this.textures.getIndex(texPtr);
         if (index === null) return null;
-        if (level === 0) return this.textures.lockedLevelBytes(index, this.memory);
+        if (level === 0) {
+            const bytes = this.textures.lockedLevelView(index, this.memory);
+            return borrowLevel0 ? bytes : bytes?.slice() ?? null;
+        }
         const lock = this.mipLevelLocks.get(`${texPtr}:${level}`);
         if (!lock) return null;
         const levelWidth = Math.max(1, this.textures.getWidth(index) >>> level);
@@ -4437,11 +4465,11 @@ export class D3D9Device {
     unlockTextureBytes(
         texPtr: number,
         level: number,
+        options: boolean | { readOnly?: boolean; noDirtyUpdate?: boolean } | undefined,
         bytes: Uint8Array | null,
-        options: boolean | { readOnly?: boolean; noDirtyUpdate?: boolean } = false,
     ): number {
-        const readOnly = typeof options === "boolean" ? options : options.readOnly === true;
-        const noDirtyUpdate = typeof options === "boolean" ? false : options.noDirtyUpdate === true;
+        const readOnly = typeof options === "boolean" ? options : options?.readOnly === true;
+        const noDirtyUpdate = typeof options === "boolean" ? false : options?.noDirtyUpdate === true;
         const index = this.textures.getIndex(texPtr);
         if (index === null) return 0;
         if (level !== 0) {
@@ -4537,8 +4565,18 @@ export class D3D9Device {
         if (!gpu || !queue || this.textures.isCubeMap(index)) return false;
         const width = this.textures.getWidth(index);
         const height = this.textures.getHeight(index);
+        const format = this.textures.getFormat(index);
+        if (isD3DFloatFormat(format)) {
+            const policy = resolveD3D9FloatRenderTargetPolicy(format);
+            if (!policy.supported || policy.gpuFormat !== gpu.format) return false;
+            const packed = makeD3D9FloatUpload(data, width, height, this.textures.getPitch(index), policy.bytesPerTexel);
+            if (!packed) return false;
+            queue.writeTexture({ texture: gpu }, packed.data as Uint8Array<ArrayBuffer>,
+                { bytesPerRow: packed.bytesPerRow, rowsPerImage: height }, { width, height, depthOrArrayLayers: 1 });
+            return true;
+        }
         const rgba = new Uint8Array(width * height * 4);
-        decodeD3DTextureToRgba8(data, 0, width, height, this.textures.getFormat(index), { pitch: this.textures.getPitch(index), out: rgba });
+        decodeD3DTextureToRgba8(data, 0, width, height, format, { pitch: this.textures.getPitch(index), out: rgba });
         if (gpu.format.startsWith("bgra")) {
             for (let i = 0; i < rgba.length; i += 4) {
                 const r = rgba[i]!;
@@ -4682,6 +4720,25 @@ export class D3D9Device {
         return 0;
     }
 
+    streamSourceUnchanged(streamNumber: number, vbPtr: number, offset: number, stride: number): boolean {
+        if (this.recordingStateBlock || !(streamNumber >= 0 && streamNumber < D3D9Device.MAX_STREAMS)) return false;
+        const ptr = vbPtr >>> 0;
+        const index = ptr === 0 ? -1 : (this.vertexBuffers.getIndex(ptr) ?? -2);
+        if (index === -2) return false;
+        return this.streams.ptr[streamNumber] === ptr && this.streams.bufferIndex[streamNumber] === index
+            && this.streams.offsetBytes[streamNumber] === offset >>> 0
+            && this.streams.strideBytes[streamNumber] === stride >>> 0;
+    }
+
+    indicesUnchanged(ibPtr: number): boolean {
+        if (this.recordingStateBlock) return false;
+        const ptr = ibPtr >>> 0;
+        const index = ptr === 0 ? -1 : (this.indexBuffers.getIndex(ptr) ?? -2);
+        if (index === -2) return false;
+        return this.boundIndexPtr === ptr && this.boundIndexSlot === index
+            && (index < 0 || this.boundIndexFormat === this.indexBuffers.getFormat(index));
+    }
+
     setIndices(ibPtr: number): number {
         d3d9PerfInc("setIndices");
         const index = ibPtr === 0 ? null : this.indexBuffers.getIndex(ibPtr);
@@ -4694,6 +4751,8 @@ export class D3D9Device {
             return D3D_OK;
         }
         this.boundIndexPtr = this.replaceHeldComRef(this.boundIndexPtr, unknown ? 0 : ibPtr);
+        this.boundIndexSlot = index === null ? -1 : index;
+        this.boundIndexFormat = index === null ? 0 : this.indexBuffers.getFormat(index);
         if (index === null) {
             if (d3d9WasmArena.isInitialized()) d3d9WasmArena.setIndices(0, 0);
             if (!this.stateTracker.setIndexSource(null)) d3d9PerfSkip("setIndices");
@@ -5159,7 +5218,8 @@ export class D3D9Device {
     ): Promise<boolean> {
         const gpuTex = this.textures.getGpuTexture(srcIdx);
         const device = this.backend.getDevice();
-        if (!gpuTex || !device || !/^(bgra|rgba)8unorm(-srgb)?$/.test(gpuTex.format)) return false;
+        const queue = this.backend.getQueue();
+        if (!gpuTex || !device || !queue) return false;
 
         if (srcLevel < 0 || srcLevel >= this.textures.getLevels(srcIdx) ||
             (srcFace >= 0 && (!this.textures.isCubeMap(srcIdx) || srcFace >= 6))) return false;
@@ -5180,7 +5240,14 @@ export class D3D9Device {
         const dstIs565 = dstFormat === 23;
         const dstIs1555 = dstFormat === 24 || dstFormat === 25;
         const dstIs4444 = dstFormat === 26 || dstFormat === 30;
-        if (!dstIs32 && !dstIs565 && !dstIs1555 && !dstIs4444) {
+        const dstIsUnorm16 = dstFormat === D3DFMT_A16B16G16R16;
+        const float = isD3DFloatFormat(dstFormat) ? resolveD3D9FloatTexturePolicy(dstFormat) : null;
+        if (dstIsUnorm16 && !["rgba8unorm", "bgra8unorm", "rgba8unorm-srgb", "bgra8unorm-srgb"].includes(gpuTex.format)) {
+            return false;
+        }
+        if (float ? !float.supported || float.gpuFormat !== gpuTex.format
+            : isD3DFloatFormat(this.textures.getFormat(srcIdx))
+                || !(dstIs32 || dstIs565 || dstIs1555 || dstIs4444 || dstIsUnorm16)) {
             Logger.warn(LogCategory.D3D9,
                 `texture readback: no conversion for D3D format ${dstFormat} — refusing rather ` +
                 `than leaving the guest to read pixels nobody wrote`);
@@ -5194,25 +5261,37 @@ export class D3D9Device {
         // (no-op when the recorder is empty).
         this.submitFrame(false);
 
-        const dstData = this.textures.getData(dstIdx);
-        if (!dstData) return false;
-        const dstPitch = this.textures.getPitch(dstIdx);
-        const dstSerial = this.textures.getDataSerial(dstIdx);
-        const ledger = srcIdx === dstIdx && srcLevel === 0 && srcFace < 0
-            ? this.renderTargetWriteLedger : null;
-        const checkpoint = ledger?.checkpoint();
-        d3d9NoteFence("textureReadback");
-        return readTextureRegion(device, {
-            owner: this,
-            texture: gpuTex,
-            mipLevel: srcLevel,
-            layer: srcFace >= 0 ? srcFace : 0,
-            region: { x: 0, y: 0, width, height },
-            stillCurrent: () => this.textures.getGpuTexture(srcIdx) === gpuTex &&
-                this.textures.getData(dstIdx) === dstData &&
-                this.textures.getDataSerial(dstIdx) === dstSerial,
-        }, (mapped, padded) => {
-            if (dstIs32) {
+        const rowBytes = width * (float?.bytesPerTexel ?? 4);
+        const padded = Math.ceil(rowBytes / 256) * 256;
+        const readback = device.createBuffer({
+            size: padded * height,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        try {
+            const encoder = device.createCommandEncoder();
+            encoder.copyTextureToBuffer(
+                {
+                    texture: gpuTex,
+                    mipLevel: srcLevel,
+                    origin: { x: 0, y: 0, z: srcFace >= 0 ? srcFace : 0 },
+                },
+                { buffer: readback, bytesPerRow: padded },
+                { width, height, depthOrArrayLayers: 1 },
+            );
+            queue.submit([encoder.finish()]);
+            d3d9NoteFence("textureReadback");
+            await readback.mapAsync(GPUMapMode.READ);
+            const mapped = new Uint8Array(readback.getMappedRange());
+
+            const dstData = this.textures.getData(dstIdx);
+            if (!dstData) return false;
+            const dstPitch = this.textures.getPitch(dstIdx);
+            if (float) {
+                for (let y = 0; y < height; y++) {
+                    const srcRow = y * padded;
+                    dstData.set(mapped.subarray(srcRow, srcRow + rowBytes), y * dstPitch);
+                }
+            } else if (dstIs32) {
                 // D3D 32-bit [A|X]RGB is B,G,R,A little-endian.
                 for (let y = 0; y < height; y++) {
                     const srcRow = y * padded;
@@ -5224,6 +5303,21 @@ export class D3D9Device {
                         dstData[d + 1] = mapped[s + 1];
                         dstData[d + 2] = mapped[s + rOff];
                         dstData[d + 3] = mapped[s + 3];
+                    }
+                }
+            } else if (dstIsUnorm16) {
+                // This target renders into the backend's 8-bit color format. Expand each
+                // channel into the guest's little-endian 16-bit layout without changing
+                // the normalized value, so restoring it gives the same GPU pixels.
+                const out = new DataView(dstData.buffer, dstData.byteOffset, dstData.byteLength);
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        const src = y * padded + x * 4;
+                        const dst = y * dstPitch + x * 8;
+                        out.setUint16(dst, mapped[src + rOff]! * 257, true);
+                        out.setUint16(dst + 2, mapped[src + 1]! * 257, true);
+                        out.setUint16(dst + 4, mapped[src + bOff]! * 257, true);
+                        out.setUint16(dst + 6, mapped[src + 3]! * 257, true);
                     }
                 }
             } else {
@@ -5247,19 +5341,18 @@ export class D3D9Device {
                     }
                 }
             }
+            readback.unmap();
             // The CPU copy moved, so the guest buffer no longer mirrors it and the next Lock
             // republishes. NOT setDirty: these pixels came FROM the GPU and must not be
             // uploaded straight back to it.
             this.textures.noteDataWritten(dstIdx);
             if (!this.publishBorrowedTexturePixels(this.textures.getHandle(dstIdx), dstData)) return false;
-            if (ledger && checkpoint !== undefined) {
-                ledger.completeReadback(gpuTex, checkpoint);
-                this.renderTargetShadowSerials.set(gpuTex, this.textures.getDataSerial(dstIdx));
-            }
             d3d9ReadbackCounters.downloads++;
             d3d9ReadbackCounters.downloadedPixels += width * height;
             return true;
-        });
+        } finally {
+            readback.destroy();
+        }
     }
 
     /** GetRenderTargetData: read the src texture's GPU pixels back into the dst texture's
@@ -5615,6 +5708,32 @@ export class D3D9Device {
         }
         this.mipLevelData.set(`${texPtr}:${level}`, out);
         return true;
+    }
+
+    /** Apply a bounded split-stream upload in the texture's native layout. */
+    restoreTextureLevelBytes(texPtr: number, level: number, offset: number, src: Uint8Array): void {
+        const index = this.textures.getIndex(texPtr);
+        if (index === null) throw new Error("d3d9: split upload names an unknown texture");
+
+        if (level === 0) {
+            const data = this.textures.getData(index);
+            if (!data || offset + src.length > data.length) throw new Error("d3d9: split upload exceeds texture storage");
+            data.set(src, offset);
+            this.textures.setDirty(index, true);
+            this.arenaSamplerBankGeneration++;
+            return;
+        }
+
+        const key = `${texPtr}:${level}`;
+        let data = this.mipLevelData.get(key);
+        if (!data) {
+            const width = Math.max(1, this.textures.getWidth(index) >>> level);
+            const height = Math.max(1, this.textures.getHeight(index) >>> level);
+            data = new Uint8Array(getD3DTextureLayout(this.textures.getFormat(index), width, height).bytes);
+            this.mipLevelData.set(key, data);
+        }
+        if (offset + src.length > data.length) throw new Error("d3d9: split upload exceeds mip storage");
+        data.set(src, offset);
     }
 
     clearMipLevelData(texPtr?: number): void {
@@ -9395,6 +9514,8 @@ export class D3D9Device {
         }
         if (guestSide) {
             const renderSvc = System.getInstance().services.render;
+            // A restored split device from an older snapshot may have lost its presenter identity.
+            if (!renderSvc.getActive()) renderSvc.setActive(this.renderTwin ?? this);
             // A handed-off frame brings the canvas edge with it when it reaches the screen,
             // and an in-process twin that draws to the canvas brings it itself (above).
             if (this.splitFramesRemote || this.renderTwin) renderSvc.notifyGuestPresent();
@@ -10695,11 +10816,11 @@ export class D3D9Device {
 
         // A throw here (an unsupported format, a layout the shader disagrees with) must cost
         // this draw alone — uncaught it unwinds through the recorder and the whole frame dies.
-        let pipeline: GPURenderPipeline;
+        let pipeline: GPURenderPipeline | Promise<GPURenderPipeline>;
         let countingDescriptor: GPURenderPipelineDescriptor;
         gpuDevice.pushErrorScope("validation");
         try {
-            pipeline = gpuDevice.createRenderPipeline(countingDescriptor = {
+            pipeline = createRenderPipelineMaybeAsync(gpuDevice, countingDescriptor = {
                 // Shared explicit layout when the FFP dynamic-offset shape is on (one cached bind
                 // group serves every FFP draw); WebGPU's implicit per-pipeline layout otherwise.
                 layout: this.backendExecutor.getFfpPipelineLayout(cubeMask),
@@ -11176,10 +11297,10 @@ export class D3D9Device {
             const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
             gpuDevice.pushErrorScope("validation");
-            let pipeline: GPURenderPipeline;
+            let pipeline: GPURenderPipeline | Promise<GPURenderPipeline>;
             let countingDescriptor: GPURenderPipelineDescriptor;
             try {
-                pipeline = gpuDevice.createRenderPipeline(countingDescriptor = {
+                pipeline = createRenderPipelineMaybeAsync(gpuDevice, countingDescriptor = {
                     layout: pipelineLayout,
                     vertex: {
                         module,
@@ -11228,7 +11349,7 @@ export class D3D9Device {
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
                         gpuDevice.pushErrorScope("validation");
-                        const megaPipeline = gpuDevice.createRenderPipeline({
+                        const megaPipeline = createRenderPipelineMaybeAsync(gpuDevice, {
                             layout: megaLayout.pipelineLayout,
                             vertex: { module: megaModule, entryPoint: "vs_main", buffers },
                             fragment: { module: megaModule, entryPoint: "fs_main", targets: colorTargets },
@@ -12256,7 +12377,8 @@ export class D3D9Device {
         // FFP/hybrid layouts expose ordinary float textures. A depth resource can only be
         // bound through the comparison-sampler layout used by a programmable PS; leave it
         // null here so the executor supplies the ordinary 2D fallback for the FFP layout.
-        if (ps === null && isDxDepthStencilFormat(this.textures.getFormat(ti), 9)) return null;
+        const isDepth = isDxDepthStencilFormat(this.textures.getFormat(ti), 9);
+        if (ps === null && isDepth) return null;
         this.ensureTexture(ti);
         // The bind-group layout slot for this stage is cube (cubeMask bit) or 2D, fixed by the
         // shader. A bound view of the OTHER dimension (e.g. a cube RT still bound on a stage a
@@ -12264,9 +12386,22 @@ export class D3D9Device {
         // (blank screen). Only bind the view when its dimension matches the slot; otherwise leave
         // null so the executor supplies the correct-dimension fallback.
         const stageIsCube = ((cubeMask >> stage) & 1) !== 0;
-        return (stageIsCube === this.textures.isCubeMap(ti))
-            ? this.resolveTextureView(stage, ti, stageIsCube)
-            : null;
+        if (stageIsCube !== this.textures.isCubeMap(ti)) return null;
+        if (isDepth) {
+            const texture = this.textures.getGpuTexture(ti);
+            if (texture?.format === "depth24plus-stencil8" || texture?.format === "depth32float-stencil8") {
+                // A depth binding can sample only the depth plane. The render
+                // attachment view must still expose the stencil plane.
+                let view = this.depthSamplingViews.get(texture);
+                if (!view) {
+                    view = texture.createView({ aspect: "depth-only" });
+                    this.depthSamplingViews.set(texture, view);
+                }
+                return view;
+            }
+            return this.textures.getView(ti);
+        }
+        return this.resolveTextureView(stage, ti, stageIsCube);
     }
 
     private resolveStageSampler(stage: number, comparison = false): GPUSampler | null {
@@ -13450,13 +13585,20 @@ export class D3D9Device {
         return out;
     }
 
-    copyHardwareVertexShaderConstantsToGuest(start: number, vector4fCount: number, pData: number, view: DataView): boolean {
+    copyHardwareVertexShaderConstantsToGuest(
+        start: number, vector4fCount: number, pData: number, view: DataView, words?: Uint32Array,
+    ): boolean {
         if (this.softwareVertexProcessing) return false;
         const bits = this.vsConstantBits;
         const baseIdx = start * 4;
         const count = vector4fCount * 4;
         if (baseIdx > bits.length || count > bits.length - baseIdx) return false;
-        for (let i = 0; i < count; i++) view.setUint32(pData + i * 4, bits[baseIdx + i]!, true);
+        if (words && (pData & 3) === 0) {
+            const dst = pData >>> 2;
+            for (let i = 0; i < count; i++) words[dst + i] = bits[baseIdx + i]!;
+        } else {
+            for (let i = 0; i < count; i++) view.setUint32(pData + i * 4, bits[baseIdx + i]!, true);
+        }
         return true;
     }
 

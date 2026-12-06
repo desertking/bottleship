@@ -1,5 +1,5 @@
 import { System } from '../../core/system';
-import { savestateParticipants, stateKeys, type FieldPolicy } from '../../savestate/participant';
+import { savestateParticipants, schemaHash, stateKeys, type FieldPolicy } from '../../savestate/participant';
 import { CaptureRefusal, objectCodecs } from '../../savestate/object-codecs';
 import type { SaveValue } from '../../savestate/value-codec';
 import {
@@ -8,7 +8,7 @@ import {
 import { captureDcRegionState, restoreDcRegionState, type DcMapping, type DcRegionState } from './painting-dc-state';
 import { captureMetafileCounter, restoreMetafileCounter } from './painting-misc';
 import { capturePaintingModuleState, restorePaintingModuleState, type PaintingModuleState } from './painting';
-import { captureFontGeneration, restoreFontGeneration, runtimeFontCount } from './font-resource';
+import { captureFontResources, emptyFontResourceState, restoreFontResources, type FontResourceState, type SavedFontResource } from './font-resource';
 import type { DcClipRegion } from './dc-clip';
 
 export interface UserImageRecord {
@@ -88,13 +88,15 @@ export interface Gdi32State {
     regions: DcRegionState;
     nextMetafile: number;
     painting: PaintingModuleState;
-    fontGeneration: number;
+    fonts: FontResourceState;
 }
 
 const keys = <T>(k: Record<keyof T, true>) => stateKeys<T>(k);
 
-export const GDI32_SCHEMA = {
-    state: keys<Gdi32State>({ context: true, regions: true, nextMetafile: true, painting: true, fontGeneration: true }),
+const GDI32_V3_SCHEMA = {
+    state: keys<Omit<Gdi32State, 'fonts'> & { fontGeneration: number }>({
+        context: true, regions: true, nextMetafile: true, painting: true, fontGeneration: true,
+    }),
     context: keys<GdiContextState>({
         objects: true, nextHdc: true, nextHgdiobj: true, dcs: true, currentPos: true, fontCache: true, handleRefs: true,
         bitmapDCs: true, bitmapVersions: true, dcBitmapSync: true, stockObjects: true, systemPaletteUse: true,
@@ -115,22 +117,34 @@ export const GDI32_SCHEMA = {
     userImage: USER_IMAGE_FIELDS,
 } as const;
 
+const GDI32_V4_SCHEMA = {
+    ...GDI32_V3_SCHEMA,
+    state: keys<Gdi32State>({ context: true, regions: true, nextMetafile: true, painting: true, fonts: true }),
+    fonts: keys<FontResourceState>({ installed: true, memoryHandles: true, nextMemoryHandle: true }),
+    installedFont: keys<SavedFontResource>({ key: true, bytes: true, references: true }),
+} as const;
+
+export const GDI32_SCHEMA = {
+    ...GDI32_V4_SCHEMA,
+    patternBrush: ['kind', 'sourceBitmap', 'tile'],
+} as const;
+
 export function captureGdi32State(): Gdi32State {
-    if (runtimeFontCount() > 0) throw new Error('gdi32: fonts added at run time are not part of a v1 savestate');
+    const fonts = captureFontResources();
     return {
         context: System.getInstance().gdiContext.captureState(),
         regions: captureDcRegionState(),
         nextMetafile: captureMetafileCounter(),
         painting: capturePaintingModuleState(),
-        fontGeneration: captureFontGeneration(),
+        fonts,
     };
 }
 
-export function restoreGdi32State(s: Gdi32State): void {
+export async function restoreGdi32State(s: Gdi32State): Promise<void> {
+    await restoreFontResources(s.fonts);
     restoreDcRegionState(s.regions);
     restoreMetafileCounter(s.nextMetafile);
     restorePaintingModuleState(s.painting);
-    restoreFontGeneration(s.fontGeneration);
     System.getInstance().gdiContext.restoreState(s.context);
 }
 
@@ -142,7 +156,17 @@ export function registerGdi32Participants(): void {
         restore: (d: Record<string, SaveValue>) => restoreUserImage(d),
     });
     savestateParticipants.add({
-        id: 'gdi32', version: 2, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
+        id: 'gdi32', version: 5, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
+        migrations: {
+            4: { schemaHash: schemaHash(GDI32_V4_SCHEMA as unknown as SaveValue), migrate: s => s },
+            3: {
+                schemaHash: schemaHash(GDI32_V3_SCHEMA as unknown as SaveValue),
+                migrate: s => {
+                    const { fontGeneration, ...state } = s as Record<string, SaveValue>;
+                    return { ...state, fonts: emptyFontResourceState() as unknown as SaveValue };
+                },
+            },
+        },
         capture: () => {
             try {
                 return captureGdi32State() as unknown as SaveValue;

@@ -37,6 +37,12 @@ const diagnosticLoggedFVFs = new Set<number>();
 // Threshold for using GPU compute vs CPU fallback
 // Lowered from 256 to 64 to reduce ring buffer pressure for high-draw-count games (Sea Dogs)
 export const GPU_VERTEX_THRESHOLD = 64;
+const CPU_VERTEX_CEILING = 4096;
+
+/** Smallest vertex count converted on the GPU; __d3dUpCpuConvert keeps draws up to the ceiling on the CPU so the render pass and the draw batch survive. */
+export function upGpuVertexThreshold(): number {
+    return (globalThis as { __d3dUpCpuConvert?: boolean }).__d3dUpCpuConvert === true ? CPU_VERTEX_CEILING : GPU_VERTEX_THRESHOLD;
+}
 
 // Output vertex format: 64 bytes (16 x u32): pos(4) + normal(3) + diffuse(1) + specular(1) + uv0(2) + uv1(2) + uv2(2) + padding(1)
 export const OUTPUT_VERTEX_BYTES = 64;

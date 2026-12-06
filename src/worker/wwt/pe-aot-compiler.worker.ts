@@ -9,9 +9,9 @@ const scope = self as unknown as {
     postMessage(message: PeAotCompileMessage, transfer?: Transferable[]): void;
 };
 
-scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
+scope.onmessage = async (event: MessageEvent<PeAotCompileRequest>) => {
     try {
-        const { module, cacheId, file, profile, guestLimit } = event.data;
+        const { module, cacheId, relaxedX87, compactX87Compare, file, profile, guestLimit, lateBound } = event.data;
         const startedAt = performance.timeOrigin + performance.now();
         let pending: PeAotWork | undefined;
         let lastUpdate = -Infinity;
@@ -30,9 +30,18 @@ scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
             pending = { stage, completed, total: total || undefined };
             lastStage = stage;
             if (changed || performance.now() - lastUpdate >= 125) publish();
-        });
+        }, relaxedX87, compactX87Compare);
         scope.postMessage({ type: "compiling", startedAt });
-        const wasm = compiler.translatePe(file, profile, guestLimit, false, false);
+        let retained = lateBound?.retained;
+        if (lateBound && !retained) {
+            const ordinary = compiler.translatePe(file, profile, guestLimit, false, false);
+            const baseline = await WebAssembly.compile(ordinary);
+            const [section] = WebAssembly.Module.customSections(baseline, compiler.abi.funcs_section);
+            if (!section) throw new Error("Missing baseline PE entry map");
+            retained = new Uint32Array(section).subarray(1);
+        }
+        const wasm = compiler.translatePe(file, profile, guestLimit, false, false,
+            lateBound && retained ? { targets: lateBound.targets, retained } : undefined);
         publish();
         scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
     } catch (error) {

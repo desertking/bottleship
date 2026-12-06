@@ -136,16 +136,16 @@ export function parseSfntFace(data: Uint8Array): SfntFace | null {
 }
 
 // The worker owns one guest process, so its FontFaceSet also scopes FR_PRIVATE fonts.
-interface InstalledFont { faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null }
-// @refuse(fonts added at run time are not part of a v1 savestate)
-const installedFonts = new Map<string, InstalledFont>();
-// @refuse(fonts added at run time are not part of a v1 savestate)
-const pendingFonts = new Map<string, Promise<InstalledFont | null>>();
+interface InstalledFont { bytes: Uint8Array; faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null }
 // @participant(gdi32)
+const installedFonts = new Map<string, InstalledFont>();
+// @refuse(a font registration is in progress)
+const pendingFonts = new Map<string, Promise<InstalledFont | null>>();
+// @transient(invalidates pending host font loads)
 let fontGeneration = 0;
-// @refuse(fonts added at run time are not part of a v1 savestate)
+// @participant(gdi32)
 const memoryFontResources = new Map<number, string>();
-// @transient(handle counter for memory fonts, which a save refuses while any exist)
+// @participant(gdi32)
 let nextMemoryFontResource = 0x6f000000;
 
 /** A new guest container must not inherit installed faces or pending loads from the old one. */
@@ -197,6 +197,25 @@ export function registeredFontFamilies(): string[] {
         .map(entry => entry.family);
 }
 
+export function installedFontLineMetrics(name: string): {
+    em: number; ascent: number; descent: number; spacing: number;
+} | null {
+    const key = name.toLowerCase();
+    for (const { family, fullName, bytes } of installedFonts.values()) {
+        if (family.toLowerCase() !== key && fullName?.toLowerCase() !== key) continue;
+        const head = sfntTable(bytes, TAG_HEAD);
+        const hhea = sfntTable(bytes, TAG_HHEA);
+        if (!head || !hhea || head + 20 > bytes.length || hhea + 10 > bytes.length) continue;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const em = view.getUint16(head + 18);
+        const ascent = view.getInt16(hhea + 4);
+        const descent = -view.getInt16(hhea + 6);
+        const spacing = ascent + descent + view.getInt16(hhea + 8);
+        if (em && ascent >= 0 && descent >= 0 && spacing > 0) return { em, ascent, descent, spacing };
+    }
+    return null;
+}
+
 async function loadFontResource(resolvedPath: string, data: Uint8Array, generation: number): Promise<InstalledFont | null> {
     const face = parseSfntFace(data);
     if (!face) {
@@ -221,7 +240,8 @@ async function loadFontResource(resolvedPath: string, data: Uint8Array, generati
         if (generation !== fontGeneration) return null;
         Logger.log(LogCategory.GDI32,
             `AddFontResource: installed '${names.join("' / '")}' from "${resolvedPath}"`);
-        return { faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(new Uint8Array(buf)) };
+        const bytes = new Uint8Array(buf);
+        return { bytes, faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(bytes) };
     } catch (e) {
         Logger.warn(LogCategory.GDI32, `AddFontResource: FontFace load failed for "${resolvedPath}": ${e}`);
         return null;
@@ -268,6 +288,7 @@ export function installedFontExternalLeadingEm(faceName: string): number | null 
     return null;
 }
 
+/** Actual cmap coverage, including explicitly selected non-enumerable memory fonts. */
 export function installedFontCoverage(faceName: string): SfntCoverage | null {
     const name = faceName.toLowerCase();
     for (const entry of installedFonts.values()) {
@@ -276,6 +297,7 @@ export function installedFontCoverage(faceName: string): SfntCoverage | null {
     return null;
 }
 
+/** Font linking searches actual loaded faces, not the host OS's unknown fonts. */
 export function installedFontForCodePages(mask: number): string | null {
     for (const entry of installedFonts.values()) {
         if ((entry.coverage?.codePages ?? 0) & mask) return entry.family;
@@ -283,11 +305,14 @@ export function installedFontForCodePages(mask: number): string | null {
     return null;
 }
 
+/** Own the bytes before awaiting the real browser font loader. Single sfnt only. */
 export async function addMemoryFontResource(data: Uint8Array): Promise<number> {
+    // Collection enumeration/multi-face counts are not implemented: fail honestly.
     if (!parseSfntCoverage(data)) return 0;
     const owned = new Uint8Array(data);
     const handle = nextMemoryFontResource++;
     const key = `memory-font:${handle}`;
+    // AddFontMemResourceEx is private AND non-enumerable, per GDI contract.
     if (await addFontResource(key, owned, 0x30) !== 1) return 0;
     memoryFontResources.set(handle, key);
     return handle;
@@ -317,14 +342,47 @@ export function removeFontResource(resolvedPath: string, flags = 0): boolean {
     return true;
 }
 
-export function runtimeFontCount(): number {
-    return installedFonts.size + pendingFonts.size;
+export interface SavedFontResource {
+    key: string;
+    bytes: Uint8Array;
+    references: Array<[number, number]>;
 }
 
-export function captureFontGeneration(): number {
-    return fontGeneration;
+export interface FontResourceState {
+    installed: SavedFontResource[];
+    memoryHandles: Array<[number, string]>;
+    nextMemoryHandle: number;
 }
 
-export function restoreFontGeneration(generation: number): void {
-    fontGeneration = generation;
+export const emptyFontResourceState = (): FontResourceState => ({
+    installed: [], memoryHandles: [], nextMemoryHandle: 0x6f000000,
+});
+
+export function captureFontResources(): FontResourceState {
+    if (pendingFonts.size > 0) throw new Error('gdi32: a font registration is in progress');
+    return {
+        installed: [...installedFonts].map(([key, font]) => ({
+            key, bytes: font.bytes.slice(), references: [...font.references],
+        })),
+        memoryHandles: [...memoryFontResources],
+        nextMemoryHandle: nextMemoryFontResource,
+    };
+}
+
+export async function restoreFontResources(saved: FontResourceState): Promise<void> {
+    resetFontResources();
+    const generation = fontGeneration;
+    const fonts = await Promise.all(saved.installed.map(async ({ key, bytes, references }) => {
+        const font = await loadFontResource(key, bytes, generation);
+        if (!font) throw new Error(`gdi32: could not restore font "${key}"`);
+        font.references = new Map(references);
+        return [key, font] as const;
+    }));
+    if (generation !== fontGeneration) throw new Error('gdi32: font restore was interrupted');
+    for (const [key, font] of fonts) {
+        for (const face of font.faces) (self as unknown as { fonts: FontFaceSet }).fonts.add(face);
+        installedFonts.set(key, font);
+    }
+    for (const [handle, key] of saved.memoryHandles) memoryFontResources.set(handle, key);
+    nextMemoryFontResource = saved.nextMemoryHandle;
 }

@@ -103,6 +103,7 @@ export function encodeAdaptersAddresses(topology:VirtualNetworkTopology,base:num
     return output.finish();
 }
 
+/** @transient(Immutable zero-fill scratch buffer recreated with the module.) */
 const ZERO_BLOCK=new Uint8Array(65536);
 /** Longest readable/writable prefix; permission changes inside a coarse region remain visible. */
 function accessiblePrefix(mem:Uint8Array,address:number,length:number,perms:"r"|"rw"):number{

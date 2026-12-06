@@ -31,6 +31,7 @@ import {
     getSelectedFontCharset as getSelectedFontCharsetImpl,
     getFontCss as getFontCssImpl,
 } from './gdi-objects';
+import { restoreCanvasFont } from './font-map';
 import { strokePolyline as strokePolylineImpl, lineTo as lineToImpl } from './gdi-lines';
 import { textOut as textOutImpl, drawText as drawTextImpl, type DrawTextLayout } from './gdi-text';
 import { bitBlt as bitBltImpl, stretchBlt as stretchBltImpl } from './gdi-blit';
@@ -125,6 +126,7 @@ interface SavedDcState {
     textColor: string;
     textColorValue: number;
     bkMode: number;
+    stretchMode?: number;
     bkColor: string;
     font: string;
     fontSize: number;
@@ -140,6 +142,7 @@ export interface DcState {
     textColor: string;
     textColorValue: number;
     bkMode: number;
+    stretchMode?: number;
     bkColor: string;
     font: string;
     fontSize: number; // Cached font size to avoid regex parsing
@@ -185,7 +188,7 @@ export const GDI_OBJECT_FIELDS = {
 } as const satisfies Record<keyof GDIObject, FieldPolicy>;
 
 export const DC_STATE_FIELDS = {
-    brushColor: 'save', textColor: 'save', textColorValue: 'save', bkMode: 'save', bkColor: 'save', font: 'save',
+    brushColor: 'save', textColor: 'save', textColorValue: 'save', bkMode: 'save', stretchMode: 'save', bkColor: 'save', font: 'save',
     fontSize: 'save', fontQuality: 'save', textEscapement: 'save', textAlign: 'save', appliedFont: 'derive',
     appliedFillStyle: 'derive', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', cachedImageData: 'derive',
     cachedPixels32: 'derive', imageDataDirty: 'derive', dirty: 'save', dirtyRect: 'save', windowBlit: 'save', hwnd: 'save',
@@ -194,11 +197,17 @@ export const DC_STATE_FIELDS = {
 
 export const SAVED_DC_FIELDS = {
     clip: 'save', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', brushColor: 'save', textColor: 'save',
-    textColorValue: 'save', bkMode: 'save', bkColor: 'save', font: 'save', fontSize: 'save', fontQuality: 'save',
+    textColorValue: 'save', bkMode: 'save', stretchMode: 'save', bkColor: 'save', font: 'save', fontSize: 'save', fontQuality: 'save',
     textEscapement: 'save', textAlign: 'save', posX: 'save', posY: 'save',
 } as const satisfies Record<keyof SavedDcState, FieldPolicy>;
 
 export interface SavedCanvas { width: number; height: number; pixels: Uint8Array }
+
+interface SavedPatternBrush {
+    kind: 'pattern';
+    sourceBitmap: number;
+    tile: SavedCanvas;
+}
 
 export interface SavedDc {
     hdc: number;
@@ -306,6 +315,9 @@ export class GDIContext {
     // fields/methods of this class directly — treat them as module-private to gdi32.
     contexts: DcContextTable = this.newContextTable();
     objects: Map<number, GDIObject> = new Map();
+    private readonly reusableMemoryDCs = new WeakSet<OffscreenCanvasRenderingContext2D>();
+    private readonly idleMemoryDCs: OffscreenCanvasRenderingContext2D[] = [];
+    private readonly windowMemoryDCs = new Set<number>();
     private nextHdc = 0x20000;
     nextHgdiobj = 0x30000;
 
@@ -348,6 +360,7 @@ export class GDIContext {
     // Default objects
     private stockObjects: Map<number, number> = new Map(); // Stock ID -> Handle
     private screenCanvas: OffscreenCanvas | null = null;
+    private readonly screenContexts = new WeakMap<OffscreenCanvas, OffscreenCanvasRenderingContext2D>();
 
     // Separate overlay canvas for GDI compositing over WebGPU
     private overlayCanvas: OffscreenCanvas | null = null;
@@ -692,6 +705,17 @@ export class GDIContext {
         return true;
     }
 
+    private readonly glOwnedWindows = new Set<number>();
+
+    setGLOwnedWindow(hwnd: number, owned: boolean): void {
+        if (owned) this.glOwnedWindows.add(hwnd >>> 0);
+        else this.glOwnedWindows.delete(hwnd >>> 0);
+    }
+
+    skipsPaintSeed(hwnd: number): boolean {
+        return this.glOwnedWindows.has(hwnd >>> 0) && !(globalThis as { __noGlPaintSeedSkip?: boolean }).__noGlPaintSeedSkip;
+    }
+
     dropWindowClientBacking(hwnd: number): void {
         this.windowClientBacking.delete(hwnd);
     }
@@ -831,13 +855,14 @@ export class GDIContext {
             }
             ctx = this.overlayCtx;
         } else {
-            // Use willReadFrequently for screen/custom canvas as it may be used for GetPixel
-            const newCtx = targetCanvas.getContext('2d', { willReadFrequently: true });
+            const newCtx = this.screenContexts.get(targetCanvas)
+                ?? targetCanvas.getContext('2d', { willReadFrequently: true });
             if (!newCtx) {
                 Logger.error(LogCategory.GDI32, `createDC: Failed to get 2d context from ${canvas ? 'custom' : 'screen'} canvas! (Is it already used by WebGL/WebGPU?)`);
                 return 0;
             }
             ctx = newCtx as OffscreenCanvasRenderingContext2D;
+            this.screenContexts.set(targetCanvas, ctx);
         }
 
         const hdc = this.nextHdc++;
@@ -977,17 +1002,42 @@ export class GDIContext {
     }
 
     releaseDC(hdc: number): boolean {
+        const ctx = this.contexts.peek(hdc);
         this.hdcStates.delete(hdc);
+        this.windowMemoryDCs.delete(hdc);
+        this.hdcCurrentPos.delete(hdc);
+        this.dcBitmapSyncState.delete(hdc);
+        const removed = this.contexts.delete(hdc);
         dcTeardownHooks.forEach((fn) => fn(hdc));
-        return this.contexts.delete(hdc);
+        if (ctx) this.recycleMemoryDC(ctx);
+        return removed;
+    }
+
+    private recycleMemoryDC(ctx: OffscreenCanvasRenderingContext2D): void {
+        if (!this.reusableMemoryDCs.has(ctx) || ctx.canvas.width * ctx.canvas.height > 1024 * 1024) return;
+        const canvas = ctx.canvas as OffscreenCanvas & { __linkedBitmap?: number; __bitmapCanvas?: OffscreenCanvas };
+        canvas.__linkedBitmap = undefined;
+        canvas.__bitmapCanvas = undefined;
+        if (this.idleMemoryDCs.length === 2) this.idleMemoryDCs.shift();
+        this.idleMemoryDCs.push(ctx);
     }
 
     /** Memory DC sized for HWND client-area painting (BeginPaint / GetDC). */
     createSizedMemoryDC(width: number, height: number): number {
         const w = Math.max(1, width | 0);
         const h = Math.max(1, height | 0);
-        const memoryCanvas = new OffscreenCanvas(w, h);
-        const memoryCtx = memoryCanvas.getContext('2d', { willReadFrequently: true });
+        const idle = this.idleMemoryDCs;
+        const index = idle.findIndex(ctx => ctx.canvas.width === w && ctx.canvas.height === h);
+        let memoryCtx: OffscreenCanvasRenderingContext2D | null | undefined;
+        if (index !== -1) {
+            memoryCtx = idle[index];
+            idle.splice(index, 1);
+            memoryCtx.reset();
+        } else {
+            const canvas = new OffscreenCanvas(w, h);
+            memoryCtx = canvas.getContext('2d', { willReadFrequently: true });
+            if (memoryCtx && typeof memoryCtx.reset === 'function') this.reusableMemoryDCs.add(memoryCtx);
+        }
         if (!memoryCtx) {
             Logger.error(LogCategory.GDI32, `createSizedMemoryDC: Failed to get 2d context for ${w}x${h}`);
             return 0;
@@ -1031,12 +1081,13 @@ export class GDIContext {
         const state = this.hdcStates.get(hdc);
         if (!state) return;
         state.windowBlit = { absX, absY, width, height };
+        this.windowMemoryDCs.add(hdc);
     }
 
     windowDCsFor(hwnd: number): number[] {
         const out: number[] = [];
-        for (const [hdc, state] of this.hdcStates) {
-            if (state.windowBlit && state.hwnd === hwnd) out.push(hdc);
+        for (const hdc of this.windowMemoryDCs) {
+            if (this.hdcStates.get(hdc)?.hwnd === hwnd) out.push(hdc);
         }
         return out;
     }
@@ -1147,7 +1198,7 @@ export class GDIContext {
             hBrush: state.hBrush, hPen: state.hPen, hFont: state.hFont, hBitmap: state.hBitmap,
             brushColor: state.brushColor, textColor: state.textColor,
             textColorValue: state.textColorValue,
-            bkMode: state.bkMode, bkColor: state.bkColor,
+            bkMode: state.bkMode, stretchMode: state.stretchMode, bkColor: state.bkColor,
             font: state.font, fontSize: state.fontSize, fontQuality: state.fontQuality,
             textEscapement: state.textEscapement, textAlign: state.textAlign,
             posX: pos.x, posY: pos.y,
@@ -1185,6 +1236,7 @@ export class GDIContext {
         state.textColor = saved.textColor;
         state.textColorValue = saved.textColorValue;
         state.bkMode = saved.bkMode;
+        state.stretchMode = saved.stretchMode;
         state.bkColor = saved.bkColor;
         state.font = saved.font;
         state.fontSize = saved.fontSize;
@@ -1249,8 +1301,9 @@ export class GDIContext {
      */
     heldDirtyWindowDCs(): { hdc: number; hwnd: number }[] {
         const out: { hdc: number; hwnd: number }[] = [];
-        for (const [hdc, state] of this.hdcStates) {
-            if (!state.windowBlit || !state.dirty || state.paintDc) continue;
+        for (const hdc of this.windowMemoryDCs) {
+            const state = this.hdcStates.get(hdc);
+            if (!state?.dirty || state.paintDc) continue;
             out.push({ hdc, hwnd: state.hwnd ?? 0 });
         }
         return out;
@@ -1356,7 +1409,7 @@ export class GDIContext {
      * Mirrors the lazy font-apply in textOut().
      */
     getMeasureContext(hdc: number): OffscreenCanvasRenderingContext2D | undefined {
-        const ctx = this.contexts.get(hdc);
+        const ctx = this.contexts.peek(hdc);
         const state = this.hdcStates.get(hdc);
         if (!ctx || !state) return ctx;
         if (state.appliedFont !== state.font) {
@@ -1494,7 +1547,7 @@ export class GDIContext {
     }
 
     createCompatibleDC(hdc: number): number {
-        const sourceCtx = this.contexts.get(hdc);
+        const sourceCtx = this.contexts.peek(hdc);
         const srcState = this.hdcStates.get(hdc);
         let width = 800;
         let height = 600;
@@ -1510,7 +1563,7 @@ export class GDIContext {
         if (newHdc) {
             const st = this.hdcStates.get(newHdc);
             if (st) st.pristine = true;
-            Logger.verbose(LogCategory.GDI32, `createCompatibleDC(0x${hdc.toString(16)}) -> 0x${newHdc.toString(16)} (${width}x${height})`);
+            Logger.verboseLazy(LogCategory.GDI32, () => `createCompatibleDC(0x${hdc.toString(16)}) -> 0x${newHdc.toString(16)} (${width}x${height})`);
         }
         return newHdc;
     }
@@ -1809,7 +1862,7 @@ export class GDIContext {
     }
 
     deleteDC(hdc: number): boolean {
-        const ctx = this.contexts.get(hdc);
+        const ctx = this.contexts.peek(hdc);
         if (!ctx) {
             Logger.warn(LogCategory.GDI32, `deleteDC: Invalid HDC 0x${hdc.toString(16)}`);
             return false;
@@ -1820,12 +1873,7 @@ export class GDIContext {
         const isMemoryDC = ctx.canvas !== this.screenCanvas && ctx.canvas !== this.overlayCanvas;
 
         if (isMemoryDC) {
-            this.hdcStates.delete(hdc);
-            this.hdcCurrentPos.delete(hdc);
-            this.contexts.delete(hdc);
-            dcTeardownHooks.forEach((fn) => fn(hdc));
-            // OPTIMIZATION: Clean up bitmap sync state when DC is deleted
-            this.dcBitmapSyncState.delete(hdc);
+            this.releaseDC(hdc);
             Logger.verboseLazy(LogCategory.GDI32, () => `deleteDC(0x${hdc.toString(16)}) -> TRUE`);
             return true;
         }
@@ -2087,6 +2135,7 @@ export class GDIContext {
             if (!obj) {
                 const userObj = SystemResourceProvider.getInstance().getUserObject(hgdiobj);
                 if (userObj && userObj.type === 'BITMAP') {
+                    if (state.hBitmap === hgdiobj) return hgdiobj;
                     obj = { handle: hgdiobj, type: 'BITMAP', data: userObj };
                 }
             }
@@ -2133,8 +2182,8 @@ export class GDIContext {
                         // Resize memory DC canvas if needed
                         let needsRedraw = false;
                         if (ctx.canvas.width !== bitmapWidth || ctx.canvas.height !== bitmapHeight) {
-                            ctx.canvas.width = bitmapWidth;
-                            ctx.canvas.height = bitmapHeight;
+                            if (ctx.canvas.width !== bitmapWidth) ctx.canvas.width = bitmapWidth;
+                            if (ctx.canvas.height !== bitmapHeight) ctx.canvas.height = bitmapHeight;
                             // Resizing resets Canvas attributes, while the DC's selected objects persist.
                             state.appliedFont = '';
                             state.appliedFillStyle = '';
@@ -2672,9 +2721,16 @@ export class GDIContext {
         // of the image: settle every deferred mirror first.
         for (const hdc of [...this.contexts.stale.keys()]) this.materializeDibSection(hdc);
         const objects = [...this.objects.values()].map(o => {
-            const data = o.data as { tileCanvas?: unknown } | null;
-            if (data && typeof data === 'object' && 'tileCanvas' in data) throw new Error('gdi32: pattern brushes are not part of a v1 savestate');
-            return pickDefined(o, GDI_OBJECT_FIELDS) as GDIObject;
+            const saved = pickDefined(o, GDI_OBJECT_FIELDS) as GDIObject;
+            if (o.type === 'BRUSH' && o.data?.kind === 'pattern') {
+                const ctx = o.data.tileCanvas.getContext('2d');
+                if (!ctx) throw new Error('gdi32: cannot read pattern brush tiles');
+                const pattern: SavedPatternBrush = {
+                    kind: 'pattern', sourceBitmap: o.data.sourceBitmap, tile: readCanvas(ctx),
+                };
+                saved.data = pattern;
+            }
+            return saved;
         });
         const dcs: SavedDc[] = [];
         for (const [hdc, ctx] of this.contexts) {
@@ -2717,9 +2773,19 @@ export class GDIContext {
         }
         this.overlayHasContent = s.overlayHasContent;
         this.overlayDirty = true;
-        this.objects = new Map(s.objects.map(o => [o.handle, { ...o }]));
+        this.objects = new Map(s.objects.map(o => {
+            let data = o.data;
+            if (o.type === 'FONT' && typeof data === 'string') data = restoreCanvasFont(data);
+            if (o.type === 'BRUSH' && data?.kind === 'pattern') {
+                const { sourceBitmap, tile } = data as SavedPatternBrush;
+                data = { kind: 'pattern', sourceBitmap, tileCanvas: newCanvasContext(tile).canvas };
+            }
+            return [o.handle, { ...o, data }];
+        }));
         this.nextHdc = s.nextHdc;
         this.nextHgdiobj = s.nextHgdiobj;
+        this.idleMemoryDCs.length = 0;
+        this.windowMemoryDCs.clear();
         this.contexts = this.newContextTable();
         this.hdcStates = new Map();
         for (const dc of s.dcs) {
@@ -2728,10 +2794,13 @@ export class GDIContext {
             if (dc.bitmapHandle) (ctx as unknown as { __bitmapHandle?: number }).__bitmapHandle = dc.bitmapHandle;
             this.contexts.set(dc.hdc, ctx);
             const st = savedDcState(dc.state as DcState) as DcState;
+            st.font = restoreCanvasFont(st.font);
+            for (const frame of st.saved ?? []) frame.font = restoreCanvasFont(frame.font);
             st.appliedFont = '';
             st.appliedFillStyle = '';
             st.imageDataDirty = true;
             this.hdcStates.set(dc.hdc, st);
+            if (st.windowBlit) this.windowMemoryDCs.add(dc.hdc);
         }
         this.hdcCurrentPos = new Map(s.currentPos.map(([h, x, y]) => [h, { x, y }]));
         this.fontCache.clear();
@@ -2753,6 +2822,8 @@ export class GDIContext {
     }
 
     reset(): void {
+        this.idleMemoryDCs.length = 0;
+        this.windowMemoryDCs.clear();
         this.contexts.clear();
         this.objects.clear();
         this.hdcStates.clear();
@@ -2771,6 +2842,7 @@ export class GDIContext {
         this.bitmapVersions.clear();
         this.dcBitmapSyncState.clear();
         this.windowClientBacking.clear();
+        this.glOwnedWindows.clear();
         this.nextHdc = 0x20000;
         this.nextHgdiobj = 0x30000;
         this.systemPaletteUse = 1;

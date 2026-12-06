@@ -8,6 +8,7 @@
  * (health), commands (discovery), and cpu (quick register read).
  */
 
+import { nativeXrgbUploadEnabled, nativeXrgbUploadStats } from "../../modules/ddraw/gpu-texture-utils";
 import type { HarnessService } from "../service";
 import { harnessBus } from "../event-bus";
 import { HarnessError, HarnessErrorCode, type GuestExitOutcome } from "../rpc";
@@ -751,6 +752,7 @@ export function registerStateCommands(svc: HarnessService): void {
         return { count: out.length, throws: out };
     });
 
+    svc.register("nativeUploadStats", () => ({ enabled: nativeXrgbUploadEnabled(), ...nativeXrgbUploadStats }));
     svc.register("faults", (args) => {
         const n = typeof args[0] === "number" ? (args[0] as number) : 16;
         const hx = (v: number) => "0x" + (v >>> 0).toString(16);

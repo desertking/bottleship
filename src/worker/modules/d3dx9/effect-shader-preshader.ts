@@ -7,7 +7,9 @@ interface OutputRange {
     start: number;
     data: Float32Array|Int32Array;
 }
+/** @transient(read-only lookup data) */
 const noFloatOutput=new Float32Array(0);
+/** @transient(read-only lookup data) */
 const noGuestMemory=new Uint8Array(0);
 
 /** A shader PRES owns only the registers it writes, not the gaps before its highest output. */

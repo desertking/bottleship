@@ -23,6 +23,7 @@ import type { CrtChoice } from './crt-binding';
 export const HLE_ONLY_DLLS = new Set<string>([
     'kernel32', 'kernelbase', 'ntdll', 'user32', 'gdi32', 'advapi32',
     'ddraw', 'd3d8', 'd3d9', 'dsound', 'dinput', 'dinput8', 'opengl32', 'glide2x', 'glide3x',
+    'mscoree', // Only an explicit appDirDlls rule opts into a bundled CLR host.
 ]);
 
 export function isD3dx9VersionedDll(dllNameLower: string): boolean {

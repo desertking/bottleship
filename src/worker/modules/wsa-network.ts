@@ -110,7 +110,15 @@ export interface WsaDatagramConfig {
     af: number; type: number; protocol: number; nonBlocking: boolean; overlapped: boolean;
     binding: WsaDatagramBinding | null; options: WsaDatagramOptions;
     events: { mask: number; disabled: number; target: WsaEventTarget | null };
+    notifications?: WsaDatagramNotifications;
 }
+export interface WsaDatagramNotifications {
+    error: number;
+    pendingError: number;
+    eventPending: number;
+    eventErrors: number[];
+}
+
 export interface WsaIdleDatagram { handle: number; handleFlags: number; config: WsaDatagramConfig; }
 export type WsaDatagramInspection = { refusal: string } | { config: WsaDatagramConfig };
 export interface WsaDatagramRestore { failed: { handle: number; error: number } | null; }
@@ -287,7 +295,7 @@ export class WsaSocketTable {
             s.originalLocal !== undefined || s.acceptListener !== undefined || s.acceptListenerObjectId !== undefined || s.pending.length) return { refusal: "has been connected" };
         if (s.packets.length || s.chunks.length || s.available || this.udpReceiveQueues.has(s.id) || s.oob !== null || s.oobPending.length ||
             s.urgentMark !== null || s.offset || s.readPosition) return { refusal: "holds received data" };
-        if (s.error || s.pendingError || s.eventPending || s.eventErrors.some(Boolean) || s.writeBlocked) return { refusal: "has a pending error or event" };
+        if (s.writeBlocked) return { refusal: "is waiting to send data" };
         if (s.readShutdown || s.writeShutdown || s.eof) return { refusal: "was shut down" };
         if (this.multicastMemberships.has(s.id)) return { refusal: "has a multicast membership" };
         if (this.nativeListeners.has(s)) return { refusal: "has a native listener" };
@@ -308,6 +316,11 @@ export class WsaSocketTable {
             af: s.af, type: s.type, protocol: s.protocol, nonBlocking: s.nonBlocking, overlapped: s.overlapped, binding,
             options: options as WsaDatagramOptions,
             events: { mask: s.eventMask, disabled: s.eventDisabled, target: s.eventMask && s.eventTarget ? { ...s.eventTarget } : null },
+            ...(s.error || s.pendingError || s.eventPending || s.eventErrors.some(Boolean) ? {
+                notifications: {
+                    error: s.error, pendingError: s.pendingError, eventPending: s.eventPending, eventErrors: [...s.eventErrors],
+                },
+            } : {}),
         } };
     }
     restoreDatagram(config: WsaDatagramConfig, id?: number): number {
@@ -316,6 +329,10 @@ export class WsaSocketTable {
             !config.options || !config.events || !u32(config.events.mask) || (config.events.mask & ~0x3f) ||
             !u32(config.events.disabled) || (config.events.disabled & ~0x3f)) bad();
         if (config.events.mask ? !validWsaEventTarget(config.events.target) : config.events.target !== null) bad();
+        const notices = config.notifications;
+        if (notices !== undefined && (!notices || !u32(notices.error) || !u32(notices.pendingError) ||
+            !u32(notices.eventPending) || (notices.eventPending & ~config.events.mask) ||
+            !Array.isArray(notices.eventErrors) || notices.eventErrors.length !== 10 || !notices.eventErrors.every(u32))) bad();
         const binding = config.binding;
         if (binding) {
             if (!["wildcard", "loopback", "own"].includes(binding.kind) || !Number.isInteger(binding.port) || binding.port < 1 || binding.port > 65535) bad();
@@ -345,6 +362,12 @@ export class WsaSocketTable {
             }
             s.eventMask = config.events.mask; s.eventDisabled = config.events.disabled;
             s.eventTarget = config.events.target ? { ...config.events.target } : undefined;
+            if (notices) {
+                s.error = notices.error;
+                s.pendingError = notices.pendingError;
+                s.eventPending = notices.eventPending;
+                s.eventErrors = [...notices.eventErrors];
+            }
         } catch (error) {
             this.closesocket(sid);
             throw error;
@@ -1066,6 +1089,15 @@ export class WsaSocketTable {
             fail(WSA.ECONNRESET);
         }
         return { from: head.from, data: head.data.slice(0, length), truncated: head.data.length > length };
+    }
+    receiveSettings(sid: number): Pick<SocketState, "type" | "af" | "extendedAddress" | "nonBlocking" | "receiveTimeout"> {
+        return this.get(sid);
+    }
+    emptyNonblockingUdpFamily(sid: number): number {
+        const s = this.sockets.get(sid >>> 0);
+        if (!s || s.type !== 2 || (s.af !== 2 && s.af !== 23) || !s.local || !s.nonBlocking
+            || s.readShutdown || s.error || s.eventMask || this.udpReceiveQueues.has(s.id)) return 0;
+        return s.af;
     }
     receive(sid: number, length: number, flags = 0): WsaPacket {
         const s = this.get(sid);

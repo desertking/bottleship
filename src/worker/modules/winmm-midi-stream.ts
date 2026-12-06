@@ -40,6 +40,18 @@ export interface MidiStreamCallbacks {
     position(hdr: number): void;
 }
 
+export interface MidiStreamState {
+    tempo: number;
+    timeDiv: number;
+    playing: boolean;
+    queue: number[];
+    offset: number;
+    positionMs: number;
+    eventMs: number;
+    ticks: number;
+    starved: boolean;
+}
+
 export class MidiStream {
     tempo = DEFAULT_TEMPO;
     timeDiv = DEFAULT_TIMEDIV;
@@ -58,6 +70,28 @@ export class MidiStream {
     private starved = false;
 
     constructor(private readonly sink: MidiStreamSink, private readonly callbacks: MidiStreamCallbacks) {}
+
+    captureState(now: number): MidiStreamState {
+        return {
+            tempo: this.tempo, timeDiv: this.timeDiv, playing: this.playing, queue: [...this.queue],
+            offset: this.offset, positionMs: this.positionMs(now), eventMs: this.eventMs,
+            ticks: this.ticks, starved: this.starved,
+        };
+    }
+
+    restoreState(state: MidiStreamState, now: number): void {
+        this.tempo = state.tempo;
+        this.timeDiv = state.timeDiv;
+        this.playing = state.playing;
+        this.queue.length = 0;
+        for (const header of state.queue) this.queue.push(header);
+        this.offset = state.offset;
+        this.eventMs = state.eventMs;
+        this.pausedMs = state.positionMs;
+        this.anchor = now - state.positionMs;
+        this.ticks = state.ticks;
+        this.starved = state.starved;
+    }
 
     get queued(): number {
         return this.queue.length;

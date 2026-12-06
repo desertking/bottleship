@@ -1,7 +1,7 @@
-import { registerGlyphOutlineExports } from './glyph-outline-api';
+import { readPlacedGlyphs, registerGlyphOutlineExports } from './glyph-outline-api';
 
 import { type HleDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
-import { isRegionHandle, mapLogicalRectToDevice, registerPaintingDcStateExports } from './painting-dc-state';
+import { applyDcOriginToExports, isRegionHandle, mapLogicalRectToDevice, registerPaintingDcStateExports } from './painting-dc-state';
 import { registerPaintingMiscExports } from './painting-misc';
 import { registerOutlineMetricsExports } from './outline-metrics';
 import { installedFontExternalLeadingEm } from './font-resource';
@@ -17,7 +17,7 @@ import { SystemResourceProvider } from '../../core/resources/system-resource-pro
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
 import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss, getStockObject, isStockObject } from './gdi-objects';
 import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
-import { patBlt } from './gdi-blit';
+import { drawStretchedBitmap, patBlt, STRETCH_BLACKONWHITE, STRETCH_HALFTONE } from './gdi-blit';
 import { extTextOut } from './ext-text-out';
 import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths } from './text-extent-cache';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -565,7 +565,7 @@ function dibToCanvas(
         const tmpCtx = tmpCanvas.getContext('2d')!;
         tmpCtx.putImageData(imgData, 0, 0);
         const clipped = gdi.beginClipOn(hdc, dcCtx);
-        dcCtx.drawImage(tmpCanvas, xSrc, 0, srcW, drawHeight, xDest, yDest, outW, outH);
+        drawStretchedBitmap(gdi, hdc, dcCtx, tmpCanvas, xSrc, 0, srcW, drawHeight, xDest, yDest, outW, outH);
         if (clipped) dcCtx.restore();
     }
 
@@ -638,17 +638,14 @@ function measureTextExtent(hdc: number, text: string, lpSize: number, mem: Uint8
     Mem.writeUint32(lpSize + 4, extent?.height ?? 16);
 }
 
+const DEFAULT_TEXT_METRICS = { ascent: 13, descent: 3, aveWidth: 8, maxWidth: 12 };
+
 function writeTextMetrics(hdc: number, lptm: number, mem: Uint8Array): void {
     const gdi = System.getInstance().gdiContext;
     const dcCtx = gdi.getMeasureContext(hdc);
 
-    // Defaults (fallback when no DC / measureText unavailable)
-    let { ascent, descent, aveWidth, maxWidth } = { ascent: 13, descent: 3, aveWidth: 8, maxWidth: 12 };
-
-    if (dcCtx) {
-        ({ ascent, descent, aveWidth, maxWidth } = measureTextMetricsCached(
-            dcCtx, { ascent, descent, aveWidth, maxWidth }));
-    }
+    const { ascent, descent, aveWidth, maxWidth } = dcCtx
+        ? measureTextMetricsCached(dcCtx, DEFAULT_TEXT_METRICS) : DEFAULT_TEXT_METRICS;
     const height = ascent + descent;
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
 
@@ -849,7 +846,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const result = System.getInstance().gdiContext.selectObject(hdc, hgdiobj);
         // Log to help diagnose hdcSrc=0 issues - show when bitmaps are selected
         if (hgdiobj > 0x30000 || hgdiobj < 0x80000000) {
-            Logger.verbose(LogCategory.GDI32, `SelectObject(hdc=0x${hdc.toString(16)}, obj=0x${hgdiobj.toString(16)}) -> 0x${result.toString(16)}`);
+            Logger.verboseLazy(LogCategory.GDI32, () => `SelectObject(hdc=0x${hdc.toString(16)}, obj=0x${hgdiobj.toString(16)}) -> 0x${result.toString(16)}`);
         }
         return result;
     };
@@ -1062,7 +1059,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     // DeleteDC - delete device context
     exports['DeleteDC'] = (ctx, mem, args): number => {
         const hdc = args[0];
-        Logger.verbose(LogCategory.GDI32, `DeleteDC called: hdc=0x${hdc.toString(16)}`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `DeleteDC called: hdc=0x${hdc.toString(16)}`);
         const success = System.getInstance().gdiContext.deleteDC(hdc);
         return success ? 1 : 0;
     };
@@ -1072,7 +1069,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const hdc = args[0];
         const newHdc = System.getInstance().gdiContext.createCompatibleDC(hdc);
         // Log at higher level to help diagnose hdcSrc=0 issues
-        Logger.verbose(LogCategory.GDI32, `CreateCompatibleDC(hdc=0x${hdc.toString(16)}) -> 0x${newHdc.toString(16)}`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `CreateCompatibleDC(hdc=0x${hdc.toString(16)}) -> 0x${newHdc.toString(16)}`);
         return newHdc;
     };
 
@@ -1177,15 +1174,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const ySrc = args[7] | 0;   // signed
         const rop = args[8];
 
-        const absW = Math.abs(width);
-        const absH = Math.abs(height);
-        if (absW >= 640 && absH >= 480) {
-            Logger.log(LogCategory.GDI32, `BitBlt: hdcDest=0x${hdcDest.toString(16)} hdcSrc=0x${hdcSrc.toString(16)} (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}) rop=0x${rop.toString(16)}`);
-        } else if (width > 0 || height > 0) {
-            Logger.verbose(LogCategory.GDI32, `BitBlt: hdcDest=0x${hdcDest.toString(16)} hdcSrc=0x${hdcSrc.toString(16)} (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}) rop=0x${rop.toString(16)}`);
-        } else {
-            Logger.verbose(LogCategory.GDI32, `BitBlt called: hdcDest=0x${hdcDest.toString(16)}, hdcSrc=0x${hdcSrc.toString(16)}, (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}), rop=0x${rop.toString(16)}`);
-        }
+        Logger.verboseLazy(LogCategory.GDI32, () =>
+            `BitBlt: hdcDest=0x${hdcDest.toString(16)} hdcSrc=0x${hdcSrc.toString(16)} (${xSrc},${ySrc}) ${width}x${height} -> (${x},${y}) rop=0x${rop.toString(16)}`);
 
         const success = System.getInstance().gdiContext.bitBlt(
             hdcDest, x, y, width, height,
@@ -1606,13 +1596,18 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return setPixel(args[0], args[1] | 0, args[2] | 0, args[3] >>> 0) === 0xFFFFFFFF ? 0 : 1;
     };
 
-    // SetStretchBltMode - sets bitmap stretching mode
-    exports['SetStretchBltMode'] = (ctx, mem, args): number => {
-        const hdc = args[0];
+    exports['GetStretchBltMode'] = (_ctx, _mem, args): number => {
+        const dc = System.getInstance().gdiContext.hdcStates.get(args[0]);
+        return dc ? (dc.stretchMode ?? STRETCH_BLACKONWHITE) : 0;
+    };
+
+    exports['SetStretchBltMode'] = (_ctx, _mem, args): number => {
+        const dc = System.getInstance().gdiContext.hdcStates.get(args[0]);
         const mode = args[1];
-        Logger.verbose(LogCategory.GDI32, `SetStretchBltMode(hdc=0x${hdc.toString(16)}, mode=${mode})`);
-        // Return previous mode (stub: return BLACKONWHITE=1)
-        return 1;
+        if (!dc || mode < STRETCH_BLACKONWHITE || mode > STRETCH_HALFTONE) return 0;
+        const previous = dc.stretchMode ?? STRETCH_BLACKONWHITE;
+        dc.stretchMode = mode;
+        return previous;
     };
 
     // PatBlt - pattern block transfer
@@ -2130,17 +2125,69 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetTextMetricsA'] = (ctx, mem, args): number => {
         const hdc = args[0];
         const lptm = args[1];
-        Logger.verbose(LogCategory.GDI32, `GetTextMetricsA(hdc=0x${hdc.toString(16)})`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `GetTextMetricsA(hdc=0x${hdc.toString(16)})`);
         if (lptm) {
             writeTextMetrics(hdc, lptm, mem);
         }
         return 1; // success
     };
 
+    // OUTLINETEXTMETRICA: the TEXTMETRICA of the selected font plus the outline metrics a
+    // TrueType face reports, derived from the same measurement. Names follow the fixed part.
+    exports['GetOutlineTextMetricsA'] = (ctx, mem, args): number => {
+        const hdc = args[0] >>> 0;
+        const cbData = args[1] >>> 0;
+        const lpOtm = args[2] >>> 0;
+        const gdi = System.getInstance().gdiContext;
+        const dc = gdi.hdcStates.get(hdc);
+        if (!dc) return 0;
+        const font = dc.hFont ? gdi.objects.get(dc.hFont) : undefined;
+        const face = (font?.type === 'FONT' && font.faceName) ? String(font.faceName) : 'Arial';
+        const bold = (font?.lfWeight ?? 400) >= 600, italic = !!font?.lfItalic;
+        const style = bold && italic ? 'Bold Italic' : bold ? 'Bold' : italic ? 'Italic' : 'Regular';
+        const names = [face, face, style, style === 'Regular' ? face : `${face} ${style}`];
+        const FIXED = 212;
+        const total = FIXED + names.reduce((n, x) => n + x.length + 1, 0);
+        if (!lpOtm) return total;
+        if (cbData < FIXED || lpOtm + Math.min(cbData, total) > mem.length) return 0;
+        const tm = new Uint8Array(56);
+        const scratch = mem.subarray(lpOtm, lpOtm + Math.min(cbData, total));
+        scratch.fill(0);
+        writeTextMetrics(hdc, lpOtm + 4, mem);
+        tm.set(mem.subarray(lpOtm + 4, lpOtm + 60));
+        const v = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const tmv = new DataView(tm.buffer);
+        const height = tmv.getInt32(0, true), ascent = tmv.getInt32(4, true), descent = tmv.getInt32(8, true);
+        const external = tmv.getInt32(16, true), maxWidth = tmv.getInt32(24, true);
+        const em = Math.max(1, height - tmv.getInt32(12, true));
+        const ints: [number, number][] = [
+            [0, total], [72, (bold ? 0x20 : 0) | (italic ? 0x01 : 0) | (!bold && !italic ? 0x40 : 0)], [76, 0],
+            [80, 1], [84, 0], [88, italic ? -120 : 0], [92, em], [96, ascent], [100, -descent], [104, external],
+            [108, Math.round(ascent * 0.7)], [112, Math.round(ascent * 0.5)],
+            [116, 0], [120, ascent], [124, maxWidth], [128, -descent],
+            [132, ascent], [136, -descent], [140, external], [144, 9],
+            [148, Math.round(em * 0.6)], [152, Math.round(em * 0.6)], [156, 0], [160, Math.round(em * 0.15)],
+            [164, Math.round(em * 0.6)], [168, Math.round(em * 0.6)], [172, 0], [176, Math.round(em * 0.45)],
+            [180, Math.max(1, Math.round(em / 20))], [184, Math.round(ascent * 0.3)],
+            [188, -Math.max(1, Math.round(em / 20))], [192, -Math.max(1, Math.round(descent / 2))],
+        ];
+        for (const [off, val] of ints) if (off + 4 <= cbData) v.setInt32(lpOtm + off, val | 0, true);
+        let off = FIXED;
+        names.forEach((name, i) => {
+            if (off + name.length + 1 <= cbData) {
+                for (let k = 0; k < name.length; k++) mem[lpOtm + off + k] = name.charCodeAt(k) & 0xff;
+                mem[lpOtm + off + name.length] = 0;
+                if (196 + i * 4 + 4 <= cbData) v.setUint32(lpOtm + 196 + i * 4, off, true);
+            }
+            off += name.length + 1;
+        });
+        return 1;
+    };
+
     exports['GetTextMetricsW'] = (ctx, mem, args): number => {
         const hdc = args[0];
         const lptm = args[1];
-        Logger.verbose(LogCategory.GDI32, `GetTextMetricsW(hdc=0x${hdc.toString(16)})`);
+        Logger.verboseLazy(LogCategory.GDI32, () => `GetTextMetricsW(hdc=0x${hdc.toString(16)})`);
         if (lptm) {
             writeTextMetrics(hdc, lptm, mem);
         }
@@ -2238,23 +2285,25 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    const charWidths = (wide: boolean): ThunkImplementation => (_ctx, mem, args): number => {
+    const charWidths = (wide: boolean, indexed = false): ThunkImplementation => (_ctx, mem, args): number => {
         const hdc = args[0] >>> 0;
         const first = args[1] >>> 0;
         const last = args[2] >>> 0;
-        const out = args[3] >>> 0;
-        if (!hdc || !out || last < first || last > 0xffff) return 0;
-        const count = last - first + 1;
+        const out = args[indexed ? 4 : 3] >>> 0;
+        const count = indexed ? last : last - first + 1;
+        if (!hdc || !out || count < 0 || count > 0x10000 || (!indexed && (last < first || last > 0xffff))) return 0;
         if (out + count * 4 > mem.length || !isValidAddress(mem, out, count * 4, 'rw')) return 0;
         const gdi = System.getInstance().gdiContext;
         const dcCtx = gdi.getMeasureContext(hdc);
         if (!dcCtx) return 0;
-        // ANSI codes name the selected font's code page; W codes are UTF-16 units.
-        const characters = wide ? null : decodeAnsiCharRange(first, last,
-            fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
-        if (!wide && !characters) return 0;
+        const characters = indexed
+            ? readPlacedGlyphs(mem, first, count, args[3] >>> 0)
+            : wide
+                ? Array.from({ length: count }, (_, i) => String.fromCharCode(first + i))
+                : decodeAnsiCharRange(first, last, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
+        if (!characters) return 0;
         for (let i = 0; i < count; i++) {
-            const ch = wide ? String.fromCharCode(first + i) : characters![i]!;
+            const ch = characters[i]!;
             let width = 8;
             try { width = Math.round(dcCtx.measureText(ch).width); } catch (_) { /* keep fallback */ }
             Mem.writeUint32(out + i * 4, width);
@@ -2265,6 +2314,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetCharWidth32A'] = exports['GetCharWidthA'];
     exports['GetCharWidthW'] = charWidths(true);
     exports['GetCharWidth32W'] = exports['GetCharWidthW'];
+    exports['GetCharWidthI'] = charWidths(true, true);
 
     exports['ExtTextOutA'] = (_ctx, _mem, args) => extTextOut(args, false);
     exports['ExtTextOutW'] = (_ctx, _mem, args) => extTextOut(args, true);
@@ -2724,23 +2774,24 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
 
     // GetCharABCWidths(hdc, uFirst, uLast, lpabc): W takes UTF-16 code units, A takes
     // character codes in the selected font's code page (a packed pair on a multi-byte one).
-    const charAbcWidths = (wide: boolean): ThunkImplementation => (ctx, mem, args): number => {
+    const charAbcWidths = (wide: boolean, indexed = false): ThunkImplementation => (_ctx, mem, args): number => {
         const hdc = args[0];
         const wFirst = args[1] >>> 0;
         const wLast = args[2] >>> 0;
-        const lpABC = args[3];
+        const lpABC = args[indexed ? 4 : 3] >>> 0;
+        const count = indexed ? wLast : wLast - wFirst + 1;
 
-        Logger.verbose(LogCategory.GDI32, `GetCharABCWidths${wide ? 'W' : 'A'}(hdc=0x${hdc.toString(16)}, first=${wFirst}, last=${wLast})`);
-
-        if (!lpABC || wLast < wFirst || wLast > 0xffff) return 0;
+        if (!lpABC || count < 0 || count > 0x10000 || (!indexed && (wLast < wFirst || wLast > 0xffff))) return 0;
+        if (!isValidAddress(mem, lpABC, count * 12, 'rw')) return 0;
 
         const gdi = System.getInstance().gdiContext;
         const dcCtx = gdi.getMeasureContext(hdc);
-        const count = wLast - wFirst + 1;
-        if (!isValidAddress(mem, lpABC, count * 12, 'rw')) return 0;
-        const characters = wide
-            ? Array.from({ length: count }, (_, i) => String.fromCharCode(wFirst + i))
-            : decodeAnsiCharRange(wFirst, wLast, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
+        if (indexed && !dcCtx) return 0;
+        const characters = indexed
+            ? readPlacedGlyphs(mem, wFirst, count, args[3] >>> 0)
+            : wide
+                ? Array.from({ length: count }, (_, i) => String.fromCharCode(wFirst + i))
+                : decodeAnsiCharRange(wFirst, wLast, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
         if (!characters) return 0;
         for (let i = 0; i < count; i++) {
             const ch = characters[i]!;
@@ -2764,7 +2815,14 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     };
     exports['GetCharABCWidthsA'] = charAbcWidths(false);
     exports['GetCharABCWidthsW'] = charAbcWidths(true);
+    exports['GetCharABCWidthsI'] = charAbcWidths(true, true);
 
+    applyDcOriginToExports(exports, [
+        'TextOutA', 'TextOutW', 'ExtTextOutA', 'ExtTextOutW', 'Rectangle', 'Ellipse', 'RoundRect',
+        'PatBlt', 'BitBlt', 'Polyline', 'Polygon', 'PolyPolygon', 'PolylineTo', 'PolyBezier',
+        'PolyBezierTo', 'MoveToEx', 'LineTo', 'Arc', 'Pie', 'Chord', 'FillRgn', 'FrameRgn', 'PaintRgn',
+        'InvertRgn', 'StretchDIBits', 'SetDIBitsToDevice', 'PolyTextOutA', 'PolyTextOutW',
+    ], ['IntersectClipRect', 'ExcludeClipRect']);
     return exports;
 }
 

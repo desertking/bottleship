@@ -3,6 +3,7 @@ import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { System } from "../core/system";
+import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
 import { Mem } from "../core/memory/mem-accessor";
 import { isValidAddress } from "../core/memory/address-guard";
 import { TypeLibRuntime } from "../core/com/typelib/typelib-objects";
@@ -83,6 +84,14 @@ export class Oleaut32 implements IModule {
         const alloc = (size: number) => System.getInstance().process?.memory?.alloc(size) ?? 0;
 
         this.typeLibRuntime.initialize(process);
+        this.exports["OaBuildVersion"] = () => {
+            const { major, minor, platformId } = EmulatorConfig.getInstance().osVersion;
+            if (platformId === VER_PLATFORM_WIN32_WINDOWS || major < 5) {
+                return (40 << 16) | 4275;
+            }
+            if (major === 5 && minor === 0) return (40 << 16) | 4514;
+            return (50 << 16) | 0xffff;
+        };
 
         // ---- BSTR functions ----
 
@@ -249,6 +258,7 @@ export class Oleaut32 implements IModule {
             return S_OK;
         };
         this.exports["VariantClear"] = this.exports["ord_9"];
+        this.exports["VariantInit"] = this.exports["ord_8"];
 
         this.exports["ord_10"] = (ctx, mem, args) => {
             const pvargDest = args[0] >>> 0;

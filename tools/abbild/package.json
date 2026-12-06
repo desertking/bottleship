@@ -1,0 +1,9 @@
+{
+  "name": "bottleship-headless-restore",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@napi-rs/canvas": "0.1.100",
+    "webgpu": "0.6.2"
+  }
+}

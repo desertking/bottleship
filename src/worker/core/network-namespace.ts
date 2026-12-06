@@ -211,6 +211,9 @@ class AtomicPorts {
         const index = proto * 65536 + port;
         return this.alive(slot, epoch) && !!(Atomics.load(this.bits, slot * WORDS + (index >>> 5)) & (1 << (index & 31)));
     }
+    ownsExclusively(slot: number, epoch: number, proto: number, port: number): boolean {
+        return Atomics.load(this.modes, proto * 65536 + port) === 1 && this.owns(slot, epoch, proto, port);
+    }
     targets(proto: number, port: number): number[] {
         const index = proto * 65536 + port, mask = 1 << (index & 31), word = index >>> 5;
         const result: number[] = [];
@@ -246,6 +249,9 @@ class AtomicPorts {
         for (let i = 1; i < META; i++) Atomics.store(this.meta, slot * META + i, 0);
         Atomics.store(this.meta, slot * META, 0);
         return ports;
+    }
+    canDeliverLocally(slot: number): boolean {
+        return Atomics.load(this.meta, slot * META + 3) === 1 && Atomics.load(this.meta, slot * META + 5) === 0;
     }
     reserve(slot: number, epoch: number, bytes: number, inbound: boolean): boolean {
         if (!this.alive(slot, epoch)) return false;
@@ -758,6 +764,11 @@ export class RootNetworkNamespace implements ProcessNetworkNamespace {
     }
     private flush(): void { for (const client of this.clients.values()) this.flushClient(client); }
     async barrier(): Promise<void> { await this.actorRequest("barrier");this.flush(); }
+    private notifyFrameWritable(client: Client, localUdp: boolean): void {
+        if (client.service && localUdp) {
+            queueMicrotask(() => client.port.postMessage({ type: "writable", localUdpForwarded: true }));
+        } else client.port.postMessage({ type: "writable" });
+    }
     private replyWhenDrained(client:Client,id:number):void{
         this.flushClient(client);
         if(!client.pending.length)client.port.postMessage({type:"reply",id});
@@ -815,7 +826,7 @@ export class RootNetworkNamespace implements ProcessNetworkNamespace {
                     || message.senderProcessEpoch !== client.processEpoch
                     || Atomics.load(this.ports.meta, client.slot * META + 7) !== message.senderProcessEpoch))) {
                 this.ports.release(client.slot, client.epoch, cost, false);
-                client.port.postMessage({type: "writable"});
+                this.notifyFrameWritable(client, message.localUdp !== undefined);
                 return;
             }
             // Claim/frame/release FIFO authenticates already-admitted DATA even after source close.
@@ -828,7 +839,7 @@ export class RootNetworkNamespace implements ProcessNetworkNamespace {
             } else if (!this.route(frame,generation,client,context) && reliable && this.backplane.connected) {
                 if (!this.queueClient(client, { kind: "frame", frame, generation })) return;
             } else this.ports.release(client.slot, client.epoch, cost, false);
-            client.port.postMessage({ type: "writable" });
+            this.notifyFrameWritable(client, message.localUdp !== undefined);
         } else if (message?.type === "barrier") {
             if(client.pid===0)this.replyWhenDrained(client,message.id);
             else void this.actorRequest("barrier").then(()=>this.replyWhenDrained(client,message.id),
@@ -1093,6 +1104,7 @@ export class RootNetworkNamespace implements ProcessNetworkNamespace {
 export class ChildProcessNetworkNamespace implements ProcessNetworkNamespace, NetTransport {
     readonly routeLocal = true;
     private readonly ports: AtomicPorts;
+    private brokerLocalUdpFrames = 0;
     private readonly pending = new Map<number, { kind: string; resolve: (result: any) => void; reject: (error: Error) => void; cleanup: () => void }>();
     private udpControlsInFlight = 0;
     private readonly tcpHosts = new TcpHostLeaseRpc({
@@ -1189,7 +1201,7 @@ export class ChildProcessNetworkNamespace implements ProcessNetworkNamespace, Ne
     }
     connectionState(): boolean { return this.connected; }
     supportsMulticast4(): boolean { return this.connected && Atomics.load(this.ports.header, MULTICAST4_CAPABILITY) === 1; }
-    constructor(readonly network: LanNetwork, private readonly boot: NetworkNamespaceBoot) {
+    constructor(readonly network: LanNetwork, private readonly boot: NetworkNamespaceBoot, private readonly directLocalUdp = false) {
         this.ports = new AtomicPorts(boot.shared, boot.capacity);
         if(!isDeliveryShared(boot.deliveryShared))throw new Error("Invalid namespace delivery storage");
         if(!this.ports.alive(boot.slot,boot.epoch)||Atomics.load(this.ports.meta,boot.slot*META+6)!==boot.pid)throw new Error("Invalid authenticated process namespace");
@@ -1247,7 +1259,10 @@ export class ChildProcessNetworkNamespace implements ProcessNetworkNamespace, Ne
                 this.network.notifyLocalUdpError(error);
             } else this.network.notifySocketError(error);
         }
-        else if (message?.type === "writable") this.network.notifyWritable();
+        else if (message?.type === "writable") {
+            if (message.localUdpForwarded && this.brokerLocalUdpFrames) this.brokerLocalUdpFrames--;
+            this.network.notifyWritable();
+        }
         else if (message?.type === "reply") {
             const pending = this.pending.get(message.id);
             if (!pending) return;
@@ -1274,7 +1289,18 @@ export class ChildProcessNetworkNamespace implements ProcessNetworkNamespace, Ne
             if (!isMulticastIpv4Node(datagram.node)) return false;
             if (this.connected && datagram.multicast4.interfaceIndex === 2 && datagram.multicast4.ttl > 0 && !this.network.udpMulticast4V1) return false;
         } else if (!this.connected && !this.network.isSelf(datagram.node) && !isBroadcastNode(datagram.node)) return false;
-        if (!this.ports.reserve(this.boot.slot, this.boot.epoch, localUdpFrameBytes(frame, context), false)) return false;
+        const frameBytes = localUdpFrameBytes(frame, context);
+        if (!this.ports.reserve(this.boot.slot, this.boot.epoch, frameBytes, false)) return false;
+        if (this.directLocalUdp && context) {
+            if (!this.brokerLocalUdpFrames && this.ports.canDeliverLocally(this.boot.slot)
+                && this.network.isBound(datagram.dstPort, datagram.proto)
+                && this.ports.ownsExclusively(this.boot.slot, this.boot.epoch, datagram.proto, datagram.dstPort)) {
+                try { this.network.receiveFrame(frame, true, undefined, undefined, context); }
+                finally { this.ports.release(this.boot.slot, this.boot.epoch, frameBytes, false); }
+                return true;
+            }
+            this.brokerLocalUdpFrames++;
+        }
         this.boot.port.postMessage({ type: "frame", frame,bindingGeneration,
             ...(context ? {localUdp: context, senderDeliveryGeneration, senderProcessEpoch} : {}) }, [frame.buffer]);
         return true;

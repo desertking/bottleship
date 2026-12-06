@@ -3,7 +3,7 @@
  * queries, and the printing/doc spool stubs. Mapping/clip/print handlers (mostly
  * faithful stubs) with no rendering.
  */
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import type { ThunkDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { isValidAddress } from '../../core/memory/address-guard';
@@ -248,7 +248,89 @@ function writePair(mem: Uint8Array, ptr: number, a: number, b: number): void {
 }
 
 // DeleteDC/ReleaseDC drop the mapping with the DC — BeginPaint makes one per paint.
-registerDcTeardown((hdc) => { _dcMapping.delete(hdc); });
+registerDcTeardown((hdc) => { _dcMapping.delete(hdc); _savedMappings.delete(hdc); });
+
+// @transient(SaveDC origin stack, rebuilt by the guest next SaveDC)
+const _savedMappings = new Map<number, DcMapping[]>();
+
+export function dcDeviceShift(hdc: number): { dx: number; dy: number } | null {
+    const m = _dcMapping.get(hdc);
+    if (!m || m.mapMode !== MM_TEXT) return null;
+    const dx = m.vportOrgX - m.wndOrgX;
+    const dy = m.vportOrgY - m.wndOrgY;
+    return dx || dy ? { dx, dy } : null;
+}
+
+export function applyDcOriginToExports(exports: Record<string, ThunkImplementation>, drawNames: string[], clipNames: string[] = []): void {
+    for (const name of drawNames) {
+        const inner = exports[name];
+        if (!inner) continue;
+        exports[name] = ((ctx: Parameters<ThunkImplementation>[0], mem: Parameters<ThunkImplementation>[1], args: Parameters<ThunkImplementation>[2]) => {
+            const hdc = args[0] >>> 0;
+            const shift = dcDeviceShift(hdc);
+            const canvas = shift ? System.getInstance().gdiContext?.contexts.get(hdc) : undefined;
+            if (!shift || !canvas) return inner(ctx, mem, args);
+            canvas.save();
+            canvas.translate(shift.dx, shift.dy);
+            try {
+                return inner(ctx, mem, args);
+            } finally {
+                canvas.restore();
+            }
+        }) as ThunkImplementation;
+    }
+    for (const name of clipNames) {
+        const inner = exports[name];
+        if (!inner) continue;
+        exports[name] = ((ctx: Parameters<ThunkImplementation>[0], mem: Parameters<ThunkImplementation>[1], args: Parameters<ThunkImplementation>[2]) => {
+            const shift = dcDeviceShift(args[0] >>> 0);
+            if (!shift) return inner(ctx, mem, args);
+            const moved = [...args];
+            moved[1] = (moved[1]! | 0) + shift.dx; moved[3] = (moved[3]! | 0) + shift.dx;
+            moved[2] = (moved[2]! | 0) + shift.dy; moved[4] = (moved[4]! | 0) + shift.dy;
+            return inner(ctx, mem, moved as typeof args);
+        }) as ThunkImplementation;
+    }
+    const save = exports['SaveDC'];
+    if (save) {
+        exports['SaveDC'] = ((ctx: Parameters<ThunkImplementation>[0], mem: Parameters<ThunkImplementation>[1], args: Parameters<ThunkImplementation>[2]) => {
+            const level = save(ctx, mem, args);
+            const hdc = args[0] >>> 0;
+            if (typeof level === 'number' && level > 0) {
+                const stack = _savedMappings.get(hdc) ?? [];
+                stack.length = level - 1;
+                stack.push({ ...readMapping(hdc) });
+                _savedMappings.set(hdc, stack);
+            }
+            return level;
+        }) as ThunkImplementation;
+    }
+    const restore = exports['RestoreDC'];
+    if (restore) {
+        exports['RestoreDC'] = ((ctx: Parameters<ThunkImplementation>[0], mem: Parameters<ThunkImplementation>[1], args: Parameters<ThunkImplementation>[2]) => {
+            const hdc = args[0] >>> 0;
+            const stack = _savedMappings.get(hdc);
+            const level = args[1]! | 0;
+            const target = stack ? (level < 0 ? stack.length + level : level - 1) : -1;
+            const ok = restore(ctx, mem, args);
+            if (ok && stack && target >= 0 && target < stack.length) {
+                const saved = stack[target]!;
+                stack.length = target;
+                _dcMapping.set(hdc, { ...saved });
+            }
+            return ok;
+        }) as ThunkImplementation;
+    }
+}
+
+function gdiFlush(): number {
+    Logger.verbose(LogCategory.GDI32, 'GdiFlush()');
+    return 1;
+}
+
+export function registerWin32GdiFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("gdi32", "GdiFlush", 0, gdiFlush);
+}
 
 export function registerPaintingDcStateExports(exports: Record<string, ThunkImplementation>): void {
     // Coordinate transformations and mapping
@@ -582,11 +664,7 @@ export function registerPaintingDcStateExports(exports: Record<string, ThunkImpl
         return 0;
     };
 
-    exports['GdiFlush'] = (ctx, mem, args): number => {
-        // Flush GDI batched operations - always succeeds in our emulator
-        Logger.verbose(LogCategory.GDI32, 'GdiFlush()');
-        return 1; // TRUE
-    };
+    exports['GdiFlush'] = (_ctx, _mem, _args) => gdiFlush();
 
     exports['RectInRegion'] = (ctx, mem, args): number => {
         const hRgn = args[0];

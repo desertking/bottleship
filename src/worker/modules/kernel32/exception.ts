@@ -218,6 +218,11 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         );
     };
 
+    exports['AddVectoredExceptionHandler'] = (_ctx, _mem, args) =>
+        System.getInstance().process?.dispatcher.vectoredExceptions.add(args[0], args[1]) ?? 0;
+    exports['RemoveVectoredExceptionHandler'] = (_ctx, _mem, args) =>
+        System.getInstance().process?.dispatcher.vectoredExceptions.remove(args[0]) ?? 0;
+
     exports['SetUnhandledExceptionFilter'] = (ctx, mem, args) => {
         const lpTopLevelExceptionFilter = args[0];
 
@@ -665,28 +670,36 @@ export const exports: Record<string, ThunkImplementation> = (() => {
     };
 
     // void RtlCaptureContext(PCONTEXT ContextRecord)
-    // Fills x86 CONTEXT struct (716 bytes) with current register state.
+    // On x86 Windows takes control state from the caller's EBP frame.
     exports['RtlCaptureContext'] = (ctx, mem, args) => {
         const pContext = args[0] >>> 0;
-        if (!pContext || pContext + 0x2CC > mem.length) {
+        const frame = ctx.ebp >>> 0;
+        if (!pContext || pContext + 0x2CC > mem.length || !frame || frame + 8 > mem.length) {
             return { value: 0, stackCleanup: 4 };
         }
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        mem.fill(0, pContext, pContext + 0x2CC);
+        const savedEbp = view.getUint32(frame, true);
+        const returnAddress = view.getUint32(frame + 4, true);
+        const segments = cpuViews(getCPU(System.getInstance().process?.v86)).sreg;
 
-        // ContextFlags = CONTEXT_FULL (0x10007)
-        view.setUint32(pContext + 0x00, 0x10007, true);
-        // Integer registers from thunk context
-        view.setUint32(pContext + 0x9C, (ctx as any).edi ?? 0, true);  // Edi
-        view.setUint32(pContext + 0xA0, (ctx as any).esi ?? 0, true);  // Esi
-        view.setUint32(pContext + 0xA4, (ctx as any).ebx ?? 0, true);  // Ebx
-        view.setUint32(pContext + 0xA8, (ctx as any).edx ?? 0, true);  // Edx
-        view.setUint32(pContext + 0xAC, (ctx as any).ecx ?? 0, true);  // Ecx
-        view.setUint32(pContext + 0xB0, (ctx as any).eax ?? 0, true);  // Eax
-        view.setUint32(pContext + 0xB4, (ctx as any).ebp ?? 0, true);  // Ebp
-        view.setUint32(pContext + 0xB8, (ctx as any).eip ?? 0, true);  // Eip
-        view.setUint32(pContext + 0xC4, (ctx as any).esp ?? 0, true);  // Esp
+        view.setUint32(pContext + 0x00, 0x10007, true); // CONTEXT_FULL
+        view.setUint16(pContext + 0x8C, segments[5], true); // Gs
+        view.setUint16(pContext + 0x90, segments[4], true); // Fs
+        view.setUint16(pContext + 0x94, segments[0], true); // Es
+        view.setUint16(pContext + 0x98, segments[3], true); // Ds
+        view.setUint32(pContext + 0x9C, ctx.edi, true);
+        view.setUint32(pContext + 0xA0, ctx.esi, true);
+        view.setUint32(pContext + 0xA4, ctx.ebx, true);
+        view.setUint32(pContext + 0xA8, ctx.edx, true);
+        view.setUint32(pContext + 0xAC, ctx.ecx, true);
+        view.setUint32(pContext + 0xB0, ctx.eax, true);
+        view.setUint32(pContext + 0xB4, savedEbp, true);
+        view.setUint32(pContext + 0xB8, returnAddress, true);
+        view.setUint16(pContext + 0xBC, segments[1], true); // Cs
+        view.setUint32(pContext + 0xC0, ctx.eflags, true);
+        view.setUint32(pContext + 0xC4, frame + 8, true);
+        view.setUint16(pContext + 0xC8, segments[2], true); // Ss
 
         return { value: 0, stackCleanup: 4 };
     };

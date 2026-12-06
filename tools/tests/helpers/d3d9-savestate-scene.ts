@@ -170,6 +170,7 @@ export interface Extras {
     chain: number;
     plain: number;
     renderTarget: number;
+    depth: number;
     backBuffer: number;
     volumeLevel: number;
     occlusion: number;
@@ -192,6 +193,8 @@ export async function buildExtras(rig: Rig, scene: Scene): Promise<Extras> {
     const rtGpu = rig.gpu.textures[rig.gpu.textures.length - 1]!;
     for (let i = 0; i < 256; i++) rtGpu.data.set([i, 255 - i, i >> 1, 255], i * 4);
     await ok(rig, "IDirect3DDevice9_SetRenderTarget", dev, 2, renderTarget);
+    const depth = await made(rig, "IDirect3DDevice9_CreateDepthStencilSurface", dev, 32, 32, 75, 0, 0, 0, O, 0);
+    await ok(rig, "IDirect3DDevice9_SetDepthStencilSurface", dev, depth);
     const backBuffer = await made(rig, "IDirect3DDevice9_GetBackBuffer", dev, 0, 0, 0, O);
     const volumeLevel = await made(rig, "IDirect3DVolumeTexture9_GetVolumeLevel", scene.volume, 0, O);
     const occlusion = await made(rig, "IDirect3DDevice9_CreateQuery", dev, 4, O);
@@ -219,7 +222,7 @@ export async function buildExtras(rig: Rig, scene: Scene): Promise<Extras> {
     u32(mem, at(8), [1, 1]);
     await ok(rig, "IDirect3DDevice9_SetVertexShaderConstantB", dev, 100, at(8), 2);
     await ok(rig, "IDirect3DDevice9_SetSoftwareVertexProcessing", dev, 0);
-    return { chain, plain, renderTarget, backBuffer, volumeLevel, occlusion, validator };
+    return { chain, plain, renderTarget, depth, backBuffer, volumeLevel, occlusion, validator };
 }
 
 function writePresentParamsWindowed(mem: Uint8Array, at: number, w: number, h: number): void {

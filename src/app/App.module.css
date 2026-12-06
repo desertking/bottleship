@@ -32,6 +32,7 @@
   max-height: 100%;
   width: auto;
   height: auto;
+  object-fit: contain;
   /* Flex items default to min-*: auto, which floors them at the canvas's intrinsic
      size — the height then clamps alone and the picture stretches. */
   min-width: 0;
@@ -40,9 +41,6 @@
   touch-action: none;
   position: relative;
   z-index: 1;
-  /* The guest's pointer is drawn by us (see app/guest-cursor.ts), so the OS one is
-     never wanted over the canvas — and Pointer Lock would hide it anyway. It still
-     takes over the moment the pointer leaves. */
   cursor: none;
   /* The canvas is programmatically focused (tabIndex -1) to capture keyboard input;
      suppress the browser focus ring — it's just visual noise around the game. */
@@ -113,6 +111,7 @@
 .app--fullscreen-aspect-lock .app__panel:-webkit-full-screen .app__canvas {
   width: min(100vw, calc(100dvh * (var(--fullscreen-aspect-w) / var(--fullscreen-aspect-h)))) !important;
   height: min(100dvh, calc(100vw * (var(--fullscreen-aspect-h) / var(--fullscreen-aspect-w)))) !important;
+  object-fit: fill;
   min-height: 0 !important;
   border-radius: 0;
 }
@@ -122,6 +121,7 @@
 .app--fullscreen-aspect-free .app__panel:-webkit-full-screen .app__canvas {
   width: 100vw !important;
   height: 100dvh !important;
+  object-fit: fill;
   min-height: 0 !important;
   border-radius: 0;
 }
@@ -623,4 +623,41 @@
 @media (prefers-reduced-motion: reduce) {
   .loading-overlay__bar-wrap.is-indeterminate .loading-overlay__bar { animation: none; width: 60%; }
   .loading-overlay__step.is-active .loading-overlay__step-dot { animation: none; }
+}
+
+.stall-hint {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  background: rgba(10, 13, 18, 0.72);
+  color: var(--fg-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  animation: stall-hint-in 0.25s var(--ease);
+}
+
+.stall-hint__spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(143, 230, 240, 0.25);
+  border-top-color: var(--cyan);
+  animation: stall-hint-spin 0.9s linear infinite;
+}
+
+@keyframes stall-hint-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes stall-hint-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }

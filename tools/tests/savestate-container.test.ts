@@ -3,9 +3,10 @@ import { decodeValue, encodeValue, SaveValueError } from "../../src/worker/saves
 import { deflate, MemoryChunkStore, sha256Hex } from "../../src/worker/savestate/chunk-store";
 import { captureRam, collectGarbage, restoreRam, snapshotRam, RAM_CHUNK_SIZE, type RamManifest } from "../../src/worker/savestate/ram";
 import {
-    decodeSavestate, encodeSavestate, incompatibilities, SavestateFormatError, type CompatibilityKey, type Savestate,
+    bindingPolicy, decodeSavestate, encodeSavestate, incompatibilities, SavestateFormatError, type CompatibilityKey, type Savestate,
 } from "../../src/worker/savestate/container";
 import { adoptFreshGuestMemory, forgetGuestMemory, markGuestPagesDirty } from "../../src/worker/core/memory/guest-page-dirty";
+import { ParticipantRegistry } from "../../src/worker/savestate/participant";
 
 afterEach(() => forgetGuestMemory());
 
@@ -240,11 +241,11 @@ describe("savestate container", () => {
     });
 
     test("names every compatibility mismatch", () => {
-        expect(incompatibilities(key(), key())).toEqual([]);
+        expect(incompatibilities(key(), key(), 'build')).toEqual([]);
         expect(incompatibilities(key(), key({
             contentHash: "x",
             participants: { cpu: { version: 2, schemaHash: "s1" }, gdi: { version: 1, schemaHash: "g" } },
-        }))).toEqual([
+        }), 'build')).toEqual([
             "contentHash differs",
             "participant cpu is v2, snapshot has v1",
             "participant scheduler is unknown to this build",
@@ -256,5 +257,49 @@ describe("savestate container", () => {
 
     test("hashes are hex SHA-256 of the raw chunk", async () => {
         expect(await sha256Hex(new Uint8Array(0))).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    });
+});
+
+describe("schema binding and participant migrations", () => {
+    const k = (participants: Record<string, { version: number; schemaHash: string }>, buildSha = "a") =>
+        ({ buildSha, contentHash: "c", configHash: "f", bootLayout: "b", participants }) as unknown as Parameters<typeof incompatibilities>[0];
+
+    test("schema binding is the default and ignores the build", () => {
+        const g = globalThis as { __savestateSchemaBinding?: boolean; __savestateBuildBinding?: boolean };
+        delete g.__savestateSchemaBinding;
+        delete g.__savestateBuildBinding;
+        expect(bindingPolicy()).toBe("schema");
+        expect(incompatibilities(k({ cpu: { version: 1, schemaHash: "s" } }), k({ cpu: { version: 1, schemaHash: "s" } }, "b"))).toEqual([]);
+        g.__savestateBuildBinding = true;
+        expect(bindingPolicy()).toBe("build");
+        delete g.__savestateBuildBinding;
+        g.__savestateSchemaBinding = false;
+        expect(bindingPolicy()).toBe("build");
+        delete g.__savestateSchemaBinding;
+    });
+
+    test("an older participant version is accepted only with a full migration chain", () => {
+        const saved = k({ cpu: { version: 1, schemaHash: "old" } });
+        const now = k({ cpu: { version: 3, schemaHash: "new" } });
+        expect(incompatibilities(saved, now, "schema", () => true)).toEqual([]);
+        expect(incompatibilities(saved, now, "schema", () => false)).toEqual(["participant cpu is v3, snapshot has v1"]);
+        expect(incompatibilities(saved, now, "build", () => true)).toContain("participant cpu is v3, snapshot has v1");
+        expect(incompatibilities(k({ cpu: { version: 3, schemaHash: "x" } }), k({ cpu: { version: 1, schemaHash: "y" } }), "schema", () => true))
+            .toEqual(["participant cpu is v1, snapshot has v3"]);
+    });
+
+    test("the registry chains migrations step by step and refuses a gap", () => {
+        const reg = new ParticipantRegistry();
+        reg.add({
+            id: "cpu" as never, version: 3,
+            migrations: { 1: (s) => ({ ...(s as object), a: 1 }), 2: (s) => ({ ...(s as object), b: 2 }) },
+            capture: () => ({}), restore: () => {},
+        });
+        expect(reg.canMigrate("cpu", 1, 3)).toBe(true);
+        expect(reg.migrate("cpu", 1, { x: 0 })).toEqual({ x: 0, a: 1, b: 2 });
+        expect(reg.migrate("cpu", 2, { x: 0 })).toEqual({ x: 0, b: 2 });
+        expect(reg.canMigrate("cpu", 0, 3)).toBe(false);
+        expect(reg.canMigrate("cpu", 3, 3)).toBe(false);
+        expect(reg.canMigrate("other", 1, 3)).toBe(false);
     });
 });

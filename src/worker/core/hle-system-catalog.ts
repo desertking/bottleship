@@ -70,6 +70,7 @@ export const HLE_IMAGE_SLOT: Record<string, number> = {
     dpnet: 37,
     dpnlobby: 38,
     mpr: 39,
+    msftedit: 40,
 };
 
 /** Slots past the pinned block, handed to APIRegistry-only modules in sorted order. */

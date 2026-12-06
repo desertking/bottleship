@@ -118,3 +118,28 @@ test('invalid arguments and undefined mip levels leave destination unchanged', (
     call('glPixelStorei', GL_PACK_SKIP_ROWS, -1);
     expect(ctx.packSkipRows).toBe(0);
 });
+
+test("texture subimages preserve pixels, RGB alpha and unpack layout", () => {
+    const {ctx, mem, call, read} = fixture();
+    const original = [10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33,
+        40, 41, 42, 43, 50, 51, 52, 53, 60, 61, 62, 63];
+    const expected = [10, 11, 12, 255, 3, 2, 1, 255, 7, 6, 5, 255,
+        40, 41, 42, 255, 11, 10, 9, 255, 15, 14, 13, 255];
+    mem.set(original, 0x1000);
+    call("glBindTexture", GL_TEXTURE_2D, 1);
+    call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGB, 3, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0x1000);
+    ctx.unpackAlignment = 8;
+    ctx.unpackRowLength = 3;
+    ctx.unpackSkipRows = 1;
+    ctx.unpackSkipPixels = 1;
+    mem.set([1, 2, 3, 4, 5, 6, 7, 8], 0x1014);
+    mem.set([9, 10, 11, 12, 13, 14, 15, 16], 0x1024);
+    const version = ctx.textures.get(1)!.gpuVersion;
+    for (let i = 0; i < 10; i++) {
+        call("glTexSubImage2D", GL_TEXTURE_2D, 0, 1, 0, 2, 2, GL_BGRA, GL_UNSIGNED_BYTE, 0x1000);
+        read();
+        expect([...mem.subarray(0x2000, 0x2018)]).toEqual(expected);
+    }
+    expect(ctx.textures.get(1)!.dirty).toBe(true);
+    expect(ctx.textures.get(1)!.gpuVersion).toBe(version + 10);
+});

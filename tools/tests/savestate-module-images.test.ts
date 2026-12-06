@@ -1,3 +1,4 @@
+import { childLaunchValue, temporaryChildDirectory } from "../../src/worker/savestate/child-image-path";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { PELoader, type InlineStubState } from "../../src/worker/core/pe-loader";
 import { APIRegistry } from "../../src/worker/core/api-registry";
@@ -19,7 +20,7 @@ import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { RAM_CHUNK_SIZE, writeRamChunks } from "../../src/worker/savestate/ram";
 import { ParticipantRegistry, schemaHash } from "../../src/worker/savestate/participant";
 import { captureSession, newCaptureRun, restoreSession, RestoreFailed, type SavestateTarget } from "../../src/worker/savestate/session";
-import { restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
+import { newObjectGraph, restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { decodeSavestate } from "../../src/worker/savestate/container";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { sha256HexSync } from "../../src/worker/savestate/sha256";
@@ -695,4 +696,60 @@ describe("field policies", () => {
     test("the schema is pinned", () => {
         expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("1bddd228a57c6e8c");
     });
+});
+
+test("A freshly extracted child executable matches across temp directories", async () => {
+    const oldPath = "C:\\TEMP\\mrtE028.tmp\\stdrt.exe";
+    const newPath = "C:\\TEMP\\mrt.C993.tmp\\stdrt.exe";
+    const oldDir = temporaryChildDirectory(oldPath);
+    const newDir = temporaryChildDirectory(newPath);
+    expect(childLaunchValue(`"${oldPath}" -arg`, oldDir)).toBe(childLaunchValue(`"${newPath}" -arg`, newDir));
+    expect(childLaunchValue("C:\\TEMP\\mrtE028.tmp-archive", oldDir)).toBe("C:\\TEMP\\mrtE028.tmp-archive");
+    const previousDll = oldPath.replace("stdrt.exe", "mmfs2.dll");
+    const currentDll = newPath.replace("stdrt.exe", "mmfs2.dll");
+    const host = await booted({ ...FILES(), [previousDll]: image(), [currentDll]: image() });
+    const exe: LoadedPEModule = {
+        ...host.registry.getByName("boot.dll")!,
+        name: "stdrt.exe", path: newPath, baseAddress: 0x400000, isExecutable: true,
+    };
+    host.registry.register(exe);
+    host.registry.register({ ...exe, path: currentDll, name: "mmfs2.dll", baseAddress: 0x10000000, isExecutable: false });
+    const graph = newObjectGraph();
+    const saved = captureModuleImages(host.registry, host.loader, graph);
+    saved.images.find(m => m.name === "stdrt.exe")!.path = oldPath;
+    saved.images.find(m => m.name === "mmfs2.dll")!.path = previousDll;
+    const loadBlob = restoreObjectGraph([], graph.blobs).blob;
+    await expect(verifyModuleImages(saved, host.registry, host.loader, loadBlob)).rejects.toThrow("holds");
+    host.write(previousDll, image({ tag: 41 }));
+    await expect(verifyModuleImages(saved, host.registry, host.loader, loadBlob, newPath)).rejects.toThrow("child dependency");
+    host.write(previousDll, image());
+    const verified = await verifyModuleImages(saved, host.registry, host.loader, loadBlob, newPath);
+    restoreModuleImages(saved, verified, host.registry, host.loader, newPath);
+    expect(host.registry.getByName("stdrt.exe")?.path).toBe(oldPath);
+    expect(host.registry.getByName("mmfs2.dll")?.path).toBe(previousDll);
+});
+
+test("A temporary child boot DLL restores after its original extraction is removed", async () => {
+    const root = (id: string) => `C:\\TEMP\\${id}.tmp\\`;
+    const good = image({ tag: 7 });
+    flag.__savestates = true;
+
+    async function child(id: string, dependency: Uint8Array) {
+        const s = session(FILES());
+        const exePath = root(id) + "stdrt.exe";
+        s.write(root(id) + "mmfs2.dll", dependency);
+        const dll = await s.loader.loadDll("mmfs2.dll", false, 0, [root(id)]);
+        expect(dll?.path.toLowerCase()).toBe((root(id) + "mmfs2.dll").toLowerCase());
+        s.registry.register({ ...dll!, path: exePath, name: "stdrt.exe", baseAddress: 0x400000, isExecutable: true });
+        bootDone(s);
+        return { ...s, exePath };
+    }
+
+    const source = await child("mrt01", good);
+    const { state, blobs } = capture(source);
+    const loadBlob = (hash: string) => blobs.get(hash)!;
+    const restored = await child("mrt02", good);
+    await expect(verifyModuleImages(state, restored.registry, restored.loader, loadBlob, restored.exePath)).resolves.toEqual(new Map());
+    const changed = await child("mrt03", image({ tag: 9 }));
+    await expect(verifyModuleImages(state, changed.registry, changed.loader, loadBlob, changed.exePath)).rejects.toThrow("child dependency");
 });

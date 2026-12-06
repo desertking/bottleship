@@ -1,5 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
+import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
+import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager";
 import { createMessageExports, registerFastPathMessageFunctions } from "../../src/worker/modules/user32/message";
 import { isSentinelWndProc } from "../../src/worker/modules/user32/dialog";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
@@ -56,4 +58,35 @@ test("system WndProc sentinels compare as unsigned addresses", () => {
 
 test("ICDecompress uses the VFWAPIV cdecl ABI", () => {
     expect(msvfw32Module.functions.find(f => f.name === "ICDecompress")?.callingConvention).toBe("cdecl");
+});
+
+test("empty PeekMessage yields only after a sustained native clock and message poll", () => {
+    const clock = { clock: 100, ticks: 1000, peeks: 1000, calls: 3000, insns: 10000 };
+    const sample = spyOn(hypercallDataManager, "sampleWallClockMessagePoll").mockReturnValue(clock);
+    const yieldPoll = spyOn(system.scheduler, "yieldForPollSpin").mockReturnValue(true);
+    const exit = spyOn(preemptionManager, "requestImmediateExit").mockImplementation(() => {});
+    const input = spyOn(system.inputManager, "poll").mockImplementation(() => {});
+    const messages = spyOn(system.windowManager, "hasMessages").mockReturnValue(false);
+    const peek = fastPaths.get("PeekMessageA")!;
+    try {
+        view.setUint32(esp, 0x402114, true);
+        [out, 0, 0, 0, 1].forEach((arg, i) => view.setUint32(esp + 4 + i * 4, arg, true));
+        expect(peek(esp, view, memory)).toBe(0);
+        expect(yieldPoll).not.toHaveBeenCalled();
+        const burst = { clock: 100, ticks: 1257, peeks: 1256, calls: 3513, insns: 16000 };
+        sample.mockReturnValue(burst);
+        expect(peek(esp, view, memory)).toBe(0);
+        expect(yieldPoll).toHaveBeenCalledWith(true, 2);
+        expect(exit).toHaveBeenCalledTimes(1);
+        // The next burst has a later clock reading.
+        sample.mockReturnValue({ clock: 101, ticks: 1514, peeks: 1512, calls: 4026, insns: 22000 });
+        expect(peek(esp, view, memory)).toBe(0);
+        expect(yieldPoll).toHaveBeenCalledTimes(1);
+    } finally {
+        messages.mockRestore();
+        input.mockRestore();
+        exit.mockRestore();
+        yieldPoll.mockRestore();
+        sample.mockRestore();
+    }
 });

@@ -12,6 +12,8 @@
 import { expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { PELoader } from "../../src/worker/core/pe-loader";
+import { ModuleRegistry } from "../../src/worker/core/module-registry";
+import { MemoryManager } from "../../src/worker/core/process";
 import { System } from "../../src/worker/core/system";
 
 const MEM = new Uint8Array(0);
@@ -119,4 +121,36 @@ test("the ROM layout bucket is never offered for release", () => {
     as.mapRegion(STALE_BASE, STALE_SIZE, "rwx", "ROM", "PELoader", "dll");
     const hits = as.findRegionsIntersecting(IMAGE_BASE, IMAGE_SIZE);
     expect(hits.map(r => r.base)).toEqual([STALE_BASE]);
+});
+
+test('oversize DLLs reuse a free heap span without crossing a live image', () => {
+    const { space, loader } = fragmentedImage();
+    const registry = new ModuleRegistry();
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    const system = System.getInstance() as any;
+    const previous = system.process;
+    const previousBase = 0x10000000;
+    const size = 0x7a80000;
+    const mapImage = (name: string, base: number, span: number) => {
+        space.mapRegion(base, span, 'rwx', 'ROM', 'PELoader', 'dll');
+        registry.register({ name, path: name, baseAddress: base, size: span, entryPoint: 0,
+            exports: new Map(), ordinalExports: new Map(), isRealDll: true, initialized: true });
+    };
+    system.process = { addressSpace: space, memory };
+    loader.moduleRegistry = registry;
+    try {
+        mapImage('resident.dll', previousBase, 0x10000);
+        const base = loader.chooseDllBase(previousBase, size, 'large.dll');
+        expect(base).toBeGreaterThanOrEqual(0x04000000);
+        expect(base % 0x10000).toBe(0);
+        expect(base + size <= previousBase || base >= previousBase + 0x10000).toBe(true);
+        mapImage('large.dll', base, size);
+        const nextBase = loader.chooseDllBase(previousBase, size, 'second.dll');
+        expect(nextBase + size <= base || nextBase >= base + size).toBe(true);
+        registry.unregister('large.dll');
+        expect(loader.chooseDllBase(previousBase, size, 'large.dll')).toBe(base);
+    } finally {
+        system.process = previous;
+    }
 });

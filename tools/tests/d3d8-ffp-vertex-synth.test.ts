@@ -530,6 +530,7 @@ test("lit draw snapshots track material and light changes without SetVertexShade
     const material = createDefaultMaterial();
     Object.assign(adapter, {
         material, lights: new Map(), lightsEnabled: new Set(), transforms: new Map(),
+        stateBlockRecorder: { isRecording: () => false },
         viewport: { x: 0, y: 0, width: 640, height: 480, minZ: 0, maxZ: 1 },
         renderTarget: { width: 640, height: 480 },
         stageTexForDraw: () => null,
@@ -560,8 +561,8 @@ test("lit draw snapshots track material and light changes without SetVertexShade
         position: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: 1 },
         range: 1, falloff: 1, attenuation0: 1, attenuation1: 0, attenuation2: 0, theta: 0, phi: 0,
     };
-    (adapter as any).lights.set(3, light);
-    (adapter as any).lightsEnabled.add(3);
+    adapter.setLight(3, light);
+    adapter.lightEnable(3, true);
     const third = capture();
     expect(third.vsConst[51 * 4]).toBe(1);
     expect(third.vsVersion).not.toBe(second.vsVersion);

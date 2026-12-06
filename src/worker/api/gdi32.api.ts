@@ -82,6 +82,7 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("GetCharWidthW", 4),
         makeFunc("GetCharWidth32A", 4),
         makeFunc("GetCharWidth32W", 4),
+        makeFunc("GetCharWidthI", 5),
         makeFunc("ExtTextOutA", 8),
 
         // Bitmap creation
@@ -236,13 +237,13 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("PtInRegion", 3),
         makeFunc("GetCharABCWidthsA", 4),
         makeFunc("GetCharABCWidthsW", 4),
+        makeFunc("GetCharABCWidthsI", 5),
         makeFunc("GetCharABCWidthsFloatA", 4),
         makeFunc("GetCharABCWidthsFloatW", 4),
         // Declared for its stack shape; there is no handler. Outline metrics would send the
         // caller on to native glyph outlines (GGO_NATIVE), which GetGlyphOutline refuses.
         makeFunc("GetOutlineTextMetricsA", 3),
 
-        makeFunc("GetCharacterPlacementA", 6),
         makeFunc("GetGlyphOutlineA", 7),
         makeFunc("GetGlyphOutlineW", 7),
         makeFunc("GetKerningPairsA", 3),
@@ -291,6 +292,8 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("EnumFontFamiliesExA", 5),
         makeFunc("EnumFontFamiliesExW", 5),
         makeFunc("GetFontLanguageInfo", 1),
+        makeFunc("GetCharacterPlacementA", 6),
+        makeFunc("GetCharacterPlacementW", 6),
         makeFunc("GetTextFaceA", 3),
         makeFunc("GetNearestColor", 2),
         makeFunc("ExtCreatePen", 5),

@@ -17,6 +17,11 @@ import {
     bindingSize, layoutStrides, vertexRangeEndBytes,
 } from "../../src/worker/backends/webgpu/shared/vertex-streams";
 
+import type { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
+import { D3D8ProgrammableRenderer } from "../../src/worker/backends/webgpu/d3d8/d3d8-programmable-draw";
+import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
+
 /** Strides as registerPipeline receives them, from the layouts the pipeline was built with. */
 function stridesOf(buffers: ({ arrayStride: number } | null)[]): number[] {
     return layoutStrides(buffers as (GPUVertexBufferLayout | null)[]);
@@ -101,5 +106,59 @@ describe("folded-origin vs GPU-applied firstVertex", () => {
         const shortBuffer = (vertexCount - 1) * stride;
         expect(slotCovers(stride, shortBuffer, 0, vertexCount)).toBe(false);
         expect(slotCovers(stride, bindingSize(shortBuffer + 2 * stride, 2 * stride), 0, vertexCount)).toBe(false);
+    });
+});
+
+
+describe("D3D8 UP geometry uploads", () => {
+    useWebGpuFlags("GPUBufferUsage");
+
+    test("a batch snapshots guest bytes, preserves offsets across growth, and retires its buffers", () => {
+        const writes: Array<{ buffer: GPUBuffer; offset: number; count: number; first: number; last: number }> = [];
+        const destroyed: GPUBuffer[] = [];
+        const queue = { writeBuffer(buffer: GPUBuffer, offset: number, data: ArrayBuffer, start: number, count: number) {
+            const bytes = new Uint8Array(data, start, count);
+            writes.push({ buffer, offset, count, first: bytes[0], last: bytes[count - 1] });
+        } };
+        const device = {
+            limits: { maxBufferSize: 65536 }, queue,
+            createBuffer({ size }: GPUBufferDescriptor) {
+                const buffer = { size, destroy: () => destroyed.push(buffer as GPUBuffer) };
+                return buffer;
+            },
+        } as unknown as GPUDevice;
+        const backend = { getQueue: () => queue } as unknown as WebGPUBackend;
+        const renderer = new D3D8ProgrammableRenderer(backend);
+        const guest = new Uint8Array(8192).fill(0x11);
+        const first = renderer.stageUpGeometry(device, guest);
+        const second = renderer.stageUpGeometry(device, guest.fill(0x33));
+        expect(second).toEqual({ buffer: first.buffer, offset: 8192 });
+        expect(writes).toHaveLength(0);
+
+        const third = renderer.stageUpGeometry(device, guest.fill(0x55));
+        const index = renderer.stageUpGeometry(device, Uint8Array.of(0, 0, 1, 0), true);
+        guest.fill(0xff);
+        expect(third.offset).toBe(0);
+        expect(writes).toEqual([{ buffer: first.buffer, offset: 0, count: 16384, first: 0x11, last: 0x33 }]);
+        expect(destroyed).toEqual([]);
+
+        renderer.getCommandRecorder().setClear({ r: 0, g: 0, b: 0, a: 1 }, 1, 0, 1);
+        renderer.getBackendExecutor().execute = () => {
+            expect(writes.slice(1)).toEqual([
+                { buffer: third.buffer, offset: 0, count: 8192, first: 0x55, last: 0x55 },
+                { buffer: index.buffer, offset: 0, count: 4, first: 0, last: 0 },
+            ]);
+            expect(destroyed).toEqual([]);
+        };
+        renderer.flush({
+            activeRenderTarget: { width: 8, height: 8, gpuTextureView: {} },
+            renderer: {
+                createDepthStencilForProgrammable: () => ({}),
+                getDepthFormat: () => "depth24plus-stencil8",
+            },
+            getMVP: () => null,
+        } as unknown as D3D8DeviceAdapter);
+        expect(destroyed).toEqual([first.buffer, third.buffer, index.buffer]);
+        expect(renderer.hasPendingWork()).toBe(false);
     });
 });

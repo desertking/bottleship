@@ -1,0 +1,263 @@
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 0c23fb1..e487c47 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -162,6 +162,7 @@ struct Lifter<'a> {
+     fpu_mirrors: [Option<V>; 8],
+     fpu_addresses: [Option<V>; 8],
+     fpu_tag: Option<(BlockId, V)>,
++    relaxed_stack: fpu::RelaxedStack,
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+ }
+@@ -291,6 +292,7 @@ pub fn lift_function(
+         fpu_mirrors: [None; 8],
+         fpu_addresses: [None; 8],
+         fpu_tag: None,
++        relaxed_stack: fpu::RelaxedStack::default(),
+         unsupported: vec![],
+         extra_entries: vec![],
+     };
+@@ -344,6 +346,15 @@ impl<'a> Lifter<'a> {
+     // ---- Emission helpers ------------------------------------------------
+ 
+     fn push_inst(&mut self, dst: Option<V>, op: Op) {
++        if self.cfg.relaxed_x87 && (op.may_fault()
++            || matches!(&op, Op::Bin(op, ..) if op.can_trap())
++            || matches!(&op, Op::CallHelper(..) | Op::Math { .. })
++            || matches!(&op, Op::Load { mem, .. } | Op::Store { mem, .. }
++                | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
++                | Op::AtomicCmpxchg { mem, .. } if mem.space == Space::Trusted))
++        {
++            self.flush_relaxed_stack();
++        }
+         let eip = self.eip;
+         self.f.blocks[self.cur as usize]
+             .insts
+@@ -358,6 +369,7 @@ impl<'a> Lifter<'a> {
+ 
+     fn emit_to(&mut self, dst: V, op: Op) {
+         if dst == FPU_TOP {
++            self.flush_relaxed_stack();
+             self.fpu_top = None;
+         }
+         self.push_inst(Some(dst), op);
+@@ -1078,6 +1090,7 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn terminate(&mut self, t: Term) {
++        self.flush_relaxed_stack();
+         self.f.blocks[self.cur as usize].term = t;
+     }
+ 
+@@ -1160,6 +1173,7 @@ impl<'a> Lifter<'a> {
+         self.fpu_int64 = [None; 8];
+         self.fpu_top = None;
+         self.fpu_tag = None;
++        self.relaxed_stack = fpu::RelaxedStack::default();
+         let (insts, fall) = self.disc.block(start);
+         if insts.is_empty() {
+             self.eip = start;
+@@ -1730,6 +1744,7 @@ impl<'a> Lifter<'a> {
+             }
+             _ => {
+                 if simd::is_simd(i) {
++                    self.flush_relaxed_stack();
+                     return self.lift_simd(i);
+                 }
+                 self.unsupported(i, "no lifting rule");
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 8387395..ab79efc 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -49,6 +49,16 @@ pub(super) struct Ext {
+     pub binary64: Option<X87BinaryInput>,
+ }
+ 
++/// Writes deferred until the next observer of the architectural x87 state.
++#[derive(Default)]
++pub(super) struct RelaxedStack {
++    top: Option<V>,
++    tag: Option<V>,
++    mirror: [Option<(V, V, V)>; 8],
++    shadow: [Option<(V, V)>; 8],
++    valid: Option<V>,
++}
++
+ fn sti(r: Register) -> u32 {
+     assert!(
+         r >= Register::ST0 && r <= Register::ST7,
+@@ -58,6 +68,35 @@ fn sti(r: Register) -> u32 {
+ }
+ 
+ impl<'a> Lifter<'a> {
++    pub(super) fn flush_relaxed_stack(&mut self) {
++        if !self.cfg.relaxed_x87 {
++            return;
++        }
++        let pending = std::mem::take(&mut self.relaxed_stack);
++        if let Some(top) = pending.top {
++            // Keep the original TOP and relative slot map in this block.
++            self.push_inst(Some(FPU_TOP), Op::Copy(top));
++        }
++        if let Some(tag) = pending.tag {
++            self.store_native(tag, 1, cpu::FPU_TAG);
++        }
++        for (addr, hi, value) in pending.mirror.into_iter().flatten() {
++            self.effect(Op::Store { addr, val: value, mem: Mem::native(8, cpu::FPU_ST) });
++            let zero = self.c32(0);
++            self.effect(Op::Store { addr: hi, val: zero, mem: Mem::native(4, cpu::FPU_EXT_HI) });
++        }
++        for (addr, value) in pending.shadow.into_iter().flatten() {
++            self.effect(Op::Store { addr, val: value, mem: Mem::native(8, cpu::FPU_I64) });
++        }
++        if let Some(valid) = pending.valid {
++            self.store_native(valid, 1, cpu::FPU_I64_VALID);
++        }
++    }
++
++    fn fpu_read_top(&self) -> V {
++        self.relaxed_stack.top.unwrap_or(FPU_TOP)
++    }
++
+     fn f64c(&mut self, v: f64) -> V {
+         self.emit(Ty::F64, Op::Const(v.to_bits()))
+     }
+@@ -95,6 +134,16 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     pub(super) fn set_st(&mut self, i: u32, v: V) {
++        if self.cfg.relaxed_x87 {
++            let slot = self.fpu_slot(i);
++            let addr = self.st_addr(i);
++            let hi = self.ext_hi_addr(i);
++            self.fpu_mirrors[slot] = Some(v);
++            self.fpu_extended[slot] = None;
++            self.relaxed_stack.mirror[slot] = Some((addr, hi, v));
++            self.set_i64_valid(i, false);
++            return;
++        }
+         self.set_st_mirror(i, v);
+         let slot = self.fpu_slot(i);
+         self.fpu_extended[slot] = None;
+@@ -403,7 +452,11 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     pub(super) fn fpu_store_tag(&mut self, tag: V) {
+-        self.store_native(tag, 1, cpu::FPU_TAG);
++        if self.cfg.relaxed_x87 {
++            self.relaxed_stack.tag = Some(tag);
++        } else {
++            self.store_native(tag, 1, cpu::FPU_TAG);
++        }
+         self.fpu_tag = Some((self.cur, tag));
+     }
+ 
+@@ -457,7 +510,11 @@ impl<'a> Lifter<'a> {
+     fn fpu_move_top(&mut self, delta: u32) {
+         let (base, displacement) = self.fpu_top_base();
+         let top = self.fpu_phys(delta);
+-        self.emit_to(FPU_TOP, Op::Copy(top));
++        if self.cfg.relaxed_x87 {
++            self.relaxed_stack.top = Some(top);
++        } else {
++            self.emit_to(FPU_TOP, Op::Copy(top));
++        }
+         self.fpu_top = Some((self.cur, base, (displacement + delta) & 7));
+     }
+ 
+@@ -468,6 +525,10 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn i64_shadow(&mut self, i: u32) -> V {
++        let slot = self.fpu_slot(i);
++        if let Some((_, value)) = self.relaxed_stack.shadow[slot] {
++            return value;
++        }
+         let a = self.st_addr(i);
+         self.emit(
+             Ty::I64,
+@@ -480,6 +541,11 @@ impl<'a> Lifter<'a> {
+ 
+     fn set_i64_shadow(&mut self, i: u32, v: V) {
+         let a = self.st_addr(i);
++        if self.cfg.relaxed_x87 {
++            let slot = self.fpu_slot(i);
++            self.relaxed_stack.shadow[slot] = Some((a, v));
++            return;
++        }
+         self.effect(Op::Store {
+             addr: a,
+             val: v,
+@@ -488,7 +554,16 @@ impl<'a> Lifter<'a> {
+     }
+ 
+     fn i64_valid_mask(&mut self) -> V {
+-        self.load_native(Ty::I32, 1, cpu::FPU_I64_VALID)
++        self.relaxed_stack.valid
++            .unwrap_or_else(|| self.load_native(Ty::I32, 1, cpu::FPU_I64_VALID))
++    }
++
++    fn store_i64_valid(&mut self, valid: V) {
++        if self.cfg.relaxed_x87 {
++            self.relaxed_stack.valid = Some(valid);
++        } else {
++            self.store_native(valid, 1, cpu::FPU_I64_VALID);
++        }
+     }
+ 
+     fn set_i64_valid(&mut self, i: u32, set: bool) {
+@@ -500,7 +575,7 @@ impl<'a> Lifter<'a> {
+             let inv = self.bini(BinOp::I32Xor, bit, 0xff);
+             self.bin(BinOp::I32And, mask, inv)
+         };
+-        self.store_native(n, 1, cpu::FPU_I64_VALID);
++        self.store_i64_valid(n);
+     }
+ 
+     fn fpush(&mut self, v: V) {
+@@ -862,7 +937,7 @@ impl<'a> Lifter<'a> {
+                 self.store(a, v, 2, sp);
+             }
+             M::Fnstsw => {
+-                let top = self.bini(BinOp::I32Shl, FPU_TOP, 11);
++                let top = self.bini(BinOp::I32Shl, self.fpu_read_top(), 11);
+                 let sw = self.bini(BinOp::I32And, FPU_SW, !0x3800 & 0xffff);
+                 let v = self.bin(BinOp::I32Or, sw, top);
+                 if i.op0_kind() == OpKind::Register {
+@@ -1012,7 +1087,7 @@ impl<'a> Lifter<'a> {
+                 }
+                 self.set_i64_shadow(0, xb);
+                 self.set_i64_shadow(j, xa);
+-                self.store_native(rest, 1, cpu::FPU_I64_VALID);
++                self.store_i64_valid(rest);
+                 self.fpu_int64.swap(0, j as usize);
+                 // Both registers become valid (exchanging with an empty
+                 // register would raise a stack fault).
+@@ -1194,7 +1269,7 @@ impl<'a> Lifter<'a> {
+                 let is_zero = self.fbin(BinOp::F64Eq, v, zero);
+                 // Empty register?
+                 let tag = self.fpu_load_tag();
+-                let tb = self.bin(BinOp::I32ShrU, tag, FPU_TOP);
++                let tb = self.bin(BinOp::I32ShrU, tag, self.fpu_read_top());
+                 let tb = self.bini(BinOp::I32And, tb, 1);
+                 let empty = self.is_zero(tb);
+                 // class: normal C2; inf C2|C0; nan C0; zero C3; empty C3|C0
+@@ -1214,7 +1289,7 @@ impl<'a> Lifter<'a> {
+             M::Ffree | M::Ffreep => {
+                 let j = sti(i.op0_register());
+                 let tag = self.fpu_load_tag();
+-                let t = self.bini(BinOp::I32Add, FPU_TOP, j);
++                let t = self.bini(BinOp::I32Add, self.fpu_read_top(), j);
+                 let t = self.bini(BinOp::I32And, t, 7);
+                 let one = self.c32(1);
+                 let bit = self.bin(BinOp::I32Shl, one, t);
+@@ -1366,7 +1441,7 @@ impl<'a> Lifter<'a> {
+         if store {
+             let cw = self.bini(BinOp::I32Or, FPU_CW, 0xffff_0000);
+             self.store(a, cw, 4, sp);
+-            let top = self.bini(BinOp::I32Shl, FPU_TOP, 11);
++            let top = self.bini(BinOp::I32Shl, self.fpu_read_top(), 11);
+             let sw = self.bini(BinOp::I32And, FPU_SW, !0x3800 & 0xffff);
+             let sw = self.bin(BinOp::I32Or, sw, top);
+             let sw = self.bini(BinOp::I32Or, sw, 0xffff_0000);

@@ -1,0 +1,73 @@
+diff --git a/crates/wwt/src/inline.rs b/crates/wwt/src/inline.rs
+--- a/crates/wwt/src/inline.rs
++++ b/crates/wwt/src/inline.rs
+@@ -17,7 +17,7 @@
+ //! Only leaf callees are inlined: no calls, tail jumps or indirect jumps,
+ //! whose continuations would otherwise go through the dispatcher.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ 
+ use crate::ir::*;
+ 
+@@ -47,6 +47,31 @@
+ /// Inlines leaf callees into their callers across `funcs`. Returns the
+ /// indexes of the functions that changed (they need optimizing again).
+ pub fn inline_leaves(funcs: &mut [Function]) -> Vec<usize> {
++    inline_leaves_if(funcs, is_leaf)
++}
++
++/// One extra pass can fold a small direct caller that became a leaf.
++/// Its indirect exits must all come from the return checks in splice().
++pub(crate) fn inline_unit_leaves(funcs: &mut [Function], entry: u64) -> bool {
++    let eligible: HashSet<_> = funcs
++        .iter()
++        .filter(|f| f.entry != entry && size(f) <= SMALL && f.blocks.iter().all(|block| {
++            matches!(block.term,
++                Term::Jump(_) | Term::Branch { .. } | Term::Ret(_) | Term::Fault { .. }
++                    | Term::None | Term::Call { target: CallTarget::Direct(_), .. })
++        }))
++        .map(|f| f.entry)
++        .collect();
++    let changed = inline_leaves(funcs);
++    let nested = inline_leaves_if(funcs, |f| {
++        eligible.contains(&f.entry) && size(f) <= SMALL
++            && f.blocks.iter().all(|block| !matches!(block.term, Term::Call { .. }))
++    });
++    let root = funcs.iter().position(|f| f.entry == entry).unwrap();
++    changed.contains(&root) || nested.contains(&root)
++}
++
++fn inline_leaves_if(funcs: &mut [Function], can_inline: impl Fn(&Function) -> bool) -> Vec<usize> {
+     let mut sites: HashMap<u64, usize> = HashMap::new();
+     for f in funcs.iter() {
+         for b in &f.blocks {
+@@ -63,7 +88,7 @@
+         .iter()
+         .filter(|g| {
+             let n = size(g);
+-            is_leaf(g)
++            can_inline(g)
+                 && (n <= SMALL
+                     || (n <= MEDIUM && sites.get(&g.entry).copied().unwrap_or(0) <= FEW_SITES))
+         })
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -613,12 +613,11 @@
+         const MAX_INLINE_UNIT_IR: usize = 150;
+         funcs.retain(|f| f.entry == entry ||
+             f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>() <= MAX_INLINE_UNIT_IR);
+-        for i in crate::inline::inline_leaves(&mut funcs) {
+-            if funcs[i].entry == entry {
+-                opt::optimize(&mut funcs[i], cfg.opt_level);
+-            }
+-        }
++        let changed = crate::inline::inline_unit_leaves(&mut funcs, entry);
+         funcs.retain(|f| f.entry == entry);
++        if changed {
++            opt::optimize(&mut funcs[0], cfg.opt_level);
++        }
+     }
+     funcs.sort_by_key(|f| f.entry);
+     report.functions = funcs.len();

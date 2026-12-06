@@ -3,7 +3,7 @@
  * Win32 uses complex regions; we track up to MAX_REGION_RECTS axis-aligned rects
  * and merge to a bounding box when the list grows too large.
  */
-import { windows, type WindowInfo } from './shared-state';
+import { isEffectivelyVisible, windows, type WindowInfo } from './shared-state';
 
 export interface ClientRect {
     left: number;
@@ -140,6 +140,24 @@ export function hasPendingUpdate(hwnd: number): boolean {
     return !!state && state.rects.length > 0;
 }
 
+export function belongsToGuestDrawnDialog(win: WindowInfo | undefined, screenOwner: number): boolean {
+    for (let depth = 0; win && depth < 32; depth++) {
+        if (win.handle === screenOwner) return false;
+        if (win.overlayOnFlipScreen && win.guestValidatedPaint) return true;
+        win = win.parent ? windows.get(win.parent) : undefined;
+    }
+    return false;
+}
+
+export function hasPendingDirectDrawDialogPaint(screenOwner: number): boolean {
+    for (const [hwnd, update] of updates) {
+        if (!update.rects.length) continue;
+        const win = windows.get(hwnd);
+        if (isEffectivelyVisible(win) && belongsToGuestDrawnDialog(win, screenOwner)) return true;
+    }
+    return false;
+}
+
 export function getWindowUpdateBounds(hwnd: number): ClientRect | null {
     const state = updates.get(hwnd);
     if (!state || state.rects.length === 0) return null;
@@ -170,6 +188,11 @@ export function consumeNeedsErase(hwnd: number): boolean {
 /** BeginPaint validates (clears) the update region. */
 export function clearWindowUpdate(hwnd: number): void {
     updates.delete(hwnd);
+}
+
+export function paintClipNeeded(bounds: ClientRect, width: number, height: number): boolean {
+    if ((globalThis as { __paintFullClipSkip?: boolean }).__paintFullClipSkip === false) return true;
+    return bounds.left > 0 || bounds.top > 0 || bounds.right < width || bounds.bottom < height;
 }
 
 export function removeWindowUpdate(hwnd: number): void {

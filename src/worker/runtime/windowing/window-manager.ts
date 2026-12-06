@@ -33,6 +33,7 @@ export type ForegroundQueueObserver = (next: ForegroundQueue | null, prev: Foreg
 export interface WindowObject {
     hwnd: number;
     wndClass: WindowClass;
+    instance?: number; // GWLP_HINSTANCE, optional for older snapshots
     parent: number; // HWND
     rect: { x: number; y: number; w: number; h: number };
     style: number;
@@ -60,7 +61,7 @@ export const WINDOW_CLASS_FIELDS = {
 } as const satisfies Record<keyof WindowClass, FieldPolicy>;
 
 export const WINDOW_OBJECT_FIELDS = {
-    hwnd: 'save', wndClass: 'save', parent: 'save', rect: 'save', style: 'save', exStyle: 'save', userData: 'save',
+    hwnd: 'save', wndClass: 'save', instance: 'save', parent: 'save', rect: 'save', style: 'save', exStyle: 'save', userData: 'save',
     wndProc: 'save', visible: 'save', title: 'save', clientOffsetX: 'save', clientOffsetY: 'save', creatorThreadId: 'save',
 } as const satisfies Record<keyof WindowObject, FieldPolicy>;
 
@@ -88,6 +89,8 @@ const WS_CHILD = 0x40000000;
 const WS_THICKFRAME = 0x00040000;
 const WS_DISABLED = 0x08000000;
 const WS_EX_TOPMOST = 0x00000008;
+const ES_READONLY = 0x0800;
+const EDIT_CONTROL_CLASS = /^(?:edit|richedit(?:20[aw]|50w|60w)?)$/i;
 
 // SetWindowPos / SetWindowZOrder special hWndInsertAfter values
 const HWND_TOP = 0;
@@ -143,7 +146,7 @@ export class WindowManager {
      * is drawn on top and clicked through.
      */
     private childZOrderProvider: ((parentHwnd: number) => number[] | undefined) | null = null;
-    private windowStateProvider: ((hwnd: number) => { visible: boolean; disabled: boolean } | undefined) | null = null;
+    private windowStateProvider: ((hwnd: number) => { visible: boolean; disabled: boolean; style?: number } | undefined) | null = null;
     private activationObservers: ((hwnd: number) => void)[] = [];
     private foregroundQueueObservers: ForegroundQueueObserver[] = [];
     private foregroundWindowObservers: (() => void)[] = [];
@@ -216,7 +219,7 @@ export class WindowManager {
      * one of those writers forgets to mirror it — which is invisible, because everything
      * except the MOUSE reads user32's copy.
      */
-    registerWindowStateProvider(provider: (hwnd: number) => { visible: boolean; disabled: boolean } | undefined): void {
+    registerWindowStateProvider(provider: (hwnd: number) => { visible: boolean; disabled: boolean; style?: number } | undefined): void {
         this.windowStateProvider = provider;
     }
 
@@ -471,6 +474,7 @@ export class WindowManager {
         const window: WindowObject = {
             hwnd,
             wndClass,
+            instance: instance >>> 0,
             parent,
             rect: { x, y, w: width, h: height },
             style,
@@ -614,6 +618,19 @@ export class WindowManager {
     /** Focus window (GetFocus) — may be a child. */
     getFocusHwnd(): number {
         return this.focusHwnd;
+    }
+
+    hasTextInputFocus(): boolean {
+        let win = this.windows.get(this.focusHwnd);
+        if (!win || !EDIT_CONTROL_CLASS.test(win.wndClass.name)) return false;
+        const style = this.windowStateProvider?.(win.hwnd)?.style ?? win.style;
+        if (style & ES_READONLY) return false;
+        while (win) {
+            if (!this.isHitTestable(win) || this.isDisabled(win)) return false;
+            if ((win.style & WS_CHILD) === 0) return true;
+            win = this.windows.get(win.parent);
+        }
+        return false;
     }
 
     /** Foreground top-level window (GetForegroundWindow). */
@@ -975,6 +992,10 @@ export class WindowManager {
      */
     setInputPollCallback(callback: () => void): void {
         this.messageQueue.setInputPollCallback(callback);
+    }
+
+    setRawInputDiscardCallback(callback: (handle: number) => void): void {
+        this.messageQueue.setRawInputDiscardCallback(callback);
     }
 
     setQuitSource(source: QuitSource | null): void {

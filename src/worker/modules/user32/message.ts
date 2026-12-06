@@ -4,6 +4,7 @@
  * Atomic implementation for message queue operations
  */
 
+import { dispatchFrameSavestates, registerCallbackResume, type CallbackResume } from '../../core/thunking/callback-resume';
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { markRestartable } from '../../core/thunking/restartable';
@@ -16,9 +17,10 @@ import { replaceTimerHandler } from '../../core/scheduler/timer-wheel';
 import { savestateParticipants, savestatesEnabled, stateKeys, pickDefined, type FieldPolicy } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
+import { preemptionManager } from '../../core/cpu/preemption-manager';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
-import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
+import { applyDefaultSetText, finishSubclassedControlPaint, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import type { Message } from '../../runtime/windowing/message-queue';
 import { WM_DISPLAYCHANGE } from '../../runtime/windowing/window-manager';
 import { getDefDlgProcAddress, getDefWindowProcAddress } from './system-classes';
@@ -27,7 +29,7 @@ import { eraseControlOverlayRect, repaintDialogAfterContentChange } from './dial
 import { handleAnimateMessage } from './animate-control';
 import { handleMciWndMessage } from '../msvfw32-mciwnd';
 import { windows, buttonCheckStates, registerWindowTimerKiller, registerRemovedTimerHook, finalizeWindowDestroy, getAbsoluteWindowPosition, getWindowByHandle, isEffectivelyVisible } from './shared-state';
-import { clearWindowUpdate, hasPendingUpdate, validateWindow } from './paint-region';
+import { hasPendingUpdate, validateWindow } from './paint-region';
 import { translateKeyMessage } from './translate-message';
 import { repaintChildControls, isButtonSystemControl, hitTestSystemControlAtClient } from './controls';
 import { isOwnerDrawButton } from './owner-draw';
@@ -62,6 +64,7 @@ const ERROR_INVALID_PARAMETER = 87;
 const WM_TIMER = 0x0113;
 const WM_SETCURSOR_MSG = 0x0020;
 const WM_PAINT = 0x000F;
+const WM_ACTIVATE_MSG = 0x0006;
 const WM_SETTEXT_MSG = 0x000C;
 const WM_GETTEXT_MSG = 0x000D;
 const WM_GETTEXTLENGTH_MSG = 0x000E;
@@ -95,6 +98,7 @@ export function invokeGuestWndProcSync(
     stackCleanup: number,
     tag: string,
     onReturn: (wndRet: number) => number | null,
+    resume?: CallbackResume,
 ): ThunkResult | null {
     const system = System.getInstance();
     const callbackManager = system.process?.dispatcher?.callbackManager;
@@ -123,6 +127,10 @@ export function invokeGuestWndProcSync(
             `${tag}: invokeCallback failed for msg=0x${message.toString(16)} hwnd=0x${hwnd.toString(16)}`);
         return { value: 0, stackCleanup };
     }
+    if (resume) {
+        const pending = callbackManager.getPendingCallback(first.callbackId);
+        if (pending) pending.resume = resume;
+    }
 
     return {
         value: 0,
@@ -134,12 +142,17 @@ export function invokeGuestWndProcSync(
     };
 }
 
-function finishSubclassedControlPaint(hwnd: number, mem: Uint8Array): void {
-    const control = windows.get(hwnd);
-    if (!control || control.guestValidatedPaint || !hasPendingUpdate(hwnd)) return;
-    clearWindowUpdate(hwnd);
-    handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
-}
+const DISPATCH_RESUME = 'user32.DispatchMessage';
+
+registerCallbackResume(DISPATCH_RESUME, (data) => {
+    const message = Number(data.message) >>> 0, hwnd = Number(data.hwnd) >>> 0, subclassedPaint = data.subclassedPaint === true;
+    return (wndRet: number): number | null => {
+        if (message === 0x0082) finalizeWindowDestroy(hwnd);
+        if (subclassedPaint) finishSubclassedControlPaint(hwnd, System.getInstance().process?.getCurrentMemory());
+        return wndRet >>> 0;
+    };
+});
+
 
 type CallbackManager = NonNullable<NonNullable<System['process']>['dispatcher']>['callbackManager'];
 
@@ -1435,6 +1448,12 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                 timerDiag.dispatched++;
             }
 
+            if (message === WM_ACTIVATE_MSG && (wParam & 0xFFFF) !== 0
+                && System.getInstance().windowManager.getActiveHwnd() !== (hwnd >>> 0)
+                && !(globalThis as { __noStaleActivateDrop?: boolean }).__noStaleActivateDrop) {
+                return { value: 0, stackCleanup: 4 };
+            }
+
             // Posted WM_PAINT is suppressed once the window (or an ancestor) is
             // hidden. A stale paint queued before a page switch must not resurrect
             // that page's owner-draw controls on the shared overlay.
@@ -1630,6 +1649,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             const WM_NCDESTROY = 0x0082;
 
             const window = getWindowByHandle(hwnd);
+            const rawInput = message === 0x00ff ? System.getInstance().inputManager.rawInput : null;
+            const rawInputThread = rawInput ? System.getInstance().scheduler.getCurrentThreadId() : 0;
             // The BUTTON class proc's WM_PAINT: a BS_OWNERDRAW button is drawn by ONE
             // WM_DRAWITEM to its parent (Wine button.c OB_Paint), which is a guest
             // callback — so this is where an InvalidateRect/UpdateWindow on such a button
@@ -1669,12 +1690,14 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     repaintDialogAfterContentChange(window.parent ?? hwnd);
                 }
                 if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
+                rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
                 return { value: result >>> 0, stackCleanup: 4 };
             }
             if (window && window.wndProc) {
                 // Sentinel WndProc: system control, handle in JS — do NOT call into x86
                 if (isSentinelWndProc(window.wndProc)) {
                     if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
+                    rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
                     return { value: 0, stackCleanup: 4 };
                 }
 
@@ -1692,16 +1715,24 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         // processed WM_NCDESTROY (MFC OnNcDestroy → detach).
                         if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
                         if (subclassedPaint) finishSubclassedControlPaint(hwnd, mem);
+                        // RIM_INPUTSINK has no application DefWindowProc obligation.
+                        // Keep the packet alive throughout the suspended guest proc.
+                        rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
                         return wndRet >>> 0;
                     },
+                    rawInput || !dispatchFrameSavestates() ? undefined : { kind: DISPATCH_RESUME, data: { message, hwnd, subclassedPaint: !!subclassedPaint } },
                 );
-                if (dispatchResult) return dispatchResult;
+                if (dispatchResult) {
+                    if (!dispatchResult.suspendedForCallback) rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
+                    return dispatchResult;
+                }
             }
 
             // Window has no wndProc (or was already gone) — no guest delivery happens, so
             // finalize a deferred-destroy window here instead of waiting for a wndProc that
             // will never run.
             if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
+            rawInput?.releaseBackground(lParam, hwnd, rawInputThread);
         }
 
         maybeLogTimerDiag();
@@ -2136,6 +2167,11 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
 
     const WM_QUIT = 0x0012;
 
+    let lastPoll: ReturnType<typeof hypercallDataManager.sampleWallClockMessagePoll>;
+    let lastPollThread = 0;
+    let lastPollCaller = 0;
+    let lastPollEsp = 0;
+
     const fastPathPeekMessage: FastPathImplementation = (esp: number, dataView: DataView, mem8: Uint8Array): number | null => {
 
         // PeekMessageA/W(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
@@ -2211,11 +2247,37 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
                 }
             }
             // No quit pending — keep flag set if paint/mouse still pending
-            hypercallDataManager.updateMessageQueueFlag(
-                system.windowManager.hasMessages(wMsgFilterMin, wMsgFilterMax, callerThreadId),
-            );
+            const hasMessages = system.windowManager.hasMessages(wMsgFilterMin, wMsgFilterMax, callerThreadId);
+            hypercallDataManager.updateMessageQueueFlag(hasMessages);
+            if (!hasMessages && dataView.getUint32(esp + 8, true) === 0 &&
+                wMsgFilterMin === 0 && wMsgFilterMax === 0 && wRemoveMsg === 1 &&
+                !(globalThis as { __noWwtMessagePollYield?: boolean }).__noWwtMessagePollYield) {
+                const poll = hypercallDataManager.sampleWallClockMessagePoll();
+                const caller = dataView.getUint32(esp, true);
+                if (poll && lastPoll && callerThreadId === lastPollThread &&
+                    caller === lastPollCaller && esp === lastPollEsp && poll.clock === lastPoll.clock) {
+                    const peeks = poll.peeks - lastPoll.peeks;
+                    const ticks = poll.ticks - lastPoll.ticks;
+                    // A complete native Peek burst, with one timer read per iteration and
+                    // little other guest work. Resume at the ordinary FALSE return.
+                    if (peeks >= 256 && ticks === peeks + 1 &&
+                        ((poll.calls - lastPoll.calls) >>> 0) === peeks + ticks &&
+                        ((poll.insns - lastPoll.insns) >>> 0) <= 64 * ticks &&
+                        system.scheduler.yieldForPollSpin(true, 2)) {
+                        preemptionManager.requestImmediateExit();
+                    }
+                }
+                lastPoll = poll;
+                lastPollThread = callerThreadId;
+                lastPollCaller = caller;
+                lastPollEsp = esp;
+            } else {
+                lastPoll = undefined;
+            }
             return 0;
         }
+
+        lastPoll = undefined;
 
         // Match the slow PeekMessage path: USER restarts a synthesized timer when
         // its WM_TIMER is removed from the queue. Omitting this in the fast path

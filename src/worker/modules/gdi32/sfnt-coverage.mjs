@@ -1,3 +1,5 @@
+// Unicode coverage from actual sfnt cmap glyph IDs, never a guessed ASCII range.
+// Supports BMP portions of Unicode cmap formats 4 and 12. Other formats fail closed.
 export function parseSfntCoverage(data) {
     try {
         const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -82,16 +84,24 @@ export function parseSfntCoverage(data) {
     } catch { return null; }
 }
 
-export function encodeGlyphSet(coverage) {
+export function writeGlyphSet(view, pointer, coverage) {
     const size = 16 + coverage.ranges.length * 4;
-    const bytes = new Uint8Array(size);
-    const view = new DataView(bytes.buffer);
-    view.setUint32(0, size, true);
-    view.setUint32(8, coverage.total, true);
-    view.setUint32(12, coverage.ranges.length, true);
+    if (!pointer) return size;
+    if (pointer < 0 || pointer + size > view.byteLength) return 0;
+    view.setUint32(pointer, size, true); view.setUint32(pointer + 4, 0, true);
+    view.setUint32(pointer + 8, coverage.total, true);
+    view.setUint32(pointer + 12, coverage.ranges.length, true);
     coverage.ranges.forEach(([start, count], i) => {
-        view.setUint16(16 + i * 4, start, true);
-        view.setUint16(18 + i * 4, count, true);
+        view.setUint16(pointer + 16 + i * 4, start, true);
+        view.setUint16(pointer + 18 + i * 4, count, true);
     });
-    return bytes;
+    return size;
+}
+
+// GGO_GRAY8_BITMAP is NOT ordinary 8-bit alpha: it has 65 values, 0..64.
+export function packGray8(rgba, width, height) {
+    const stride = (width + 3) & ~3, out = new Uint8Array(stride * height);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++)
+        out[y * stride + x] = Math.round(rgba[(y * width + x) * 4 + 3] * 64 / 255);
+    return out;
 }

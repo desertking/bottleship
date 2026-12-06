@@ -15,7 +15,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
-    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
+    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1, COMBINER_WORD_DEFAULT,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
@@ -52,7 +52,7 @@ import {
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
     GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
-    GL_S, GL_T, GL_R, GL_Q,
+    GL_S,
     GL_TEXTURE_GEN_MODE, GL_OBJECT_PLANE, GL_EYE_PLANE,
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP,
     GL_NORMAL_MAP, GL_REFLECTION_MAP,
@@ -63,6 +63,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { convertPixelsToRGBA8 } from "./texture";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
+import { selectionListsEnabled } from "./selection-geometry";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
 
 // ---- Helpers ----
@@ -155,13 +156,7 @@ function readF32x3(mem: Uint8Array, ptr: number, out: Float32Array): void {
 }
 
 function getTexGenState(ctx: OpenGLContext, coord: number): GLTexGenState | null {
-    switch (coord) {
-        case GL_S: return ctx.texGenS;
-        case GL_T: return ctx.texGenT;
-        case GL_R: return ctx.texGenR;
-        case GL_Q: return ctx.texGenQ;
-        default: return null;
-    }
+    return ctx.textureUnits[ctx.activeTextureUnit].texGen[coord - GL_S] ?? null;
 }
 
 // ---- Known enable caps ----
@@ -298,9 +293,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
     // directions are ordinary integers and must not undergo this conversion.
     function lightingValues(ptr: number, count: number, integer: boolean, color: boolean): number[] {
         const mem = getMem();
+        const view = new DataView(mem.buffer, mem.byteOffset);
         const out: number[] = [];
         for (let i = 0; i < count; i++) {
-            const value = integer ? readU32(mem, ptr + i * 4) | 0 : readF32(mem, ptr + i * 4);
+            const offset = ptr + i * 4;
+            const value = integer ? view.getInt32(offset, true) : view.getFloat32(offset, true);
             out.push(integer && color ? Math.max(-1, value / 2147483647) : value);
         }
         return out;
@@ -377,6 +374,28 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     }
 
+    // @transient(scratch view over guest memory for glMaterial reads)
+    let materialView: DataView | undefined;
+    // @transient(scratch for one glMaterial call)
+    const materialValues = new Float32Array(4);
+
+    function materialColor(pname: number, front: boolean): Float32Array {
+        switch (pname) {
+            case GL_AMBIENT: return front ? ctx.materialFrontAmbient : ctx.materialBackAmbient;
+            case GL_DIFFUSE: return front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse;
+            case GL_SPECULAR: return front ? ctx.materialFrontSpecular : ctx.materialBackSpecular;
+            default: return front ? ctx.materialFrontEmission : ctx.materialBackEmission;
+        }
+    }
+
+    function sameMaterialColor(target: Float32Array): boolean {
+        for (let i = 0; i < 4; i++) {
+            const value = materialValues[i];
+            if (target[i] !== value || (value === 0 && !Object.is(target[i], value))) return false;
+        }
+        return true;
+    }
+
     function materialCall(args: number[], integer: boolean, vector: boolean): number {
         const face = args[0] >>> 0;
         const pname = args[1] >>> 0;
@@ -387,40 +406,58 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.error = GL_INVALID_ENUM;
             return 0;
         }
-        const values = vector ? lightingValues(args[2] >>> 0, color ? 4 : 1, integer, color)
-            : [integer ? args[2] | 0 : bitsToF32(args[2])];
-        if (pname === GL_SHININESS && !(values[0] >= 0 && values[0] <= 128)) {
-            ctx.error = GL_INVALID_VALUE;
-            return 0;
-        }
-        // glMaterial is legal between vertices; preserve the material each earlier
-        // vertex used before changing the context's current material.
-        if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
-        for (const front of [true, false]) {
-            if ((front && face === GL_BACK) || (!front && face === GL_FRONT)) continue;
-            switch (pname) {
-                case GL_AMBIENT:
-                    (front ? ctx.materialFrontAmbient : ctx.materialBackAmbient).set(values); break;
-                case GL_DIFFUSE:
-                    (front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse).set(values); break;
-                case GL_SPECULAR:
-                    (front ? ctx.materialFrontSpecular : ctx.materialBackSpecular).set(values); break;
-                case GL_EMISSION:
-                    (front ? ctx.materialFrontEmission : ctx.materialBackEmission).set(values); break;
-                case GL_AMBIENT_AND_DIFFUSE:
-                    (front ? ctx.materialFrontAmbient : ctx.materialBackAmbient).set(values);
-                    (front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse).set(values);
-                    break;
-                case GL_SHININESS:
-                    if (front) ctx.materialFrontShininess = values[0];
-                    else ctx.materialBackShininess = values[0];
-                    break;
+        let shininess = 0;
+        if (vector) {
+            const mem = getMem();
+            if (!materialView || materialView.buffer !== mem.buffer || materialView.byteOffset !== mem.byteOffset) {
+                materialView = new DataView(mem.buffer, mem.byteOffset);
             }
+            const ptr = args[2] >>> 0;
+            if (!color) {
+                shininess = integer ? materialView.getInt32(ptr, true) : materialView.getFloat32(ptr, true);
+            } else {
+                for (let i = 0; i < 4; i++) {
+                    const offset = ptr + i * 4;
+                    materialValues[i] = integer
+                        ? Math.max(-1, materialView.getInt32(offset, true) / 2147483647)
+                        : materialView.getFloat32(offset, true);
+                }
+            }
+        } else {
+            shininess = integer ? args[2] | 0 : bitsToF32(args[2]);
+        }
+
+        const front = face !== GL_BACK;
+        const back = face !== GL_FRONT;
+        const colorMaterial = ctx.enableFlags.has(GL_COLOR_MATERIAL);
+        const snapshotMaterial = ctx.immediateMode && (ctx.renderMode !== GL_SELECT || !selectionListsEnabled());
+        if (pname === GL_SHININESS) {
+            const value = shininess;
+            if (!(value >= 0 && value <= 128)) { ctx.error = GL_INVALID_VALUE; return 0; }
+            if (!ctx.immediateMode && !colorMaterial && (!front || Object.is(ctx.materialFrontShininess, value))
+                && (!back || Object.is(ctx.materialBackShininess, value))) return 0;
+            if (snapshotMaterial) beforeImmediateMaterialChange(ctx);
+            if (front) ctx.materialFrontShininess = value;
+            if (back) ctx.materialBackShininess = value;
+        } else {
+            const primary = pname === GL_AMBIENT_AND_DIFFUSE ? GL_AMBIENT : pname;
+            const frontColor = front ? materialColor(primary, true) : null;
+            const backColor = back ? materialColor(primary, false) : null;
+            const frontDiffuse = front && pname === GL_AMBIENT_AND_DIFFUSE ? ctx.materialFrontDiffuse : null;
+            const backDiffuse = back && pname === GL_AMBIENT_AND_DIFFUSE ? ctx.materialBackDiffuse : null;
+            if (!ctx.immediateMode && !colorMaterial && (!frontColor || sameMaterialColor(frontColor)) && (!backColor || sameMaterialColor(backColor))
+                && (!frontDiffuse || sameMaterialColor(frontDiffuse)) && (!backDiffuse || sameMaterialColor(backDiffuse))) return 0;
+            // Preserve material already referenced by an earlier immediate vertex.
+            if (snapshotMaterial) beforeImmediateMaterialChange(ctx);
+            frontColor?.set(materialValues);
+            backColor?.set(materialValues);
+            frontDiffuse?.set(materialValues);
+            backDiffuse?.set(materialValues);
         }
         // Tracked parameters cannot be changed by glMaterial while color material
         // is enabled (GL 1.5 §2.14.3); untracked channels retain the explicit value.
-        applyColorMaterial(ctx);
-        if (ctx.immediateMode) afterImmediateMaterialChange(ctx);
+        if (colorMaterial) applyColorMaterial(ctx);
+        if (snapshotMaterial) afterImmediateMaterialChange(ctx);
         return 0;
     }
 
@@ -429,6 +466,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glEnable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
             if (!outsidePrimitive()) return 0;
+            if (cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q) {
+                ctx.textureUnits[ctx.activeTextureUnit].texGenMask |= 1 << (cap - GL_TEXTURE_GEN_S);
+                return 0;
+            }
             ctx.enableFlags.add(cap);
             if (cap === GL_COLOR_MATERIAL) applyColorMaterial(ctx);
             if (cap === GL_TEXTURE_2D) {
@@ -444,15 +485,15 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glDisable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
             if (!outsidePrimitive()) return 0;
+            if (cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q) {
+                ctx.textureUnits[ctx.activeTextureUnit].texGenMask &= ~(1 << (cap - GL_TEXTURE_GEN_S));
+                return 0;
+            }
             ctx.enableFlags.delete(cap);
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = false;
             }
             return 0;
-        },
-
-        glIsEnabled: (_c, _m, args) => {
-            return ctx.enableFlags.has(args[0] >>> 0) ? 1 : 0;
         },
 
         // Depth
@@ -497,7 +538,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Viewport
         glViewport: (_c, _m, args) => {
-            setViewport(ctx, args[0] | 0, args[1] | 0, args[2] | 0, args[3] | 0);
+            const x = args[0] | 0, y = args[1] | 0, w = args[2] | 0, h = args[3] | 0;
+            if (ctx.viewportFromGuest && x === ctx.viewportX && y === ctx.viewportY
+                && w === ctx.viewportW && h === ctx.viewportH && ctx.commands.count !== 0) return 0;
+            setViewport(ctx, x, y, w, h);
             ctx.viewportFromGuest = true;
             return 0;
         },
@@ -997,6 +1041,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             F[cf + CF_FOG_END] = ctx.fogEnd;
             F[cf + CF_DEPTH_RANGE_NEAR] = ctx.depthRangeNear;
             F[cf + CF_DEPTH_RANGE_FAR] = ctx.depthRangeFar;
+            F[cf + CF_POLYGON_OFFSET_FACTOR] = 0;
+            F[cf + CF_POLYGON_OFFSET_UNITS] = 0;
 
             ctx.frameSnapshot.drawCalls++;
             ctx.frameSnapshot.vertexCount += 6;

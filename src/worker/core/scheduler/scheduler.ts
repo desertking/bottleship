@@ -78,9 +78,26 @@ import {
     detectDeadlock as detectDeadlockDiag,
     buildYieldReport,
 } from './scheduler-diagnostics';
-import { PF_HALT_TARGET } from '../bootloader';
+import { isPageFaultHandlerEip, PF_HALT_TARGET } from '../bootloader';
 import { grantSrwOnWake, ensureSrwWaitEvent } from '../../modules/kernel32/srw-lock';
 import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../modules/winmm';
+
+const MUTEX_PROBE_HANDOFF_MS = 2;
+const POLL_SPIN_YIELD_MS = 2;
+
+const POLL_MAX_GAP_INSNS = 4096;
+const POLL_RUN_BUDGET_MS = [2, 1, 0.5];
+const POLL_READY_WINDOW_MS = [0.125, 0.25, 0.5];
+const POLL_THUNKS = /^(?:(?:kernel32|kernelbase|ntdll):(?:sleep|sleepex|waitforsingleobject(?:ex)?|resetevent|(?:rtl)?(?:tryenter|enter|leave)criticalsection|gettickcount(?:64)?|queryperformancecounter)(?:$|>)|winmm:timegettime$)/i;
+
+interface PollActivity {
+    handle?: number;
+    csAddress?: number;
+    lastInsn: number;
+    streak: number;
+    backoffs: number;
+    readyInsn?: number;
+}
 
 // Max virtual-time advance per idle pollTimeouts() pump. Bounds the jump when the
 // idle anchor is stale after a pause / background-throttle gap. See pollTimeouts().
@@ -188,6 +205,7 @@ export const THREAD_FIELDS = {
     lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save',
     lastSwitchTime: 'host', lastSwitchInsn: 'derive', tebAddress: 'save', kernelPinCount: 'save',
     readySinceMs: 'transient', starvationBoostInsns: 'transient', dynPriority: 'transient',
+    lockWakePriority: 'transient',
     quantumUsedInsns: 'transient', quantumUsedMs: 'transient',
     apcQueue: 'save', quitPosted: 'save', quitExitCode: 'save', asyncParkGeneration: 'save',
     dllNotify: 'save',
@@ -240,6 +258,7 @@ export class Scheduler {
     private currentThreadId: number | null = null;
     private nextThreadId = 1;
     private runQueue: number[] = [];
+    private pollActivity = new Map<number, PollActivity>();
 
     // TLS
     private tlsSlots = new Set<number>();
@@ -923,6 +942,7 @@ export class Scheduler {
 
     restoreState(state: SchedulerState, object: (ref: number) => unknown): void {
         this.threads.clear();
+        this.pollActivity.clear();
         this.stackSpanIndex = null;
         this.waitEngine.reset();
         const insn = this.readInsnCounterForRestore();
@@ -1008,6 +1028,7 @@ export class Scheduler {
         this.apcDispatchGeneration = -1;
         this.alertedWaitResults.clear();
         this.threads.clear();
+        this.pollActivity.clear();
         this.stackSpanIndex = null;
         this.runQueue = [];
         this.currentThreadId = null;
@@ -1137,7 +1158,7 @@ export class Scheduler {
     private effectivePriority(t: Thread): number {
         const base = this.basePri(t);
         if (t.starvationBoostInsns) return Math.max(base, STARVATION_BOOST_PRIORITY);
-        return t.dynPriority !== undefined && t.dynPriority > base ? t.dynPriority : base;
+        return Math.max(base, t.dynPriority ?? 0, t.lockWakePriority ?? 0);
     }
 
     /** Current priority, as NtQueryInformationThread reports it. */
@@ -1213,6 +1234,10 @@ export class Scheduler {
     /** KiQuantumEnd: the starvation boost ends with its quantum, a wait boost decays by one,
      *  and the thread starts a fresh quantum whether or not it keeps the CPU. */
     private onQuantumEnd(t: Thread, cpu: V86Cpu): void {
+        if (t.lockWakePriority !== undefined) {
+            t.lockWakePriority = undefined;
+            this.forgetPriorityMirror(t);
+        }
         if (t.starvationBoostInsns) {
             this.chargeStarvationBoost(t, cpu);
             if (!t.starvationBoostInsns) this.setDynPriority(t, undefined);
@@ -1230,7 +1255,8 @@ export class Scheduler {
     private idleQuantumEnd(cpu: V86Cpu): void {
         const current = this.getCurrentThread();
         if (!current || current.state !== ThreadState.RUNNING || this.legacyDispatch()) return;
-        if ((current.dynPriority !== undefined || current.starvationBoostInsns) && this.quantumExpired(current, cpu)) {
+        if ((current.dynPriority !== undefined || current.lockWakePriority !== undefined || current.starvationBoostInsns) &&
+            this.quantumExpired(current, cpu)) {
             this.onQuantumEnd(current, cpu);
         }
     }
@@ -1306,16 +1332,88 @@ export class Scheduler {
         return (this.retiredInsns(cpu) - (thread.lastSwitchInsn >>> 0)) >>> 0;
     }
 
+    noteThunkWork(name?: string | null): void {
+        const tid = this.currentThreadId;
+        if (tid !== null && this.pollActivity.has(tid) && (!name || !POLL_THUNKS.test(name))) {
+            this.pollActivity.delete(tid);
+        }
+    }
+
+    private observePoll(thread: Thread, cpu: V86Cpu, target?: 'handle' | 'csAddress', value?: number): PollActivity | undefined {
+        if (thread.state !== ThreadState.RUNNING || thread.id === this.mainThreadId ||
+            thread.priority > 0 || thread.kernelPinCount > 0 || thread.id === this.getTimerThreadId()) return;
+
+        const now = readRetiredInsns(cpu);
+        const localInsn = (this.threadRetiredInsns.get(thread.id) ?? 0) +
+            (this.threadInsnMark < 0 ? 0 : (now - this.threadInsnMark) >>> 0);
+        let activity = this.pollActivity.get(thread.id);
+        const previous = target && activity?.[target];
+        if (!activity || (previous !== undefined && previous !== value) ||
+            localInsn - activity.lastInsn > POLL_MAX_GAP_INSNS) {
+            activity = { lastInsn: localInsn, streak: 0, backoffs: 0 };
+            this.pollActivity.set(thread.id, activity);
+        }
+        if (target) activity[target] = value;
+        activity.lastInsn = localInsn;
+        activity.streak = Math.min(activity.streak + 1, 3);
+        activity.readyInsn = undefined;
+        return activity;
+    }
+
+    private observePollingBurst(thread: Thread, target: 'handle' | 'csAddress', value: number, yielding = false): void {
+        const cpu = this.getCpu();
+        if (!cpu) return;
+        const activity = this.observePoll(thread, cpu, target, value);
+        if (!activity || activity.streak < 3 || !this.hasOtherRunnableThreads(thread.id)) return;
+        const level = Math.min(activity.backoffs, POLL_RUN_BUDGET_MS.length - 1);
+        const budgetMs = Math.min(POLL_RUN_BUDGET_MS[level], this.config.minQuantumMs / 2 ** (level + 1));
+        if (!yielding && this.insnsSinceSwitch(thread, cpu) < budgetMs * TARGET_INSN_PER_MS) return;
+        if (this.armPollBackoff(thread, activity, cpu) && !yielding) this.requestSwitch();
+    }
+
+    noteCriticalSectionPoll(address: number): void {
+        if (!this.config.pollBackoff) return;
+        const thread = this.getCurrentThread();
+        if (thread) this.observePollingBurst(thread, 'csAddress', address);
+    }
+
+    private armPollBackoff(thread: Thread, activity: PollActivity, cpu: V86Cpu): boolean {
+        for (const owner of this.criticalSectionOwners.values()) {
+            if (owner === thread.id) return false;
+        }
+        activity.readyInsn = this.retiredInsns(cpu);
+        activity.backoffs = Math.min(activity.backoffs + 1, POLL_READY_WINDOW_MS.length);
+        return true;
+    }
+
+    private pollBackoffActive(thread: Thread, now: number): boolean {
+        if (thread.priority > 0) return false;
+        const activity = this.pollActivity.get(thread.id);
+        if (activity?.readyInsn === undefined) return false;
+        if (((now - activity.readyInsn) >>> 0) >= POLL_READY_WINDOW_MS[activity.backoffs - 1] * TARGET_INSN_PER_MS) {
+            return false;
+        }
+        if (activity.handle !== undefined &&
+            this.syncObjects.isSignaled(activity.handle, thread.id, id => this.threads.get(id) ?? null)) {
+            this.pollActivity.delete(thread.id);
+            return false;
+        }
+        return true;
+    }
+
     /**
      * Guest instructions the next slice may retire before the earliest pending timer is due,
      * rounded UP to the process's timer resolution; 0 = no timer, no cap. Timers are only
      * polled at a boundary, so without this a thread running pure guest code holds every
      * Sleep(1) for a whole slice even after the app asked for timeBeginPeriod(1). At the NT
      * default (15.6ms) the result always exceeds the normal slice and changes nothing.
+     * The WWT wall-clock budget can use the wheel's deadline directly. It limits
+     * time until polling, while the wheel still controls when callbacks are due.
      */
-    timerSliceBudgetMs(): number {
+    timerSliceBudgetMs(roundToGuestResolution = true): number {
         const d = this.timerWheel.nextFireIn(this.timeService.nowMs());
         if (!Number.isFinite(d)) return 0;
+        if (!roundToGuestResolution) return Math.max(1, d);
         const res = this.timeService.timerResolutionMs;
         return Math.max(res, Math.ceil(d / res) * res);
     }
@@ -1360,6 +1458,7 @@ export class Scheduler {
         }
 
         if (this.handleUnhandledFaultHalt(cpu, "onThunkBoundary")) return;
+        if (isPageFaultHandlerEip(readEip(cpu))) return;
 
         // 1. Process pending async restores (highest priority — unblocks spin-loop threads)
         if (this.onPollAsyncRestores?.(cpu, "onThunkBoundary")) return;
@@ -1439,6 +1538,12 @@ export class Scheduler {
         this.ensureMainThread();
     }
 
+    rearmCpuParkExit(): void {
+        this.releaseWwtPark?.();
+        this.releaseWwtPark = undefined;
+        this.parkEipArmed = false;
+    }
+
     /**
      * Called from tick_hooks_after — clean instruction boundary.
      */
@@ -1449,6 +1554,7 @@ export class Scheduler {
         this.sampleDebugWordWatch(cpu);
 
         if (this.handleUnhandledFaultHalt(cpu, "preemptAtTickBoundary")) return;
+        if (isPageFaultHandlerEip(readEip(cpu))) return;
 
         // Lazy one-shot: arm the wasm park-exit (see set_park_eip in v86 hypercall.rs).
         // Done here, not in initialize(): wasm exports are not reliably wired that early,
@@ -1685,6 +1791,7 @@ export class Scheduler {
      */
     onTickHook(cpu: V86Cpu): void {
         if (this.handleUnhandledFaultHalt(cpu, "onTickHook")) return;
+        if (isPageFaultHandlerEip(readEip(cpu))) return;
 
         // Process pending async restores (highest priority)
         if (this.onPollAsyncRestores?.(cpu, "onTickHook")) return;
@@ -1723,7 +1830,8 @@ export class Scheduler {
      *  heap-exec), false for the spin-loop/thunk region — exactly the dormant-vs-working distinction. */
     hasRunningThread(eip: number): boolean {
         const c = this.getCurrentThread();
-        return c !== null && c.state === ThreadState.RUNNING && isValidGuestEip(eip >>> 0);
+        return c !== null && c.state === ThreadState.RUNNING &&
+            (isValidGuestEip(eip >>> 0) || isPageFaultHandlerEip(eip >>> 0));
     }
 
     /** Returns true if eip is valid guest code OR inside the spin loop region. */
@@ -2120,6 +2228,12 @@ export class Scheduler {
         let current = this.getCurrentThread();
         this.recordSwitchTrace(cpu, kind, cleanup);
 
+        if (this.config.pollBackoff && current) {
+            const activity = this.pollActivity.get(current.id);
+            if (activity && (this.threadRetiredInsns.get(current.id) ?? 0) - activity.lastInsn > POLL_MAX_GAP_INSNS) {
+                this.pollActivity.delete(current.id);
+            }
+        }
         if ((globalThis as { __pinRunningMainThread?: boolean }).__pinRunningMainThread &&
             current?.id === this.mainThreadId && current.state === ThreadState.RUNNING) {
             return false;
@@ -2154,7 +2268,7 @@ export class Scheduler {
         if (current && current.state === ThreadState.RUNNING) {
             this.chargeStarvationBoost(current, cpu);
             // A preempted thread keeps the rest of its quantum; a spent one starts afresh.
-            if (faithful && !quantumEnd && !current.starvationBoostInsns) {
+            if (faithful && mode === SwitchMode.PREEMPT && !quantumEnd && !current.starvationBoostInsns) {
                 current.quantumUsedInsns = this.insnsSinceSwitch(current, cpu);
                 current.quantumUsedMs = performance.now() - current.lastSwitchTime;
             } else {
@@ -2167,6 +2281,7 @@ export class Scheduler {
                 current = this.getCurrentThread();
                 if (current?.state === ThreadState.TERMINATED) current = null;
             } else {
+                this.syncObjects.markOwnedMutexesContended(current.id);
                 this.transitionTo(current, ThreadState.READY, null, context);
                 // Preempted, it goes to the head of its priority's ready queue (KiReadyThread).
                 if (faithful && mode === SwitchMode.PREEMPT && !quantumEnd) {
@@ -2188,7 +2303,10 @@ export class Scheduler {
         }
 
         // Pick next thread
-        const next = this.pickNextRunnable(current?.id);
+        let next = this.pickNextRunnable(current?.id, cpu);
+        while (next?.context && !this.retryCriticalSection(next, next.context)) {
+            next = this.pickNextRunnable(current?.id, cpu);
+        }
         if (!next) {
             this.roundTripStats.noRunnable++;
             if (current?.state === ThreadState.SUSPENDED && this.spinLoopBase > 0) {
@@ -2737,6 +2855,8 @@ export class Scheduler {
         // Unregister from wait engine if waiting
         if (thread.state === ThreadState.WAITING) {
             this.waitEngine.unregisterWait(thread);
+        } else {
+            this.relayCriticalSectionWake(thread);
         }
 
         const safeExitCode = exitCode >>> 0;
@@ -2920,6 +3040,7 @@ export class Scheduler {
 
         // Alertable: check pending APCs
         if (alertable && thread.apcQueue.length > 0) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
             return WAIT_IO_COMPLETION;
         }
 
@@ -2928,6 +3049,16 @@ export class Scheduler {
             Logger.error(LogCategory.THREAD,
                 `sleepWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
             return 0; // Return immediately without blocking — caller continues from bad address anyway
+        }
+
+        if (this.config.pollBackoff) {
+            if (ms >= 2) {
+                this.pollActivity.delete(thread.id);
+            } else {
+                const cpu = this.getCpu();
+                const activity = cpu && this.observePoll(thread, cpu);
+                if (activity && ms === 0 && activity.streak >= 3) this.armPollBackoff(thread, activity, cpu);
+            }
         }
 
         if (ms === 0) {
@@ -3058,26 +3189,60 @@ export class Scheduler {
         }
     }
 
+    private probeWaitsOnRunningMutexOwner(handles: number[], threadId: number): boolean {
+        if (handles.length === 0) return false;
+        for (const handle of handles) {
+            const owner = this.syncObjects.foreignMutexOwner(handle, threadId);
+            if (owner === null) return false;
+            const ownerThread = this.threads.get(owner);
+            if (!ownerThread || (ownerThread.state !== ThreadState.READY && ownerThread.state !== ThreadState.RUNNING)) return false;
+        }
+        return true;
+    }
+
     waitForObjectsWithContext(
         handles: number[], waitAll: boolean, timeoutMs: number,
         returnAddr: number, postReturnEsp: number,
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
         alertable: boolean = false,
         onWake?: WaitCompletion,
+        nativeSingleWait = false,
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return WAIT_FAILED;
 
         const resolved = this.resolveHandles(handles, thread);
-        if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
-        // NtWaitForMultipleObjects(WaitAll) refuses one object twice: STATUS_INVALID_PARAMETER_MIX.
-        if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
+        if (!this.syncObjects.validateHandles(resolved)) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            this.setLastError(6);
+            return WAIT_FAILED;
+        }
 
+        if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            this.setLastError(87);
+            return WAIT_FAILED;
+        }
         const decision = this.syncObjects.checkWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
-        if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
+        if (decision.ready) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            this.syncObjects.consumeWait(decision, thread.id);
+            return decision.result;
+        }
 
-        if (alertable && thread.apcQueue.length > 0) return WAIT_IO_COMPLETION;
+        if (alertable && thread.apcQueue.length > 0) {
+            if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
+            return WAIT_IO_COMPLETION;
+        }
+        const nativeProbe = timeoutMs === 0 && nativeSingleWait && this.config.pollBackoff &&
+            resolved[0] === handles[0] && hypercallDataManager.wouldHandleWaitProbe(resolved[0], thread.id);
+        if (timeoutMs === 0 && !nativeProbe && this.probeWaitsOnRunningMutexOwner(resolved, thread.id)) {
+            timeoutMs = MUTEX_PROBE_HANDOFF_MS;
+        }
         if (timeoutMs === 0) {
+            if (this.config.pollBackoff && resolved.length === 1) {
+                this.observePollingBurst(thread, 'handle', resolved[0], !nativeProbe);
+            }
             // A zero-timeout wait is only a probe: preserve WAIT_TIMEOUT and never
             // park the caller.  On Windows the polling thread is still preemptible,
             // though.  In the emulator a tight loop of WFSO(event, 0) can otherwise
@@ -3086,7 +3251,7 @@ export class Scheduler {
             // supposed to SetEvent (TLJ's loader/audio workers are one such pattern).
             // Requesting the normal thunk-boundary switch restores that fairness; it
             // does not consume/signals the object or change the observable result.
-            if (this.hasOtherRunnableThreads(thread.id)) this.requestSwitch();
+            if (!nativeProbe && this.hasOtherRunnableThreads(thread.id)) this.requestSwitch();
             return WAIT_TIMEOUT;
         }
 
@@ -3206,7 +3371,7 @@ export class Scheduler {
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
         alertable: boolean = false
     ): number {
-        return this.waitForObjectsWithContext([handle], false, timeoutMs, returnAddr, postReturnEsp, callerCtx, alertable);
+        return this.waitForObjectsWithContext([handle], false, timeoutMs, returnAddr, postReturnEsp, callerCtx, alertable, undefined, true);
     }
 
     waitForSingleObjectExWithContext(
@@ -3479,49 +3644,29 @@ export class Scheduler {
 
     enterCriticalSectionWithContext(
         lpCriticalSection: number,
-        lockSemHandle: number,
         returnAddr: number, postReturnEsp: number,
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number }
-    ): boolean {
+    ): void {
         const thread = this.getCurrentThread();
-        if (!thread) return false;
+        if (!thread) return;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
 
-        // In our cooperative model, no other thread runs between JS statements.
-        // Check if event is already signaled before blocking (avoids RUNNING→WAITING→READY→RUNNING dance).
-        const decision = this.syncObjects.checkWait(
-            [lockSemHandle], false, thread.id,
-            (tid) => this.threads.get(tid) ?? null
-        );
-        if (decision.ready) {
-            // Event already signaled — acquire CS directly, no state transitions needed
-            this.syncObjects.consumeWait(decision, thread.id);
-            Mem.writeUint32((lpCriticalSection + 4) >>> 0, 0);          // LockCount = 0 (locked)
-            Mem.writeUint32((lpCriticalSection + 8) >>> 0, 1);          // RecursionCount = 1
-            Mem.writeUint32((lpCriticalSection + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(lpCriticalSection, thread.id);
-            return true;
-        }
-
-        // Event not signaled — block and wait
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
                 `enterCriticalSectionWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
-            return false; // Caller (EnterCriticalSection) treats false as "use spin loop"
+            return;
         }
         const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSemHandle], false, null, false, lpCriticalSection, context);
+        this.blockOnCriticalSection(thread, lpCriticalSection, context);
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
             // No runnable peers (CS owner is sleeping) — yield to browser so
             // the sleep timer can fire, wake the owner, and release the CS.
-            // Return false so EnterCriticalSection redirects EIP to spin loop
-            // instead of resuming guest code while this thread is WAITING.
             this.requestYieldToHost(this.computeYieldMs(50), "enterCS");
-            return false;
+            return;
         }
 
         this.requestSwitch();
-        return true;
     }
 
     waitOnAddress(cpu: V86Cpu, address: number): boolean {
@@ -3638,14 +3783,45 @@ export class Scheduler {
         return WAIT_BLOCKED_NO_SWITCH;
     }
 
-    /**
-     * SleepConditionVariableCS: block on the CV event after the caller released the CS,
-     * re-acquiring the CS on wake. Mirrors sleepConditionVariableSrwWithContext, but blocks
-     * with reason=CRITICAL_SECTION so wakeThread's CS branch transfers ownership back to the
-     * woken thread. Re-acquire uses the uncontended fast path — under the cooperative model
-     * the CS is normally free at the wake instant. Returns 1 (TRUE) on signal, 0 on timeout;
-     * WAIT_BLOCKED_NO_SWITCH when parked.
-     */
+    private tryAcquireCriticalSection(address: number, threadId: number): boolean {
+        if (Mem.readUint32((address + 12) >>> 0) !== 0) return false;
+        Mem.writeUint32((address + 4) >>> 0, 0);
+        Mem.writeUint32((address + 8) >>> 0, 1);
+        Mem.writeUint32((address + 12) >>> 0, threadId >>> 0);
+        this.registerCriticalSectionOwner(address, threadId);
+        return true;
+    }
+
+    private retryCriticalSection(thread: Thread, context: CpuContext): boolean {
+        const info = thread.waitInfo;
+        if (!info || (info.reason !== WaitReason.CRITICAL_SECTION && !info.cvReacquireCs)) return true;
+        const address = info.csAddress;
+        if (this.tryAcquireCriticalSection(address, thread.id)) return true;
+
+        this.blockOnCriticalSection(thread, address, context);
+        return false;
+    }
+
+    private blockOnCriticalSection(thread: Thread, address: number, context: CpuContext): void {
+        let lockSem = Mem.readUint32((address + 16) >>> 0) ?? 0;
+        const lockEvent = this.resourceProvider.getKernelObject(lockSem);
+        if (lockEvent?.kind !== "event" || lockEvent.manualReset) {
+            lockSem = this.createEvent(false, false);
+            Mem.writeUint32((address + 16) >>> 0, lockSem);
+        }
+        this.registerCsLockSemaphore(address, lockSem);
+        this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSem], false, null, false, address, context);
+    }
+
+    private relayCriticalSectionWake(thread: Thread): void {
+        const wait = thread.waitInfo;
+        if (wait?.reason !== WaitReason.CRITICAL_SECTION) return;
+        if (Mem.readUint32((wait.csAddress + 12) >>> 0) !== 0) return;
+
+        const lockSem = wait.handles[0];
+        if (lockSem && this.hasWaitersForHandle(lockSem)) this.setEvent(lockSem);
+    }
+
     sleepConditionVariableCsWithContext(
         cvEvent: number,
         csPtr: number,
@@ -3656,47 +3832,32 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
 
-        const reacquireCs = (): void => {
-            Mem.writeUint32((csPtr + 4) >>> 0, 0);                 // LockCount = 0 (locked)
-            Mem.writeUint32((csPtr + 8) >>> 0, 1);                 // RecursionCount = 1
-            Mem.writeUint32((csPtr + 12) >>> 0, thread.id >>> 0);  // OwningThread
-            this.registerCriticalSectionOwner(csPtr, thread.id);
-        };
-
         const decision = this.syncObjects.checkWait(
             [cvEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null,
         );
-        if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
-            reacquireCs();
-            return 1;
-        }
-
-        if (timeoutMs === 0) {
-            reacquireCs();
-            return 0;
-        }
-
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
                 `sleepConditionVariableCsWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
-            reacquireCs();
+            this.tryAcquireCriticalSection(csPtr, thread.id);
             return 0;
         }
 
-        const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        // reason=SINGLE_OBJECT (registers on cvEvent); boolReturn + cvReacquireCs make
-        // wakeThread re-take the CS and normalise the BOOL result on wake.
-        this.blockThread(
-            thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
-            timeoutMs === INFINITE ? null : timeoutMs,
-            false, csPtr, context, false, true, true,
-        );
+        const result = decision.ready ? 1 : 0;
+        if (decision.ready) this.syncObjects.consumeWait(decision, thread.id);
+        const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, result);
+        if (decision.ready || timeoutMs === 0) {
+            if (this.tryAcquireCriticalSection(csPtr, thread.id)) return result;
+            this.blockOnCriticalSection(thread, csPtr, context);
+        } else {
+            this.blockThread(
+                thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
+                timeoutMs === INFINITE ? null : timeoutMs,
+                false, csPtr, context, false, true, true,
+            );
+        }
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
-            // Same park contract as the SRW variant: the thread is already blocked,
-            // so the guest must not run past the wait.
             this.requestYieldToHost(this.computeYieldMs(timeoutMs), "sleepCVcs");
             return WAIT_BLOCKED_NO_SWITCH;
         }
@@ -3709,8 +3870,7 @@ export class Scheduler {
      * Wake condition-variable waiters blocked on `cvEvent`. `all=false` wakes one
      * (WakeConditionVariable); `all=true` wakes every current waiter
      * (WakeAllConditionVariable) — a real broadcast the single auto-reset setEvent path
-     * cannot do. Each woken thread re-acquires its associated SRW lock / CS via wakeThread's
-     * reason-specific branch. The CV carries no persistent state, so the event is left
+     * cannot do. The CV carries no persistent state, so the event is left
      * unsignaled (a wake with no waiter is correctly lost, per the CV contract).
      */
     wakeConditionVariable(cvEvent: number, all: boolean): number {
@@ -3810,16 +3970,26 @@ export class Scheduler {
 
     setEvent(handle: number): boolean {
         const ok = this.syncObjects.setEvent(handle);
-        const waiters = ok ? this.syncObjects.getEventAliases(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
+        const aliases = ok ? this.syncObjects.getEventAliases(handle) : [];
+        const waiters = aliases.flatMap(alias => this.waitEngine.getHandleWaiters(alias));
         recordSyncEvent("setBy", handle, this.currentThreadId ?? 0, `ok=${ok} waiters=${waiters.length}`);
         if (ok && waiters.length > 0) {
             this.wakeWaitingThreadsForHandle(handle);
+        } else if (ok && this.config.pollBackoff) {
+            this.clearObjectPolls(handle, aliases);
         }
         return ok;
     }
 
-    resetEvent(handle: number): boolean {
-        return this.syncObjects.resetEvent(handle);
+    resetEvent(handle: number, guestCall = false): boolean {
+        const thread = guestCall && this.config.pollBackoff ? this.getCurrentThread() : null;
+        const wasReady = thread && this.syncObjects.isEventReady(handle);
+        const ok = this.syncObjects.resetEvent(handle);
+        if (thread) {
+            if (ok && !wasReady) this.observePollingBurst(thread, 'handle', handle);
+            else this.pollActivity.delete(thread.id);
+        }
+        return ok;
     }
 
     /** An object outside the kernel-object table (registerExternalWaitable) became signalled. */
@@ -3831,8 +4001,11 @@ export class Scheduler {
     pulseEvent(handle: number): boolean {
         const ok = this.syncObjects.setEvent(handle);
         if (!ok) return false;
-        if (this.syncObjects.getEventAliases(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
+        const aliases = this.syncObjects.getEventAliases(handle);
+        if (aliases.some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
             this.wakeWaitingThreadsForHandle(handle);
+        } else if (this.config.pollBackoff) {
+            this.clearObjectPolls(handle, aliases);
         }
         return this.syncObjects.resetEvent(handle);
     }
@@ -3877,6 +4050,9 @@ export class Scheduler {
         if (!thread) return false;
         const ok = this.syncObjects.releaseMutex(handle, thread.id);
         if (ok) this.wakeWaitingThreadsForHandle(handle);
+        if (ok && this.syncObjects.takeContendedMark(handle) && !this.hasWaitersForHandle(handle)) {
+            hypercallDataManager.setMutexMirrorHasWaiters(handle, false);
+        }
         return ok;
     }
 
@@ -3976,12 +4152,13 @@ export class Scheduler {
             return 0xFFFFFFFF;
         }
         thread.suspendCount++;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         this.publishSuspendCount(thread);
 
         if (thread.state === ThreadState.READY || thread.state === ThreadState.RUNNING) {
             this.setThreadState(thread, ThreadState.SUSPENDED);
-            const idx = this.runQueue.indexOf(thread.id);
-            if (idx >= 0) this.runQueue.splice(idx, 1);
+            this.removeFromRunQueue(thread.id);
+            this.relayCriticalSectionWake(thread);
             // Suspending YOURSELF yields the CPU at that instruction — NT parks the thread on
             // its suspend semaphore inside the call and never returns until someone resumes it.
             // Marking the state without asking for a switch leaves the thread running to the
@@ -4052,8 +4229,10 @@ export class Scheduler {
     setThreadPriority(handle: number, priority: number): boolean {
         const thread = this.threadFromHandle(handle);
         if (!thread) return false;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         thread.priority = priority;
         thread.dynPriority = undefined;
+        thread.lockWakePriority = undefined;
         this.forgetPriorityMirror(thread);
         return true;
     }
@@ -4164,6 +4343,14 @@ export class Scheduler {
             return { id: object.threadId, ...object.basicInformation, exitStatus: object.exitCode };
         }
         return null;
+    }
+
+    hasSavedIpInRange(start: number, end: number): boolean {
+        for (const thread of this.threads.values()) {
+            const ip = thread.context?.eip;
+            if (ip !== undefined && ip >= start && ip < end) return true;
+        }
+        return false;
     }
 
     getAllThreadInfo(): Array<{ id: number; priority: number }> {
@@ -4557,6 +4744,7 @@ export class Scheduler {
      * no guest callback runs on the host event's current/foreign thread.
      */
     private wakeAlertableThreadForApc(thread: Thread): void {
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         if (thread.state !== ThreadState.WAITING || !thread.waitInfo?.alertable || !thread.context) return;
         const process = this.process;
         if (!process?.dispatcher?.callbackManager) return;
@@ -4662,6 +4850,7 @@ export class Scheduler {
     takePendingApc(threadId: number): PendingApc | null {
         const thread = this.threads.get(threadId >>> 0);
         if (!thread || thread.apcQueue.length === 0) return null;
+        if (this.config.pollBackoff) this.pollActivity.delete(thread.id);
         return thread.apcQueue.shift() ?? null;
     }
 
@@ -4682,6 +4871,20 @@ export class Scheduler {
     // ═══════════════════════════════════════════════════════════════════════
     // Async Completion (ThunkDispatcher interface)
     // ═══════════════════════════════════════════════════════════════════════
+
+    parkWwtProbe(cpu: V86Cpu): (() => void) | undefined {
+        const thread = this.getCurrentThread();
+        if (!thread || thread.state !== ThreadState.RUNNING) return;
+        const context = this.saveCurrentThreadContext(cpu);
+        this.blockThread(thread, WaitReason.ASYNC_THUNK, [], false, null, false, 0, context);
+        this.requestSwitch();
+        return () => {
+            if (this.threads.get(thread.id) === thread && thread.state === ThreadState.WAITING
+                && thread.context === context && thread.waitInfo?.reason === WaitReason.ASYNC_THUNK) {
+                this.wakeThread(thread, context.eax);
+            }
+        };
+    }
 
     wakeThreadForAsyncCompletion(threadId: number): boolean {
         const thread = this.threads.get(threadId);
@@ -5200,6 +5403,21 @@ export class Scheduler {
         else this.requestSwitch();
     }
 
+    yieldForPollSpin(wallClock: boolean, maxDelayMs?: number): boolean {
+        const thread = this.getCurrentThread();
+        if (!thread || thread.state !== ThreadState.RUNNING) return false;
+        if (this.hasOtherRunnableThreads(thread.id)) {
+            if (wallClock || this.insnQuantumFraction(thread, 0.5)) this.requestSwitch();
+            return false;
+        }
+        if (!wallClock) return false;
+        const ms = this.computeYieldMs(POLL_SPIN_YIELD_MS, maxDelayMs);
+        if (!(ms > 0)) return false;
+        this.creditVirtualTimeForSoleRunnableSleep(ms);
+        this.requestYieldToHost(ms, "pollSpin");
+        return true;
+    }
+
     requestYieldToHost(ms: number = 1, source: string = "req"): void {
         if (ms > this.yieldToHostMs) this.pendingYieldSource = source;
         this.yieldToHostMs = Math.max(this.yieldToHostMs, ms);
@@ -5583,6 +5801,9 @@ export class Scheduler {
         messageWakeResult?: number,
         onWake?: WaitCompletion,
     ): void {
+        if (this.config.pollBackoff && (reason !== WaitReason.SLEEP || timeoutMs !== 1)) {
+            this.pollActivity.delete(thread.id);
+        }
         // Create timeout timer if needed
         let timerId = 0;
         if (timeoutMs !== null) {
@@ -5612,8 +5833,8 @@ export class Scheduler {
         // SetEvent falls through to JS), re-evaluate ONCE: checkWait reads the live WASM
         // mirror (_getEventState → readEventMirrorState), so it sees that latched signal.
         // If satisfied, consume + wake instead of blocking forever on an already-signalled
-        // object. Same primitives as wakeWaitingThreadsForHandle, so consume/CS-ownership
-        // semantics are identical. SLEEP/MESSAGE waits carry no handles → skipped.
+        // object. Same primitives as wakeWaitingThreadsForHandle, so signal consumption
+        // is identical. SLEEP/MESSAGE waits carry no handles → skipped.
         if (handles.length > 0 &&
             reason !== WaitReason.SLEEP && reason !== WaitReason.MESSAGE) {
             const recheck = this.syncObjects.checkWait(
@@ -5629,6 +5850,13 @@ export class Scheduler {
         const t = this.threads.get(tid);
         if (t && t.state === ThreadState.WAITING) {
             const wakeResult = t.waitInfo?.reason === WaitReason.SLEEP ? 0 : WAIT_TIMEOUT;
+            if (this.config.pollBackoff && t.waitInfo?.reason === WaitReason.SLEEP) {
+                const activity = this.pollActivity.get(tid);
+                if (activity && activity.streak >= 3) {
+                    const cpu = this.getCpu();
+                    if (cpu) this.armPollBackoff(t, activity, cpu);
+                }
+            }
             this.wakeThread(t, wakeResult);
         }
     }
@@ -5666,14 +5894,15 @@ export class Scheduler {
             this.timerWheel.cancel(thread.waitInfo.timeoutTimerId);
         }
 
-        // Transfer CS ownership BEFORE unregistering wait
         const reason = thread.waitInfo?.reason;
-        if (reason === WaitReason.CRITICAL_SECTION && thread.waitInfo?.csAddress) {
-            const csAddr = thread.waitInfo.csAddress;
-            Mem.writeUint32((csAddr + 4) >>> 0, 0);          // LockCount = 0
-            Mem.writeUint32((csAddr + 8) >>> 0, 1);          // RecursionCount = 1
-            Mem.writeUint32((csAddr + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(csAddr, thread.id);
+        const csRetry = reason === WaitReason.CRITICAL_SECTION || thread.waitInfo?.cvReacquireCs;
+        const signaler = reason === WaitReason.CRITICAL_SECTION && result === WAIT_OBJECT_0 && !this.legacyDispatch()
+            ? this.getCurrentThread()
+            : null;
+        const pendingCsWait = csRetry ? thread.waitInfo : null;
+        if (this.config.pollBackoff && (reason !== WaitReason.SLEEP || result !== 0)) this.pollActivity.delete(thread.id);
+        if (reason === WaitReason.CRITICAL_SECTION) {
+            result = thread.context.eax;
         } else if (reason === WaitReason.SRW_LOCK && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
             const exclusive = thread.waitInfo.srwWantExclusive;
@@ -5682,14 +5911,7 @@ export class Scheduler {
                 return;
             }
             if (thread.waitInfo.pendingEax !== undefined) result = thread.waitInfo.pendingEax;
-        } else if (thread.waitInfo?.cvReacquireCs && thread.waitInfo?.csAddress) {
-            // SleepConditionVariableCS wake: re-take the critical section (uncontended fast
-            // path) and return TRUE on signal / FALSE on timeout.
-            const csAddr = thread.waitInfo.csAddress;
-            Mem.writeUint32((csAddr + 4) >>> 0, 0);           // LockCount = 0 (locked)
-            Mem.writeUint32((csAddr + 8) >>> 0, 1);           // RecursionCount = 1
-            Mem.writeUint32((csAddr + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(csAddr, thread.id);
+        } else if (thread.waitInfo?.cvReacquireCs) {
             result = result === WAIT_OBJECT_0 ? 1 : 0;
         } else if (thread.waitInfo?.boolReturn && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
@@ -5715,26 +5937,38 @@ export class Scheduler {
 
         // Set return value
         thread.context.eax = result >>> 0;
-        this.applyUnwaitBoost(thread, increment);
+        if (signaler && signaler.id !== thread.id && signaler.state === ThreadState.RUNNING) {
+            // The critical section's event uses a signaler-relative boost. A normal
+            // object-wait boost can leave a low-priority waiter below the releasing thread,
+            // allowing release/reenter loops to take the lock before it ever runs.
+            const priority = Math.min(this.effectivePriority(signaler) + 1, LOW_REALTIME_PRIORITY - 1);
+            if (priority > this.effectivePriority(thread)) {
+                thread.lockWakePriority = priority;
+                this.forgetPriorityMirror(thread);
+                this.dispatchStats.unwaitBoosts++;
+            }
+        } else {
+            this.applyUnwaitBoost(thread, increment);
+        }
 
         // A suspended thread's wait is satisfied exactly like anyone else's — it just does not
         // get to run yet. Park it in SUSPENDED with the result already in EAX; the last
         // ResumeThread releases it to READY. Nothing became runnable, so no switch is requested.
         if (thread.suspendCount > 0) {
             this.suspendWaitStats.wakeWhileSuspended++;
-            this.transitionTo(thread, ThreadState.SUSPENDED, null, thread.context);
+            this.transitionTo(thread, ThreadState.SUSPENDED, pendingCsWait, thread.context);
             Logger.verbose(LogCategory.THREAD,
                 `wakeThread: T${thread.id} ${reason !== undefined ? WAIT_REASON_NAMES[reason] : '?'} satisfied while suspended ` +
                 `(count=${thread.suspendCount}) -> SUSPENDED, result=0x${result.toString(16)}`);
             return;
         }
 
-        this.transitionTo(thread, ThreadState.READY, null, thread.context);
+        this.transitionTo(thread, ThreadState.READY, pendingCsWait, thread.context);
 
         Logger.verbose(LogCategory.THREAD,
             `wakeThread: T${thread.id} ${reason !== undefined ? WAIT_REASON_NAMES[reason] : '?'} -> READY, result=0x${result.toString(16)}`);
 
-        if (this.currentThreadId !== null && this.currentThreadId !== thread.id &&
+        if ((!csRetry || signaler !== null) && this.currentThreadId !== null && this.currentThreadId !== thread.id &&
             !(globalThis as { __noWakePreempt?: boolean }).__noWakePreempt) {
             this.requestPreempt(thread);
         }
@@ -5746,8 +5980,17 @@ export class Scheduler {
         this.wakeEarlyFromIdleYield();
     }
 
+    private clearObjectPolls(handle: number, aliases: number[]): void {
+        for (const [id, activity] of this.pollActivity) {
+            if (activity.handle !== undefined && (activity.handle === handle || aliases.includes(activity.handle))) {
+                this.pollActivity.delete(id);
+            }
+        }
+    }
+
     private wakeWaitingThreadsForHandle(triggerHandle: number): void {
         const aliases = this.syncObjects.getEventAliases(triggerHandle);
+        if (this.config.pollBackoff) this.clearObjectPolls(triggerHandle, aliases);
         const waiterIds = aliases.length > 1
             ? [...new Set(aliases.flatMap(handle => this.waitEngine.getHandleWaiters(handle)))]
             : this.waitEngine.getHandleWaiters(triggerHandle);
@@ -5799,7 +6042,12 @@ export class Scheduler {
             this.fpuLiveOwnerThreadId = null;
         }
 
+        if (this.config.pollBackoff && waitInfo?.reason === WaitReason.ASYNC_THUNK) this.pollActivity.delete(thread.id);
         if (newState === ThreadState.RUNNING) {
+            if (this.config.pollBackoff) {
+                const activity = this.pollActivity.get(thread.id);
+                if (activity) activity.readyInsn = undefined;
+            }
             thread.context = null; // Context is in CPU now
             this.currentThreadId = thread.id;
             // Async wake and ordinary switches publish the same owner metadata.
@@ -5863,7 +6111,7 @@ export class Scheduler {
         return !!t && t.state === ThreadState.READY && t.suspendCount === 0;
     }
 
-    private pickNextRunnable(excludeId?: number): Thread | null {
+    private pickNextRunnable(excludeId: number | undefined, cpu: V86Cpu): Thread | null {
         if (this.runQueue.length === 0) return null;
 
         const floor = this.dispatchFloor;
@@ -5880,17 +6128,28 @@ export class Scheduler {
         // NT dispatches a readied TIME_CRITICAL audio thread ahead of the normal-priority
         // threads queued before it; a latency-sensitive pump depends on exactly that.
         const byPriority = !(globalThis as { __noPriorityPick?: boolean }).__noPriorityPick;
+        const backoff = this.config.pollBackoff && this.pollActivity.size > 0;
+        const now = backoff ? this.retiredInsns(cpu) : 0;
         let best: Thread | null = null;
+        let regular: Thread | null = null;
         for (let i = 0; i < this.runQueue.length; i++) {
             const id = this.runQueue[i];
             if (id !== excludeId) {
                 const t = this.threads.get(id);
                 if (!this.isRunnable(t) || this.effectivePriority(t) < floor) continue;
-                if (!byPriority) return t;
-                if (!best || this.effectivePriority(t) > this.effectivePriority(best)) best = t;
+                if (!backoff && !byPriority) return t;
+                if (!best || (byPriority && this.effectivePriority(t) > this.effectivePriority(best))) best = t;
+                if (backoff && (!regular || (byPriority && this.effectivePriority(t) > this.effectivePriority(regular))) &&
+                    !this.pollBackoffActive(t, now)) regular = t;
             }
         }
-        if (best) return best;
+        if (best) {
+            if (regular && regular !== best && this.effectivePriority(regular) >= this.effectivePriority(best) && this.pollBackoffActive(best, now)) {
+                this.pollActivity.get(best.id)!.readyInsn = undefined;
+                return regular;
+            }
+            return best;
+        }
 
         // No different thread — return any ready thread
         for (let i = 0; i < this.runQueue.length; i++) {
@@ -6132,20 +6391,11 @@ export class Scheduler {
             if (memOwner !== null && memOwner === threadId) {
                 const lockSem = Mem.readUint32((addr + 16) >>> 0) ?? 0;
                 const hasWaiters = lockSem !== 0 && this.hasWaitersForHandle(lockSem);
-                if (hasWaiters) {
-                    // Active waiters — keep locked. wakeThread handles ownership transfer.
-                    Mem.writeUint32((addr + 8) >>> 0, 0);
-                    this.clearCriticalSectionOwner(addr, threadId);
-                    this.setEvent(lockSem);
-                    Logger.warn(LogCategory.THREAD,
-                        `releaseAllCriticalSectionsForThread: T${threadId} died owning CS 0x${addr.toString(16)} — transferred to waiter`);
-                } else {
-                    // No waiters — fully release
-                    Mem.writeUint32((addr + 4) >>> 0, 0xffffffff);
-                    Mem.writeUint32((addr + 8) >>> 0, 0);
-                    Mem.writeUint32((addr + 12) >>> 0, 0);
-                    this.clearCriticalSectionOwner(addr, threadId);
-                }
+                Mem.writeUint32((addr + 4) >>> 0, 0xffffffff);
+                Mem.writeUint32((addr + 8) >>> 0, 0);
+                Mem.writeUint32((addr + 12) >>> 0, 0);
+                this.clearCriticalSectionOwner(addr, threadId);
+                if (hasWaiters) this.setEvent(lockSem);
             }
         }
     }

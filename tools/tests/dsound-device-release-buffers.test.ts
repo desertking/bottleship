@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DSound } from "../../src/worker/modules/dsound/dsound";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
+import { runResumeHooks } from "../../src/worker/savestate/resume-hooks";
 import { createSinkBuffer, soundReference } from "../../src/worker/modules/dmusic-sink";
 
 // Need for Speed: Underground restarts its sound system on every mode change (boot ->
@@ -105,12 +107,12 @@ function rig() {
         return view.getUint32(OUT + 4, true);
     };
     // The mix buffer exactly as Speed.exe 0x6538b0 describes it.
-    const createMixBuffer = (device: number): number => {
+    const createMixBuffer = (device: number, flags = 0): number => {
         view.setUint16(WFX, 1, true); view.setUint16(WFX + 2, 2, true);
         view.setUint32(WFX + 4, 44100, true); view.setUint32(WFX + 8, 176400, true);
         view.setUint16(WFX + 12, 4, true); view.setUint16(WFX + 14, 16, true); view.setUint16(WFX + 16, 0, true);
         view.setUint32(DESC, 36, true);
-        view.setUint32(DESC + 4, DSBCAPS_GETCURRENTPOSITION2 | DSBCAPS_GLOBALFOCUS, true);
+        view.setUint32(DESC + 4, DSBCAPS_GETCURRENTPOSITION2 | DSBCAPS_GLOBALFOCUS | flags, true);
         view.setUint32(DESC + 8, MIX_BYTES, true);
         view.setUint32(DESC + 12, 0, true);
         view.setUint32(DESC + 16, WFX, true);
@@ -159,8 +161,63 @@ function rig() {
         expect(call("idirectsoundbuffer8_play", mix, 0, 0, DSBPLAY_LOOPING)).toBe(DS_OK);
         return { device, primary, mix };
     };
-    return { ds, call, render, pump, startSoundSystem, process };
+    return { ds, call, render, pump, startSoundSystem, process, view, createDevice, createMixBuffer };
 }
+
+test("Stop freezes the cursor and signals only the stop event once", () => {
+    const t = rig();
+    const device = t.createDevice();
+    const mix = t.createMixBuffer(device, 0x100);
+    t.view.setUint32(DESC, 0xB0210783, true);
+    expect(t.call("IDirectSoundBuffer8_QueryInterface", mix, DESC, OUT)).toBe(DS_OK);
+    const notify = t.view.getUint32(OUT, true);
+    for (const [index, [offset, handle]] of [[4096, 11], [0xffffffff, 12]].entries()) {
+        t.view.setUint32(DESC + index * 8, offset, true);
+        t.view.setUint32(DESC + index * 8 + 4, handle, true);
+    }
+    expect(t.call("idirectsoundnotify_setnotificationpositions", notify, 2, DESC)).toBe(DS_OK);
+
+    const system = System.getInstance();
+    const oldProcess = system.process;
+    const oldSetEvent = system.scheduler.setEvent;
+    const events: number[] = [];
+    system.process = t.process as typeof oldProcess;
+    system.scheduler.setEvent = handle => { events.push(handle); return true; };
+    const tick = () => (t.ds as any).checkNotifications();
+    const cursors = () => {
+        expect(t.call("idirectsoundbuffer8_getcurrentposition", mix, OUT + 16, OUT + 20)).toBe(DS_OK);
+        return [t.view.getUint32(OUT + 16, true), t.view.getUint32(OUT + 20, true)];
+    };
+    try {
+        expect(cursors()).toEqual([0, 0]);
+        expect(t.call("idirectsoundbuffer8_play", mix, 0, 0, DSBPLAY_LOOPING)).toBe(DS_OK);
+        expect(t.call("idirectsoundnotify_setnotificationpositions", notify, 0, 0)).toBe(0x88780032);
+        expect(t.call("IDirectSoundNotify_Release", notify)).toBe(0);
+        expect(events).toEqual([]);
+        tick();
+        t.render(50);
+        expect(t.call("idirectsoundbuffer8_stop", mix)).toBe(DS_OK);
+        expect(events).toEqual([12]);
+        const stopped = cursors();
+        expect(stopped[0]).toBeGreaterThan(4096);
+        expect(stopped[1]).toBe(stopped[0]);
+        tick();
+        t.render(10);
+        expect(t.call("idirectsoundbuffer8_stop", mix)).toBe(DS_OK);
+        expect(cursors()).toEqual(stopped);
+        expect(events).toEqual([12]);
+
+        expect(t.call("idirectsoundbuffer8_play", mix, 0, 0, DSBPLAY_LOOPING)).toBe(DS_OK);
+        expect(t.ds.getAudioDebugState().buffers.find((b: any) => b.id && b.isPlaying).sabPlay).toBe(stopped[0]);
+        expect(t.call("IDirectSoundBuffer8_Release", mix)).toBe(0);
+        expect(events).toEqual([12, 12]);
+        tick();
+        expect(events).toEqual([12, 12]);
+    } finally {
+        system.process = oldProcess;
+        system.scheduler.setEvent = oldSetEvent;
+    }
+});
 
 describe("DirectSound buffers die with the device object that created them", () => {
     test("NFSU restart: the device's last Release silences the abandoned looping mix buffer", () => {
@@ -201,7 +258,10 @@ describe("DirectSound buffers die with the device object that created them", () 
         t.pump(race.mix, 600, 12000);
         const state = t.ds.captureSavestate();
         expect(state.objects.find(o => o.ptr === race.mix)!.device).toBe(race.device);
+        runResumeHooks();
         t.ds.restoreSavestate(structuredClone(state));
+        expect(t.render(100)).toBe(0);
+        expect(runResumeHooks()).toBe(1);
         expect(t.render(100)).toBeGreaterThan(0.3);
         expect(t.call("IDirectSound8_Release", race.device)).toBe(0);
         expect(t.render(200)).toBe(0);

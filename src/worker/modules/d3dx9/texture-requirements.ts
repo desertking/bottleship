@@ -15,7 +15,10 @@
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Logger, LogCategory } from '../../core/logger';
+import { maxD3D9TextureDimension } from '../d3d9/caps';
 import { devices } from '../d3d9/shared-state';
+import { createGuestTexture } from '../d3d9/resource-registry';
+import { System } from '../../core/system';
 import { checkDxDeviceFormat } from '../../backends/webgpu/shared/dx-format-support';
 
 const D3D_OK = 0;
@@ -33,8 +36,6 @@ const D3DDEVTYPE_HAL = 1;
 
 /** D3DX's own default when the caller asks for one and gives nothing to derive it from. */
 const DEFAULT_EXTENT = 256;
-/** What our device advertises; the caps blob is the authority, this is the fallback. */
-const MAX_EXTENT = 8192;
 const MAX_VOLUME_EXTENT = 2048;
 
 /** Full mip chain length for an extent — ceil(log2(max)) + 1. */
@@ -68,11 +69,11 @@ function resolveFormat(requested: number, usage: number, rType: number): number 
 /** Largest extent this device will hold, from its own caps when it has published them. */
 function maxExtent(devicePtr: number, volume: boolean): number {
     const device = devices.get(devicePtr >>> 0) as unknown as {
-        getCaps?: () => { MaxTextureWidth?: number; MaxVolumeExtent?: number } | null;
+        getCaps?: () => { MaxVolumeExtent?: number } | null;
     } | undefined;
     const caps = device?.getCaps?.() ?? null;
     if (volume) return caps?.MaxVolumeExtent || MAX_VOLUME_EXTENT;
-    return caps?.MaxTextureWidth || MAX_EXTENT;
+    return maxD3D9TextureDimension();
 }
 
 interface Requirements {
@@ -95,7 +96,7 @@ function adjust(r: Requirements): number {
 
     const clamp = (v: number | null): number | null => {
         if (v === null) return null;
-        if (v === 0 || v === D3DX_DEFAULT) return null;   // "you decide" — resolved below
+        if (v === D3DX_DEFAULT || (r.square && v === 0)) return null;   // "you decide" — resolved below
         return Math.max(1, Math.min(v, limit));
     };
 
@@ -142,6 +143,31 @@ export function createTextureRequirementExports(): Record<string, ThunkImplement
         });
         Logger.verbose(LogCategory.D3D9, `D3DXCheckTextureRequirements -> 0x${(hr >>> 0).toString(16)}`);
         return hr;
+    };
+
+    // (pDevice, Width, Height, MipLevels, Usage, Format, Pool, ppTexture)
+    exports['D3DXCreateTexture'] = (_ctx, _mem, args) => {
+        const [devicePtr, width, height, mipLevels, usage, format, pool, ppTexture] = args.map((a) => a >>> 0);
+        if (ppTexture) Mem.writeUint32(ppTexture, 0);
+        if (!devicePtr || !ppTexture) return D3DERR_INVALIDCALL;
+        const memory = System.getInstance().process?.memory;
+        const scratch = memory ? memory.alloc(16, 'HEAP', 'rw') >>> 0 : 0;
+        if (!memory || !scratch) return D3DERR_INVALIDCALL;
+        try {
+            Mem.writeUint32(scratch, width);
+            Mem.writeUint32(scratch + 4, height);
+            Mem.writeUint32(scratch + 8, mipLevels);
+            Mem.writeUint32(scratch + 12, format);
+            const hr = adjust({
+                devicePtr, pWidth: scratch, pHeight: scratch + 4, pDepth: 0, pMipLevels: scratch + 8,
+                usage, pFormat: scratch + 12, rType: D3DRTYPE_TEXTURE, square: false,
+            });
+            if (hr !== D3D_OK) return hr;
+            return createGuestTexture(devicePtr, Mem.readUint32(scratch) ?? 0, Mem.readUint32(scratch + 4) ?? 0,
+                Mem.readUint32(scratch + 8) ?? 0, usage, Mem.readUint32(scratch + 12) ?? 0, pool, ppTexture);
+        } finally {
+            memory.free(scratch);
+        }
     };
 
     // (pDevice, pSize, pMipLevels, Usage, pFormat, Pool) — one extent, six faces.

@@ -6,7 +6,9 @@
  */
 import { describe, expect, test, beforeEach } from "bun:test";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
-import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
+import { BufferSource, ZipArchive, type ZipEntry } from "@bottleship/formats/zip";
+import { buildZip } from "../../packages/formats/src/wgb/zip-build";
+import { buildRomIndex } from "../../src/worker/runtime/filesystem/wgb-loader";
 
 function file(name: string, size: number): [string, ZipEntry] {
     return [
@@ -77,4 +79,24 @@ describe("VFS statEntry / directoryExists fast path", () => {
         expect(vfs.directoryExists("C:\\Morrowind.exe")).toBe(false);
         expect(vfs.directoryExists("C:\\Data Files\\Bloodmoon.esm")).toBe(false);
     });
+});
+
+test("WGB mount preserves explicit empty directories", async () => {
+    const zip = new ZipArchive(new BufferSource(Uint8Array.from(buildZip(new Map([
+        ["rom/", new Uint8Array()],
+        ["rom/Files/GameCore/Guns/", new Uint8Array()],
+        ["rom/Files/GameCore/Normal.txt", Uint8Array.of(42)],
+        ["outside/", new Uint8Array()],
+    ])))));
+    await zip.init();
+    const vfs = new VirtualFileSystem();
+    vfs.mountRom(zip, "rom", buildRomIndex(zip, "rom"));
+
+    expect(vfs.directoryExists("C:\\files\\gamecore\\guns")).toBe(true);
+    expect(vfs.fileExists("C:\\files\\gamecore\\guns")).toBe(false);
+    expect(vfs.statEntry("C:\\FILES\\GAMECORE\\GUNS")).toMatchObject({ kind: "dir", name: "Guns" });
+    expect(vfs.listDirectory("C:\\Files\\GameCore").map(entry => entry.name).sort()).toEqual(["Guns", "Normal.txt"]);
+    expect(vfs.listDirectory("C:\\Files\\GameCore\\Guns")).toEqual([]);
+    expect(vfs.setCurrentDirectory("C:\\Files\\GameCore\\Guns")).toBe(true);
+    expect(vfs.directoryExists("C:\\outside")).toBe(false);
 });

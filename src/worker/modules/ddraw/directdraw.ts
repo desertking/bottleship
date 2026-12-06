@@ -1,4 +1,4 @@
-import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { ThunkImplementation, type ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { assignStubsOnce } from "../../core/thunking/stub-merge";
 import { Marshaler } from "../../core/memory/marshaler";
@@ -99,12 +99,12 @@ import { bytesToGuid, surfaceAt } from "./helpers";
 import { resolveDDrawTearOff } from "./com-tearoff";
 import { isValidAddress, isSafeSurfaceAddress, overlapsThunkCode } from "../../core/memory/address-guard";
 import { computePitch, normalizeSurfaceDesc, readSurfaceDesc, readSurfaceDescV1, writeDisplayModeDesc, writeDisplayModeDescV1, writeSurfaceDesc, writeSurfaceDescV1 } from "./structs";
-import { nextVerticalBlankEdgeMs, rasterStatusAt } from "./raster-status";
+import { rasterStatusAt, waitForVerticalBlankEdge } from "./raster-status";
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, DirectDrawPaletteObject } from "./com-objects";
 import { createGPUTexture, convertRGBAToSurface } from "./gpu-texture-utils";
 import { gpuDeviceUsable } from "../../core/gpu/gpu-device-lifecycle";
 import { restoreAllLostSurfaces } from "./surface-device-loss";
-import { setAuthorityCpu, setAuthorityGpu, syncActiveGdiContext } from "./surface-sync";
+import { setAuthorityCpu, setAuthorityGpu, syncActiveGdiContext, exposeSpriteStorage } from "./surface-sync";
 import { createDirectDrawStubsExports } from "./directdraw-stubs";
 import { createDirectDrawPaletteClipperExports } from "./directdraw-palette-clipper";
 import { registerDirectDraw2Exports } from "./directdraw-v2";
@@ -188,6 +188,9 @@ function applyDisplayModeChange(system: System, ddrawCtx: DDrawContext, width: n
     system.requestHostResize(width, height, {
         modeSet: true, bpp: ddrawCtx.display.bpp, refreshRate: ddrawCtx.display.refresh,
     });
+    // The resize helper must see the previous client extent to deliver WM_SIZE.
+    // Normalizing first overwrites both window maps and hides a real size transition,
+    // leaving guest child layout and cached drawing extents at their old dimensions.
     resizeFullscreenWindow(system, width, height);
     if (ddrawCtx.cooperative.exclusive) {
         normalizeExclusiveCoopWindow(system, ddrawCtx, width, height);
@@ -697,6 +700,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
             caps4: normalizedDesc.caps4,
             surfacePtr,
             surfacePtrAllocated: didAllocateSurface,
+            spriteBatchEligible: didAllocateSurface,
             format: normalizedDesc.pixelFormat!,
             attachedSurfaceAddr: 0,
             // CPU-First fields
@@ -1034,6 +1038,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                         | ((surfaceState.caps & DDSCAPS_PRIMARYSURFACE) ? DDSCAPS_VIDEOMEMORY : 0),
                     surfacePtr: backbufferSurfacePtr,
                     surfacePtrAllocated: true,
+                    spriteBatchEligible: true,
                     attachedSurfaceAddr: 0,
                     // A back buffer DirectDraw created for DDSD_BACKBUFFERCOUNT belongs to the
                     // chain, not to the app: no attachment reference, and it dies with the root.
@@ -1395,6 +1400,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
 
         Logger.log(LogCategory.DDRAW, `IDirectDraw_SetDisplayMode (v1): ${width}x${height} @ ${bpp}bpp ${refresh}Hz`);
 
+        if (rejectsUnlistedDepth(bpp)) return DDERR_INVALIDMODE;
         const system = System.getInstance();
         if (!applySetDisplayMode(system, context, width, height, bpp, refresh)) return DD_OK;
         return sendDisplayChange(ctx, mem, context.display, STACK_CLEANUP_SETDISPLAYMODE_V1, "IDirectDraw_SetDisplayMode", DD_OK);
@@ -1406,17 +1412,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
             (flags !== DDWAITVB_BLOCKBEGIN && flags !== DDWAITVB_BLOCKEND)) {
             return DD_OK;
         }
-        const deadline = nextVerticalBlankEdgeMs(
-            performance.now(), context.display.refresh, flags === DDWAITVB_BLOCKEND,
-        );
-        return new Promise<number>(resolve => {
-            const wait = () => {
-                const remaining = deadline - performance.now();
-                if (remaining <= 0) resolve(DD_OK);
-                else setTimeout(wait, Math.ceil(remaining));
-            };
-            wait();
-        });
+        return waitForVerticalBlankEdge(context.display.refresh, flags === DDWAITVB_BLOCKEND).then<number>(() => DD_OK);
     };
 
     // IDirectDraw4 methods (DX6)
@@ -1753,6 +1749,12 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
         return DD_OK;
     };
 
+    const DDERR_INVALIDMODE = 0x8876005A;
+    const rejectsUnlistedDepth = (bpp: number): boolean =>
+        (globalThis as { __ddrawEnumeratedDepthsOnly?: boolean }).__ddrawEnumeratedDepthsOnly !== false
+        && bpp !== 16 && bpp !== 32
+        && !(bpp === 8 && EmulatorConfig.getInstance().supportedResolutions.some(m => m.bpp === 8));
+
     exports["IDirectDraw7_SetDisplayMode"] = (ctx, mem, args) => {
         const thisPtr = args[0];
         const width = args[1];
@@ -1767,6 +1769,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
         const retAddr = isValidAddress(mem, ctx.esp, 4) ? view.getUint32(ctx.esp, true) : 0;
         Logger.log(LogCategory.SYSTEM, `IDirectDraw7_SetDisplayMode: this=0x${thisPtr.toString(16)}, w=${width}, h=${height}, bpp=${bpp}, refresh=${refresh}, flags=0x${(flags ?? 0).toString(16)}, ret=0x${retAddr.toString(16)}`);
 
+        if (rejectsUnlistedDepth(bpp)) return DDERR_INVALIDMODE;
         const system = System.getInstance();
         if (!applySetDisplayMode(system, context, width, height, bpp, refresh)) return DD_OK;
         return sendDisplayChange(ctx, mem, context.display, STACK_CLEANUP_SETDISPLAYMODE, "IDirectDraw7_SetDisplayMode", DD_OK);
@@ -1949,7 +1952,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
     // ========================================================================
     // useV1Desc=true for IDirectDraw/IDirectDraw2 (callback receives DDSURFACEDESC,
     // 108 bytes), false for IDirectDraw4/IDirectDraw7 (DDSURFACEDESC2, 124 bytes).
-    const enumSurfacesImpl = (ctx: any, mem: Uint8Array, args: number[], useV1Desc: boolean) => {
+    const enumSurfacesImpl = (ctx: any, mem: Uint8Array, args: number[], useV1Desc: boolean): number | ThunkResult | Promise<ThunkResult> => {
         const thisPtr = args[0];
         const dwFlags = args[1];
         const lpDDSD2 = args[2];
@@ -2026,6 +2029,15 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
 
         const callbackManager = context.process.dispatcher.callbackManager;
         if (!callbackManager) return { value: DD_OK, stackCleanup: STACK_CLEANUP_ENUMSURFACES };
+        const readbacks: Promise<void>[] = [];
+        for (const { state } of matchingSurfaces) {
+            const sync = exposeSpriteStorage(state, context.executor, mem);
+            if (sync) readbacks.push(sync);
+        }
+        if (readbacks.length > 0) {
+            // Restart on the owning guest thread so callback setup runs against its live stack.
+            return Promise.all(readbacks).then(() => ({ value: DD_OK, reissue: true }));
+        }
         callbackManager.saveSuspendedThunkContext(ctx, STACK_CLEANUP_ENUMSURFACES);
 
         let index = 0;

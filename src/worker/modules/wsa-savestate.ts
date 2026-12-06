@@ -3,7 +3,7 @@ import { savestateParticipants, stateKeys, type FieldPolicy } from "../savestate
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
 import { wsaAsyncLookupsPending, wsaAsyncTaskCounter, type WsaProcessState } from "./wsa-stub-shared";
-import { describeWsaSocket, WSA, WSA_DATAGRAM_OPTION_KEYS, type SocketState, type WsaDatagramConfig, type WsaIdleDatagram } from "./wsa-network";
+import { describeWsaSocket, WSA, WSA_DATAGRAM_OPTION_KEYS, type SocketState, type WsaDatagramConfig, type WsaDatagramNotifications, type WsaIdleDatagram } from "./wsa-network";
 import { wsaEventNotifier } from "./wsa-event-notify";
 import { wsaOverlappedOpenForSavestate } from "./wsa-overlapped";
 import { wsaBlockingOpenForSavestate } from "./wsa-blocking";
@@ -29,7 +29,7 @@ export const WINSOCK_SOCKET_FIELDS = {
     nonBlocking: 'save', overlapped: 'save', handleFlags: 'save', local: 'save', peer: 'transient',
     state: 'transient', backlog: 'derive', pending: 'transient',
     packets: 'transient', chunks: 'transient', offset: 'transient', available: 'transient',
-    readShutdown: 'transient', writeShutdown: 'transient', eof: 'transient', error: 'transient', pendingError: 'transient',
+    readShutdown: 'transient', writeShutdown: 'transient', eof: 'transient', error: 'save', pendingError: 'save',
     oob: 'transient', oobPending: 'transient', oobInline: 'save', readPosition: 'transient', urgentMark: 'transient',
     extendedAddress: 'save', receiveHeader: 'save', headerInclude: 'save', ipTtl: 'save', ipTos: 'save', ipOptionsChanged: 'save',
     keepAlive: 'save', noDelay: 'save', udpConnReset: 'save', v6Only: 'save',
@@ -37,7 +37,7 @@ export const WINSOCK_SOCKET_FIELDS = {
     peerId: 'derive', credit: 'derive', writeBlocked: 'transient', connectTimer: 'host',
     broadcast: 'save', reuse: 'save', packetType: 'save', filterPacketType: 'save', receiveBroadcast: 'save',
     receiveLimit: 'save', sendLimit: 'save', receiveTimeout: 'save', sendTimeout: 'save', lingerEnabled: 'save', lingerSeconds: 'save',
-    eventMask: 'save', eventPending: 'transient', eventErrors: 'transient', eventDisabled: 'save', notify: 'host', eventTarget: 'save',
+    eventMask: 'save', eventPending: 'save', eventErrors: 'save', eventDisabled: 'save', notify: 'host', eventTarget: 'save',
 } as const satisfies Record<keyof SocketState, FieldPolicy>;
 
 export interface WinsockState {
@@ -60,7 +60,10 @@ export const WINSOCK_SCHEMA = {
     socket: WINSOCK_SOCKET_FIELDS,
     datagramRow: stateKeys<WsaIdleDatagram>({ handle: true, handleFlags: true, config: true }),
     datagramConfig: stateKeys<WsaDatagramConfig>({
-        af: true, type: true, protocol: true, nonBlocking: true, overlapped: true, binding: true, options: true, events: true,
+        af: true, type: true, protocol: true, nonBlocking: true, overlapped: true, binding: true, options: true, events: true, notifications: true,
+    }),
+    datagramNotifications: stateKeys<WsaDatagramNotifications>({
+        error: true, pendingError: true, eventPending: true, eventErrors: true,
     }),
     datagramOptions: [...WSA_DATAGRAM_OPTION_KEYS].sort(),
     datagramBinding: ['address', 'kind', 'port'],
@@ -159,7 +162,8 @@ export function restoreWinsockSavestate(process: Process, state: WsaProcessState
 
 export function registerWinsockSavestate(process: Process, state: WsaProcessState): () => void {
     return savestateParticipants.add({
-        id: 'winsock', version: 2, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
+        id: 'winsock', version: 3, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
+        migrations: { 2: { schemaHash: '43ca4e1da044c1db', migrate: state => state } },
         capture: () => {
             try {
                 return captureWinsockSavestate(process, state) as unknown as SaveValue;

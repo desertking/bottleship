@@ -29,9 +29,11 @@ import {
     createSwapChainExports,
     getDeviceSwapChain,
     getSwapChainRecord,
+    recordDevicePresent,
     registerImplicitSwapChain,
     resetSwapChainRegistry,
     validateAdditionalSwapChainParameters,
+    validateDevicePresent,
 } from "../../src/worker/modules/d3d9/swapchain";
 
 const D3DERR_NOTAVAILABLE = 0x8876086a;
@@ -249,6 +251,27 @@ describe("D3D9 swap-chain COM handlers", () => {
 
         expect(exports.IDirect3DSwapChain9_GetBackBuffer({}, mem, [chainPtr, 0, 0, OUT])).toBe(0);
         expect(new DataView(mem.buffer).getUint32(OUT, true)).not.toBe(0);
+    });
+
+    test("device Present validates the implicit chain and records full-buffer frames only on success", () => {
+        expect(validateDevicePresent(devicePtr, mem, 0, 0, 0, 0, 0)).toBe(D3DERR_INVALIDCALL);
+        expect(recordDevicePresent(devicePtr, mem, 0, 0, 0, 0, 0)).toBe(D3DERR_INVALIDCALL);
+        expect(registerImplicitSwapChain(devicePtr, mem, DEVICE_PARAMS)).not.toBe(0);
+        const presentation = getDeviceSwapChain(devicePtr, 0)!.presentation;
+        const chain = presentation.getChain(0)!;
+
+        expect(validateDevicePresent(devicePtr, mem, 0, 0, 0, mem.length, 0)).toBe(D3DERR_INVALIDCALL);
+        expect(validateDevicePresent(devicePtr, mem, 0, 0, 0, 0, 0)).toBe(0);
+        expect(chain.lastPresent).toBeNull();
+        expect(recordDevicePresent(devicePtr, mem, 0, 0, 0, 0, 0)).toBe(0);
+        expect(chain.lastPresent).toMatchObject({
+            sourceRect: null, destRect: null, destWindow: 0, dirtyRegion: 0, dirtyRects: null, flags: 0,
+        });
+        expect(recordDevicePresent(devicePtr, mem, 0, 0, 42, 0, 1)).toBe(0);
+        expect(chain.lastPresent).toMatchObject({ destWindow: 42, flags: 1 });
+        presentation.markLost();
+        expect(recordDevicePresent(devicePtr, mem, 0, 0, 0, 0, 0)).toBe(D3DERR_DEVICELOST);
+        expect(chain.presents).toBe(2);
     });
 
     test("GetRasterStatus and GetDisplayMode validate their whole out struct", () => {

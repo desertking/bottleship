@@ -31,9 +31,12 @@ import { Logger, LogCategory } from '../../core/logger';
 import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
+import { System } from '../../core/system';
+import type { AddressSpace } from '../../core/memory/address-space';
 import { devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay } from './shared-state';
 import { d3d9StreamRingEnabled } from './stream-ring';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
+import { D3D9_FFP_STAGE_COUNT, isD3D9TextureStage } from '../../backends/webgpu/d3d9/d3d9-state-tracker';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
 import { readComRefGuestWord } from './com-refs';
 import { tryFastGetData } from './query';
@@ -262,6 +265,14 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         return device.setRenderState(state, view.getUint32(esp + 12, true));
     }, { trivial: true });
 
+    dispatcher.registerFastPath('d3d9', dev('GetRenderState'), (esp: number, view: DataView): number => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const out = view.getUint32(esp + 12, true);
+        if (!device || !out) return D3DERR_INVALIDCALL;
+        const state = view.getUint32(esp + 8, true);
+        return Mem.writeUint32(out, device.getRenderState(state)) ? D3D_OK : D3DERR_INVALIDCALL;
+    }, { trivial: true });
+
     // IDirect3DDevice9_SetTransform(thisPtr, State, pMatrix)
     // CAPTURE-AT-CALL (not WBUF): pMatrix is guest scratch memory and may be reused
     // before the next OUT trap drains the write-buffer.
@@ -371,6 +382,15 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         return D3D_OK;
     }, { trivial: true });
 
+    dispatcher.registerFastPath('d3d9', dev('GetSamplerState'), (esp: number, view: DataView): number => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const sampler = view.getUint32(esp + 8, true);
+        const out = view.getUint32(esp + 16, true);
+        if (!device || !out || !isD3D9TextureStage(sampler)) return D3DERR_INVALIDCALL;
+        const type = view.getUint32(esp + 12, true);
+        return Mem.writeUint32(out, device.getSamplerState(sampler, type)) ? D3D_OK : D3DERR_INVALIDCALL;
+    }, { trivial: true });
+
     // IDirect3DDevice9_SetPixelShader(thisPtr, pShader)
     dispatcher.registerFastPath('d3d9', dev('SetPixelShader'), (esp: number, view: DataView): number => {
         const device = devices.lookup(view.getUint32(esp + 4, true));
@@ -390,17 +410,36 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         return D3D_OK;
     }, { trivial: true });
 
-    // IDirect3DDevice9_GetVertexShaderConstantF(thisPtr, StartRegister, pConstantData, Vector4fCount)
-    // A read of the hardware bank straight into guest memory; anything unusual (SWVP, a range
-    // or pointer the full thunk would reject) returns null and takes the full thunk.
-    dispatcher.registerFastPath('d3d9', dev('GetVertexShaderConstantF'), (esp: number, view: DataView, mem: Uint8Array): number | null => {
+    // These synchronous readbacks often reuse the same stack slots. The dispatcher has
+    // already drained queued setters. Reuse only range checks for the current address-space
+    // generation, since VirtualProtect and region changes can invalidate a previous check.
+    let constantReadSpace: AddressSpace | undefined;
+    let constantReadGeneration = -1;
+    const constantReadAddresses = new Uint32Array(32);
+    const constantReadCounts = new Uint32Array(32);
+    dispatcher.registerFastPath('d3d9', dev('GetVertexShaderConstantF'), (esp, view, mem, mem32) => {
         const device = devices.lookup(view.getUint32(esp + 4, true));
         if (!device) return null;
         const start = view.getUint32(esp + 8, true);
         const pData = view.getUint32(esp + 12, true);
         const count = view.getUint32(esp + 16, true);
-        if (count === 0 || count > 256 || start > 256 || !isValidAddress(mem, pData, count * 16, "rw")) return null;
-        return device.copyHardwareVertexShaderConstantsToGuest(start, count, pData, view) ? D3D_OK : null;
+        if (count === 0 || start > 256 || count > 256 - start || !validGuestRange(mem, pData, count * 16)) return null;
+        const process = System.getInstance().process;
+        if (process?.pageTableManager?.hasExternalDataPages()) return null;
+        const space = process?.addressSpace;
+        const generation = space?.regionGeneration ?? -1;
+        if (space !== constantReadSpace || generation !== constantReadGeneration) {
+            constantReadSpace = space;
+            constantReadGeneration = generation;
+            constantReadCounts.fill(0);
+        }
+        const slot = ((pData >>> 2) ^ count) & (constantReadCounts.length - 1);
+        if (constantReadAddresses[slot] !== pData || constantReadCounts[slot] !== count) {
+            if (!isValidAddress(mem, pData, count * 16, 'rw')) return null;
+            constantReadAddresses[slot] = pData;
+            constantReadCounts[slot] = count;
+        }
+        return device.copyHardwareVertexShaderConstantsToGuest(start, count, pData, view, mem32) ? D3D_OK : null;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetPixelShaderConstantF(thisPtr, StartRegister, pConstantData, Vector4fCount)
@@ -417,6 +456,17 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const device = devices.lookup(view.getUint32(esp + 4, true));
         if (device) device.setTextureStageState(view.getUint32(esp + 8, true), view.getUint32(esp + 12, true), view.getUint32(esp + 16, true));
         return D3D_OK;
+    }, { trivial: true });
+
+    // The dispatcher drains queued setters before the getter. Use the normal memory
+    // writer so the out parameter still follows guest permissions and write tracking.
+    dispatcher.registerFastPath('d3d9', dev('GetTextureStageState'), (esp: number, view: DataView): number => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const stage = view.getUint32(esp + 8, true);
+        const out = view.getUint32(esp + 16, true);
+        if (!device || !out || stage >= D3D9_FFP_STAGE_COUNT) return D3DERR_INVALIDCALL;
+        const type = view.getUint32(esp + 12, true);
+        return Mem.writeUint32(out, device.getTextureStageState(stage, type)) ? D3D_OK : D3DERR_INVALIDCALL;
     }, { trivial: true });
 
     // IDirect3DDevice9_SetMaterial(thisPtr, pMaterial)

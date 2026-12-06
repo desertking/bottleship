@@ -143,3 +143,15 @@ describe("readDdsInfo — numeric dwFourCC", () => {
         expect(readDdsInfo(dds)).toBeNull();
     });
 });
+
+test('numeric CxV8U8 DDS has a two-byte source stride and decodes the reconstructed normal', async () => {
+    const data = new Uint8Array(132);
+    data.set(ddsHeader(2, 1).subarray(0, 128));
+    const view = new DataView(data.buffer);
+    view.setUint32(84, 117, true);
+    data.set([0, 0, 127, 0], 128);
+    expect(readDdsInfo(data)?.format).toBe(117);
+    const { decodeImageBytes } = await import('../../src/worker/modules/d3dx9/image-decode');
+    expect([...((await decodeImageBytes(data))?.rgba ?? [])]).toEqual([128, 128, 255, 255, 255, 128, 128, 255]);
+    expect(await decodeImageBytes(data.subarray(0, 131))).toBeNull();
+});

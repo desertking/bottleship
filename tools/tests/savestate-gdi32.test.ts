@@ -107,6 +107,22 @@ describe("GDI context", () => {
         expect(fresh.hdcStates.get(memDc!.hdc)!.appliedFont).toBe("");
     });
 
+    test("restores pattern brush pixels after the source bitmap is gone", () => {
+        const source = populated();
+        const tile = new FakeCanvas(2, 1);
+        const pixels = new Uint8ClampedArray([11, 22, 33, 255, 44, 55, 66, 255]);
+        tile.getContext().putImageData(new FakeImageData(pixels, 2, 1), 0, 0);
+        const brush = source.nextHgdiobj++;
+        source.objects.set(brush, { handle: brush, type: "BRUSH", data: { kind: "pattern", sourceBitmap: 99, tileCanvas: tile } });
+        const state = structuredClone(source.captureState());
+        const fresh = populated();
+        fresh.restoreState(state);
+        const restored = fresh.objects.get(brush)!.data;
+        expect(restored.sourceBitmap).toBe(99);
+        expect(restored.tileCanvas.getContext("2d").getImageData(0, 0, 2, 1).data).toEqual(pixels);
+        expect(bytes(fresh.captureState())).toEqual(bytes(state));
+    });
+
     test("refuses while a bitmap is still being decoded", () => {
         const gdi = populated();
         gdi.bitmapImageBitmapCache.set(0x30001, new Promise(() => undefined));
@@ -156,4 +172,32 @@ describe("user images", () => {
         expect(() => captureUserImage({ ...icon(), mystery: 1 } as unknown as UserImageRecord)).toThrow(CaptureRefusal);
         expect(() => captureUserImage({ ...icon(), loading: true })).toThrow("still loading");
     });
+});
+
+test("Courier fallbacks keep fixed pitch in new and restored GDI fonts", () => {
+    const gdi = new GDIContext();
+    const dc = gdi.createSizedMemoryDC(8, 4);
+    const font = gdi.createFont(20, 10, 400, false, "Courier New");
+    gdi.selectObject(dc, font);
+    gdi.saveDcState(dc);
+
+    const fixed = 'normal normal 17px "Liberation Mono", monospace';
+    const old = fixed.replace("monospace", "sans-serif");
+    const snapshot = gdi.captureState();
+    expect(snapshot.objects.find(obj => obj.handle === font)?.data).toBe(fixed);
+    expect(snapshot.dcs[0].state.font).toBe(fixed);
+    snapshot.objects.find(obj => obj.handle === font)!.data = old;
+    snapshot.dcs[0].state.font = old;
+    snapshot.dcs[0].state.saved![0].font = old;
+
+    const restored = new GDIContext();
+    restored.restoreState(snapshot);
+    expect(restored.getMeasureContext(dc)?.font).toBe(fixed);
+    expect(restored.restoreDcState(dc, -1)).toBe(true);
+    expect(restored.hdcStates.get(dc)?.font).toBe(fixed);
+    expect(restored.createFont(20, 10, 400, false, "Courier")).toBe(font);
+    expect(restored.objects.get(font)?.data).toBe(fixed);
+
+    const proportional = restored.createFont(20, 10, 400, false, "Arial");
+    expect(restored.objects.get(proportional)?.data).toBe('normal normal 17px "Liberation Sans", sans-serif');
 });

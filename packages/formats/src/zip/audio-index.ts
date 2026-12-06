@@ -39,7 +39,7 @@ export interface AudioIndexRow extends Omit<ZipAudioMap, "chunkStart" | "chunkEn
     rawStart: ArrayLike<number>;
 }
 
-interface AudioIndexTarget {
+export interface AudioIndexTarget {
     name: string;
     compression: number;
     compressedSize: number;
@@ -60,6 +60,51 @@ export function audioBlockAlign(map: Pick<ZipAudioMap, "channels" | "bitsPerSamp
 
 export function audioHeadBytes(map: Pick<ZipAudioMap, "prefixLen" | "suffixLen" | "idLen" | "commentLen" | "setupLen">): number {
     return map.prefixLen + map.suffixLen + map.idLen + map.commentLen + map.setupLen;
+}
+
+export function encodeAudioIndex(rows: readonly AudioIndexRow[]): Uint8Array {
+    const enc = new TextEncoder();
+    const names = rows.map(r => enc.encode(r.name));
+    let size = HEADER_BYTES;
+    for (let i = 0; i < rows.length; i++) size += 2 + names[i].length + ROW_FIXED_BYTES + 12 * rows[i].chunkStart.length + 4;
+    const out = new Uint8Array(size);
+    const v = new DataView(out.buffer);
+    v.setUint32(0, MAGIC, true);
+    v.setUint16(4, WGB_AUDIO_INDEX_VERSION, true);
+    v.setUint32(8, rows.length, true);
+    let p = HEADER_BYTES;
+    for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const n = r.chunkStart.length;
+        if (r.chunkEnd.length !== n || r.rawStart.length !== n + 1) throw new Error(`audio index: ${r.name}: chunk table lengths disagree`);
+        v.setUint16(p, names[i].length, true); p += 2;
+        out.set(names[i], p); p += names[i].length;
+        v.setBigUint64(p, BigInt(r.localHeaderOffset), true); p += 8;
+        v.setBigUint64(p, BigInt(r.uncompressedSize), true); p += 8;
+        v.setBigUint64(p, BigInt(r.compressedSize), true); p += 8;
+        v.setUint32(p, r.crc32 >>> 0, true); p += 4;
+        out[p++] = r.codec;
+        v.setUint16(p, r.channels, true); p += 2;
+        v.setUint16(p, r.bitsPerSample, true); p += 2;
+        v.setUint32(p, r.sampleRate, true); p += 4;
+        v.setBigUint64(p, BigInt(r.totalFrames), true); p += 8;
+        v.setUint32(p, r.lead, true); p += 4;
+        v.setUint32(p, r.prefixLen, true); p += 4;
+        v.setUint32(p, r.suffixLen, true); p += 4;
+        v.setUint32(p, r.idLen, true); p += 4;
+        v.setUint32(p, r.commentLen, true); p += 4;
+        v.setUint32(p, r.setupLen, true); p += 4;
+        v.setUint32(p, n, true); p += 4;
+        for (let c = 0; c < n; c++) {
+            v.setUint32(p, r.chunkStart[c], true);
+            v.setUint32(p + 4, r.chunkEnd[c], true);
+            v.setUint32(p + 8, r.rawStart[c], true);
+            p += 12;
+        }
+        v.setUint32(p, r.rawStart[n], true); p += 4;
+    }
+    v.setUint32(12, crc32(out.subarray(HEADER_BYTES)), true);
+    return out;
 }
 
 export function decodeAudioIndex(data: Uint8Array): AudioIndexRow[] {
@@ -114,7 +159,7 @@ export function decodeAudioIndex(data: Uint8Array): AudioIndexRow[] {
     return rows;
 }
 
-function validAudioRow(r: AudioIndexRow): boolean {
+export function validAudioRow(r: AudioIndexRow): boolean {
     if (r.codec !== WGB_AUDIO_CODEC_VORBIS || r.bitsPerSample !== 16 || r.channels < 1 || r.channels > 16 || r.sampleRate <= 0) return false;
     if (r.idLen <= 0 || r.commentLen <= 0 || r.setupLen <= 0) return false;
     if (r.prefixLen + r.totalFrames * audioBlockAlign(r) + r.suffixLen !== r.uncompressedSize) return false;

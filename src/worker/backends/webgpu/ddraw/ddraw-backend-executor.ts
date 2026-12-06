@@ -18,6 +18,8 @@ import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycl
 import { drawCostProfiler, DC } from "./draw-cost-profiler";
 import {
     createGPUTexture,
+    createRGB565Texture,
+    uploadRGB565ToGPU,
     decodeColorKeyToRGBA,
     detectPixelFormat,
     PixelFormat,
@@ -172,8 +174,8 @@ import { ShaderGenerator } from "./shader-generator";
 import { PipelineFactory } from "./pipeline-factory";
 import { ClearPipeline, clipClearRectsToViewport } from "./clear-pipeline";
 import { MsaaColorManager } from "./msaa-color-manager";
-import { ColorKeyBlitPipeline } from "./colorkey-blit-pipeline";
-import { VertexConverter, GPU_VERTEX_THRESHOLD, GpuVertexConversionResult, computeFvfStride, OUTPUT_VERTEX_BYTES, OUTPUT_VERTEX_U32S } from "./compute/vertex-converter";
+import { ColorKeyBlitPipeline, packBlitColorKey } from "./colorkey-blit-pipeline";
+import { VertexConverter, GPU_VERTEX_THRESHOLD, upGpuVertexThreshold, GpuVertexConversionResult, computeFvfStride, OUTPUT_VERTEX_BYTES, OUTPUT_VERTEX_U32S } from "./compute/vertex-converter";
 import { RetainedIndexRanges, RetainedVertexConversions,
     type RetainedGeometryKey } from "./retained-geometry";
 import { directVertexBytes, ffpDirectVertexStats, type DirectVertexLayout, type DirectVertexStreams } from "./direct-vertex-input";
@@ -470,6 +472,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private currentEncoder: GPUCommandEncoder | null = null;
     private currentRenderPass: GPURenderPassEncoder | null = null;
     private currentRenderTarget: DirectDrawSurfaceState | null = null;
+    private appliedDrawPass: GPURenderPassEncoder | null = null;
+    private appliedDrawPipeline: GPURenderPipeline | null = null;
+    private appliedStencilReference: number | undefined;
     private lastBindGroup: GPUBindGroup | null = null;
     private lastUniformOffset: number = -1;
     private lastLightsOffset: number = -1;
@@ -617,7 +622,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.depthManager.getDepthFormat()
         );
         this.msaaColorManager = new MsaaColorManager(this.device);
-        this.colorKeyBlitPipeline = new ColorKeyBlitPipeline(this.device, this.queue);
+        this.colorKeyBlitPipeline = new ColorKeyBlitPipeline(this.device, this.queue, true);
         this.vertexConverter = new VertexConverter(this.device, this.queue);
         this.textureConverter = new TextureConverter(this.device, this.queue);
 
@@ -640,6 +645,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.retainedDirectStreams?.reset(false);
         this.retainedIndexRanges?.reset();
         this.currentEncoder = null;
+        this.textureCopiesInEncoder = 0;
         this.currentRenderPass = null;
         this.currentBatch = null;
         this.encoderEpoch++;
@@ -663,6 +669,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // device; using it against the new device's resources is a validation error that
         // costs the whole frame. Drop the in-flight frame a second time, on this edge too.
         this.currentEncoder = null;
+        this.textureCopiesInEncoder = 0;
         this.currentRenderPass = null;
         this.currentBatch = null;
         this.encoderEpoch++;
@@ -818,9 +825,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         getDepthTransfer(this.device).restoreStencil(texture, values);
     }
 
-    /** Depth format shared by FFP and programmable D3D8 draws (depth24plus-stencil8). */
-    getDepthFormat(): GPUTextureFormat {
-        return this.depthManager.getDepthFormat();
+    /** Depth format shared by FFP and programmable D3D8 draws for this target. */
+    getDepthFormat(target?: DirectDrawSurfaceState): GPUTextureFormat {
+        return this.depthManager.getDepthFormat(target);
     }
 
     /**
@@ -1360,7 +1367,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // If this is the current render target, end the render pass
         // (render pass holds a reference to gpuTextureView which may be stale)
         if (this.currentRenderTarget === surface && this.currentRenderPass) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
             this.currentRenderTarget = null;
         }
@@ -1450,7 +1457,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             // Close current render pass so that the next ensureRenderPass (from DrawPrimitive)
             // opens a new pass with loadOp:"clear" and consumes the deferred clear.
             if (this.currentRenderPass !== null && this.currentRenderTarget === target) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
                 this.currentRenderTarget = null;
                 this.lastBindGroup = null;
@@ -1465,7 +1472,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         // (Pending batch already flushed above, before the deferred clear registration.)
         if (this.currentRenderPass) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
             this.currentRenderTarget = null;
             this.lastBindGroup = null;
@@ -1478,6 +1485,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         const colorFormat = this.resolveSurfaceTextureFormat(target);
         const config: ClearConfig = {
+            depthFormat: target.gpuDepthFormat,
             flags,
             color,
             depth,
@@ -1701,6 +1709,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             pf === PixelFormat.RGB555 ||
             pf === PixelFormat.ARGB1555 ||
             pf === PixelFormat.ARGB8888 ||
+            pf === PixelFormat.RGB888 ||
             pf === PixelFormat.XRGB8888 ||
             pf === PixelFormat.PALETTE8;
 
@@ -1715,7 +1724,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // Skip GPU path if we have fresh RGBA data in rgbaScratch (use CPU path instead)
         if (useTextureConverter && state.gpuTexture && !hasFreshRGBA && !dirtyIsPartial) {
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
                 this.currentRenderTarget = null;
                 this.resetBindFastPath();
@@ -2124,6 +2133,33 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
     }
 
+    /** Record a same-format Blt after the work that produced its source/destination. */
+    copySurfaceBlt(
+        src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState,
+        srcRect: { left: number; top: number }, dstRect: { left: number; top: number },
+        width: number, height: number,
+    ): void {
+        if (this.currentBatch) this.flushBatch();
+        this.encodePendingClear(src);
+        this.encodePendingClear(dst);
+        // Titles can issue GPU-only offscreen Blts without a frame boundary.
+        if (this.textureCopiesInEncoder >= 256) this.flush(false);
+        if (this.currentRenderPass) {
+            this.endCurrentRenderPass();
+            this.currentRenderPass = null;
+            this.currentRenderTarget = null;
+        }
+        if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+        this.currentEncoder.copyTextureToTexture(
+            { texture: src.gpuTexture!, origin: { x: srcRect.left, y: srcRect.top } },
+            { texture: dst.gpuTexture!, origin: { x: dstRect.left, y: dstRect.top } },
+            { width, height },
+        );
+        this.textureCopiesInEncoder++;
+        this.noteRecordedTexture(src.gpuTexture);
+        this.noteRecordedTexture(dst.gpuTexture);
+    }
+
     copySurface(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState): void {
         this.ensureSurfaceGPUResources(src);
         this.ensureSurfaceGPUResources(dst);
@@ -2243,7 +2279,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         dstState: DirectDrawSurfaceState,
         srcRect: { left: number; top: number; right: number; bottom: number },
         dstRect: { left: number; top: number; right: number; bottom: number },
-        colorKey: { low: number; high: number }
+        colorKey: { low: number; high: number },
+        sprite?: "sprite" | "rgb565" | "rgb888",
     ): void {
         this.ensureSurfaceGPUResources(srcState);
         this.ensureSurfaceGPUResources(dstState);
@@ -2277,13 +2314,12 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         if (surfaceSyncManager.needsGPUSync(dstState).needed) {
             Logger.log(LogCategory.DDRAW,
                 `blitWithColorKey: Syncing destination 0x${dstState.surfacePtr.toString(16)} from CPU to GPU`);
-            this.syncSurfaceFromMemory(dstState);
+            if (sprite !== "rgb565" || !this.syncSpriteBackground(dstState)) {
+                this.syncSurfaceFromMemory(dstState);
+            }
         }
 
-        // Decode colorkey to normalized RGBA based on source surface pixel format
-        const srcFormat = detectPixelFormat(srcState.format);
-        const colorKeyLow = decodeColorKeyToRGBA(colorKey.low, srcFormat);
-        const colorKeyHigh = decodeColorKeyToRGBA(colorKey.high, srcFormat);
+        const packedKey = packBlitColorKey(srcState.format, colorKey);
 
         ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect, colorKey);
         this.ensureBlitSlot();
@@ -2291,27 +2327,50 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.noteRecordedTexture(dstState.gpuTexture);
         const srcView = this.blitSourceView(srcState, dstState, srcRect);
         // Perform the blit
-        this.colorKeyBlitPipeline.encode(this.openBlitPass(dstState), {
+        const pass = this.openBlitPass(dstState);
+        const config = {
             srcView,
-            srcWidth: srcState.width,
-            srcHeight: srcState.height,
             dstView: dstState.gpuTextureView,
             dstFormat: this.resolveSurfaceTextureFormat(dstState),
-            dstWidth: dstState.width,
-            dstHeight: dstState.height,
             srcRect,
             dstRect,
-            colorKeyLow,
-            colorKeyHigh,
-            enableColorKey: true,
-        });
+            colorKey: packedKey,
+            opaqueSprite: sprite === "rgb888",
+            rgb565Scanout: sprite === "rgb565",
+        };
+        if (sprite) this.colorKeyBlitPipeline.encodeSprite(pass, config, dstState.width, dstState.height);
+        else this.colorKeyBlitPipeline.encode(pass, config);
 
         // Mark destination as GPU authoritative
         setAuthorityGpu(dstState);
 
-        Logger.log(LogCategory.DDRAW,
+        Logger.verboseLazy(LogCategory.DDRAW, () =>
             `blitWithColorKey: src=0x${srcState.surfacePtr.toString(16)} -> dst=0x${dstState.surfacePtr.toString(16)} ` +
             `colorkey=0x${colorKey.low.toString(16)}-0x${colorKey.high.toString(16)}`);
+    }
+
+    private syncSpriteBackground(state: DirectDrawSurfaceState): boolean {
+        const mem = this.bytes.view();
+        if (!mem || !state.gpuTextureView || !state.surfacePtr || !this.rangeReadable(mem, state.surfacePtr, state.pitch * state.height)) return false;
+        if (!state.gpuTextureRGB565View) {
+            const packed = createRGB565Texture(this.device, state.width, state.height);
+            if (!packed) return false;
+            state.gpuTextureRGB565 = packed.texture;
+            state.gpuTextureRGB565View = packed.view;
+        }
+        uploadRGB565ToGPU(this.queue, state.gpuTextureRGB565!, mem, state.surfacePtr,
+            state.width, state.height, state.pitch);
+        if (this.currentRenderPass) {
+            this.endCurrentRenderPass();
+            this.currentRenderPass = null;
+            this.currentRenderTarget = null;
+        }
+        if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+        this.backend.convertRGB565ToRGBA(state.gpuTextureRGB565View, state.gpuTextureView,
+            this.currentEncoder, this.resolveSurfaceTextureFormat(state));
+        this.noteRecordedTexture(state.gpuTextureRGB565!);
+        markGpuSyncedFromCpu(state);
+        return true;
     }
 
     /**
@@ -2383,22 +2442,13 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
         this.noteRecordedTexture(dstState.gpuTexture);
-        // Dummy colorkey values; discard disabled by enableColorKey=false
-        const zero = { r: 0, g: 0, b: 0, a: 0 };
         const srcView = this.blitSourceView(srcState, dstState, srcRect);
         this.colorKeyBlitPipeline.encode(this.openBlitPass(dstState), {
             srcView,
-            srcWidth: srcState.width,
-            srcHeight: srcState.height,
             dstView: dstState.gpuTextureView,
             dstFormat: this.resolveSurfaceTextureFormat(dstState),
-            dstWidth: dstState.width,
-            dstHeight: dstState.height,
             srcRect,
             dstRect,
-            colorKeyLow: zero,
-            colorKeyHigh: zero,
-            enableColorKey: false,
         });
 
         setAuthorityGpu(dstState);
@@ -2484,7 +2534,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
         if (this.currentBatch) this.flushBatch();
         if (this.currentRenderPass) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
             this.currentRenderTarget = null;
             this.resetBindFastPath();
@@ -2624,7 +2674,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
         const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
-            ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
+            ? Number.MAX_SAFE_INTEGER : upGpuVertexThreshold();
 
 
         // Calculate required buffer sizes
@@ -2652,7 +2702,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.ringBufferManager.ensureSpaceForDraw(ringVertexBytes, 0, requiredUniformBytes, () => {
             this.renderStats.midFrameFlush++;
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
             }
             // Only flush if ring buffer is full - this is a necessary sync point
@@ -3098,7 +3148,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
         const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
-            ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
+            ? Number.MAX_SAFE_INTEGER : upGpuVertexThreshold();
 
 
         const _tIScan = drawCostProfiler.now();
@@ -3146,7 +3196,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const indexedBounds = retainedIndexKey === undefined ? undefined : this.retainedIndexRanges.findBounds(retainedIndexKey);
         let minRawIdx = indexedBounds?.min ?? Number.MAX_SAFE_INTEGER;
         let maxRawIdx = indexedBounds?.max ?? 0;
-        if (!indexedBounds && iCount > 0 && this.rangeReadable(memory, indicesAddr, indexDataSize, owned)) {
+        if (!indexedBounds && iCount > 0) {
             // memory is a Uint8Array view into WASM linear memory with
             // byteOffset ~9.5MB. Must add memory.byteOffset when constructing
             // TypedArray views from memory.buffer.
@@ -3214,7 +3264,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.ringBufferManager.ensureSpaceForDraw(ringVertexBytes, finalIndexSize, requiredUniformBytes, () => {
             this.renderStats.midFrameFlush++;
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
             }
             // Only flush if ring buffer is full - this is a necessary sync point
@@ -3491,8 +3541,16 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 }
             }
 
-            const indexScratch = expandedIndices || this.ensureScratchBuffer((indexDataSize + 3) & ~3);
-            if (!expandedIndices) {
+            let indexData: Uint8Array;
+            if (expandedIndices) {
+                indexData = expandedIndices.subarray(0, alignedIndexSize);
+            } else if (appliedIndexBase === 0 && indexDataSize === alignedIndexSize) {
+                // Allocation copies into staging (or writes to the GPU queue) synchronously.
+                // The validated guest range need not pass through a second CPU buffer.
+                indexData = memory.subarray(indicesAddr, indicesAddr + indexDataSize);
+            } else {
+                const indexScratch = this.ensureScratchBuffer(alignedIndexSize);
+                indexScratch.fill(0, indexDataSize, alignedIndexSize);
                 if (appliedIndexBase === 0) {
                     indexScratch.set(memory.subarray(indicesAddr, indicesAddr + indexDataSize));
                 } else {
@@ -3526,8 +3584,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         }
                     }
                 }
+                indexData = indexScratch.subarray(0, alignedIndexSize);
             }
-            const indexData = indexScratch.subarray(0, alignedIndexSize);
             const indexAlloc = this.ringBufferManager.allocateIndexData(indexData);
             if (indexAlloc.overflow) {
 
@@ -3731,7 +3789,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      *   state, so leaving it lets the next ensureRenderPass fold it into `loadOp:"clear"`
      *   instead of paying a separate clearPipeline pass.
      */
-    flush(drainDeferredClears = true): void {
+    flush(drainDeferredClears = true, appendPresent?: (encoder: GPUCommandEncoder) => void): void {
         // No device: submitting is a silent no-op anyway, and the recorded commands would be
         // built from handles that are already dead. Skip the whole frame instead.
         if (this.deviceLost) return;
@@ -3760,7 +3818,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 // flushBatch() may leave a render pass open via ensureRenderPass().
                 // clearPipeline.clear() calls encoder.beginRenderPass() internally — encoder must be unlocked first.
                 if (this.currentRenderPass) {
-                    this.currentRenderPass.end();
+                    this.endCurrentRenderPass();
                     this.currentRenderPass = null;
                     this.currentRenderTarget = null;
                 }
@@ -3799,8 +3857,11 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             }
         
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
+            }
+            if (appendPresent && !this.currentEncoder) {
+                this.currentEncoder = this.device.createCommandEncoder();
             }
             if (this.currentEncoder) {
                 const submittedEncoder = this.currentEncoder;
@@ -3808,6 +3869,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 let submitted = false;
                 try {
                     if (uploadsReady) {
+                        this.colorKeyBlitPipeline.flushStagedUniforms();
+                        appendPresent?.(submittedEncoder);
                         this.queue.submit(finishDrawCommands(submittedEncoder));
                         submitted = true;
                         ffpEncoderSubmitStats.count++;
@@ -3826,6 +3889,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 }
                 frameProfiler.endTimer("gpu", submitStart);
                 this.currentEncoder = null;
+                this.textureCopiesInEncoder = 0;
                 this.encoderEpoch++;
                 this.colorKeyBlitPipeline.slotsSubmitted();
                 // Flush garbage list after submit to safely destroy unused depth textures
@@ -3897,7 +3961,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         if (this.surfacesNeedingClear.size > 0) {
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
                 this.currentRenderTarget = null;
             }
@@ -3925,12 +3989,14 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
 
         if (this.currentRenderPass) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
         }
 
+        this.colorKeyBlitPipeline.flushStagedUniforms();
         const encoder = this.currentEncoder;
         this.currentEncoder = null;
+        this.textureCopiesInEncoder = 0;
         // The caller submits it right away, blits included.
         this.colorKeyBlitPipeline.slotsSubmitted();
         // The caller submits this encoder (D3D8 single-submit present). Bump unconditionally:
@@ -3942,8 +4008,14 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         return encoder;
     }
 
-    endFrameForPresent(): void {
-        this.flush();
+    /** Batches and clears still resolve their target through surface state. Encoded
+     * blits already reference the old texture and can go straight into the Flip submit. */
+    prepareFlip(): void {
+        if (this.currentBatch || this.surfacesNeedingClear.size > 0) this.flush();
+    }
+
+    endFrameForPresent(appendPresent?: (encoder: GPUCommandEncoder) => void): void {
+        this.flush(true, appendPresent);
 
         if (!this.frameEndedThisFrame) {
             // No EndScene was called (pure DDraw game) — rotate ring buffer
@@ -4000,11 +4072,12 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      * frame-pacer wait that follows is dead time the copy can hide in.
      */
     prefetchRotatedForReadback(states: readonly DirectDrawSurfaceState[]): void {
-        prefetchAfterFlip(states, (state) =>
-            this.surfaceSync.syncToCPU(state, this.device, this.queue, this.textureConverter, {
+        prefetchAfterFlip(states, (state) => {
+            this.flush();
+            return surfaceSyncManager.syncToCPU(state, this.device, this.queue, this.textureConverter, {
                 fromPrefetch: true,
-            })
-        );
+            });
+        });
     }
 
     endFrame(): void {
@@ -4105,6 +4178,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         state.gpuTextureFormat = format;
         if (isRenderSurface(state)) {
             state.lastUploadVersion = -1;
+            // A new texture has no copy of the unchanged pixels outside the dirty rectangle.
             state.dirtyRegion = undefined;
         }
 
@@ -4203,6 +4277,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      *  is the whole copy→draw→copy→draw hazard, and comparing this to a surface's
      *  sampledEncoderEpoch is how we detect it. */
     private encoderEpoch = 1;
+    private textureCopiesInEncoder = 0;
     private readonly retainedVertexConversions = new RetainedVertexConversions();
     private readonly retainedDirectStreams = new RetainedVertexConversions(ffpDirectVertexStats, "persistent");
     private readonly retainedIndexRanges = new RetainedIndexRanges();
@@ -4236,7 +4311,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         if (!state.needsColorClear) return;
         if (state.clearColor !== undefined && state.gpuTextureView) {
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
                 this.currentRenderTarget = null;
             }
@@ -4284,7 +4359,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.blitScratchView = this.blitScratch.createView();
         }
         if (this.currentRenderPass) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
             this.currentRenderTarget = null;
         }
@@ -4300,6 +4375,12 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
         this.renderStats.blitSelfCopies++;
         return this.blitScratchView!;
+    }
+
+    private endCurrentRenderPass(): void {
+        if (this.currentRenderPass === this.blitPass) this.colorKeyBlitPipeline.finishSpriteRun();
+        this.currentRenderPass!.end();
+        this.appliedDrawPass = null;
     }
 
     /** The open pass, when it is a blit pass, and the destination view it writes. */
@@ -4321,7 +4402,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             return this.blitPass;
         }
         if (this.currentRenderPass) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
             this.currentRenderTarget = null;
         }
@@ -4699,7 +4780,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.ringBufferManager.ensureSpaceForDraw(expSize, 0, requiredUniformBytes, () => {
             this.renderStats.midFrameFlush++;
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
             }
             this.flush();
@@ -4763,7 +4844,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // so the target's colour format has to be declared here too — declaring it only at
         // pass-open would cache this draw's pipeline against the previous target's format.
         this.pipelineFactory.setColorTargetFormat(
-            target.gpuTexture?.format ?? this.resolveSurfaceTextureFormat(target)
+            target.gpuTexture?.format ?? this.resolveSurfaceTextureFormat(target),
+            target.gpuDepthFormat,
         );
 
         // CPU drawing can target a normal video-memory backbuffer too. In particular,
@@ -4807,7 +4889,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.flushBatch();
         }
         if (this.currentRenderPass && (targetNeedsSync || anyTexMayNeedSync)) {
-            this.currentRenderPass.end();
+            this.endCurrentRenderPass();
             this.currentRenderPass = null;
             this.currentRenderTarget = null;
             this.resetBindFastPath();
@@ -5473,7 +5555,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.syncMsaaSampleCount();
             this.renderStats.passes++;
             if (this.currentRenderPass) {
-                this.currentRenderPass.end();
+                this.endCurrentRenderPass();
                 this.currentRenderPass = null;
             }
             
@@ -5487,10 +5569,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 ? this.clearPipeline.parseColor(target.clearColor)
                 : undefined;
             
-            // Always use depthManager for depth stencil attachment
-            // Note: Attached Z-buffer surfaces are created with BGRA8Unorm format (not depth format),
-            // so we cannot use them directly as depth attachments. Instead, we use the depthManager
-            // which creates proper depth24plus-stencil8 textures.
+            // The guest surface describes the attachment. DepthManager owns the actual GPU depth texture.
             this.depthManager.ensureDepthForTarget(target);
             const depthStencilAttachment = this.depthManager.createDepthStencilAttachmentForTarget(target);
 
@@ -5514,15 +5593,6 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     clearValue: clearColor,
                     storeOp: "store",
                 };
-
-            // Pipelines must be built for THIS attachment's colour format, not the swapchain's.
-            // A DirectDraw surface owns its texture and paths that recreate it (presenter
-            // RGB565/PALETTE8 conversion) can hand a bgra8unorm-swapchain build an rgba8unorm
-            // render target; a mismatch makes WebGPU reject the pass and invalidate the whole
-            // command buffer, dropping every draw and every texture upload recorded on it.
-            // Ask the texture, not the config.
-            const attachmentFormat = target.gpuTexture?.format ?? this.resolveSurfaceTextureFormat(target);
-            this.pipelineFactory.setColorTargetFormat(attachmentFormat);
 
             this.currentRenderPass = this.currentEncoder.beginRenderPass({
                 colorAttachments: [colorAttachment],
@@ -5736,8 +5806,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         // MegaBatch mode: use storage buffer bind group, each draw has separate drawIndex
         if (batch.useMegaBatch && batch.megaBatchBindGroup) {
-            this.currentRenderPass!.setPipeline(batch.pipeline);
-            this.currentRenderPass!.setStencilReference(batch.stencilRef);
+            this.applyDrawPassState(batch.pipeline, batch.stencilRef);
             // MegaBatch: no dynamic offset - storage buffer bound directly
             this.currentRenderPass!.setBindGroup(0, batch.megaBatchBindGroup);
 
@@ -5818,8 +5887,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             }
         } else {
             // Legacy mode: use uniform buffer with dynamic offset, try to merge draws
-            this.currentRenderPass!.setPipeline(batch.pipeline);
-            this.currentRenderPass!.setStencilReference(batch.stencilRef);
+            this.applyDrawPassState(batch.pipeline, batch.stencilRef);
             this.currentRenderPass!.setBindGroup(0, batch.bindGroup, [batch.uniformOffset, batch.lightsOffset]);
             this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, 0);
 
@@ -5938,10 +6006,26 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.currentBatch = null;
     }
 
+    private applyDrawPassState(pipeline: GPURenderPipeline, stencilReference: number): void {
+        const pass = this.currentRenderPass!;
+        if (this.appliedDrawPass !== pass) {
+            this.appliedDrawPass = pass;
+            this.appliedDrawPipeline = null;
+            this.appliedStencilReference = undefined;
+        }
+        if (this.appliedDrawPipeline !== pipeline) {
+            pass.setPipeline(pipeline);
+            this.appliedDrawPipeline = pipeline;
+        }
+        if (this.appliedStencilReference !== stencilReference) {
+            pass.setStencilReference(stencilReference);
+            this.appliedStencilReference = stencilReference;
+        }
+    }
+
     private setupPipelineAndBindings(pr: PrepareDrawResult): void {
         const pipeline = pr.pipeline;
-        this.currentRenderPass!.setPipeline(pipeline);
-        this.currentRenderPass!.setStencilReference(pr.stencilRef);
+        this.applyDrawPassState(pipeline, pr.stencilRef);
 
         // OPTIMIZATION: Skip BindGroupManager lookup if all inputs are identical to last call.
         // This is a massive win for 30k+ draw calls per frame.

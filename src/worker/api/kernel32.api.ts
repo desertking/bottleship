@@ -186,6 +186,8 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("InterlockedPushEntrySList", 2),
         makeFunc("QueryDepthSList", 1),
         makeFunc("RtlCaptureContext", 1),
+        makeFunc("AddVectoredExceptionHandler", 2),
+        makeFunc("RemoveVectoredExceptionHandler", 1),
         makeFunc("SetUnhandledExceptionFilter", 1),
         makeFunc("UnhandledExceptionFilter", 1),
         makeFunc("GetEnvironmentStrings", 0),
@@ -602,6 +604,8 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("SetFileTime", 4),
         // K32 / process memory / thread / DEP / SRW / heap / timezone / path
         makeFunc("K32GetProcessMemoryInfo", 3),
+        makeFunc("K32EnumProcessModules", 4),
+        makeFunc("K32EnumProcessModulesEx", 5),
         makeFunc("SetThreadAffinityMask", 2),
         makeFunc("SetProcessDEPPolicy", 1),
         makeFunc("SetAppCompatData", 2),

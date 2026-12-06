@@ -12,7 +12,8 @@ import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Logger, LogCategory } from '../../core/logger';
-import { parseShader } from '../../backends/webgpu/d3d9/shader/sm-parser';
+import { parseShader, type SmProgram, type SmRegister } from '../../backends/webgpu/d3d9/shader/sm-parser';
+import { RegType, Usage } from '../../backends/webgpu/d3d9/shader/sm-enums';
 import { assembleShader, disassembleShader } from './shader-asm';
 import { createD3DXBufferFrom, createD3DXTextBuffer } from './buffer';
 import { createConstantTable, noteConstantTableMissing } from './constant-table';
@@ -27,7 +28,9 @@ const E_OUTOFMEMORY = 0x8007000e;
 /** vs_3_0's ceiling is 32768 instruction slots; anything past this is not a shader. */
 const MAX_SHADER_DWORDS = 1 << 17;
 
+/** @transient(diagnostics only) */
 let warnedColorCode = false;
+/** @transient(diagnostics only) */
 let warnedNoCtab = false;
 
 /**
@@ -73,6 +76,37 @@ function readShaderTokens(ptr: number): Uint32Array {
     }
     if (!widest) throw new Error(`shader bytecode at 0x${ptr.toString(16)} is not readable`);
     throw new Error(`shader bytecode at 0x${ptr.toString(16)} has no END token`);
+}
+
+function inputSemantics(program: SmProgram): Array<[usage: Usage, index: number]> {
+    if (!program.isPixelShader || program.major >= 3) {
+        return program.declarations.filter(decl => decl.reg.type === RegType.INPUT)
+            .map(decl => [decl.usage, decl.usageIndex]);
+    }
+
+    if (program.major === 2) {
+        // ps_2_x input declarations encode legacy register classes rather than usages.
+        const usages = [
+            Usage.COLOR, Usage.COLOR, Usage.POSITION, Usage.TEXCOORD, Usage.POSITION,
+            Usage.COLOR, Usage.TEXCOORD, Usage.POSITION, Usage.POSITION, Usage.DEPTH,
+        ];
+        return program.declarations.map(({ reg }) => [usages[reg.type] ?? Usage.COLOR, reg.num]);
+    }
+
+    // ps_1_x has implicit inputs. D3DX enumerates texture registers before color registers.
+    const texture = new Set<number>();
+    const color = new Set<number>();
+    const collect = (reg: SmRegister) => {
+        if (reg.type === RegType.TEXTURE) texture.add(reg.num);
+        else if (reg.type === RegType.INPUT || reg.type === RegType.TEMP) color.add(reg.num);
+    };
+    for (const instruction of program.instructions) {
+        if (instruction.dst) collect(instruction.dst.reg);
+        for (const source of instruction.src) collect(source.reg);
+    }
+    const ordered = (indices: Set<number>, usage: Usage): Array<[Usage, number]> =>
+        [...indices].sort((a, b) => a - b).map(index => [usage, index]);
+    return [...ordered(texture, Usage.TEXCOORD), ...ordered(color, Usage.COLOR)];
 }
 
 function readSource(mem: Uint8Array, ptr: number, length: number): string {
@@ -179,6 +213,35 @@ export function createShaderExports(process: Process): Record<string, ThunkImple
             if (errPtr) Mem.writeUint32(ppErrorMsgs, errPtr);
         }
         return D3DXERR_INVALIDDATA;
+    };
+
+    exports['D3DXGetShaderInputSemantics'] = (_ctx, _mem, args) => {
+        const shader = args[0] >>> 0;
+        const output = args[1] >>> 0;
+        const count = args[2] >>> 0;
+        if (!shader) return D3DERR_INVALIDCALL;
+        const version = Mem.readUint32(shader);
+        if (version === null || (version >>> 16) < 0xfffe) return D3DXERR_INVALIDDATA;
+
+        let semantics: Array<[Usage, number]>;
+        try {
+            semantics = inputSemantics(parseShader(readShaderTokens(shader)));
+        } catch {
+            return D3DXERR_INVALIDDATA;
+        }
+
+        if (output && semantics.length) {
+            // D3DXSEMANTIC is two UINTs. Validate the entire range before writing.
+            const data = new Uint8Array(semantics.length * 8);
+            const view = new DataView(data.buffer);
+            for (const [i, [usage, index]] of semantics.entries()) {
+                view.setUint32(i * 8, usage, true);
+                view.setUint32(i * 8 + 4, index, true);
+            }
+            if (Mem.writeBytes(output, data) !== data.length) return D3DERR_INVALIDCALL;
+        }
+        if (count && !Mem.writeUint32(count, semantics.length)) return D3DERR_INVALIDCALL;
+        return S_OK;
     };
 
     exports['D3DXAssembleShader'] = (_ctx, mem, args) => {

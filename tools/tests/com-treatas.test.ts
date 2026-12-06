@@ -4,7 +4,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import type { Process } from "../../src/worker/core/process";
 import type { ThunkResult } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { RegistryStore } from "../../src/worker/runtime/filesystem/registry";
-import { tryInprocCoCreateInstance } from "../../src/worker/core/com/inproc-com";
+import { resolveInprocServerPath, tryInprocCoCreateInstance } from "../../src/worker/core/com/inproc-com";
 
 const ORIGINAL = "11111111-2222-3333-4455-66778899aabb";
 const TARGET = "aabbccdd-eeff-1234-5678-90abcdef1234";
@@ -88,6 +88,17 @@ beforeEach(() => {
     seed(TARGET, "InprocServer32", "target.dll");
 });
 afterEach(() => { system.registry = savedRegistry; Mem.bind(savedMemoryGetter); });
+
+test("COM activation sees installer registrations in Software\\Classes and honors user overrides", () => {
+    const installed = "aabbccdd-eeff-1234-5678-90abcdef1235";
+    const path = `Software\\Classes\\CLSID\\{${installed}}\\InprocServer32`;
+    system.registry.seed({ root: "HKEY_LOCAL_MACHINE", path,
+        values: [{ name: "", type: "REG_SZ", data: "machine.dll" }] });
+    expect(resolveInprocServerPath(installed)).toBe("machine.dll");
+    system.registry.seed({ root: "HKEY_CURRENT_USER", path,
+        values: [{ name: "", type: "REG_SZ", data: "user.dll" }] });
+    expect(resolveInprocServerPath(installed)).toBe("user.dll");
+});
 
 test("TreatAs selects the target DLL and passes its CLSID through the complete factory chain", () => {
     seed(ORIGINAL, "TreatAs", `{${TARGET.toUpperCase()}}`);

@@ -297,6 +297,22 @@ export interface WinmmMciHost {
     writeWideString(ptr: number, cch: number, value: string): boolean;
 }
 
+export const MCI_SAVED_DEVICE_KEYS = [
+    'id', 'name', 'alias', 'mode', 'timeFormat', 'timeFormatId', 'elementName', 'deviceType',
+    'hwndWindow', 'windowRect', 'notifyHwnd', 'breakKey', 'breakHwnd',
+    'videoFrameDurationMs', 'videoFrameCount', 'videoSeekFrame',
+] as const;
+
+export type SavedMciDevice = Pick<MCIDevice, typeof MCI_SAVED_DEVICE_KEYS[number]>;
+
+export interface SavedSequencer { positionMs: number; playing: boolean; toMs: number; notifyHwnd: number }
+
+export interface MciState<VideoFile = Uint8Array> {
+    nextDeviceId: number;
+    aliases: Array<[string, number]>;
+    devices: Array<{ device: SavedMciDevice; sequencer: SavedSequencer | null; videoFile?: VideoFile }>;
+}
+
 interface SequencerState {
     player: SmfPlayer;
     output: MidiSynthOutput;
@@ -325,6 +341,70 @@ export class WinmmMci {
 
     openDeviceCount(): number {
         return this.mciDevices.size;
+    }
+
+    captureState(): MciState {
+        const now = TimeService.getInstance().nowMs();
+        const devices: MciState['devices'] = [];
+        for (const device of this.mciDevices.values()) {
+            if (device.videoEngineHandle || device.videoStartInFlight || device.videoFrameTimer !== undefined ||
+                (this.isMciVideoDevice(device) && device.mode !== 'stopped')) {
+                throw new Error(`winmm: MCI video device ${device.id} is open; video playback is not part of a savestate`);
+            }
+            if (device.cdPlayToken !== undefined) throw new Error(`winmm: MCI CD audio device ${device.id} is playing; CD playback is not part of a savestate`);
+            if (device.notifyTimer !== undefined || device.mciWaitActive) throw new Error(`winmm: MCI device ${device.id} has a notification in flight; try saving again`);
+            const saved = {} as Record<string, unknown>;
+            for (const key of MCI_SAVED_DEVICE_KEYS) {
+                const v = device[key];
+                if (v !== undefined) saved[key] = key === 'windowRect' && v ? { ...(v as object) } : v;
+            }
+            const seq = this.sequencers.get(device.id);
+            devices.push({
+                device: saved as unknown as SavedMciDevice,
+                sequencer: seq ? { positionMs: seq.player.positionAt(now), playing: seq.player.playing, toMs: seq.player.endMs(), notifyHwnd: seq.notifyHwnd } : null,
+                ...(device.videoFileBytes && { videoFile: device.videoFileBytes }),
+            });
+            if (!seq && this.isMciSequencer(device) && device.mode === 'playing') {
+                throw new Error(`winmm: MCI sequencer ${device.id} is playing without a player`);
+            }
+        }
+        return { nextDeviceId: this.nextMCIDeviceId, aliases: [...this.mciAliases], devices };
+    }
+
+    restoreState(s: MciState): void | Promise<void> {
+        if (this.mciDevices.size > 0) throw new Error('winmm: MCI state loads only into a fresh worker');
+        this.nextMCIDeviceId = s.nextDeviceId;
+        this.mciAliases = new Map(s.aliases);
+        const now = TimeService.getInstance().nowMs();
+        let pending: Promise<void> | undefined;
+        for (const { device: saved, sequencer, videoFile } of s.devices) {
+            const device = { ...saved, windowRect: saved.windowRect ? { ...saved.windowRect } : undefined } as MCIDevice;
+            if (device.windowRect === undefined) delete device.windowRect;
+            if (videoFile) device.videoFileBytes = videoFile;
+            this.mciDevices.set(device.id, device);
+            if (!sequencer) continue;
+            const reopen = (): Promise<void> | undefined => {
+                const finish = (bytes: Uint8Array | null) => {
+                    const err = bytes ? this.startSequencer(device, bytes) : MCIERR_FILE_NOT_FOUND;
+                    if (err !== MMSYSERR_NOERROR) throw new Error(`winmm: MCI sequencer ${device.id} (${device.elementName ?? '?'}) cannot be reopened: error ${err}`);
+                    device.timeFormat = saved.timeFormat;
+                    device.timeFormatId = saved.timeFormatId;
+                    const seq = this.sequencers.get(device.id)!;
+                    seq.player.seek(sequencer.positionMs);
+                    seq.notifyHwnd = sequencer.notifyHwnd;
+                    if (sequencer.playing) this.runSequencer(device, seq, now, sequencer.toMs);
+                };
+                const path = this.resolveMciVideoVfsPath(device);
+                const bytes = path ? this.readMciVideoFileSync(path) : null;
+                if (bytes || !path) {
+                    finish(bytes);
+                    return undefined;
+                }
+                return this.readMciVideoFile(path).then(finish);
+            };
+            pending = pending ? pending.then(reopen) : reopen();
+        }
+        return pending;
     }
 
     private tokenizeMciCommand(command: string): string[] {
@@ -1473,6 +1553,11 @@ export class WinmmMci {
         if (fromMs !== null) seq.player.seek(fromMs);
         else if (seq.player.positionAt(now) >= seq.player.song.lengthMs) seq.player.seek(0);
         seq.notifyHwnd = notify ? this.resolveMciNotifyHwnd(device, hwndCallback) : 0;
+        this.runSequencer(device, seq, now, toMs);
+        return MMSYSERR_NOERROR;
+    }
+
+    private runSequencer(device: MCIDevice, seq: SequencerState, now: number, toMs: number): void {
         device.mode = "playing";
         seq.player.play(now, toMs, () => {
             device.mode = "stopped";
@@ -1480,7 +1565,6 @@ export class WinmmMci {
             seq.notifyHwnd = 0;
             if (hwnd) this.postMciNotify(device, MCI_NOTIFY_SUCCESSFUL, hwnd, "sequencer end");
         });
-        return MMSYSERR_NOERROR;
     }
 
     private sequencerStop(device: MCIDevice, aborted: boolean): void {

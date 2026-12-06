@@ -59,14 +59,15 @@ export class WwtWallClock {
 
     now(): number { return Atomics.load(this.cell, 0); }
 
-    reset(): void {
+    reset(at = 0): void {
         if (this.resetting) return;
+        const offset = at < EPOCH_END ? at : 0;
         if (!this.worker) {
-            Atomics.store(this.cell, 0, 0);
+            Atomics.store(this.cell, 0, offset);
             return;
         }
         this.resetting = true;
-        this.worker.postMessage("reset");
+        this.worker.postMessage({ resetAt: offset });
     }
 
     dispose(): void {

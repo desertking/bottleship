@@ -23,6 +23,8 @@ export interface VfsEntry {
     source: "rom" | "overlay";
     /** Last-write time the ROM entry records, as DOS wall-clock seconds (see file-time.ts); absent when storage has none. */
     modified?: number;
+    /** OPFS write time, as UTC milliseconds since the Unix epoch. */
+    modifiedUtcMs?: number;
 }
 
 export interface VfsFileHandle {
@@ -367,6 +369,12 @@ export class VirtualFileSystem {
     private cdRedirect: string | null = null;
     /** The disc's volume label, as GetVolumeInformation reports it for D:\. See manifest emulator.cdLabel. */
     private cdVolumeLabel: string | null = null;
+
+    listOverlayEntries(): { entries: Array<{ path: string; kind: VfsEntryKind; size: number }>; shadowed: string[] } {
+        return this.overlay ? this.overlay.listEntries() : { entries: [], shadowed: [] };
+    }
+
+    rehydrateSavestateHandle(saved: VfsFileHandle): VfsFileHandle { return saved; }
 
     async describeOverlay(): Promise<string[]> {
         return this.overlay ? this.overlay.describeEntries() : [];
@@ -1429,14 +1437,14 @@ export class VirtualFileSystem {
         return true;
     }
 
-    async flushFile(path: string): Promise<void> {
+    async flushFile(path: string, requireDurable = false): Promise<void> {
         if (!this.overlay) return;
-        await this.overlay.flushFile(path);
+        await this.overlay.flushFile(path, requireDurable);
     }
 
-    async flushAll(): Promise<void> {
+    async flushAll(requireDurable = false): Promise<void> {
         if (!this.overlay) return;
-        await this.overlay.flushAll();
+        await this.overlay.flushAll(requireDurable);
     }
 
     async deleteFile(path: string): Promise<boolean> {
@@ -1894,6 +1902,7 @@ export class VirtualFileSystem {
                     kind: ov.kind,
                     size: ov.kind === "dir" ? 0 : this.overlayFileSize(full, ov.size),
                     source: "overlay",
+                    ...(ov.modifiedUtcMs !== undefined ? { modifiedUtcMs: ov.modifiedUtcMs } : {}),
                 };
             }
             // Implicit overlay directory (a file exists under this prefix).
@@ -1925,6 +1934,17 @@ export class VirtualFileSystem {
         // original-case segment (rare path — exact dir queries only).
         if (!this.romDirs.has(rel)) return null;
         const dirPrefix = `${rel}/`;
+        const explicit = this.romIndex.get(dirPrefix);
+        if (explicit?.isDirectory) {
+            const originalRel = this.romEntryOriginalRel(explicit, dirPrefix).slice(0, -1);
+            return {
+                path: this.romPathFromRel(originalRel),
+                name: originalRel.slice(originalRel.lastIndexOf("/") + 1),
+                kind: "dir",
+                size: 0,
+                source: "rom",
+            };
+        }
         const depth = rel.split("/").length - 1;
         for (const [key, entry] of this.romIndex.entries()) {
             if (!key.startsWith(dirPrefix)) continue;
@@ -2530,11 +2550,13 @@ interface WriterCacheEntry {
     flushInFlight: Promise<void> | null;
 }
 
+type OverlayEntry = Pick<VfsEntry, "size" | "kind" | "path" | "modifiedUtcMs">;
+
 class OpfsOverlay {
     private root: FileSystemDirectoryHandle | null = null;
     /** Container dir (parent of overlay/) — where the shadow-index sidecar lives. */
     private container: FileSystemDirectoryHandle | null = null;
-    private entries: Map<string, { size: number; kind: VfsEntryKind; path: string }> = new Map();
+    private entries = new Map<string, OverlayEntry>();
     /**
      * CoW tombstone set (keys via toKey). A path is "shadowed" once it has been
      * TRUNCATED or CREATED-FRESH over a ROM underlay (CREATE_ALWAYS / TRUNCATE_EXISTING /
@@ -2565,6 +2587,12 @@ class OpfsOverlay {
     /** Per-path close counter, so an open in flight can see it was revoked mid-await. */
     private syncHandleRevocations = new Map<string, number>();
     private readonly MAX_SYNC_HANDLES = 32;
+    private readonly SYNC_READ_WINDOW_BYTES = 64 * 1024;
+    private readonly syncReadWindows = new WeakMap<object, {
+        offset: number;
+        data: Uint8Array | null;
+        next: number;
+    }>();
     /**
      * In-flight commit promises keyed by file. CloseHandle drives flushFile() as a
      * fire-and-forget task; a guest that immediately reopens + reads the same file
@@ -2602,6 +2630,12 @@ class OpfsOverlay {
     private policy: PathPolicy = DEFAULT_PATH_POLICY;
     private ephemeralFiles = new Map<string, Uint8Array>();
 
+    listEntries(): { entries: Array<{ path: string; kind: VfsEntryKind; size: number }>; shadowed: string[] } {
+        const entries = [...this.entries.values()].map(e => ({ path: e.path, kind: e.kind, size: e.size }));
+        entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        return { entries, shadowed: [...this.shadowed].sort() };
+    }
+
     async describeEntries(): Promise<string[]> {
         const rows: string[] = [];
         for (const key of [...this.entries.keys()].sort()) {
@@ -2630,7 +2664,7 @@ class OpfsOverlay {
         buf.set(data, offset);
         this.ephemeralFiles.set(key, buf);
         const existing = this.entries.get(key);
-        this.entries.set(key, { size: Math.max(existing?.size ?? 0, end), kind: "file", path: normalizePath(path) });
+        this.entries.set(key, { size: Math.max(existing?.size ?? 0, end), kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
         return data.length;
     }
 
@@ -2723,7 +2757,7 @@ class OpfsOverlay {
      * Persist the shadow set to the container sidecar (sibling of overlay/, so it is never
      * visible to the guest through C:\). Prunes tombstones whose overlay file is gone.
      */
-    private async saveShadowIndex(): Promise<void> {
+    private async saveShadowIndex(requireDurable: boolean): Promise<void> {
         if (!this.container || !this.shadowDirty) return;
         try {
             for (const k of Array.from(this.shadowed)) {
@@ -2737,6 +2771,7 @@ class OpfsOverlay {
             this.shadowDirty = false;
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `OPFS: saveShadowIndex failed: ${e}`);
+            if (requireDurable) throw e;
         }
     }
 
@@ -2800,7 +2835,7 @@ class OpfsOverlay {
         const key = toKey(path);
         if (this.policy.isEphemeral(path)) {
             this.ephemeralFiles.set(key, new Uint8Array(0));
-            this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path) });
+            this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             return;
         }
         this.closeSyncHandle(path);
@@ -2823,7 +2858,7 @@ class OpfsOverlay {
                 closing.then(done, done);
             }
         }
-        this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path) });
+        this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
         this.cacheReset(key);  // authoritative empty content for read-after-write
         this.writerCache.set(key, {
             writer: null,
@@ -2880,7 +2915,7 @@ class OpfsOverlay {
 
             const existing = this.entries.get(key);
             const size = Math.max(existing?.size ?? 0, offset + data.length);
-            this.entries.set(key, { size, kind: "file", path: normalizePath(path) });
+            this.entries.set(key, { size, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             return data.length;
         }
 
@@ -2902,7 +2937,7 @@ class OpfsOverlay {
 
         const existing = this.entries.get(key);
         const size = Math.max(existing?.size ?? 0, offset + data.length);
-        this.entries.set(key, { size, kind: "file", path: normalizePath(path) });
+        this.entries.set(key, { size, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
         return data.length;
     }
 
@@ -2926,7 +2961,7 @@ class OpfsOverlay {
     }
 
     /** Exact-path stat: the stored overlay entry (original-case path), if any. */
-    getEntry(path: string): { kind: VfsEntryKind; size: number; path: string } | undefined {
+    getEntry(path: string): OverlayEntry | undefined {
         return this.entries.get(toKey(path));
     }
 
@@ -2959,6 +2994,7 @@ class OpfsOverlay {
                 kind: isDir ? "dir" : "file",
                 size: isDir ? 0 : entry.size,
                 source: "overlay",
+                ...(!isDir && entry.modifiedUtcMs !== undefined ? { modifiedUtcMs: entry.modifiedUtcMs } : {}),
             });
         }
 
@@ -2983,7 +3019,7 @@ class OpfsOverlay {
             if (!overwrite && this.entries.has(key)) return false;
             if (this.policy.isEphemeral(path)) {
                 this.ephemeralFiles.set(key, bytes.slice());
-                this.entries.set(key, { size: bytes.length, kind: "file", path: normalizePath(path) });
+                this.entries.set(key, { size: bytes.length, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
                 return true;
             }
 
@@ -3012,7 +3048,7 @@ class OpfsOverlay {
                 }
                 throw error;
             }
-            this.entries.set(key, { size: bytes.length, kind: "file", path: physicalPath });
+            this.entries.set(key, { size: bytes.length, kind: "file", path: physicalPath, modifiedUtcMs: Date.now() });
             this.cacheReset(key);
             this.cacheWrite(key, 0, bytes);
             return true;
@@ -3024,7 +3060,7 @@ class OpfsOverlay {
         if (this.policy.isEphemeral(path)) {
             const key = toKey(path);
             this.ephemeralFiles.set(key, new Uint8Array(0));
-            this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path) });
+            this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             return;
         }
         try {
@@ -3050,7 +3086,7 @@ class OpfsOverlay {
             Logger.verbose(LogCategory.SYSTEM, `VFS: truncateFile truncated`);
             await writer.close();
             Logger.verbose(LogCategory.SYSTEM, `VFS: truncateFile closed`);
-            this.entries.set(toKey(path), { size: 0, kind: "file", path: normalizePath(path) });
+            this.entries.set(toKey(path), { size: 0, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             this.cacheReset(key);  // authoritative empty content for read-after-write
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `VFS: truncateFile("${path}") failed: ${e}`);
@@ -3073,7 +3109,7 @@ class OpfsOverlay {
             const next = new Uint8Array(size);
             next.set(cur.subarray(0, Math.min(cur.length, size)), 0);
             this.ephemeralFiles.set(key, next);
-            this.entries.set(key, { size, kind: "file", path: normalizePath(path) });
+            this.entries.set(key, { size, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             return;
         }
         try {
@@ -3097,7 +3133,7 @@ class OpfsOverlay {
             const writer = await handle.createWritable({ keepExistingData: true });
             await writer.truncate(size);
             await writer.close();
-            this.entries.set(toKey(path), { size, kind: "file", path: normalizePath(path) });
+            this.entries.set(toKey(path), { size, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             // Keep the in-memory content cache consistent with the new size.
             const buf = this.contentCache.get(key);
             if (buf) {
@@ -3157,9 +3193,25 @@ class OpfsOverlay {
         if (idx >= 0) this.syncHandleLru.splice(idx, 1);
         this.syncHandleLru.push(key);
 
-        const buffer = new Uint8Array(length);
+        const window = this.syncReadWindows.get(handle);
+        const relative = offset - (window?.offset ?? offset);
+        if (window?.data && relative >= 0 && relative + length <= window.data.length) {
+            window.next = offset + length;
+            return window.data.slice(relative, relative + length);
+        }
+
+        // Reuse a bounded read window for adjacent small requests. Sync access handles
+        // are exclusive, and writers discard the window before modifying the same handle.
+        const widen = length > 0 && length < this.SYNC_READ_WINDOW_BYTES && window?.next === offset;
+        const buffer = new Uint8Array(widen ? this.SYNC_READ_WINDOW_BYTES : length);
         const bytesRead = readSyncAccessHandle(handle, buffer, offset);
-        return buffer.subarray(0, bytesRead);
+        const delivered = Math.min(bytesRead, length);
+        this.syncReadWindows.set(handle, {
+            offset,
+            data: bytesRead > delivered ? buffer.subarray(0, bytesRead) : null,
+            next: offset + delivered,
+        });
+        return widen ? buffer.slice(0, delivered) : buffer.subarray(0, delivered);
     }
 
     /**
@@ -3278,6 +3330,7 @@ class OpfsOverlay {
         this.syncHandleRevocations.set(key, (this.syncHandleRevocations.get(key) ?? 0) + 1);
         const handle = this.syncHandleCache.get(key);
         if (handle) {
+            this.syncReadWindows.delete(handle);
             handle.close();
             this.syncHandleCache.delete(key);
             const idx = this.syncHandleLru.indexOf(key);
@@ -3393,7 +3446,7 @@ class OpfsOverlay {
 
                 const existing = this.entries.get(key);
                 const size = Math.max(existing?.size ?? 0, offset + data.length);
-                this.entries.set(key, { size, kind: "file", path: normalizePath(path) });
+                this.entries.set(key, { size, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
                 return data.length;
             }
 
@@ -3428,7 +3481,7 @@ class OpfsOverlay {
 
             const existing = this.entries.get(key);
             const size = Math.max(existing?.size ?? 0, offset + data.length);
-            this.entries.set(key, { size, kind: "file", path: normalizePath(path) });
+            this.entries.set(key, { size, kind: "file", path: normalizePath(path), modifiedUtcMs: Date.now() });
             return data.length;
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `OPFS: writeFile("${path}", offset=${offset}, size=${data.length}) failed: ${e}`);
@@ -3482,6 +3535,7 @@ class OpfsOverlay {
         const sh = await this.ensureSyncHandle(path, true);
         if (!sh) return false;
         try {
+            this.syncReadWindows.delete(sh);
             sh.write(buf, { at: offset });
             sh.flush();
             return true;
@@ -3577,7 +3631,7 @@ class OpfsOverlay {
         }, this.WRITE_BUFFER_FLUSH_MS) as unknown as number;
     }
 
-    async flushFile(path: string): Promise<void> {
+    async flushFile(path: string, requireDurable = false): Promise<void> {
         const key = toKey(path);
         if (this.ephemeralFiles.has(key)) return;  // ephemeral — nothing to persist
         const cacheEntry = this.writerCache.get(key);
@@ -3648,8 +3702,10 @@ class OpfsOverlay {
                         // The successor waits for this commit; its queued entry holds no physical lock.
                         const sh = await this.ensureSyncHandle(path, true, false, true);
                         if (sh) {
+                            this.syncReadWindows.delete(sh);
                             if (replace) sh.truncate(pendingOffset + pending.length);
-                            sh.write(pending, { at: pendingOffset });
+                            const written = sh.write(pending, { at: pendingOffset });
+                            if (requireDurable && written !== pending.length) throw new Error('Incomplete OPFS write');
                             sh.flush();
                         } else {
                             await this.ensureWriter(cacheEntry);
@@ -3662,6 +3718,7 @@ class OpfsOverlay {
                     }
                 } catch (e) {
                     Logger.warn(LogCategory.SYSTEM, `OPFS: flushFile("${path}") commit failed: ${e}`);
+                    if (requireDurable) throw e;
                 }
             } finally {
                 this.committingPaths.delete(key);
@@ -3685,26 +3742,26 @@ class OpfsOverlay {
      * late in a session were lost on relaunch and the guest had to re-create them on
      * the next run (the "create -> not found -> crash, relaunch, repeat" symptom).
      */
-    async flushAll(): Promise<void> {
+    async flushAll(requireDurable = false): Promise<void> {
         // Settle in-flight CloseHandle commits FIRST: flushFile holds a sync access
         // handle, and OPFS refuses a WritableFileStream on a file one is open on — so
         // draining first makes the drain fail on exactly the files a commit just touched.
-        await this.settlePendingFlushes();
-        await this.drainWriters();
+        await this.settlePendingFlushes(requireDurable);
+        await this.drainWriters(requireDurable);
         // ...and again for anything the drain kicked off.
-        await this.settlePendingFlushes();
+        await this.settlePendingFlushes(requireDurable);
         // Persist CoW tombstones so a relaunch re-opens the truncated state, not stale ROM.
-        await this.saveShadowIndex();
+        await this.saveShadowIndex(requireDurable);
     }
 
-    private async settlePendingFlushes(): Promise<void> {
+    private async settlePendingFlushes(requireDurable: boolean): Promise<void> {
         for (const p of Array.from(this.pendingFlushes.values())) {
-            try { await p; } catch { /* commit error already logged in flushFile */ }
+            try { await p; } catch (e) { if (requireDurable) throw e; }
         }
     }
 
     /** Flush each cached writer's buffer and CLOSE it so its bytes commit to OPFS. */
-    private async drainWriters(): Promise<void> {
+    private async drainWriters(requireDurable: boolean): Promise<void> {
         if (this.writerCleanupTimer !== null) {
             clearTimeout(this.writerCleanupTimer);
             this.writerCleanupTimer = null;
@@ -3712,11 +3769,12 @@ class OpfsOverlay {
         const entries = Array.from(this.writerCache.entries());
         for (const [key, entry] of entries) {
             try {
-                if (this.writerCache.get(key) === entry) await this.flushFile(entry.path);
+                if (this.writerCache.get(key) === entry) await this.flushFile(entry.path, requireDurable);
             } catch (e) {
                 // Loud: the teardown barrier failing means the guest's last writes to
                 // this file did not reach OPFS (see flushWriteBuffer's fallback).
                 Logger.error(LogCategory.SYSTEM, `OPFS: drainWriters FAILED for "${key}" — writes may be lost: ${e}`);
+                if (requireDurable) throw e;
             }
         }
     }
@@ -3971,7 +4029,12 @@ class OpfsOverlay {
             const vfsPath = fromOpfsSegments(nextPrefix);
             if (handle.kind === "file") {
                 const file = await (handle as FileSystemFileHandle).getFile();
-                this.entries.set(toKey(vfsPath), { size: file.size, kind: "file", path: normalizePath(vfsPath) });
+                this.entries.set(toKey(vfsPath), {
+                    size: file.size,
+                    kind: "file",
+                    path: normalizePath(vfsPath),
+                    ...(Number.isFinite(file.lastModified) ? { modifiedUtcMs: file.lastModified } : {}),
+                });
             } else {
                 this.entries.set(toKey(vfsPath), { size: 0, kind: "dir", path: normalizePath(vfsPath) });
                 await this.scanDirectory(handle as FileSystemDirectoryHandle, nextPrefix);

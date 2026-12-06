@@ -59,6 +59,28 @@ describe("crt-vc9-setjmp", () => {
         expect(Mem.readUint32(buf + 6 * 4)).toBe(0x3000);
     });
 
+    test.each(["_setjmp", "_setjmp3"])("longjmp resumes the cdecl caller after %s", (save) => {
+        const exports: Record<string, ThunkImplementation> = {};
+        registerVc9SetjmpExports(exports, { process: { v86: { cpu: mockCpu } } as any });
+
+        const buf = 0x500;
+        reg32[4] = 0x800;
+        reg32[6] = 0x11223344;
+        reg32[7] = 0x55667788;
+        Mem.writeUint32(0x800, 0x00401000);
+        expect(exports[save]!(null as any, mem, [buf])).toBe(0);
+        expect(Mem.readUint32(buf + 8)).toBe(0x55667788);
+        expect(Mem.readUint32(buf + 12)).toBe(0x11223344);
+
+        reg32.fill(0);
+        const result = exports["longjmp"]!(null as any, mem, [buf, 0]);
+        expect(result).toEqual({ value: 1, skipStackCheck: true });
+        expect(reg32[4]).toBe(0x804);
+        expect(reg32[6]).toBe(0x11223344);
+        expect(reg32[7]).toBe(0x55667788);
+        expect(instruction_pointer[0]).toBe(0x00401000);
+    });
+
     test("__CxxLongjmpUnwind is a no-op when the buffer's Registration is invalid", () => {
         const exports: Record<string, ThunkImplementation> = {};
         registerVc9SetjmpExports(exports, { process: { v86: { cpu: mockCpu } } as any });

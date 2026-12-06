@@ -9,7 +9,7 @@ import type { HarnessService } from "../service";
 import { guestMem } from "../serialize";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { libHleManager } from "../../core/hle-lib/lib-hle-manager";
-import { NATIVE_LEAVES } from "../../core/hle-lib/native-leaves";
+import { assembleGuardedDelphiTrunc, NATIVE_LEAVES } from "../../core/hle-lib/native-leaves";
 
 export function registerHleCommands(svc: HarnessService): void {
     svc.register("hleReport", () => {
@@ -17,8 +17,14 @@ export function registerHleCommands(svc: HarnessService): void {
         const mem = guestMem();
         const nativeLeaves = libHleManager.getNativeLeafSites().map((s) => {
             const leaf = NATIVE_LEAVES.find((l) => l.name === s.name && l.crt === s.crt);
-            const intact = !!leaf && !!mem
+            let intact = !!leaf && !!mem
                 && leaf.replacement.every((b, i) => mem[s.address + i] === b);
+            if (mem && s.branchTarget !== undefined && mem[s.address] === 0xe9) {
+                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+                const target = s.address + 5 + view.getInt32(s.address + 1, true);
+                intact = target === s.branchTarget
+                    && assembleGuardedDelphiTrunc(target, s.address).every((b, i) => mem[target + i] === b);
+            }
             return { module: s.module, name: s.name, crt: s.crt, addr: "0x" + s.address.toString(16), intact };
         });
         return {

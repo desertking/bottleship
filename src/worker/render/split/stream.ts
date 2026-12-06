@@ -132,6 +132,10 @@ class SplitStream {
         if (twin) {
             twin.role = "render";
             front.renderTwin = twin;
+            profile.attachLocal?.(front, twin, async () => {
+                this.flush();
+                await this.replayer.settled();
+            });
             this.replayer.addTwin(slot, twin, profile.logCategory);
             front.splitFetchTexture = async (texPtr, method) => {
                 this.flush();

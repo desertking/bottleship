@@ -17,7 +17,7 @@ import { System } from "../../core/system";
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
-import { getAbsoluteWindowPosition, virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
+import { virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
 import { clearPresentedClientRect, setPresentedClientRect } from "../../backends/webgpu/shared/present-geometry";
 import { activateTopLevelWindow } from "../../modules/user32/activation-messages";
 
@@ -240,7 +240,17 @@ export function publishPresentedClient(hwnd: number): void {
  *  the desktop-sized image GetFrontBuffer returns. Null for a window we never tracked. */
 export function deviceWindowClientOrigin(hwnd: number): { x: number; y: number } | null {
     const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
-    return win ? getAbsoluteWindowPosition(win) : null;
+    if (!win) return null;
+    let x = win.x, y = win.y;
+    let child = win;
+    for (let depth = 0; depth < MAX_PARENT_DEPTH && (child.style & WS_CHILD) !== 0 && child.parent; depth++) {
+        const parent = sharedWindows.get(child.parent);
+        if (!parent) break;
+        x += parent.x;
+        y += parent.y;
+        child = parent;
+    }
+    return { x, y };
 }
 
 /**

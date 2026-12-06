@@ -1,4 +1,3 @@
-import { CaptureRefusal } from "../../../src/worker/savestate/object-codecs";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { D3D9Device } from "../../../src/worker/backends/webgpu/d3d9/d3d9-device";
 import { D3D9StateTracker } from "../../../src/worker/backends/webgpu/d3d9/d3d9-state-tracker";
@@ -318,7 +317,7 @@ export function defineD3D9MainSuite(split = false): void {
             const unnoticed: string[] = [];
             for (const key of saved) {
                 const undo = DEVICE_MUTATIONS[key]!(r, scene);
-                const changed = await capture(r).then(c => bytes(c.saved) !== base, (e: unknown) => e instanceof CaptureRefusal);
+                const changed = bytes((await capture(r)).saved) !== base;
                 undo();
                 if (!changed) unnoticed.push(key);
             }
@@ -460,6 +459,7 @@ export function defineD3D9MainSuite(split = false): void {
             expect(saved.contract.privateData.length).toBe(1);
             expect(saved.validators.length).toBe(1);
             expect(saved.queries.length).toBe(2);
+            expect(saved.surfaces.some((s: any) => s.ptr === extras.depth && s.kind === "depth")).toBe(true);
         });
 
         test("what the guest reads back about them is unchanged", async () => {
@@ -478,6 +478,7 @@ export function defineD3D9MainSuite(split = false): void {
                 await put("chainParams", "IDirect3DSwapChain9_GetPresentParameters", 56, extras.chain, ANS);
                 await put("plainDesc", "IDirect3DSurface9_GetDesc", 32, extras.plain, ANS);
                 await put("rtDesc", "IDirect3DSurface9_GetDesc", 32, extras.renderTarget, ANS);
+                await put("depthDesc", "IDirect3DSurface9_GetDesc", 32, extras.depth, ANS);
                 await put("backDesc", "IDirect3DSurface9_GetDesc", 32, extras.backBuffer, ANS);
                 await put("volLevel", "IDirect3DVolume9_GetDesc", 28, extras.volumeLevel, ANS);
                 await put("lod", "IDirect3DTexture9_GetLOD", 0, scene.tex);

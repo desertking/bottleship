@@ -13,6 +13,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { scanCString, scanWString, findString } from './crt-string-scan';
 import type { Vc6LocaleSnapshot } from "./crt-cpp-locale-vc6";
 import { System } from "../core/system";
+import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import { shutdownProcess } from "./kernel32/process/process";
 import { exports as fileIo } from "./kernel32/file-io";
 import { VfsFileHandle, type VirtualFileSystem } from "../runtime/filesystem/vfs";
@@ -90,6 +91,7 @@ export const MSVCRT_BOOT_ADDRESSES = [
     'commodeAddr', 'acmdlnAddr', 'arg0Addr', 'argvVectorAddr', 'argcAddr', 'argvPtrVarAddr', 'dosErrnoAddr', 'mbctypeAddr',
     'ehPrologAddr', 'environVarAddr', 'iobAddr', 'pioinfoAddr', 'badioinfoAddr', 'lcCodepageAddr', 'osVerVarsAddr',
     'acmdlnVarAddr', 'adjustFdivAddr', 'encodedNullAddr', 'hugeValAddr', 'qsortCodeAddr', 'bsearchCodeAddr',
+    'sysErrlistAddr', 'sysNerrAddr',
 ] as const;
 
 export const MSVCRT_FIELDS = {
@@ -100,11 +102,11 @@ export const MSVCRT_FIELDS = {
     envpVectorAddr: 'save', environVarAddr: 'derive', crtEnvironment: 'save', iobAddr: 'derive', tmpnamBuf: 'save', pioinfoAddr: 'derive',
     badioinfoAddr: 'derive', lcCodepageAddr: 'derive', osVerVarsAddr: 'derive', appType: 'save', userMathErrHandler: 'save',
     newHandlerPtr: 'save', newMode: 'save', strerrorBuf: 'save', timezoneState: 'derive', temporaryFiles: 'transient', crtDbgFlag: 'save',
-    controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'transient',
+    controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'save',
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
-    encodedNullAddr: 'derive', hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
-    localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'transient', nextFilePtr: 'save', useRealFileStructs: 'save',
-    stringState: 'host', vc9AbiState: 'host',
+    encodedNullAddr: 'derive', hugeValAddr: 'derive', sysErrlistAddr: 'derive', sysNerrAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
+    localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
+    stringState: 'host', vc9AbiState: 'host', fileMutexes: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface MsvcrtState {
@@ -134,6 +136,16 @@ export interface MsvcrtState {
     cvtBuffers: Array<[number, number]>;
     vc9Io: Vc9IoStatics;
     bootAddresses: Array<[string, number]>;
+    files: Array<[number, SavedCrtFile]>;
+    streams: Array<[number, SavedCrtStream]>;
+    fileMutexes?: Array<[number, number]>;
+}
+
+export interface SavedCrtFile { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }
+
+export interface SavedCrtStream {
+    fd: number; ungetChar: number; ungetWide: number | null; wideRead: boolean; text: boolean; eof: boolean; err: boolean;
+    structPtr: number | null; bufPtr: number | null;
 }
 
 export const MSVCRT_SCHEMA = {
@@ -150,8 +162,10 @@ export const MSVCRT_SCHEMA = {
         newMode: true, strerrorBuf: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
         fdNext: true, crtAllocations: true, localeAddr: true, currentLocale: true, lconvAddr: true, nextFilePtr: true,
         useRealFileStructs: true, environment: true, strtok: true, umask: true, time: true, cvtBuffers: true, vc9Io: true,
-        bootAddresses: true,
+        bootAddresses: true, files: true, streams: true, fileMutexes: true,
     }),
+    file: stateKeys<SavedCrtFile>({ path: true, position: true, access: true, source: true, sequential: true }),
+    stream: stateKeys<SavedCrtStream>({ fd: true, ungetChar: true, ungetWide: true, wideRead: true, text: true, eof: true, err: true, structPtr: true, bufPtr: true }),
 };
 
 export class Msvcrt implements IModule {
@@ -288,6 +302,8 @@ export class Msvcrt implements IModule {
     private acmdlnVarAddr = 0;   // 4-byte pointer-to-string: *acmdlnVarAddr → acmdlnAddr (string data)
     private adjustFdivAddr = 0;  // 4-byte int variable (value 0 = no FDIV bug)
     private encodedNullAddr = 0; // VC9 _encoded_null DATA export (encoded NULL pointer cookie)
+    private sysErrlistAddr = 0;  // _sys_errlist DATA export (char*[44])
+    private sysNerrAddr = 0;     // _sys_nerr DATA export (int)
     private hugeValAddr = 0;     // _HUGE DATA export (8-byte double, DBL_MAX)
     private qsortCodeAddr = 0;
     private bsearchCodeAddr = 0;
@@ -296,10 +312,17 @@ export class Msvcrt implements IModule {
     private vc9AbiState: Vc9AbiState | null = null;
 
     captureSavestate(): MsvcrtState {
-        if (this.fds.size > 0 || this.fileStreams.size > 0) {
-            const open = [...this.fds.values()].map(h => h.path).filter(Boolean);
-            throw new Error(`msvcrt: ${Math.max(this.fds.size, this.fileStreams.size)} open file(s) are not part of a v1 savestate${open.length ? ` (${open.slice(0, 3).join(', ')})` : ''}`);
+        for (const [token, st] of this.fileStreams) {
+            if (this.fds.get(st.fd) !== st.handle) throw new Error(`msvcrt: FILE 0x${token.toString(16)} does not use the handle of its descriptor`);
         }
+        const files: Array<[number, SavedCrtFile]> = [...this.fds].map(([fd, h]) => {
+            if (h.kind !== 'file') throw new Error(`msvcrt: descriptor ${fd} is not a file`);
+            return [fd, { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false }];
+        });
+        const streams: Array<[number, SavedCrtStream]> = [...this.fileStreams].map(([token, st]) => [token, {
+            fd: st.fd, ungetChar: st.ungetChar, ungetWide: st.ungetWide ?? null, wideRead: st.wideRead ?? false, text: st.text,
+            eof: st.eof, err: st.err, structPtr: st.structPtr ?? null, bufPtr: st.bufPtr ?? null,
+        }]);
         if (this.temporaryFiles.size > 0) throw new Error('msvcrt: a tmpfile() stream is open');
         if (this.fdHandles.size > 0 || this.handleFds.size > 0) throw new Error('msvcrt: a file descriptor is bound to a Win32 handle');
         if (openFindHandleCount() > 0) throw new Error('msvcrt: a _findfirst search is open');
@@ -334,6 +357,9 @@ export class Msvcrt implements IModule {
             cvtBuffers: captureCrtConvStatics(),
             vc9Io: captureVc9IoStatics(),
             bootAddresses: this.bootAddresses(),
+            files,
+            streams,
+            fileMutexes: [...(this.fileMutexes ?? [])],
         };
     }
 
@@ -363,6 +389,7 @@ export class Msvcrt implements IModule {
         this.fdHandles.clear();
         this.handleFds.clear();
         this.fileStreams.clear();
+        this.fileMutexes = new Map(s.fileMutexes ?? []);
         this.temporaryFiles.clear();
         this.crtAllocations.clear();
         for (let i = 0; i + 1 < s.crtAllocations.length; i += 2) this.crtAllocations.set(s.crtAllocations[i]!, s.crtAllocations[i + 1]!);
@@ -377,6 +404,21 @@ export class Msvcrt implements IModule {
         restoreCrtTimeStatics(s.time);
         restoreCrtConvStatics(s.cvtBuffers);
         restoreVc9IoStatics(s.vc9Io);
+        for (const [fd, f] of s.files) {
+            const handle: VfsFileHandle = { kind: 'file', path: f.path, position: f.position, access: f.access, source: f.source };
+            if (f.sequential) handle.sequentialFlag = true;
+            this.fds.set(fd, handle);
+        }
+        for (const [token, st] of s.streams) {
+            const handle = this.fds.get(st.fd);
+            if (!handle) throw new Error(`msvcrt: FILE 0x${token.toString(16)} names descriptor ${st.fd}, which the snapshot does not hold`);
+            const stream: MsvcrtFileStream = { fd: st.fd, handle, ungetChar: st.ungetChar, text: st.text, eof: st.eof, err: st.err };
+            if (st.ungetWide !== null) stream.ungetWide = st.ungetWide;
+            if (st.wideRead) stream.wideRead = true;
+            if (st.structPtr !== null) stream.structPtr = st.structPtr;
+            if (st.bufPtr !== null) stream.bufPtr = st.bufPtr;
+            this.fileStreams.set(token, stream);
+        }
     }
 
     private bootAddresses(): Array<[string, number]> {
@@ -388,7 +430,13 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 1, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 4, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            migrations: {
+                3: {
+                    schemaHash: '390386ea6bb9e328',
+                    migrate: saved => ({ ...(saved as Record<string, SaveValue>), fileMutexes: [] }),
+                },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
@@ -426,6 +474,10 @@ export class Msvcrt implements IModule {
         exports["memset"] = (ctx, mem, args) => this.memset(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memcpy"] = (ctx, mem, args) => this.memcpy(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memmove"] = (ctx, mem, args) => this.memmove(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+        exports["_swab"] = (_ctx, _mem, args) => {
+            const [src = 0, dest = 0, count = 0] = args;
+            return this.swab(src, dest, count | 0);
+        };
 
         exports["strlen"] = (ctx, mem, args) => this.strlen(args[0] ?? 0);
         exports["strcpy"] = (ctx, mem, args) => this.strcpy(args[0] ?? 0, args[1] ?? 0);
@@ -629,6 +681,7 @@ export class Msvcrt implements IModule {
         registerCrtConvExports(exports, {
             process: this.process,
             readCString: (p, max) => this.readCString(p, max),
+            readFloatCString: p => this.readFloatCString(p),
             readWString: (p, max) => this.readWString(p, max),
             writeCString: (p, v) => this.writeCString(p, v),
             writeUint16: (addr, value) => this.writeUint16(addr, value),
@@ -989,9 +1042,31 @@ export class Msvcrt implements IModule {
         });
         registerVc9SetjmpExports(exports, { process: this.process });
         registerLegacyCrtStringExports(exports);
+        exports["_lock_file"] = (ctx, _mem, args) => {
+            const filePtr = args[0] >>> 0;
+            if (!this.fileStreams.has(filePtr) && this.stdStreamIndex(filePtr) < 0) return 0;
+            const scheduler = System.getInstance().scheduler;
+            const locks = this.fileMutexes ??= new Map();
+            let mutex = locks.get(filePtr);
+            if (!mutex) {
+                mutex = scheduler.createMutex(false);
+                if (!mutex) return 0;
+                locks.set(filePtr, mutex);
+            }
+            const ret = Mem.readUint32(ctx.esp);
+            if (ret === null) return 0;
+            const result = scheduler.waitForSingleObjectWithContext(mutex, 0xffffffff, ret, ctx.esp + 4, ctx);
+            return result === WAIT_BLOCKED_NO_SWITCH ? { value: 0, blockedNoSwitch: true } : 0;
+        };
+        exports["_unlock_file"] = (_ctx, _mem, args) => {
+            const mutex = this.fileMutexes?.get(args[0] >>> 0);
+            if (mutex) System.getInstance().scheduler.releaseMutex(mutex);
+            return 0;
+        };
     }
 
     reset(): void {
+        this.fileMutexes?.clear();
         this.randSeed = 1;
         this.newHandlerPtr = 0;
         this.newMode = 0;
@@ -1057,6 +1132,8 @@ export class Msvcrt implements IModule {
         this.acmdlnVarAddr = 0;
         this.adjustFdivAddr = 0;
         this.hugeValAddr = 0;
+        this.sysErrlistAddr = 0;
+        this.sysNerrAddr = 0;
         this.qsortCodeAddr = 0;
         this.bsearchCodeAddr = 0;
         this.localeAddr = 0;
@@ -1291,6 +1368,20 @@ export class Msvcrt implements IModule {
             Mem.writeUint32(this.hugeValAddr + 4, 0x7ff00000);
         }
         tg.registerDataExport("msvcrt", "_HUGE", this.hugeValAddr);
+
+        if (this.sysErrlistAddr === 0) {
+            const messages = Msvcrt.SYS_ERRLIST;
+            this.sysErrlistAddr = this.process.memory.alloc(messages.length * 4, "THUNK_DATA", "rw");
+            messages.forEach((msg, i) => {
+                const str = this.process.memory.alloc(msg.length + 1, "THUNK_DATA", "rw");
+                this.writeCString(str, msg);
+                Mem.writeUint32(this.sysErrlistAddr + i * 4, str);
+            });
+            this.sysNerrAddr = this.process.memory.alloc(4, "THUNK_DATA", "rw");
+            Mem.writeUint32(this.sysNerrAddr, messages.length - 1);
+        }
+        tg.registerDataExport("msvcrt", "_sys_errlist", this.sysErrlistAddr);
+        tg.registerDataExport("msvcrt", "_sys_nerr", this.sysNerrAddr);
         tg.registerDataExport("msvcrt", "_timezone", this.timezoneState!.timezone);
         tg.registerDataExport("msvcrt", "_daylight", this.timezoneState!.daylight);
         tg.registerDataExport("msvcrt", "_dstbias", this.timezoneState!.dstbias);
@@ -1427,6 +1518,54 @@ export class Msvcrt implements IModule {
         const cp = EmulatorConfig.getInstance().ansiCodePage;
         return Msvcrt.DBCS_CODE_PAGES.has(cp) ? cp : 0;
     }
+
+    /** msvcrt's sys_errlist: _sys_nerr entries plus the trailing "Unknown error" (index _sys_nerr). */
+    private static readonly SYS_ERRLIST: readonly string[] = [
+        "No error",
+        "Operation not permitted",
+        "No such file or directory",
+        "No such process",
+        "Interrupted function call",
+        "Input/output error",
+        "No such device or address",
+        "Arg list too long",
+        "Exec format error",
+        "Bad file descriptor",
+        "No child processes",
+        "Resource temporarily unavailable",
+        "Not enough space",
+        "Permission denied",
+        "Bad address",
+        "Unknown error",
+        "Resource device",
+        "File exists",
+        "Improper link",
+        "No such device",
+        "Not a directory",
+        "Is a directory",
+        "Invalid argument",
+        "Too many open files in system",
+        "Too many open files",
+        "Inappropriate I/O control operation",
+        "Unknown error",
+        "File too large",
+        "No space left on device",
+        "Invalid seek",
+        "Read-only file system",
+        "Too many links",
+        "Broken pipe",
+        "Domain error",
+        "Result too large",
+        "Unknown error",
+        "Resource deadlock avoided",
+        "Unknown error",
+        "Filename too long",
+        "No locks available",
+        "Function not implemented",
+        "Directory not empty",
+        "Illegal byte sequence",
+        "Unknown error",
+    ];
 
     private strerrorMessage(errnoVal: number): string {
         switch (errnoVal) {
@@ -1878,6 +2017,20 @@ export class Msvcrt implements IModule {
         return dest >>> 0;
     }
 
+    private swab(src: number, dest: number, count: number): number {
+        if (!src || !dest || count < 0) {
+            this.setErrno(22);
+            return 0;
+        }
+        for (let offset = 0; offset + 1 < count; offset += 2) {
+            const pair = Mem.readUint16(src + offset);
+            if (pair === null || !Mem.writeUint16(dest + offset, (pair >>> 8) | ((pair & 0xff) << 8))) {
+                break;
+            }
+        }
+        return 0;
+    }
+
     private strlen(ptr: number): number {
         if (!ptr) return 0;
         return scanCString(ptr).length;
@@ -1906,9 +2059,8 @@ export class Msvcrt implements IModule {
     }
 
     private strcat(dest: number, src: number): number {
-        const destLen = this.strlen(dest);
-        const value = this.readCString(src, 0x100000);
-        this.writeCString(dest + destLen, value);
+        if (!dest || !src) return dest >>> 0;
+        Mem.memmove(dest + this.strlen(dest), src, this.strlen(src) + 1);
         return dest >>> 0;
     }
 
@@ -2188,7 +2340,12 @@ export class Msvcrt implements IModule {
     private write(fd: number, buffer: number, count: number): number {
         const size = count >>> 0;
         if (fd === 1 || fd === 2) {
-            const bytes = Mem.readBytes(buffer, size) ?? new Uint8Array();
+            if (!size) return 0;
+            const bytes = Mem.readBytes(buffer, size);
+            if (!bytes) {
+                this.setErrno(14);
+                return -1;
+            }
             const text = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(asBufferSource(bytes));
             Logger.info(LogCategory.SYSTEM, `[CRT] ${text.trimEnd()}`);
             return size;
@@ -2348,6 +2505,13 @@ export class Msvcrt implements IModule {
             `${(pfend - pfbegin) >>> 2} entries, ${constructors.length} non-null`);
 
         return invokeGuestVoidChain(this.process, constructors, "_initterm");
+    }
+
+    private readFloatCString(ptr: number): string {
+        if (!ptr) return "";
+        const bytes = Mem.tryReadCStringBytes(ptr, 256);
+        if (!bytes) return this.readCString(ptr, 256);
+        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(asBufferSource(bytes));
     }
 
     private readCString(ptr: number, maxLen: number): string {
@@ -3071,6 +3235,7 @@ export class Msvcrt implements IModule {
     // and store a mapping. Real FILE structs aren't needed since apps only pass
     // the pointer back to us.
     private fileStreams: Map<number, MsvcrtFileStream> = new Map();
+    private fileMutexes?: Map<number, number>;
     private nextFilePtr = 0x70000000; // pseudo-pointer space for FILE*
     /**
      * When true, fopen hands out a REAL zeroed guest FILE struct instead of the
@@ -3176,10 +3341,16 @@ export class Msvcrt implements IModule {
             // pointer and the new stream is about to be re-homed onto it.
             if (existing.bufPtr) { try { this.free(existing.bufPtr); } catch { /* best-effort */ } }
         }
-        if (!path || !mode) return 0;
+        if (!path || !mode) {
+            this.closeFileMutex(filePtr);
+            return 0;
+        }
 
         const fresh = this.fopenPath(path, mode);
-        if (!fresh) return 0;
+        if (!fresh) {
+            this.closeFileMutex(filePtr);
+            return 0;
+        }
         const stream = this.fileStreams.get(fresh);
         if (!stream) return 0;
         // Re-home the new stream onto the caller's FILE*, then drop the placeholder the
@@ -3314,6 +3485,7 @@ export class Msvcrt implements IModule {
         if (!stream) return -1;
         const handleClosed = this.dropFd(stream.fd);
         this.fileStreams.delete(filePtr);
+        this.closeFileMutex(filePtr);
         if (stream.bufPtr) { try { this.free(stream.bufPtr); } catch { /* best-effort */ } }
         if (stream.structPtr) { try { this.free(stream.structPtr); } catch { /* best-effort */ } }
         if (this.temporaryFiles.get(stream.handle.path)?.owner === stream) {
@@ -3328,6 +3500,16 @@ export class Msvcrt implements IModule {
         }
         if (!handleClosed) { this.setErrno(9); return -1; }
         return 0;
+    }
+
+    private closeFileMutex(filePtr: number): void {
+        const locks = this.fileMutexes;
+        if (!locks) return;
+        const handle = locks.get(filePtr);
+        if (!handle) return;
+        locks.delete(filePtr);
+        const system = System.getInstance();
+        system.scheduler.syncObjects.closeMutex(handle);
     }
 
     /** tmpfile: a new binary update stream on a unique file, deleted when it is closed. */
@@ -3572,13 +3754,16 @@ export class Msvcrt implements IModule {
     }
 
     private fwrite(bufPtr: number, size: number, count: number, filePtr: number): number | Promise<ThunkResult> {
-        const stream = this.fileStreams.get(filePtr);
-        if (!stream) return 0;
-        this.flushGetcBuffer(filePtr, stream.handle);
         const elemSize = size >>> 0;
         const numElems = count >>> 0;
         const totalBytes = elemSize * numElems;
-        if (totalBytes === 0 || elemSize === 0) return 0;
+        if (totalBytes === 0 || totalBytes > 0xffffffff) return 0;
+        const stream = this.fileStreams.get(filePtr);
+        if (!stream) {
+            const fd = this.stdStreamIndex(filePtr);
+            return fd > 0 ? Math.max(0, Math.floor(this.write(fd, bufPtr, totalBytes) / elemSize)) : 0;
+        }
+        this.flushGetcBuffer(filePtr, stream.handle);
         const data = Mem.readBytes(bufPtr, totalBytes);
         if (!data) { stream.err = true; return 0; }
         // Note: bytes go out verbatim even in text mode (no LF→CRLF expansion),

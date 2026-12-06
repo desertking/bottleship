@@ -103,3 +103,20 @@ describe("initial GL viewport and scissor box", () => {
         expect(h.viewport()).toEqual([0, 0, 800, 600]);
     });
 });
+
+test("repeating an explicit viewport appends only once until the stream is flushed", () => {
+    const { ctx, call, viewport } = makeHarness({ [WINDOW_DC]: { width: 800, height: 600 } });
+    call("glViewport", 0, 0, 640, 480);
+    expect(ctx.viewportFromGuest).toBe(true);
+    expect(ctx.commands.count).toBe(1);
+    call("glViewport", 0, 0, 640, 480);
+    expect(ctx.commands.count).toBe(1);
+    ctx.commands.reset();
+    call("glViewport", 0, 0, 640, 480);
+    expect(ctx.commands.count).toBe(1);
+    call("glViewport", 0, 0, 640, 480);
+    expect(ctx.commands.count).toBe(1);
+    call("glViewport", 7, 9, 320, 240);
+    expect(ctx.commands.count).toBe(2);
+    expect(viewport()).toEqual([7, 9, 320, 240]);
+});

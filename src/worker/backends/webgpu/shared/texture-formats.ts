@@ -349,6 +349,7 @@ export function d3dFormatToSurfaceFormat(fmt: number): SurfaceFormat {
         case D3DFMT_A4L4:
             return { flags: DDPF_ALPHAPIXELS, bpp: 8, rMask: 0, gMask: 0, bMask: 0, aMask: 0xF0 };
         case D3DFMT_V8U8:
+        case D3DFMT_CxV8U8:
         case D3DFMT_L6V5U5:
             return { flags: 0, bpp: 16, rMask: 0, gMask: 0, bMask: 0, aMask: 0 };
         case D3DFMT_X8L8V8U8:
@@ -416,6 +417,7 @@ export function d3dFormatBpp(fmt: number): number {
         case D3DFMT_A8P8:
         case D3DFMT_L16:
         case D3DFMT_V8U8:
+        case D3DFMT_CxV8U8:
         case D3DFMT_L6V5U5:
             return 16;
         case D3DFMT_R3G3B2:
@@ -783,6 +785,24 @@ function decodePackedD3DTextureToRgba8(
             }
             return true;
 
+        case D3DFMT_CxV8U8: {
+            const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
+            for (let y = 0; y < height; y++) {
+                let offset = srcPtr + y * pitch;
+                for (let x = 0; x < width; x++, offset += 2) {
+                    const u = view.getInt8(offset);
+                    const v = view.getInt8(offset + 1);
+                    const z = Math.sqrt(Math.max(0, 1 - (u * u + v * v) / (127 * 127)));
+                    // Convert the signed normal to an unsigned color representation.
+                    out[dst++] = u + 128;
+                    out[dst++] = v + 128;
+                    out[dst++] = Math.round(z * 127 + 128);
+                    out[dst++] = 255;
+                }
+            }
+            return true;
+        }
+
         case D3DFMT_L6V5U5: {
             const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
             for (let y = 0; y < height; y++) {
@@ -932,7 +952,7 @@ export function decodeD3DTextureToRgba8(
 
     if (format === D3DFMT_A8 || format === D3DFMT_A8L8 || format === D3DFMT_A4L4 ||
         format === D3DFMT_A8P8 || format === D3DFMT_A16B16G16R16 || format === D3DFMT_L16 ||
-        format === D3DFMT_V8U8 || format === D3DFMT_L6V5U5 || format === D3DFMT_X8L8V8U8 ||
+        format === D3DFMT_V8U8 || format === D3DFMT_CxV8U8 || format === D3DFMT_L6V5U5 || format === D3DFMT_X8L8V8U8 ||
         format === D3DFMT_Q8W8V8U8 || format === D3DFMT_V16U16 || format === D3DFMT_Q16W16V16U16 ||
         format === D3DFMT_W11V11U10 ||
         format === D3DFMT_A2W10V10U10) {

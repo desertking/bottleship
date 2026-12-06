@@ -724,6 +724,15 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         17 => float_to_integer(guest),
         40 => absolute_double(guest),
+        46 | 47 => {
+            let address = guest.arg(0)?;
+            if address == 0 {
+                return Some(0);
+            }
+            let width = if id == 46 { 1 } else { 2 };
+            let unit = guest.unit(address, width)?;
+            Some(if unit == 0 { address } else { address + width })
+        }
         51 | 58 => {
             let start = guest.arg(0)?;
             if start == 0 {
@@ -850,7 +859,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         76 => atoi(guest),
         68 => wcsncpy(guest),
-        70 | 71 => heap_slab::dispatch(guest, page, id == 70),
+        70 | 71 | 87 | 88 => heap_slab::dispatch(guest, page, id),
         72 | 80 | 81 => synchronization_mirror(guest, page, id),
         73 => {
             let tid = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
@@ -900,6 +909,8 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         128 => eagl_shader_constants(guest),
         129..=131 => eagl_apply::dispatch_apply(guest, id),
         132 => eagl_token::dispatch(guest, page),
+        135 => Some(gm8_find_name(guest).unwrap_or(0xfffffffe)),
+        136 => Some(gm8_unscaled_overlap(guest).unwrap_or(u32::MAX)),
         _ => None,
     }
 }
@@ -911,7 +922,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=86 | 128..=132) as u32
+    matches!(id, 1 | 3..=17 | 40 | 46 | 47 | 51..=68 | 70..=88 | 128..=132 | 135..=136) as u32
 }
 
 #[no_mangle]
@@ -999,9 +1010,153 @@ unsafe fn record_success(page: u32, handler: u8, regs: u32, eax: u32) {
     put_u32(page + OFF_HC_CALL_COUNT, u32_at(page + OFF_HC_CALL_COUNT).wrapping_add(1));
 }
 
+/// GM8's Delphi string-table search, called after the runner retained the
+/// query and installed its SEH frame. The runner still finalizes both.
+unsafe fn gm8_find_name(guest: Guest) -> Option<u32> {
+    const MAX_BYTES: u32 = 1 << 20;
+    let count = guest.read32(guest.arg(0)?)? as i32;
+    if count == i32::MIN || count > 0x10000 {
+        return None;
+    }
+    if count <= 0 {
+        return Some(u32::MAX);
+    }
+    let flags = guest.read32(guest.arg(1)?)?;
+    let entries = guest.read32(guest.arg(2)?)?;
+    let query = guest.arg(3)?;
+    let count = count as u32;
+    if !guest.span(flags, count * 4, false) || !guest.span(entries, count * 4, false) {
+        return None;
+    }
+    let mut query_length = None;
+    let mut remaining = MAX_BYTES;
+    for index in 0..count {
+        if u32_at(flags + 4 * index) == 0 {
+            continue;
+        }
+        let candidate = u32_at(entries + 4 * index);
+        if candidate == query {
+            return Some(index);
+        }
+        let query_len = match query_length {
+            Some(len) => len,
+            None => {
+                let len = if query == 0 { 0 } else { guest.read32(query.checked_sub(4)?)? };
+                query_length = Some(len);
+                len
+            }
+        };
+        let len = if candidate == 0 { 0 } else { guest.read32(candidate.checked_sub(4)?)? };
+        if len > MAX_BYTES || query_len > MAX_BYTES {
+            return None;
+        }
+        // Delphi compares whole dwords, including a partial tail.
+        let span = (len.min(query_len) + 3) & !3;
+        remaining = remaining.checked_sub(span)?;
+        if !guest.span(candidate, span, false) || !guest.span(query, span, false) {
+            return None;
+        }
+        if len != query_len {
+            continue;
+        }
+        if len == 0 {
+            return Some(index);
+        }
+        let candidate_bytes = core::slice::from_raw_parts(candidate as *const u8, len as usize);
+        let query_bytes = core::slice::from_raw_parts(query as *const u8, len as usize);
+        if candidate_bytes == query_bytes {
+            return Some(index);
+        }
+    }
+    Some(u32::MAX)
+}
+
+/// The runner has already intersected rectangles and evaluated the original
+/// x87 scale/angle checks. Accelerate only the unscaled column scan.
+unsafe fn gm8_unscaled_overlap(guest: Guest) -> Option<u32> {
+    struct Mask {
+        x: i64,
+        y: i64,
+        width: i64,
+        height: i64,
+        columns: u32,
+    }
+    let frame = guest.arg(0)?;
+    let first = guest.arg(1)?;
+    let left = guest.arg(2)? as i32;
+    if !guest.span(frame.checked_sub(0x3c)?, 0x98, false) {
+        return None;
+    }
+    let int = |off| u32_at(frame.wrapping_add(off as u32)) as i32;
+    let scale = |off| read_unaligned((frame + off) as *const f64);
+    if [0x48, 0x18, 0x40, 0x10].iter().any(|&off| scale(off) != 1.0)
+        || scale(0x38) != 0.0 || scale(0x08) != 0.0 {
+        return None;
+    }
+    let top = int(-0x10);
+    let rows = i64::from(int(-0x14)) - i64::from(top) + 1;
+    let columns = i64::from(int(-0x3c));
+    if !(1..=4096).contains(&columns) || !(1..=4096).contains(&rows)
+        || !(32..=(1 << 20)).contains(&(columns * rows)) {
+        return None;
+    }
+    let mask_at = |address: u32, x, y, ox, oy| {
+        if !guest.span(address, 16, false) {
+            return None;
+        }
+        let width = i64::from(u32_at(address + 4) as i32);
+        let height = i64::from(u32_at(address + 8) as i32);
+        let x = i64::from(left.wrapping_sub(x).wrapping_add(ox));
+        let y = i64::from(top.wrapping_sub(y).wrapping_add(oy));
+        if x + columns - 1 > i64::from(i32::MAX) || y + rows - 1 > i64::from(i32::MAX)
+            || !(0..=0x10000).contains(&width) || !(0..=0x10000).contains(&height) {
+            return None;
+        }
+        Some(Mask { x, y, width, height, columns: u32_at(address + 12) })
+    };
+    let a = mask_at(first, int(-4), int(0x58), int(0x54), int(0x50))?;
+    let b = mask_at(int(0x34) as u32, int(0x2c), int(0x28), int(0x24), int(0x20))?;
+    let start_y = 0.max(-a.y).max(-b.y);
+    let length = rows.min(a.height - a.y).min(b.height - b.y) - start_y;
+    if length <= 0 {
+        return None;
+    }
+    let a_start = 0.max(-a.y);
+    let a_length = (rows.min(a.height - a.y) - a_start) as u32;
+    for x in 0.max(-a.x)..columns.min(a.width - a.x) {
+        let a_column = guest.read32(a.columns.checked_add(4 * (a.x + x) as u32)?)?;
+        // The original can still read mask A for columns or rows where mask B
+        // is out of bounds. Prove those reads or let it run the original scan.
+        if !guest.span(a_column.checked_add((a.y + a_start) as u32)?, a_length, false) {
+            return None;
+        }
+        if !(0..b.width).contains(&(b.x + x)) {
+            continue;
+        }
+        let pa = a_column.checked_add((a.y + start_y) as u32)?;
+        let pb = guest.read32(b.columns.checked_add(4 * (b.x + x) as u32)?)?
+            .checked_add((b.y + start_y) as u32)?;
+        if !guest.span(pb, length as u32, false) {
+            return None;
+        }
+        for y in 0..length as u32 {
+            if byte(pa + y) != 0 && byte(pb + y) != 0 {
+                return Some(1);
+            }
+        }
+    }
+    Some(0)
+}
+
 unsafe fn dispatch_handler(guest: Guest, page: u32, handler: u8) -> bool {
     if let Some(eax) = handle(guest, page, handler) {
-        record_success(page, handler, guest.regs, eax);
+        // A guarded GM8 call can return to the runner entirely in translated
+        // code. Count only completed native scans in the per-handler report.
+        if (handler == 135 && eax == 0xfffffffe) || (handler == 136 && eax == u32::MAX) {
+            put_u32(guest.regs, eax);
+        } else {
+            record_success(page, handler, guest.regs, eax);
+        }
         return true;
     }
     let counter = page + OFF_HC_HANDLER_FALLBACKS + 4 * handler as u32;

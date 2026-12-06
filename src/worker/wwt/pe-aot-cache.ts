@@ -18,32 +18,21 @@ async function cacheDirectory(): Promise<Directory | null> {
     }
 }
 
-export async function getPeAotFile(key: string, dir?: Directory): Promise<File | undefined> {
-    if (!/^[0-9a-f]{64}\.wasm$/.test(key)) return;
-    try {
-        const cache = dir ?? await cacheDirectory();
-        const file = await (await cache?.getFileHandle(key))?.getFile();
-        if (file && file.size > HEADER_BYTES && file.size <= DISK_BUDGET) return file;
-    } catch { /* Missing or unreadable cache entries are rebuilt from the PE. */ }
-}
-
-export async function decodePeAotFile(raw: Uint8Array<ArrayBuffer>): Promise<PeAotCacheEntry | undefined> {
-    if (raw.length <= HEADER_BYTES + 4 || raw.length > DISK_BUDGET) return;
-    const payload = raw.subarray(HEADER_BYTES);
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
-    if (!raw.subarray(0, HEADER_BYTES).every((b, i) => b === hash[i])) return;
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    const count = view.getUint32(0, true);
-    const wasmStart = 4 + count * 4;
-    if (count > 65_536 || wasmStart >= payload.length) return;
-    const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
-    return { bytes: payload.subarray(wasmStart), seeds };
-}
-
 async function readEntry(dir: Directory, key: string): Promise<PeAotCacheEntry | undefined> {
     try {
-        const file = await getPeAotFile(key, dir);
-        if (file) return await decodePeAotFile(new Uint8Array(await file.arrayBuffer()));
+        const file = await (await dir.getFileHandle(key)).getFile();
+        if (file.size <= HEADER_BYTES || file.size > DISK_BUDGET) return;
+        const header = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
+        const payload = new Uint8Array(await file.slice(HEADER_BYTES).arrayBuffer());
+        const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+        if (!header.every((b, i) => b === hash[i]) || payload.length <= 4) return;
+        const view = new DataView(payload.buffer);
+        const count = view.getUint32(0, true);
+        if (count === 0x6d736100) return { bytes: payload, seeds: await readSeeds(dir, key) };
+        const wasmStart = 4 + count * 4;
+        if (wasmStart >= payload.length) return;
+        const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
+        return { bytes: payload.subarray(wasmStart), seeds };
     } catch { /* Missing or unreadable cache entries are rebuilt from the PE. */ }
 }
 
@@ -61,6 +50,7 @@ async function makeRoom(dir: Directory, except: string, required: number): Promi
     for (const file of files) {
         if (total <= DISK_BUDGET) break;
         await dir.removeEntry(file.name);
+        await dir.removeEntry(file.name + ".seeds").catch(() => {});
         total -= file.size;
     }
 }
@@ -70,9 +60,19 @@ export interface PeAotCacheEntry {
     seeds: number[];
 }
 
-export async function peAotCacheKey(image: Uint8Array<ArrayBuffer>, modeKey: string): Promise<string> {
+export async function peAotKey(image: Uint8Array<ArrayBuffer>, modeKey: string): Promise<string> {
     const digest = await sha256Hex(image);
-    return await sha256Hex(new TextEncoder().encode(modeKey + "/" + digest)) + ".wasm";
+    return await sha256Hex(new TextEncoder().encode(modeKey + "/" + digest));
+}
+
+async function readSeeds(dir: Directory, key: string): Promise<number[]> {
+    try {
+        const file = await (await dir.getFileHandle(key + ".seeds")).getFile();
+        if (file.size % 4) return [];
+        return Array.from(new Uint32Array(await file.slice(0, file.size).arrayBuffer()));
+    } catch {
+        return [];
+    }
 }
 
 async function writeFile(dir: Directory, name: string, parts: BufferSource[]): Promise<void> {
@@ -87,9 +87,11 @@ async function writeFile(dir: Directory, name: string, parts: BufferSource[]): P
     }
 }
 
-export async function readPeAot(key: string): Promise<PeAotCacheEntry | null> {
+export async function readPeAot(image: Uint8Array<ArrayBuffer>, modeKey: string, key?: string): Promise<PeAotCacheEntry | null> {
     const dir = await cacheDirectory();
-    return dir ? (await readEntry(dir, key)) ?? null : null;
+    if (!dir) return null;
+    const name = (key ?? await peAotKey(image, modeKey)) + ".wasm";
+    return (await readEntry(dir, name)) ?? null;
 }
 
 export function notePeAotLookup(hit: Uint8Array<ArrayBuffer> | null): void {
@@ -107,12 +109,14 @@ export function planPeAot(cachedSeeds: readonly number[] | null, profile: readon
     return refreshInBackground ? "use-and-refresh" : "rebuild";
 }
 
-export async function writePeAot(key: string, bytes: Uint8Array<ArrayBuffer>, seeds: readonly number[] = []): Promise<void> {
+export async function writePeAot(image: Uint8Array<ArrayBuffer>, modeKey: string,
+    bytes: Uint8Array<ArrayBuffer>, seeds: readonly number[] = []): Promise<void> {
     const dir = await cacheDirectory();
     const metadataBytes = 4 + seeds.length * 4;
     const size = HEADER_BYTES + metadataBytes + bytes.length;
     if (!dir || !bytes.length || size > DISK_BUDGET) return;
     try {
+        const key = (await peAotKey(image, modeKey)) + ".wasm";
         await makeRoom(dir, key, size);
         const payload = new Uint8Array(metadataBytes + bytes.length);
         const view = new DataView(payload.buffer);
@@ -121,6 +125,7 @@ export async function writePeAot(key: string, bytes: Uint8Array<ArrayBuffer>, se
         payload.set(bytes, metadataBytes);
         const hash = await crypto.subtle.digest("SHA-256", payload);
         await writeFile(dir, key, [hash, payload]);
+        await dir.removeEntry(key + ".seeds").catch(() => {});
         stats.writes++;
         stats.bytesWritten += bytes.byteLength;
     } catch { stats.writeErrors++; }
@@ -130,11 +135,10 @@ export async function getOrBuild(
     image: Uint8Array<ArrayBuffer>, modeKey: string,
     build: () => Uint8Array<ArrayBuffer> | Promise<Uint8Array<ArrayBuffer>>,
 ): Promise<Uint8Array<ArrayBuffer>> {
-    const key = await peAotCacheKey(image, modeKey);
-    const cached = await readPeAot(key);
+    const cached = await readPeAot(image, modeKey);
     notePeAotLookup(cached?.bytes ?? null);
     if (cached) return cached.bytes;
     const bytes = await build();
-    await writePeAot(key, bytes);
+    await writePeAot(image, modeKey, bytes);
     return bytes;
 }

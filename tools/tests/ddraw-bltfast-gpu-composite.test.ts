@@ -10,7 +10,7 @@
 import { describe, expect, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { DirectDrawSurfaceObject } from "../../src/worker/modules/ddraw/com-objects";
-import { DDBLTFAST_SRCCOLORKEY } from "../../src/worker/modules/ddraw/constants";
+import { DDBLTFAST_SRCCOLORKEY, DDSCAPS_BACKBUFFER } from "../../src/worker/modules/ddraw/constants";
 import { createSurfaceBltFlipExports } from "../../src/worker/modules/ddraw/surface-blt-flip";
 import { setAuthorityCpu, setAuthorityGpu, surfaceSyncManager } from "../../src/worker/modules/ddraw/surface-sync";
 
@@ -59,10 +59,12 @@ function setup(opts: { sourceHasTexture?: boolean } = {}) {
             syncSurfaceToMemory: () => { calls.push("download"); return Promise.resolve(); },
             blitWithColorKey(s: unknown, d: unknown, sr: any, dr: any, key: unknown) {
                 expect([s, d, key]).toEqual([src, dst, KEY]);
+                setAuthorityGpu(dst);
                 calls.push(`gpu keyed ${rect(sr)} -> ${rect(dr)}`);
             },
             blitWithShaderCopy(s: unknown, d: unknown, sr: any, dr: any) {
                 expect([s, d]).toEqual([src, dst]);
+                setAuthorityGpu(dst);
                 calls.push(`gpu copy ${rect(sr)} -> ${rect(dr)}`);
             },
             flush() { calls.push("flush"); },
@@ -110,6 +112,31 @@ describe("BltFast onto a surface whose pixels are on the GPU", () => {
         expect(surfaceSyncManager.needsGPUSync(dst).needed).toBe(true);
     });
 
+    test("an owned RGB565 back buffer composites keyed, clipped sprites before the first Flip", () => {
+        const { dst, src, calls, blt } = setup();
+        dst.caps = DDSCAPS_BACKBUFFER;
+        dst.mode = "CPU";
+        dst.implicitChainMember = dst.spriteBatchEligible = src.spriteBatchEligible = true;
+        setAuthorityCpu(dst);
+
+        expect(blt(WIDTH - 2, HEIGHT - 1, DDBLTFAST_SRCCOLORKEY)).toBe(DD_OK);
+        expect(calls).toEqual([`gpu keyed 0,0,2,1 -> ${WIDTH - 2},${HEIGHT - 1},${WIDTH},${HEIGHT}`]);
+        expect(surfaceSyncManager.needsCPUSync(dst).needed).toBe(true);
+    });
+
+    test("an atlas with escaped guest memory stays on the CPU", () => {
+        const { dst, src, calls, blt, dstPixel } = setup();
+        dst.caps = DDSCAPS_BACKBUFFER;
+        dst.mode = "CPU";
+        dst.implicitChainMember = dst.spriteBatchEligible = true;
+        src.spriteBatchEligible = false;
+        setAuthorityCpu(dst);
+
+        expect(blt(3, 3, DDBLTFAST_SRCCOLORKEY)).toBe(DD_OK);
+        expect(calls).toEqual([]);
+        expect(dstPixel(4, 3)).toBe(0xffff);
+    });
+
     test("a destination that is not a GPU render target falls back to the download", async () => {
         const { dst, calls, blt, dstPixel } = setup();
         setAuthorityGpu(dst);
@@ -121,7 +148,7 @@ describe("BltFast onto a surface whose pixels are on the GPU", () => {
 });
 
 describe("Blt between two GPU render targets of one format", () => {
-    test("the plain copy records into an encoder of its own, so the executor's work is submitted first", () => {
+    test("the plain copy is queued on the shared executor", () => {
         const mem = new Uint8Array(0x10000);
         Mem.bind(() => mem);
         const calls: string[] = [];
@@ -133,14 +160,8 @@ describe("Blt between two GPU render targets of one format", () => {
         const dst = state(DST_PIXELS), src = state(SRC_PIXELS);
         setAuthorityGpu(dst);
         setAuthorityGpu(src);
-        const device = {
-            createCommandEncoder: () => ({
-                copyTextureToTexture: () => { calls.push("copy"); },
-                finish: () => ({}),
-            }),
-        };
         const context: any = {
-            backend: { getDevice: () => device, getQueue: () => ({ submit: () => { calls.push("submit"); } }) },
+            backend: { getDevice: () => ({}) },
             surfaces: {},
             resourceProvider: {
                 getComObjectByAddress: (addr: number) => (addr === DST ? surfaceObject(dst) : addr === SRC ? surfaceObject(src) : null),
@@ -149,11 +170,16 @@ describe("Blt between two GPU render targets of one format", () => {
                 syncSurfaceToMemoryFromScratch: () => false,
                 blitWithColorKey() { calls.push("keyed"); },
                 blitWithShaderCopy() { calls.push("shader copy"); },
+                copySurfaceBlt(s: unknown, d: unknown) {
+                    expect(s).toBe(src);
+                    expect(d).toBe(dst);
+                    calls.push("copy");
+                },
                 flush() { calls.push("flush"); },
             },
         };
         const blt = createSurfaceBltFlipExports(context).IDirectDrawSurface7_Blt!;
         expect(blt({ esp: 0 } as never, mem, [DST, 0, SRC, 0, 0, 0])).toBe(DD_OK);
-        expect(calls).toEqual(["flush", "copy", "submit"]);
+        expect(calls).toEqual(["copy"]);
     });
 });

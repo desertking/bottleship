@@ -21,15 +21,18 @@ import {
     hasPendingUpdate,
     getWindowUpdateBounds,
     getWindowUpdateQuads,
+    belongsToGuestDrawnDialog,
     consumeNeedsErase,
     clearWindowUpdate,
     removeWindowUpdate,
     readClientRectFromMem,
     writeClientRectToMem,
+    paintClipNeeded,
     type ClientRect,
 } from './paint-region';
 import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
 import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } from './window-drawing';
+import { applyDcOriginToExports } from '../gdi32/painting-dc-state';
 import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { registerWindowPropExports } from './window-props';
@@ -54,7 +57,7 @@ import {
     setScrollPos as setScrollBarPos,
 } from './scroll-state';
 import { isSentinelWndProc } from './dialog';
-import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
+import { applyDefaultSetText, finishSubclassedControlPaint, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
 const ERROR_CANNOT_FIND_WND_CLASS = 1407;
@@ -66,7 +69,7 @@ import {
     handleSystemControlKey,
     takePendingControlNotification,
 } from './control-interaction';
-import { ddrawOwnsScreen } from '../ddraw/gdi-visibility';
+import { ddrawOwnsScreen, isDDrawExclusiveFullscreen } from '../ddraw/gdi-visibility';
 import { paintTraceEnabled, logBeginEndPaint } from './paint-trace';
 import { repaintChildControls, applyComboBoxClosedHeight } from './controls';
 import { restampOwnedPopups } from './paint-hooks';
@@ -464,13 +467,15 @@ function restoreSeedFromAncestors(gdi: GDIContext, hdc: number, window: WindowIn
  * composite when the window is not effectively visible. Shared by ReleaseDC and the
  * held-DC flush so both apply one policy (EndPaint has its own, publish-bracketed copy).
  */
-function publishWindowDC(hWnd: number, hDC: number): boolean {
+export function publishWindowDC(hWnd: number, hDC: number): boolean {
     const gdi = System.getInstance().gdiContext;
+    const dc = gdi.hdcStates.get(hDC);
+    if (!dc?.windowBlit || (!dc.dirty && !dc.skipOverlayFlush)) return false;
     const win = getWindowByHandle(hWnd);
     // No repaintedAfterFlush here: this path restamps only the OS-owned controls, so a
     // guest-owned child's pixels would be destroyed with nothing to bring them back —
     // every child stays punched out regardless of WS_CLIPCHILDREN.
-    const exclusions = hWnd ? getChildWindowExclusions(hWnd) : [];
+    const exclusions = win?.children.length ? getChildWindowExclusions(hWnd) : undefined;
     const flushed = win && (!isEffectivelyVisible(win)
         || isWindowFullyCoveredByHigherTopLevel(win))
         ? false
@@ -510,7 +515,7 @@ export function flushHeldWindowDCs(): void {
 }
 
 /** Client-area memory DC; composited to overlay on EndPaint / ReleaseDC. */
-function createWindowClientDC(gdi: GDIContext, hWnd: number): number {
+export function createWindowClientDC(gdi: GDIContext, hWnd: number): number {
     const window = getWindowByHandle(hWnd);
     if (!window) {
         return gdi.createDC();
@@ -526,11 +531,11 @@ function createWindowClientDC(gdi: GDIContext, hWnd: number): number {
             // GetDC→BitBlt "background snapshot" (menu slide transitions) permanently
             // accumulate every page that was ever shown. Own backing first, then an
             // ancestor's, then overlay only when nothing was retained yet.
-            const seeded = shouldSeedPaintFromParent(window)
+            const seeded = !!gdi.skipsPaintSeed?.(hWnd) || (shouldSeedPaintFromParent(window)
                 ? (restoreSeedFromAncestors(gdi, hdc, window)
                     || !!gdi.seedMemoryDCFromClientBacking?.(hdc, window.handle))
                 : (!!gdi.seedMemoryDCFromClientBacking?.(hdc, window.handle)
-                    || restoreSeedFromAncestors(gdi, hdc, window));
+                    || restoreSeedFromAncestors(gdi, hdc, window)));
             if (!seeded) {
                 gdi.seedMemoryDCFromOverlay(hdc);
             }
@@ -1686,6 +1691,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         windows.delete(hWnd);
         removeWindowPlacement(hWnd);
         removeWindowUpdate(hWnd);
+        System.getInstance().inputManager.rawInput.removeWindow(hWnd);
         System.getInstance().windowManager.destroyWindow(hWnd);
         refreshHostView();
         Logger.verbose(LogCategory.USER32, `finalizeDestroy: removed window 0x${hWnd.toString(16)}`);
@@ -1701,6 +1707,12 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const lParam = args[3];
 
         Logger.verbose(LogCategory.USER32, `DefWindowProc${textWidth === 'wide' ? 'W' : 'A'}(0x${hWnd.toString(16)}, ${Msg}, 0x${wParam.toString(16)}, 0x${lParam.toString(16)})`);
+
+        if (Msg === 0x00ff) {
+            const system = System.getInstance();
+            system.inputManager.rawInput.release(lParam, hWnd, system.scheduler.getCurrentThreadId());
+            return 0;
+        }
 
         const WM_SETTEXT_DEF = 0x000C;
         const WM_GETTEXT_DEF = 0x000D;
@@ -2184,18 +2196,42 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
 
         const win = windows.get(hWnd);
         if (win && !isEffectivelyVisible(win)) return 1;
+        const system = System.getInstance();
+        const ddraw = system.ddrawContext;
+        if (win && ddraw?.gdiSurfaceVisible && isDDrawExclusiveFullscreen(ddraw)
+            && belongsToGuestDrawnDialog(win, ddraw.cooperative.hwnd)) {
+            const paint = trySuspendForSyncWindowMessage(
+                ctx, hWnd, WM_PAINT, 0, 0, 'UpdateWindow', 4, () => {
+                    if (win.isSystemControl && win.wndProcSubclassed && !isOwnerDrawButton(win)) {
+                        finishSubclassedControlPaint(hWnd, mem);
+                    }
+                    retractPaintIfValidated(hWnd);
+                    return 1;
+                },
+            );
+            if (paint.suspended) {
+                return {
+                    value: 1,
+                    suspendedForCallback: true,
+                    callbackId: paint.callbackId,
+                    stackCleanup: 4,
+                    skipStackCheck: true,
+                    preserveCallbackReturnAddress: paint.reusedFrame,
+                };
+            }
+        }
         if (win && isDialogLikeWindow(win)) {
             repaintDialogOverlayIfVisible(hWnd);
             return 1;
         }
 
-        System.getInstance().windowManager.postMessage(hWnd, WM_PAINT, 0, 0);
+        system.windowManager.postMessage(hWnd, WM_PAINT, 0, 0);
         // Plain window hosting system controls: the guest may not paint at all —
         // recomposite the controls regardless.
         if (win && hasSystemControlChildren(win)) {
             repaintDialogAfterContentChange(hWnd);
         }
-        System.getInstance().scheduler.wakeMessageWaiters();
+        system.scheduler.wakeMessageWaiters();
         return 1; // TRUE
     };
 
@@ -2507,7 +2543,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const hWnd = args[0];
         const gdi = System.getInstance().gdiContext;
         const hdc = createWindowClientDC(gdi, hWnd);
-        Logger.verbose(LogCategory.USER32, `GetDC(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
+        Logger.verboseLazy(LogCategory.USER32, () => `GetDC(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
         return hdc;
     };
 
@@ -2522,7 +2558,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     exports['ReleaseDC'] = (ctx, mem, args) => {
         const hWnd = args[0];
         const hDC = args[1];
-        Logger.verbose(LogCategory.USER32, `ReleaseDC(0x${hWnd.toString(16)}, 0x${hDC.toString(16)})`);
+        Logger.verboseLazy(LogCategory.USER32, () => `ReleaseDC(0x${hWnd.toString(16)}, 0x${hDC.toString(16)})`);
         const gdi = System.getInstance().gdiContext;
 
         // LockWindowUpdate: drawing without DCX_LOCKWINDOWUPDATE must not reach the
@@ -2568,7 +2604,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
 
         if (updateBounds && hdc) {
             const paintCtx = gdi.getDC(hdc);
-            if (paintCtx) {
+            if (paintCtx && paintClipNeeded(updateBounds, paintCtx.canvas.width, paintCtx.canvas.height)) {
                 paintCtx.save();
                 paintCtx.beginPath();
                 paintCtx.rect(
@@ -3322,6 +3358,11 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         },
     });
     registerWindowDrawingExports(exports);
+    applyDcOriginToExports(exports, [
+        'DrawTextA', 'DrawTextW', 'DrawTextExA', 'DrawTextExW', 'FillRect', 'FrameRect', 'InvertRect',
+        'DrawEdge', 'DrawFocusRect', 'DrawIcon', 'DrawIconEx', 'DrawFrameControl', 'DrawStateA', 'DrawStateW',
+        'GrayStringA', 'GrayStringW', 'TabbedTextOutA', 'TabbedTextOutW',
+    ]);
 
 
     return exports;

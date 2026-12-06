@@ -1,7 +1,4 @@
 [submodule "vendor/v86"]
 	path = vendor/v86
-	url = https://github.com/jenissimo/v86.git
-	branch = bottleship
-[submodule "webwindows"]
-	path = vendor/webwindows
-	url = https://github.com/jenissimo/WebWindows.git
+	url = https://github.com/desertking/v86.git
+	branch = integration/kernel-on-upstream-20261111

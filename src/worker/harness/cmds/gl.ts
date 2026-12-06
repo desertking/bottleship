@@ -28,7 +28,7 @@ import {
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
     CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK, CI_STENCIL_FAIL,
     CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, CF_ALPHA_REF,
-    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG,
+    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
 } from "../../modules/opengl32/context";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
@@ -147,6 +147,8 @@ export function registerGlCommands(svc: HarnessService): void {
             }
             const off = I[i + CI_VERT_OFFSET];
             const n = I[i + CI_VERT_COUNT];
+            const gpuLighting = (I[i + CI_FLAGS] & DF_GPU_LIGHTING) !== 0;
+            const fogOverwritesNormal = !gpuLighting && (I[i + CI_FLAGS] & DF_FOG) !== 0;
             // Vertices reach the arena in CLIP space; /w gives the NDC the GPU sees.
             let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
             let s0 = Infinity, s1 = -Infinity, t0 = Infinity, t1 = -Infinity;
@@ -173,9 +175,10 @@ export function registerGlCommands(svc: HarnessService): void {
                 env1: decodeTexEnv(I[i + CI_TEXENV1], I[i + CI_COMBINE1_RGB], I[i + CI_COMBINE1_ALPHA], F, f + CF_ENV_COLOR1),
                 flags: "0x" + (I[i + CI_FLAGS] >>> 0).toString(16),
                 ...describeGLDrawPacket(I, F, i, f),
+                gpuLighting,
                 vertexColor: summarizeGLComponents(verts, off, n, 4, 4),
-                normalRange: (I[i + CI_FLAGS] & DF_FOG) ? null : summarizeGLComponents(verts, off, n, 8, 3),
-                normalRangeNote: (I[i + CI_FLAGS] & DF_FOG) ? "Fog reuses nx in the completed arena; use drawEmissions[].normal captured before transform" : "Object-space input normals; no lighting is inferred from this range",
+                normalRange: fogOverwritesNormal ? null : summarizeGLComponents(verts, off, n, 8, 3),
+                normalRangeNote: fogOverwritesNormal ? "Fog reuses nx in the completed arena; use drawEmissions[].normal captured before transform" : "Object-space input normals; no lighting is inferred from this range",
                 emissions: cap.drawEmissions.map((emission, index) => emission.commandIndex === k ? index : -1).filter(index => index >= 0),
                 vp, scissor: [I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H]],
                 ndc: n ? [round(x0), round(x1), round(y0), round(y1)] : null,

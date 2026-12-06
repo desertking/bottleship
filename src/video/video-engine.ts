@@ -37,6 +37,10 @@ import {
     CTRL_WRITE_CURSOR,
     CTRL_STOP_REQUESTED,
     CTRL_FLAGS,
+    CTRL_BLOCK_BYTES,
+    CTRL_RESERVED,
+    CTRL_VOLUME,
+    CTRL_PAN,
     CTRL_LOOP_MODE,
     FLAG_CIRCULAR,
     FLAG_STREAMING,
@@ -46,6 +50,7 @@ import {
     type EncodedStreamConfig, type I420Frame, type WebCodecsStats,
 } from "./webcodecs-backend";
 import { WebmVideoSource, looksLikeWebm } from "./webm-source";
+import { onRestoredResume } from "../worker/savestate/resume-hooks";
 import type { QualityConfig } from "../worker/core/quality-config";
 
 export type { I420Frame, WebCodecsStats, EncodedStreamConfig };
@@ -148,6 +153,30 @@ const AUDIO_PREROLL_MS = 250;
 /** Extra runway: at least this many seconds of interleaved audio before PLAYING. */
 const AUDIO_PREROLL_RUNWAY_SEC = 1.0;
 
+interface DecoderPosition {
+    seek: number | null;
+    decoded: number;
+}
+
+interface BinkDecoderPosition extends DecoderPosition {
+    displayed: DecoderPosition | null;
+}
+
+export interface BinkDecoderState {
+    position: BinkDecoderPosition;
+    eof: boolean;
+    audio: {
+        ring: Uint8Array;
+        pending: Uint8Array;
+        readCursor: number;
+        writtenBytes: number;
+        started: boolean;
+        state: number;
+        volume: number;
+        pan: number;
+    } | null;
+}
+
 /** Internal session tracking */
 interface DecoderSession {
     wasmHandle:   number;
@@ -168,6 +197,8 @@ interface DecoderSession {
     audioPlaybackStarted: boolean;
     /** ENH_* word last pushed to the decoder — compared per frame so a settings change lands. */
     enhFlags:     number;
+    bink?: BinkDecoderPosition;
+    pendingPcm?: Uint8Array;
 }
 
 /**
@@ -210,6 +241,8 @@ const WEBCODECS_PRIME_TIMEOUT_MS = 3000;
 let audioIdCounter = 1;
 /** Audio SAB size: ~4 seconds of 44100 Hz stereo S16 */
 const AUDIO_SAB_BYTES = 44100 * 2 * 2 * 4;
+/** Matches AUDIO_RING_BYTES in decoder_api.c. The decoder drops new PCM when full. */
+const DECODER_AUDIO_RING_BYTES = 262144;
 
 export class VideoEngine {
     private instance: WebAssembly.Instance | null = null;
@@ -227,6 +260,92 @@ export class VideoEngine {
     /** Decoder sessions currently open (video playback in progress). */
     activeSessionCount(): number {
         return this.sessions.size + this.wcSessions.size;
+    }
+
+    unsavedSessionCount(): number {
+        let count = this.wcSessions.size;
+        for (const session of this.sessions.values()) if (!session.bink) count++;
+        return count;
+    }
+
+    enableBinkSavestate(handle: number): void {
+        const session = this.sessions.get(handle);
+        if (session) session.bink = { seek: null, decoded: 0, displayed: null };
+    }
+
+    captureBink(handle: number, eof: boolean): BinkDecoderState | null {
+        const session = this.sessions.get(handle);
+        if (!session?.bink) return null;
+        const { sab } = session;
+        let audio: BinkDecoderState["audio"] = null;
+        if (sab) {
+            // The producer is halted for capture. The worklet can advance its read cursor,
+            // but never changes the PCM. Move native backlog into the producer's queue so it
+            // remains available even if a later participant aborts the save.
+            const readCursor = getCtrl(sab, CTRL_PLAY_CURSOR);
+            this.stashDecoderPcm(session);
+            audio = {
+                ring: new Uint8Array(sab, CTRL_BLOCK_BYTES).slice(),
+                pending: session.pendingPcm?.slice() ?? new Uint8Array(0),
+                readCursor, writtenBytes: session.sabWriteCursor,
+                started: session.audioPlaybackStarted, state: getCtrl(sab, CTRL_STATE),
+                volume: getCtrl(sab, CTRL_VOLUME), pan: getCtrl(sab, CTRL_PAN),
+            };
+        }
+        return { position: { ...session.bink }, eof, audio };
+    }
+
+    async restoreBink(fileBytes: Uint8Array, saved: BinkDecoderState): Promise<number> {
+        await this.ensureLoaded();
+        const handle = this.openLoaded(fileBytes, false);
+        const session = this.sessions.get(handle)!;
+        const exp = this.exp();
+        const replay = (position: DecoderPosition): void => {
+            if (position.seek !== null) exp.decoder_goto_frame(session.wasmHandle, position.seek);
+            for (let frame = 0; frame < position.decoded; frame++) {
+                if (exp.decoder_do_frame(session.wasmHandle) < 0) throw new Error("Bink decoder ended during replay");
+            }
+        };
+        try {
+            // A seek does not clear the last displayed image. Rebuild it first if no frame
+            // has been decoded at the new position. Replay from the original seek point
+            // because a seek directly to the target may land at an earlier keyframe.
+            if (saved.position.displayed) replay(saved.position.displayed);
+            replay(saved.position);
+            if (saved.eof) exp.decoder_do_frame(session.wasmHandle);
+            this.readDecoderPcm(session, true);
+            session.bink = { ...saved.position };
+
+            const { sab } = session;
+            const audio = saved.audio;
+            if (!!audio !== !!sab || (audio && audio.ring.length !== session.sabBufferBytes)) {
+                throw new Error("Bink audio format differs from the saved stream");
+            }
+            if (audio && sab) {
+                writeRingData(sab, 0, audio.ring, audio.ring.length);
+                session.pendingPcm = audio.pending.slice();
+                session.sabWriteCursor = audio.writtenBytes;
+                session.audioPlaybackStarted = audio.started;
+                setCtrl(sab, CTRL_PLAY_CURSOR, audio.readCursor);
+                setCtrl(sab, CTRL_WRITE_CURSOR, audio.writtenBytes % session.sabBufferBytes);
+                setCtrl(sab, CTRL_RESERVED, 1);
+                setCtrl(sab, CTRL_VOLUME, audio.volume);
+                setCtrl(sab, CTRL_PAN, audio.pan);
+                onRestoredResume(() => {
+                    if (this.sessions.get(handle) !== session) return;
+                    this.registerAudio(session.audioId, sab);
+                    setCtrl(sab, CTRL_STATE, audio.state);
+                });
+            }
+            return handle;
+        } catch (error) {
+            this.close(handle);
+            throw error;
+        }
+    }
+
+    private registerAudio(id: number, sab: SharedArrayBuffer): void {
+        self.postMessage({ type: "audio_register", payload: { id, sab } });
     }
 
     /**
@@ -348,7 +467,7 @@ export class VideoEngine {
      * thunk reopening a clip it has played before. WebM needs the async WebCodecs route,
      * so it is refused here.
      */
-    openLoaded(fileBytes: Uint8Array): number {
+    openLoaded(fileBytes: Uint8Array, registerAudio = true): number {
         if (!this.instance) throw new Error("[VideoEngine] openLoaded before ensureLoaded");
         if (looksLikeWebm(fileBytes)) throw new Error("[VideoEngine] openLoaded cannot open WebM");
         const exp  = this.exp();
@@ -402,10 +521,7 @@ export class VideoEngine {
             setCtrl(sab, CTRL_DATA_LENGTH, AUDIO_SAB_BYTES);
             audioId = audioIdCounter++;
             /* Register with AudioWorklet (same protocol as DSound) */
-            self.postMessage({
-                type: "audio_register",
-                payload: { id: audioId, sab },
-            });
+            if (registerAudio) this.registerAudio(audioId, sab);
         }
 
         const blockAlign = channels * 2;
@@ -478,6 +594,10 @@ export class VideoEngine {
         this.syncEnhance(s);
         const ret = exp.decoder_do_frame(s.wasmHandle);
         if (ret < 0) return false;
+        if (s.bink) {
+            s.bink.decoded++;
+            s.bink.displayed = null;
+        }
 
         /* Drain audio into SAB */
         if (s.hasAudio && s.sab) {
@@ -566,19 +686,40 @@ export class VideoEngine {
         if (this.wcSessions.has(jsHandle)) return null;
         const s = this.sessions.get(jsHandle);
         if (!s || !s.hasAudio) return null;
-        const exp = this.exp();
-        const avail = exp.decoder_get_audio_available(s.wasmHandle);
-        if (avail <= 0) return null;
+        const bytes = this.readDecoderPcm(s);
+        return bytes ? new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1) : null;
+    }
 
-        /* Allocate output buffer in WASM heap */
-        const outPtr = exp.decoder_alloc(avail);
-        if (!outPtr) return null;
-        exp.decoder_get_audio_frame(s.wasmHandle, outPtr, avail);
-        const mem = this.refreshMemView();
-        /* Copy out before potential WASM growth invalidates the view */
-        const bytes = mem.slice(outPtr, outPtr + avail);
-        exp.decoder_free(outPtr);
-        return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+    private readDecoderPcm(s: DecoderSession, required = false): Uint8Array | null {
+        const exp = this.exp();
+        const available = exp.decoder_get_audio_available(s.wasmHandle);
+        if (available <= 0) return null;
+        const ptr = exp.decoder_alloc(available);
+        if (!ptr) {
+            if (required) throw new Error("Unable to allocate decoder PCM staging");
+            return null;
+        }
+        try {
+            const count = exp.decoder_get_audio_frame(s.wasmHandle, ptr, available);
+            return this.refreshMemView().slice(ptr, ptr + count);
+        } finally {
+            exp.decoder_free(ptr);
+        }
+    }
+
+    private stashDecoderPcm(s: DecoderSession): void {
+        const pcm = this.readDecoderPcm(s, true);
+        if (!pcm?.length) return;
+        const queued = s.pendingPcm;
+        if (!queued?.length) {
+            s.pendingPcm = pcm;
+            return;
+        }
+        const length = Math.min(DECODER_AUDIO_RING_BYTES, queued.length + pcm.length);
+        const combined = new Uint8Array(length);
+        combined.set(queued);
+        combined.set(pcm.subarray(0, length - queued.length), queued.length);
+        s.pendingPcm = combined;
     }
 
     nextFrame(jsHandle: number): void {
@@ -603,6 +744,11 @@ export class VideoEngine {
         const s = this.sessions.get(jsHandle);
         if (!s) return;
         this.exp().decoder_goto_frame(s.wasmHandle, frame);
+        s.pendingPcm = undefined;
+        if (s.bink) {
+            const { seek, decoded, displayed } = s.bink;
+            s.bink = { seek: frame, decoded: 0, displayed: decoded ? { seek, decoded } : displayed };
+        }
     }
 
     getInfo(jsHandle: number): VideoInfo | null {
@@ -975,6 +1121,17 @@ export class VideoEngine {
         if (!s.sab) return;
         const exp = this.exp();
         let loggedEmptyFirst = false;
+
+        if (s.pendingPcm?.length) {
+            this.stashDecoderPcm(s);
+            const count = Math.min(s.pendingPcm.length, this._ringFreeBytes(s));
+            if (count > 0) {
+                writeRingData(s.sab, s.sabWriteCursor, s.pendingPcm, count);
+                s.pendingPcm = count === s.pendingPcm.length ? undefined : s.pendingPcm.subarray(count);
+                s.sabWriteCursor += count;
+                setCtrl(s.sab, CTRL_WRITE_CURSOR, s.sabWriteCursor % s.sabBufferBytes);
+            }
+        }
 
         for (;;) {
             const avail = exp.decoder_get_audio_available(s.wasmHandle);

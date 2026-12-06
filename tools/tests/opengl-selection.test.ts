@@ -118,6 +118,48 @@ describe("OpenGL selection records", () => {
         expect(s.end()).toBe(2);expect(s.words(8)).toEqual([1,depth(.5),depth(.5),7,1,depth(.5),depth(.5),8]);
         expect(s.ctx.vertArena.used).toBe(0);expect(s.ctx.commands.count).toBe(0);
     });
+    test("packed client-array selection matches the original path and rereads guest positions", () => {
+        const flags = globalThis as { __noGlSelectionPositionGather?: boolean };
+        const previous = flags.__noGlSelectionPositionGather;
+        try {
+            const run = (original: boolean) => {
+                flags.__noGlSelectionPositionGather = original;
+                const s = setup();
+                const positions = new Float32Array(s.mem().buffer, 1024, 20);
+                positions.set([
+                    -2, -1, -.6, 1, 0, 1, -1, .4, 1, 0,
+                    1, 2, .5, 2, 0, -1, 1, .3, 1, 0,
+                ]);
+                new Uint16Array(s.mem().buffer, 1200, 4).set([2, 1, 0, 3]);
+                s.call("glVertexPointer", 4, G.GL_FLOAT, 20, 1024);
+                s.call("glEnableClientState", G.GL_VERTEX_ARRAY);
+                s.call("glLockArraysEXT", 0, 4);
+                const select = () => {
+                    s.begin();
+                    s.call("glPushName", 17);
+                    s.call("glDrawElements", G.GL_QUADS, 4, G.GL_UNSIGNED_SHORT, 1200);
+                    const hits = s.end();
+                    expect(s.ctx.commands.count).toBe(0);
+                    expect(s.ctx.vertArena.used).toBe(0);
+                    return { hits, words: s.words(4) };
+                };
+                const hit = select();
+                for (let i = 0; i < positions.length; i += 5) positions[i] = 8;
+                const miss = select();
+                s.call("glColorPointer", 4, G.GL_FLOAT, 0, 8190);
+                s.call("glEnableClientState", G.GL_COLOR_ARRAY);
+                select();
+                return { hit, miss, error: s.ctx.error };
+            };
+            const before = run(true);
+            expect(before.hit.hits).toBe(1);
+            expect(before.miss.hits).toBe(0);
+            expect(before.error).toBe(G.GL_INVALID_OPERATION);
+            expect(run(false)).toEqual(before);
+        } finally {
+            flags.__noGlSelectionPositionGather = previous;
+        }
+    });
     test("display list selection replays original object primitives and names",()=>{
         const s=setup();
         // This matches the recorded command representation, including cached geometry.
@@ -126,4 +168,84 @@ describe("OpenGL selection records", () => {
             prebaked:[{kind:"verts",mode:G.GL_TRIANGLES,flatVerts:new Float32Array(3*VERT_FLOATS),count:3}]});
         s.begin();s.call("glPushName",0);s.call("glCallList",1);expect(s.end()).toBe(1);expect(s.words(4)[3]).toBe(23);
     });
+});
+
+test("accelerated list selection matches legacy records and material state byte for byte", () => {
+    const host = globalThis as { __glSelectLists?: boolean; __glListMeshes?: boolean };
+    const saved = [host.__glSelectLists, host.__glListMeshes];
+    const sizes = [2, 32, 32];
+    function run(accelerated: boolean) {
+        host.__glSelectLists = accelerated;
+        host.__glListMeshes = false;
+        const s = setup();
+        const pos = new Float32Array(s.mem().buffer, 1024, 36);
+        const indices = new Uint8Array(s.mem().buffer, 2048, 3);
+        const material = new Float32Array(s.mem().buffer, 3072, 4);
+        pos.set([-2, -.5, -.8, 1, 2, -.5, .8, 1, 0, 2, .2, 1,
+            2, 0, 0, 1, 3, 0, .2, 1, 2, .5, .9, 1, 0, 0, 0, -1, 1, 0, .5, -1, 0, 1, 0, -1]);
+        indices.set([0, 1, 2]);
+
+        s.ctx.displayLists.set(1, { prebaked: null, commands: [
+            { fn: "glVertexPointer", args: [4, G.GL_FLOAT, 0, 1024] },
+            { fn: "glEnableClientState", args: [G.GL_VERTEX_ARRAY] },
+            { fn: "glDrawElements", args: [G.GL_TRIANGLES, 3, G.GL_UNSIGNED_BYTE, 2048] },
+            { fn: "glDrawArrays", args: [G.GL_TRIANGLES, 6, 3] },
+            { fn: "glDisableClientState", args: [G.GL_VERTEX_ARRAY] },
+        ] });
+        s.ctx.displayLists.set(2, { prebaked: null, commands: [
+            { fn: "glBegin", args: [G.GL_TRIANGLES] },
+            { fn: "glVertex4d", args: [-2, -2, -.4, 1] },
+            { fn: "glMaterialfv", args: [G.GL_FRONT, G.GL_DIFFUSE, 3072] },
+            { fn: "glVertex4d", args: [2, -2, .4, 1] },
+            { fn: "glVertex4d", args: [0, 2, .4, 1] },
+            { fn: "glEnd", args: [] },
+        ] });
+        s.ctx.displayLists.set(3, { prebaked: null, commands: [
+            { fn: "glCallList", args: [1] },
+            { fn: "glCallList", args: [2] },
+        ] });
+        s.call("glEnable", G.GL_LIGHTING);
+        const output = [];
+        for (let frame = 0; frame < 48; frame++) {
+            const pattern = Math.floor(frame / 3);
+            s.call("glSelectBuffer", sizes[frame % 3], 256);
+            s.mem().fill(0xa5, 256, 384);
+            const projection = s.ctx.projectionStack.stack[0];
+            projection[0] = projection[5] = pattern < 2 ? 1 : 3;
+            projection[12] = pattern < 2 ? 0 : (pattern % 5 - 2) * 2;
+            projection[13] = pattern < 2 ? 0 : (pattern % 7 - 3) * 2;
+            projection[11] = pattern & 1 ? -.25 : 0;
+            s.ctx.modelviewStack.stack[0][12] = pattern < 2 ? 0 : (pattern % 3 - 1) * .25;
+            s.ctx.depthRangeNear = pattern % 3 ? 0 : .75;
+            s.ctx.depthRangeFar = pattern % 3 ? 1 : .25;
+            s.call(pattern > 3 && pattern & 1 ? "glEnable" : "glDisable", G.GL_CULL_FACE);
+            s.call("glCullFace", G.GL_BACK);
+            s.call("glFrontFace", pattern & 2 ? G.GL_CW : G.GL_CCW);
+            s.call(pattern % 5 === 3 ? "glEnable" : "glDisable", G.GL_CLIP_PLANE0);
+            s.ctx.clipPlanes.set([1, 0, 0, .25]);
+            if (frame === 4) indices.set([3, 4, 5]); // Same list, new indices at the same address.
+            if (frame === 5) pos[12] = 0; // Same indices, new positions.
+            if (frame === 6) pos[12] = NaN;
+            if (frame === 7) pos[12] = 2;
+            material.set([frame / 48, .4, .5, 1]);
+            s.begin();
+            s.call("glPushName", 0xffffffff);
+            s.call("glPushName", frame);
+            s.call("glCallList", 3);
+            s.call("glLoadName", 101);
+            s.call("glCallList", 1);
+            s.call("glPopName");
+            s.call("glCallList", 2);
+            output.push({ count: s.end(), words: s.words(32), error: s.ctx.error, material: [...s.ctx.materialFrontDiffuse] });
+        }
+        return output;
+    }
+    try {
+        const control = run(false);
+        expect(control[0].count).toBe(-1);
+        expect(control[1].count).toBe(3);
+        expect(run(true)).toEqual(control);
+    } finally {
+        [host.__glSelectLists, host.__glListMeshes] = saved;
+    }
 });

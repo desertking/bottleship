@@ -9,6 +9,7 @@ import { fileURLToPath } from "url";
 import { execSync } from "node:child_process";
 import type { ServerResponse } from "node:http";
 import { isUnc, listWgb, underAnyRoot, wgbListRoots, wgbRoots } from "./tools/wgb-roots";
+import { stripVerboseLogs } from "./deploy/strip-verbose-logs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_VERSION: string = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version;
@@ -47,6 +48,14 @@ function wwtCpuAssets(): Plugin {
       if (!wwtOnly) return;
       const files = [
         path.join(bundled, "wwt_abi11.wasm"),
+        path.join(bundled, "wwt_abi11_4b9e181e.wasm"),
+        path.join(bundled, "wwt_abi11_pe.wasm"),
+        path.join(bundled, "wwt_abi11_compact.wasm"),
+        path.join(bundled, "wwt_abi11_ic.wasm"),
+        path.join(bundled, "wwt_abi11_page_bits.wasm"),
+        path.join(bundled, "wwt_abi11_memory.wasm"),
+        path.join(bundled, "wwt_abi11_function_regions.wasm"),
+        path.join(bundled, "wwt_abi11_pe_compact.wasm"),
         path.join(process.env.BS_WWT_PROVIDER_DIR ?? bundled, "wwt_wasm.wasm"),
       ];
       for (const source of files) {
@@ -262,12 +271,28 @@ function copyPublicDirExceptApps(): Plugin {
   };
 }
 
+function stripVerboseLogsPlugin(): Plugin {
+  return {
+    name: "strip-verbose-logs",
+    apply: "build",
+    enforce: "pre",
+    transform(code, id) {
+      if (process.env.BS_VERBOSE === "1") return null;
+      const file = id.split("?")[0]!;
+      if (!/\/src\/.*\.tsx?$/.test(file.replace(/\\/g, "/"))) return null;
+      const result = stripVerboseLogs(code, file);
+      return result ? { code: result.code, map: null } : null;
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     __BUILD_SHA__: JSON.stringify(BUILD_SHA),
     __APP_VERSION__: JSON.stringify(APP_VERSION),
   },
   plugins: [
+    stripVerboseLogsPlugin(),
     audioWorkletPlugin(),
     wwtCpuAssets(),
     harnessHealthPlugin(),
@@ -280,6 +305,7 @@ export default defineConfig({
   ],
   worker: {
     format: "es",
+    plugins: () => [stripVerboseLogsPlugin()],
     // Safari does not support dynamic import() / chunk-loading inside module
     // workers — it rejects the first worker chunk load with a misleading
     // "AbortError: Cross-origin script load denied by CORS policy". Inlining

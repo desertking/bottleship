@@ -91,14 +91,21 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
         MemoryGuard.writeBytes(mem, lpvBuffer, result.bitmap, `GetGlyphOutline${isWide ? 'W' : 'A'}`);
         return required;
     };
-    exports['GetCharacterPlacementA'] = (_ctx, mem, args) => {
+    const characterPlacement = (wide: boolean): ThunkImplementation => (_ctx, mem, args) => {
         const [hdc, str, count, , results] = args.map(n => n >>> 0);
         const gdi = System.getInstance().gdiContext, state = gdi.hdcStates.get(hdc);
-        if (!state || (count && (!str || !isValidAddress(mem, str, count, 'r')))) return 0;
-        if (results && !isValidAddress(mem, results, 36, 'rw')) return 0;
-        const bytes = mem.slice(str, str + count);
+        const textBytes = count * (wide ? 2 : 1);
+        if (!state || (count && (!str || str + textBytes > mem.length || !isValidAddress(mem, str, textBytes, 'r')))) return 0;
+        if (results && (results + 36 > mem.length || !isValidAddress(mem, results, 36, 'rw'))) return 0;
+        const bytes = mem.slice(str, str + textBytes);
         const codePage = EmulatorConfig.getInstance().ansiCodePage;
-        const text = decodeAnsiString(bytes, 0, count, codePage);
+        let text = '';
+        if (wide) {
+            const units = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            for (let i = 0; i < count; i++) text += String.fromCharCode(units.getUint16(i * 2, true));
+        } else {
+            text = decodeAnsiString(bytes, 0, count, codePage);
+        }
         const c = new OffscreenCanvas(1, 1).getContext('2d');
         if (!c) return 0;
         c.font = state.font;
@@ -112,10 +119,15 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
             const n = Math.min(text.length, v.getUint32(results + 28, true));
             const outStr = v.getUint32(results + 4, true), order = v.getUint32(results + 8, true), dx = v.getUint32(results + 12, true);
             const caret = v.getUint32(results + 16, true), cls = v.getUint32(results + 20, true), glyphs = v.getUint32(results + 24, true);
-            if (n && outStr && !isSingleByteCodePage(codePage)) return 0;
+            if (!wide && n && outStr && !isSingleByteCodePage(codePage)) return 0;
             let x = 0;
             for (let i = 0; i < n; i++) {
-                if (outStr && !Mem.writeUint8(outStr + i, bytes[i])) return 0;
+                if (outStr) {
+                    const written = wide
+                        ? Mem.writeUint16(outStr + i * 2, text.charCodeAt(i))
+                        : Mem.writeUint8(outStr + i, bytes[i]);
+                    if (!written) return 0;
+                }
                 if (order && !Mem.writeUint32(order + i * 4, i)) return 0;
                 if (dx && !Mem.writeUint32(dx + i * 4, widths[i] | 0)) return 0;
                 if (caret && !Mem.writeUint32(caret + i * 4, x)) return 0;
@@ -128,6 +140,9 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
         return ((Math.min(height, 0xffff) << 16) | (Math.min(prev, 0xffff) & 0xffff)) >>> 0;
     };
 
+    exports['GetCharacterPlacementA'] = characterPlacement(false);
+    exports['GetCharacterPlacementW'] = characterPlacement(true);
+
     exports['GetGlyphOutlineA'] = outline(false);
     exports['GetGlyphOutlineW'] = outline(true);
 
@@ -137,4 +152,16 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
     exports['GetKerningPairsA'] = (): number => 0;
     exports['GetKerningPairsW'] = exports['GetKerningPairsA'];
 
+}
+
+/** GetCharacterPlacement returns UTF-16 code units as the emulated glyph indices. */
+export function readPlacedGlyphs(mem: Uint8Array, first: number, count: number, indices: number): string[] | null {
+    if (count > 0x10000) return null;
+    if (!indices) {
+        if (first + count > 0x10000) return null;
+        return Array.from({ length: count }, (_, i) => String.fromCharCode(first + i));
+    }
+    if (indices + count * 2 > mem.length || (count && !isValidAddress(mem, indices, count * 2, 'r'))) return null;
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    return Array.from({ length: count }, (_, i) => String.fromCharCode(view.getUint16(indices + i * 2, true)));
 }

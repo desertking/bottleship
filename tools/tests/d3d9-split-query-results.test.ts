@@ -253,6 +253,27 @@ describe("split D3D9 query results (render-worker arm)", () => {
         expect(Mem.readUint32(DATA_OUT)).toBe(55);
     });
 
+    test("FLUSH skips a measured generation and still ships the next outstanding END", async () => {
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        ship();
+        await worker.submitFrame(new Map([[q, 123n]]));
+        deliverResults();
+
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(123);
+        expect(ships).toBe(0);
+        expect(worker.flushes).toBe(0);
+        expect(table.counters.flushes).toBe(0);
+
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        expect(ships).toBe(1);
+        expect(worker.flushes).toBe(1);
+    });
+
     test("FLUSH reaches the device executor without fabricating submission or a result", () => {
         const q = createQuery(OCCLUSION);
         call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);

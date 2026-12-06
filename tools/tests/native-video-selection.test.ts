@@ -39,3 +39,21 @@ describe("explicit native video DLL selection", () => {
         expect(loaderWithFile("C:\\Game\\binkw32.dll").peekLoadDll("binkw32")).toEqual({ kind: "none" });
     });
 });
+
+describe("explicit native D3DX9 DLL selection", () => {
+    const name = "D3DX9_35.DLL";
+    const app = "C:\\Game\\d3dx9_35.dll";
+    test("keeps the canonical HLE by default", () => {
+        config.appDirDlls = [];
+        expect(loaderWithFile(app).peekLoadDll(name)).toEqual({ kind: "none" });
+    });
+    test("honors a matching rule and an application DLL", () => {
+        config.appDirDlls = ["d3dx9_35"];
+        expect(loaderWithFile(app).peekLoadDll(name)).toEqual({ kind: "io" });
+    });
+    test("rejects a missing or system-directory DLL despite a rule", () => {
+        config.appDirDlls = ["d3dx9_35"];
+        expect(loaderWithFile(null).peekLoadDll(name)).toEqual({ kind: "none" });
+        expect(loaderWithFile("C:\\Windows\\System32\\d3dx9_35.dll").peekLoadDll(name)).toEqual({ kind: "none" });
+    });
+});

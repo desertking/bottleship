@@ -22,6 +22,7 @@ export interface SplitPresentedRgba { rgba: Uint8Array; width: number; height: n
 
 /** What the engine sets and asks on a device of either role. */
 export interface SplitDevice {
+    readSavestateBackbuffer?(): Promise<{ rgba: Uint8Array; width: number; height: number } | null>;
     role: SplitRole;
     renderTwin: SplitDevice | null;
     /** On a twin, while it replays a call: the answer the front gave to it. */
@@ -102,6 +103,7 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
     twinOptions(front: F): Record<string, unknown>;
     /** Wiring a remote front needs beyond the engine's own. */
     attachRemote?(front: F, link: SplitRemoteLink): void;
+    attachLocal?(front: F, twin: F, settle: () => Promise<void>): void;
     /** Around the front applying a drained guest ring range, whose bytes enter the queue right
      *  after: what drainEnd emits reaches the twin ahead of those entries. */
     drainBegin?(front: F): void;

@@ -7,6 +7,8 @@ import { PageTableManager } from "../../src/worker/core/memory/page-table-manage
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { MemoryManager } from "../../src/worker/core/process";
 import { MEM_HEAP_BASE, MEM_PAGETABLE_BASE } from "../../src/worker/core/cpu/emulator-config";
+import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
+import { copyRam, hashRamCopy, RAM_CHUNK_SIZE, restoreRam } from "../../src/worker/savestate/ram";
 
 const PAGE = 0x1000;
 const PTE_PRESENT = 0x01;
@@ -199,8 +201,30 @@ describe("MemoryManager: zeroed handouts without touching fresh memory", () => {
         space.initializeLayout(mem.length);
         const manager = new MemoryManager(space);
         manager.refreshLayoutBuckets();
-        return { mem, manager };
+        return { mem, manager, space };
     }
+
+    it("captures writes to previously zero heap and mapped pages after a sparse restore", async () => {
+        const source = mm(true);
+        const heap = source.manager.allocFromHigh(RAM_CHUNK_SIZE);
+        const mapping = 0x200000;
+        source.space.registerRegion({ base: mapping, size: RAM_CHUNK_SIZE, perms: "rw", kind: "BORROWED" });
+        const ram = await hashRamCopy(copyRam(source.mem, new Set()), new Set());
+        expect(ram.manifest.chunks).toHaveLength(0);
+
+        const resumed = mm(true);
+        await restoreRam(resumed.mem, ram.manifest, new MemoryChunkStore());
+        resumed.space.restoreState(source.space.captureState());
+        resumed.manager.restoreState(source.manager.captureState());
+        resumed.mem[heap + 4] = 0x5a;
+        resumed.mem[mapping + 8] = 0x71;
+
+        const next = await hashRamCopy(copyRam(resumed.mem, new Set()), new Set());
+        expect(next.manifest.chunks.map(([index]) => index)).toEqual([
+            mapping / RAM_CHUNK_SIZE, heap / RAM_CHUNK_SIZE,
+        ]);
+        expect(isGuestRangeKnownZero(resumed.mem, MEM_HEAP_BASE, PAGE)).toBe(true);
+    });
 
     it("a virgin bump allocation is not written", () => {
         const { mem, manager } = mm(true);

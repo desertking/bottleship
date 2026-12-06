@@ -91,6 +91,7 @@ export const winmmModule: ModuleDescriptor = {
         makeFunc("PlaySoundW", 3),
         // MMIO (Multimedia I/O) functions
         makeFunc("mmioOpenA", 3),
+        makeFunc("mmioOpenW", 3),
         makeFunc("mmioClose", 2),
         makeFunc("mmioRead", 3),
         makeFunc("mmioSeek", 3),

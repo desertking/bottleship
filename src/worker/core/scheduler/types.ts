@@ -248,6 +248,8 @@ export interface Thread {
     starvationBoostInsns?: number;
     // Current priority while a wait boost lifts it above base; absent = at base.
     dynPriority?: number;
+    // Priority granted by a critical-section release until the next quantum ends.
+    lockWakePriority?: number;
     // Quantum already used when it was preempted, restored on resume (NT keeps the remainder).
     quantumUsedInsns?: number;
     quantumUsedMs?: number;
@@ -439,12 +441,14 @@ export const enum TimerKind {
     THREADPOOL_WAIT = 13,
     MSS_HEARTBEAT = 14,
     MIDI_SYNTH = 15,
+    AUDIO_RENDER = 16,
 }
 
 // ─── Scheduler Configuration ────────────────────────────────────────────────────
 
 export interface SchedulerConfig {
     enabled: boolean;
+    pollBackoff: boolean;
     minQuantumMs: number;
     debugLogging: boolean;
     /**
@@ -457,6 +461,7 @@ export interface SchedulerConfig {
 
 export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
     enabled: true,
+    pollBackoff: false,
     // NT's client quantum is ~15.6 ms (two clock ticks). A 1 ms quantum preempts ~15x
     // more often than the OS these titles were written against, which turns a benign
     // guest race into a reliable one: a thread that seeks then reads a shared file

@@ -168,4 +168,17 @@ describe("flushFile does not close a writer that still has a run in flight", () 
         const file = findFakeByName(root, "cfg.ini");
         expect([...file!.data]).toEqual([0xAA, 0xBB]);
     });
+
+    test("a snapshot can persist an open overlay file and let the same guest handle keep writing", async () => {
+        const { root, vfs, handle } = await overlayWithOpenWriter("continuous.txt");
+        vfs.writeSync(handle, new Uint8Array([0xBB]));
+        expect(vfs.pendingOverlayWrites()).toBe(1);
+        await vfs.flushAll(true);
+        expect(vfs.pendingOverlayWrites()).toBe(0);
+        expect([...findFakeByName(root, "continuous.txt")!.data]).toEqual([0xAA, 0xBB]);
+
+        vfs.writeSync(handle, new Uint8Array([0xCC]));
+        await vfs.flushAll(true);
+        expect([...findFakeByName(root, "continuous.txt")!.data]).toEqual([0xAA, 0xBB, 0xCC]);
+    });
 });

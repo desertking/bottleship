@@ -98,7 +98,7 @@ describe('IDirect3DDevice8_Reset with a zero back buffer', () => {
     const reset = (windowed: boolean, hDeviceWindow: number) => {
         const seen: number[][] = [];
         devices.set(DEVICE, {
-            reset: (params: { width: number; height: number }) => { seen.push([params.width, params.height]); return 0x8876086c; },
+            reset: (pp: { width: number; height: number }) => { seen.push([pp.width, pp.height]); return 0x8876086c; },
         } as unknown as D3D8DeviceAdapter);
         deviceCreationParams.set(DEVICE, { adapter: 0, deviceType: 1, hFocusWindow: HWND, behaviorFlags: 0 });
         params(0, 0);

@@ -50,10 +50,6 @@ export function defineD3D9FailureSuite(split = false): void {
             expect(await refusal(r)).toBe("d3d9: a texture or buffer lock is still open");
             await ok(r, "IDirect3DVertexBuffer9_Unlock", scene.vb);
 
-            expect(r.device.lockVertexBuffer(scene.vb, 0, 16)).toBeGreaterThan(0);
-            expect(await refusal(r)).toBe(`d3d9: vertex buffer ${hex(scene.vb)} is locked`);
-            r.device.unlockVertexBuffer(scene.vb, r.mem);
-
             expect(r.device.lockIndexBuffer(scene.ib, 0, 16)).toBeGreaterThan(0);
             expect(await refusal(r)).toBe(`d3d9: index buffer ${hex(scene.ib)} is locked`);
             r.device.unlockIndexBuffer(scene.ib, r.mem);
@@ -79,14 +75,12 @@ export function defineD3D9FailureSuite(split = false): void {
             await capture(r);
         });
 
-        test("a query whose result has not been read", async () => {
+        test("an event query can be saved once its END has been submitted", async () => {
             const { r, scene } = await sceneRig();
             await ok(r, "IDirect3DQuery9_Issue", scene.query, 1);
-            expect(await refusal(r)).toBe(`d3d9: query ${hex(scene.query)} was issued and its result has not been read`);
+            expect(await refusal(r)).toBe(`d3d9: query ${hex(scene.query)} (type 8) still has an unread result`);
             const manager = priv(r.device).getQueryManager();
             manager.notifySubmitted(manager.getSubmittedSerial() + 10);
-            const hr = await r.call("IDirect3DQuery9_GetData", scene.query, 0x6000, 4, 1);
-            expect(hr).toBe(0);
             const first = await capture(r);
             expect((first.saved as any).queries[0]).toMatchObject({ ptr: scene.query, issued: true });
             freshWorker(r, snapshotRam(r));
@@ -109,6 +103,26 @@ export function defineD3D9FailureSuite(split = false): void {
     });
 
     describe("a recording that is still open is carried", () => {
+        test("a nested vertex lock keeps the guest's uncommitted writes after restore", async () => {
+            const { r, scene } = await sceneRig();
+            const ptr = r.device.lockVertexBuffer(scene.vb, 4, 12);
+            expect(ptr).toBeGreaterThan(0);
+            expect(r.device.lockVertexBuffer(scene.vb, 8, 16)).toBe(ptr + 4);
+            r.mem.fill(0x5a, ptr, ptr + 20);
+            const first = await capture(r);
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, first.saved, first.graph);
+            const device = devices.get(r.devicePtr)!;
+            const store = priv(device).vertexBuffers;
+            const index = store.getIndex(scene.vb);
+            expect(store.lockedRange(index)).toEqual({ offset: 4, size: 20 });
+            device.unlockVertexBuffer(scene.vb, r.mem);
+            expect(store.isLocked(index)).toBe(true);
+            device.unlockVertexBuffer(scene.vb, r.mem);
+            expect(store.isLocked(index)).toBe(false);
+            expect(store.getData(index).slice(4, 24)).toEqual(new Uint8Array(20).fill(0x5a));
+        });
+
         test("EndStateBlock after a load yields the block the guest was recording", async () => {
             const { r, scene } = await sceneRig();
             await ok(r, "IDirect3DDevice9_BeginStateBlock", r.devicePtr);

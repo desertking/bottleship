@@ -123,6 +123,8 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("VarCyFromStr", 4),
         makeFunc("VarBstrFromCy", 5),
 
+        makeFunc("OaBuildVersion", 0, { ordinal: 170 }),
+
         // Error info (ordinal + named alias)
         makeFunc("ord_200", 2, { ordinal: 200 }), // GetErrorInfo
         makeFunc("GetErrorInfo", 2, { onUnimplemented: "hresult" }),

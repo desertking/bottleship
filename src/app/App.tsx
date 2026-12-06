@@ -5,6 +5,7 @@ import { PeAotLoading } from "./PeAotLoading";
 import { updatePeAotLoadingStatus, type PeAotLoadingStatus } from "./pe-aot-loading";
 import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
 import { AudioPauseSync } from "../audio/pause-sync";
+import { createStallWatch, stallHintLabel } from './stall-watch';
 import { ChildSessionSurface } from './child-session-surface';
 import { hardwareKeyText, hardwareKeyVk } from "./hardware-key-vk";
 import { cx } from "../ui/cx";
@@ -81,7 +82,8 @@ import { INPUT_BUFFER_SIZE, INPUT_INDEX } from "../input/sab-layout";
 import { GuestCursorRenderer } from "./guest-cursor";
 import { inputDevice } from "../input/virtual-device";
 import { relativeIntent } from "../input/relative-intent";
-import { HostPointerTrack, wheelPointerTarget, type PointerSpace } from "../input/host-pointer-track";
+import { createPlayerMouseCapture } from "./player-mouse-capture";
+import { HostPointerTrack, wheelPointerTarget, type HostPoint, type PointerSpace } from "../input/host-pointer-track";
 import { touchDriver } from "../input/touch/driver";
 import { TouchControlLayer, type TouchControlsHandle } from "./TouchControlLayer";
 import { TouchHud } from "./TouchHud";
@@ -197,6 +199,16 @@ const REEXEC_KEY = "bs_pending_reexec";
  *  Separate from REEXEC_KEY on purpose: that one also replaces the manifest's boot args,
  *  and an empty args string is not the same as "boot this bundle normally". */
 const PENDING_BUNDLE_KEY = "bs_pending_bundle";
+const START_IMAGE_RETRY_KEY = "bs_pending_cold_start";
+
+type BundleOptions = {
+  preload?: boolean;
+  args?: string;
+  wwtWarm?: string;
+  io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy;
+  skipStartImage?: boolean;
+};
+type BundleLaunch = { path: string; options: BundleOptions };
 /** Chrome refuses requestPointerLock for ~1.25 s after a user-initiated exit; retries
  *  inside that window are silently rejected, so gate them rather than burn the gesture. */
 const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
@@ -211,7 +223,11 @@ const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
 const POINTER_LOCK_RELEASE_SUSTAIN_MS = 500;
 /** Bundle URL a pending re-exec must re-open once window.loadApp exists (dev/harness boots). */
 let reExecBundleUrl: string | null = null;
+let lastBundleLaunch: BundleLaunch | null = null;
+let coldStartOnce = false;
 let globalWorker: Worker | null = null;
+const STALL_HINT_ENABLED = typeof window === "undefined" || new URLSearchParams(window.location.search).get("stallHint") !== "0";
+const NATIVE_CURSOR_ENABLED = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("nativeCursor") === "1";
 let globalSab: SharedArrayBuffer | null = null;
 let globalInputView: Int32Array | null = null;
 let globalOffscreen: OffscreenCanvas | null = null;
@@ -263,12 +279,18 @@ const LOAD_STAGES = [
 function loadPhaseStageIndex(phase: string): number {
   switch (phase) {
     case "init": return 0;
-    case "downloading": case "caching": case "installing": case "loading": case "prefetch": return 1;
+    case "downloading": case "caching": case "installing": case "loading": case "prefetch": case "startimage": return 1;
     case "starting": case "booting": default: return 2;
   }
 }
+function pageText(de: string, en: string, es: string): string {
+  const lang = (typeof document !== "undefined" ? document.documentElement.lang : "").slice(0, 2).toLowerCase();
+  return lang === "de" ? de : lang === "es" ? es : en;
+}
 function loadPhaseStatus(phase: string, gameName: string): string {
   switch (phase) {
+    case "startimage": return pageText("Lade Spielstand …", "Loading saved game …", "Cargando partida …");
+    case "startimage-restore": return pageText("Starte …", "Starting …", "Iniciando …");
     case "init": return "Booting emulator";
     case "downloading": return "Downloading";
     case "caching": return "Caching to disk";
@@ -301,8 +323,6 @@ export default function App() {
   const isCanvasHoveredRef = useRef(false);
   /** Hit-tested against the canvas rect — the one input to whether we draw the pointer. */
   const isPointerOverCanvasRef = useRef(false);
-  /** Sprite position of a SOFTWARE D3D device cursor; null = draw at the pointer. */
-  const deviceCursorPosRef = useRef<{ x: number; y: number } | null>(null);
   const [gamesCatalog, setGamesCatalog] = useState<GameEntry[] | null>(null);
   useEffect(() => {
     loadGamesCatalog().then(setGamesCatalog);
@@ -876,6 +896,11 @@ export default function App() {
   /** Reads the host pointer as motion whenever the guest has moved its own pointer out
    *  from under it (SetCursorPos) — the no-Pointer-Lock half of the one-position rule. */
   const hostPointerTrackRef = useRef(new HostPointerTrack());
+  /** Click-to-lock for games marked data-bs-pointer-lock="click" (see ./player-mouse-capture). */
+  const playerCaptureRef = useRef(createPlayerMouseCapture({
+    isPlaying: () => (window as { bsGame?: { phase?: string } }).bsGame?.phase === "playing",
+    isHostHeld: () => relativeIntent.isHostHeld(),
+  }));
 
   const requestPointerLockSafe = (canvas: HTMLCanvasElement) => {
     if (pointerLockCooldownRef.current) return;
@@ -890,7 +915,7 @@ export default function App() {
     });
   };
 
-  // Exclusive DI / ShowCursor(hide) often arrives OUTSIDE a user gesture, so the
+  // Exclusive DI / confinement often arrives OUTSIDE a user gesture, so the
   // opportunistic requestPointerLock in updatePointerLockIntent fails silently and
   // the title keeps absolute edge-clamped mouse until the next canvas click. Arm a
   // capture-phase window listener so the next trusted activation anywhere on the game
@@ -935,10 +960,7 @@ export default function App() {
   const updatePointerLockIntent = () => {
     const wants = relativeIntent.get();
     if (wants) {
-      if (pointerLockReleaseTimerRef.current) {
-        clearTimeout(pointerLockReleaseTimerRef.current);
-        pointerLockReleaseTimerRef.current = null;
-      }
+      playerCaptureRef.current.reset();
       const c = canvasRef.current;
       if (pointerLockedRef.current) {
         // A new game can claim a lock that the browser has yet to release.
@@ -947,17 +969,14 @@ export default function App() {
         requestPointerLockSafe(c);
         armPointerLockGesture();
       }
+    } else if (playerCaptureRef.current.owns(canvasRef.current)) {
+      disarmPointerLockGesture();
     } else if (document.pointerLockElement) {
-      if (!pointerLockReleaseTimerRef.current) {
-        pointerLockReleaseTimerRef.current = setTimeout(() => {
-          pointerLockReleaseTimerRef.current = null;
-          if (relativeIntent.get() || !document.pointerLockElement) return;
-          pointerLockCooldownRef.current = true;
-          document.exitPointerLock();
-          setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
-          disarmPointerLockGesture();
-        }, POINTER_LOCK_RELEASE_SUSTAIN_MS);
-      }
+      playerCaptureRef.current.reset();
+      pointerLockCooldownRef.current = true;
+      document.exitPointerLock();
+      setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
+      disarmPointerLockGesture();
     } else {
       disarmPointerLockGesture();
     }
@@ -996,11 +1015,12 @@ export default function App() {
    * through this rather than assuming the buffer IS the guest screen.
    */
   const presentRectRef = useRef<PublishedPresentRect | null>(null);
+  const containCanvasBitmapRef = useRef(false);
   /** The canvas element's CSS rect narrowed to the presented picture — the worker's own
    *  inverse, measured against the backing size THIS side last asked for. */
   const toContentRect = useCallback((rect: HostRect | null): HostRect | null => (
     contentRectFromPresentRect(rect, presentRectRef.current,
-      resolutionRef.current.width, resolutionRef.current.height)
+      resolutionRef.current.width, resolutionRef.current.height, containCanvasBitmapRef.current)
   ), []);
 
   useEffect(() => {
@@ -1132,16 +1152,8 @@ export default function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    // The guest pointer has exactly one renderer (see ./guest-cursor). Position comes
-    // from the SAB the GUEST reads, not from inputDevice's copy: touch, harness injection
-    // and guest warps all publish there, and the drawn pointer must sit where the game
-    // believes the pointer is, whoever moved it.
     const guestCursor = new GuestCursorRenderer({
       getPosition: () => {
-        // A software D3D device cursor is a sprite the runtime moves on its own; the OS
-        // pointer never followed it, so the worker has to tell us where it is.
-        const sprite = deviceCursorPosRef.current;
-        if (sprite) return sprite;
         const view = globalInputView;
         return view ? { x: view[INPUT_INDEX.mouseX]!, y: view[INPUT_INDEX.mouseY]! } : null;
       },
@@ -1166,11 +1178,14 @@ export default function App() {
     });
     guestCursor.attach(cursorCanvasRef.current);
     ((window as any).__BS__ ??= {}).cursorOverlay = guestCursor.status;
+    ((window as any).__BS__ ??= {}).movementKeysAllowed = () =>
+      globalInputView !== null && Atomics.load(globalInputView, INPUT_INDEX.guestMovementKeys) !== 0;
     // Why the pointer is (not) locked, in one read. The decision spans three layers —
     // the guest's claim, this store, and the browser's gesture rules — and a screenshot
     // shows none of them: a title steering by motion with no lock looks exactly like one
     // whose camera is broken.
     ((window as any).__BS__ ??= {}).relativeMouse = () => ({
+      playerCapture: playerCaptureRef.current.owns(canvasRef.current),
       intent: relativeIntent.get(),
       reasons: relativeIntent.reasons(),
       locked: !!document.pointerLockElement,
@@ -1178,15 +1193,13 @@ export default function App() {
       focus: document.hasFocus(),
     });
 
-    // Pointer Lock fires no enter/leave and confines the pointer to the canvas by
-    // definition, so it counts as inside — that is a statement about the HOST pointer's
-    // whereabouts, not a branch in the drawing path.
     // The guest's pointer is drawn over the guest's screen and nowhere else; the letterbox
     // gets the host's own pointer back. Presence is a HIT TEST, not an enter/leave flag:
     // pointerleave does not arrive when the mouse crosses the border fast or with a button
     // held (the canvas keeps pointer capture), and a stale flag leaves our pointer painted
     // on the picture while the OS one is already out on the black — two cursors at once.
     const syncCursorPresence = () => {
+      guestCursor.setPointerLocked(pointerLockedRef.current);
       guestCursor.setPointerInside(isPointerOverCanvasRef.current || pointerLockedRef.current);
     };
 
@@ -1196,6 +1209,7 @@ export default function App() {
     // pan, fullscreen, the canvas ResizeObserver, and a guest resolution change.
     const measureRects = () => {
       canvasRectRef.current = canvas.getBoundingClientRect();
+      containCanvasBitmapRef.current = getComputedStyle(canvas).objectFit === "contain";
       contentRectRef.current = toContentRect(canvasRectRef.current);
       panelRectRef.current = panelRef.current?.getBoundingClientRect() ?? null;
     };
@@ -1454,12 +1468,9 @@ export default function App() {
       setIsBufferInitialized(true);
     }
     const inputBuffer = globalSab;
-    // Redraw on publication, not only on the renderer's own frame: a motion commit is
-    // itself rAF-coalesced and lands after our tick has already run, which would leave
-    // the pointer a whole frame behind the position the guest was just handed.
     inputDevice.attach(globalInputView!, () => {
       globalWorker?.postMessage({ type: "input_tick" });
-      guestCursor.sync();
+      guestCursor.syncInputPublication();
     });
     assertVirtualPad();
     if (!audioEngine) {
@@ -1536,7 +1547,14 @@ export default function App() {
     };
 
     // 3. Setup Worker Message Handling
+    let checkingStartImage = false;
     worker.onmessage = (event: MessageEvent) => {
+      if (event.data?.type === "wwt_warm_activity") {
+        const { blocks, stats } = event.data;
+        if (blocks?.length) window.dispatchEvent(new CustomEvent("bs-wwt-hot-blocks", { detail: blocks }));
+        if (stats) window.dispatchEvent(new CustomEvent("bs-wwt-package", { detail: stats }));
+        return;
+      }
       if (event.data?.type === "room_comms_update") {
         roomComms.receive(event.data.update);
         return;
@@ -1559,6 +1577,7 @@ export default function App() {
         return;
       }
       if (event.data?.type === 'child_session_reset') {
+        if (event.data.freshLaunch) checkingStartImage = false;
         childSurface.clear();
         if (event.data.freshLaunch) setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
         if (event.data.resumeParent) {
@@ -1645,7 +1664,33 @@ export default function App() {
         setLoadingProgress(null);
         setIsLoadingApp(false);
       }
+      if (event.data?.type === "start_image_check" || event.data?.type === "start_image_ok") {
+        checkingStartImage = event.data.type === "start_image_check";
+        return;
+      }
+      if (event.data?.type === "start_image_failed") {
+        checkingStartImage = false;
+        const { gameId, reason, retry } = event.data;
+        const replayInApp = window.dispatchEvent(new CustomEvent("bs-start-image-failed", {
+          cancelable: retry === true,
+          detail: { game: gameId, kern: __BUILD_SHA__, reason, retry: retry === true },
+        }));
+        if (retry) {
+          try {
+            const launch = replayInApp ? lastBundleLaunch : null;
+            sessionStorage.setItem(START_IMAGE_RETRY_KEY, JSON.stringify({ url: location.href, launch }));
+            location.reload();
+            return;
+          } catch {
+            setErrorMessage(String(reason));
+            setLoadingProgress(null);
+            setIsLoadingApp(false);
+          }
+        }
+        return;
+      }
       if (event.data?.type === "process_exit") {
+        if (checkingStartImage && event.data.crashed) return;
         // The guest process called ExitProcess (or crashed → SEH → ExitProcess).
         // The emulator has torn down all threads; reflect a clean exit instead of
         // leaving the last (now stale) frame on screen.
@@ -1715,6 +1760,7 @@ export default function App() {
         // exitInfo at its own start, so anything arriving while one is set is the corpse
         // of the previous one talking.
         if (exitInfoRef.current) return;
+        window.dispatchEvent(new CustomEvent("bs-loading-progress", { detail: { phase, percent, label } }));
         if (phase === "done") {
           // PE is loaded but the guest hasn't drawn yet. DON'T hide the overlay here —
           // switch it to an indeterminate "booting" state and keep it up until the worker
@@ -1732,13 +1778,15 @@ export default function App() {
         } else {
           // Byte-counted phases (downloading/caching/installing) show a real bar; the rest
           // (loading/starting) have no measurable progress → indeterminate shimmer.
-          const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch";
+          const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch" || phase === "startimage";
           setLoadingProgress(prev => ({ phase, percent: percent ?? 0, label, indeterminate: !determinate, peAot: prev?.peAot }));
         }
       }
       if (event.data?.type === "perf_hint") {
         const { jit, reason, mips } = event.data as PerfHint;
-        setPerfHint({ jit, reason, mips });
+        (window as { __bsLastPerfHint?: unknown }).__bsLastPerfHint = { jit, reason, mips, t: Math.round(performance.now()) };
+        if (jit === "off") setPerfHint({ jit, reason, mips });
+        else console.info(`[bs] perf hint not shown (jit=${jit}, ${mips} MIPS)`);
       }
       if (event.data?.type === "first_present") {
         // The guest composited its first real frame — crossfade the launch overlay out.
@@ -1908,7 +1956,6 @@ export default function App() {
         const visible = event.data?.visible !== false;
         guestCursor.setVisible(visible);
         relativeIntent.set("cursorHidden", !visible);
-        updatePointerLockIntent();
       }
       if (event.data?.type === "cursor_image") {
         // Guest installed a cursor shape: null pixels = system shape, which the renderer
@@ -1924,7 +1971,7 @@ export default function App() {
       if (event.data?.type === "clip_cursor") {
         // Guest ClipCursor(rect) confines the cursor; ClipCursor(NULL) releases it. It says
         // nothing about visibility — confining a VISIBLE pointer to a window's client area
-        // is its commonest use — so it feeds the same intent as ShowCursor and Pointer Lock
+        // is its commonest use — so it feeds relative intent and Pointer Lock
         // is the transport either way (the canvas draws no host pointer of its own).
         // The rect also arms the host's own confinement, which is what the guest sees while
         // the lock is not held; the worker only sends one when it actually confines.
@@ -1948,6 +1995,7 @@ export default function App() {
         updatePointerLockIntent();
       }
       if (event.data?.type === "input_reset") {
+        guestCursor.clearHostPosition();
         // Game switch: the worker's key/button diff baselines are back to zero, so a
         // level we are still holding would arrive in the next game as a fresh press.
         inputDevice.releaseAllSources();
@@ -1968,14 +2016,15 @@ export default function App() {
         // SetCursorPos moves the GUEST's cursor, so it applies whatever transport the host
         // happens to be using: Pointer Lock must not be observable by the guest, and gating
         // the warp on it would make a WinAPI contract depend on a host decision.
+        guestCursor.useGuestPosition();
         inputDevice.warpPointer(Number(event.data.x) | 0, Number(event.data.y) | 0);
         inputDevice.commit({ immediate: true });
       }
       if (event.data?.type === "device_cursor_pos") {
         const x = event.data.x;
-        deviceCursorPosRef.current = x === null || x === undefined
+        guestCursor.setDevicePosition(x === null || x === undefined
           ? null
-          : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
+          : { x: Number(x) | 0, y: Number(event.data.y) | 0 });
       }
       if (event.data?.type === "show_message_box") {
         const { id, text, caption, uType } = event.data;
@@ -2107,6 +2156,7 @@ export default function App() {
         worker.postMessage(
           {
             type: "init",
+            gameBase: (window as { __bsGameBase?: string }).__bsGameBase ?? null,
             canvas: globalOffscreen,
             inputBuffer,
             width,
@@ -2116,13 +2166,14 @@ export default function App() {
         );
       } catch (err) {
         console.warn('BottleShip: Failed to transfer control (maybe already transferred), signaling worker anyway');
-        worker.postMessage({ type: "init" });
+        worker.postMessage({ type: "init", gameBase: (window as { __bsGameBase?: string }).__bsGameBase ?? null });
       }
     } else {
       console.log('BottleShip: Already have offscreen canvas, signaling worker');
       const { width, height } = resolutionRef.current;
       worker.postMessage({
         type: "init",
+        gameBase: (window as { __bsGameBase?: string }).__bsGameBase ?? null,
         inputBuffer,
         width,
         height
@@ -2149,6 +2200,14 @@ export default function App() {
           hitTest: (x, y, id, phase) => touchControlsRef.current?.hitTest(x, y, id, phase) ?? false,
         })
       : () => {};
+
+    const trackHostCursor = (event: MouseEvent, guest: HostPoint) => {
+      const cursor = inputDevice.getCursor();
+      guestCursor.setHostPosition(
+        { x: event.clientX, y: event.clientY },
+        { x: cursor.x - guest.x, y: cursor.y - guest.y },
+      );
+    };
 
     // 5. Input Handlers
     // The canvas handlers are the MOUSE path only. Touch and pen belong to the touch
@@ -2193,7 +2252,7 @@ export default function App() {
           event.movementX, event.movementY,
         );
         inputDevice.setButtonsMask(event.buttons, "hw-mouse");
-        inputDevice.commit();
+        inputDevice.commitNow();
         recordSample(inputView, 0, 0, event.movementX, event.movementY);
         // Relative motion cannot establish an absolute host baseline.
         hostPointerTrackRef.current.lose();
@@ -2207,6 +2266,7 @@ export default function App() {
         event.clientX <= rect.right &&
         event.clientY >= rect.top &&
         event.clientY <= rect.bottom;
+      if (!insideCanvas) guestCursor.clearHostPosition();
       if (!insideCanvas && !hasCaptured) {
         hostPointerTrackRef.current.lose();
         if (isCanvasHoveredRef.current) {
@@ -2225,12 +2285,15 @@ export default function App() {
       // HostPointerTrack). Identical to publishing `guest` while nothing has warped.
       const target = hostPointerTrackRef.current.next(guest, inputDevice.getCursor(), space);
       inputDevice.setPointerAbsolute(target.x, target.y);
+      if (insideCanvas) trackHostCursor(event, guest);
       inputDevice.setButtonsMask(event.buttons, "hw-mouse");
       const dinputDX = Math.round(event.movementX * scaleX);
       const dinputDY = Math.round(event.movementY * scaleY);
       Atomics.add(inputView, INPUT_INDEX.dinputDX, dinputDX);
       Atomics.add(inputView, INPUT_INDEX.dinputDY, dinputDY);
-      inputDevice.commit();
+      // A stalled compositor can stop rAF while the guest keeps rendering and
+      // polling the SAB. Publish hardware motion as soon as the event arrives.
+      inputDevice.commitNow();
       recordSample(inputView, 0, 0, dinputDX, dinputDY);
     };
 
@@ -2255,6 +2318,7 @@ export default function App() {
 
       isCanvasHoveredRef.current = false;
       hostPointerTrackRef.current.lose();
+      guestCursor.clearHostPosition();
       syncCursorPresence();
       const inputView = globalInputView;
       if (!inputView) return;
@@ -2286,6 +2350,13 @@ export default function App() {
         event.stopPropagation();
         if (state === 1) toggleFullscreenRef.current();
         return;
+      }
+
+      // F1–F10 and Ctrl/Cmd+R belong to the guest while it runs: F5 is a quick-save or
+      // quick-load key in many games, and the UA default (reload, help, find, address bar)
+      // would take the session down. Still forwarded below.
+      if (/^F([1-9]|10)$/.test(event.code) || ((event.ctrlKey || event.metaKey) && event.code === "KeyR")) {
+        event.preventDefault();
       }
 
       // Right Ctrl = deliberate host-release key for pointer lock. When locked, release and
@@ -2347,7 +2418,9 @@ export default function App() {
       // window (Right Ctrl / ESC release), where the request is silently rejected. Armed,
       // the next gesture retries instead of the click being lost.
       armPointerLockGesture();
-      // If cursor is hidden by guest, request pointer lock (user click = valid gesture)
+      if (!relativeIntent.get() && !pointerLockedRef.current && !pointerLockCooldownRef.current) {
+        playerCaptureRef.current.request(canvas, event);
+      }
       if (relativeIntent.get() && !pointerLockedRef.current) {
         requestPointerLockSafe(canvas);
         // Still forward this click — before pointer lock is acquired, absolute coords
@@ -2402,6 +2475,7 @@ export default function App() {
     // pointer on the picture on a device with no mouse — without it the guest's cursor is
     // never drawn there and the fingertip offset has nothing to offset.
     const handlePanelPointer = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") guestCursor.clearHostPosition();
       updatePointerOverCanvas(event);
     };
     const handlePanelLeave = (event: PointerEvent) => {
@@ -2432,12 +2506,14 @@ export default function App() {
       inputDevice.setPointerBounds(space);
       // Same host pointer as writePointer's, so the same track: a wheel notch must not
       // republish a stale absolute position over a pointer the guest has warped.
+      const guest = clientToGuestPoint(rect, event.clientX, event.clientY, space);
       const wheelTarget = wheelPointerTarget(
-        locked, hostPointerTrackRef.current,
-        clientToGuestPoint(rect, event.clientX, event.clientY, space),
-        inputDevice.getCursor(), space,
+        locked, hostPointerTrackRef.current, guest, inputDevice.getCursor(), space,
       );
-      if (wheelTarget) inputDevice.setPointerAbsolute(wheelTarget.x, wheelTarget.y);
+      if (wheelTarget) {
+        inputDevice.setPointerAbsolute(wheelTarget.x, wheelTarget.y);
+        trackHostCursor(event, guest);
+      }
       // Normalize deltaY to CSS pixel equivalent regardless of deltaMode:
       //   DOM_DELTA_PIXEL (0): use as-is (~100px per notch → InputManager * 1.2 ≈ 120 WHEEL_DELTA)
       //   DOM_DELTA_LINE  (1): ~33px per line; 3 lines/notch → 99px → * 1.2 ≈ 120
@@ -2471,8 +2547,9 @@ export default function App() {
     const handlePointerLockChange = () => {
       const wasLocked = pointerLockedRef.current;
       pointerLockedRef.current = document.pointerLockElement === canvas;
+      playerCaptureRef.current.update(canvas, relativeIntent.get());
       syncCursorPresence();
-      if (pointerLockedRef.current && !relativeIntent.get()) {
+      if (pointerLockedRef.current && !relativeIntent.get() && !playerCaptureRef.current.owns(canvas)) {
         // The request was still pending when the guest dropped its claim (it hid the
         // pointer for a moment around the click that asked), so nothing has released a
         // lock that only now arrives. Without this it stays for good: the guest shows an
@@ -2565,7 +2642,7 @@ export default function App() {
 
     // opts.preload: download the whole bundle to OPFS before starting instead of
     // streaming it on demand (catalog entry `preload`) — see the worker's URL path.
-    (window as any).loadApp = async (path: string, opts?: { preload?: boolean; args?: string; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }) => {
+    (window as any).loadApp = async (path: string, opts?: BundleOptions) => {
       console.log(`BottleShip: Loading App from ${path}`);
       rotateLogFile(bundleLogName(path));
       ensurePersistentStorageRequested();
@@ -2591,7 +2668,11 @@ export default function App() {
       const lower = path.toLowerCase();
       if (lower.endsWith(".wgb")) {
         setLoadingProgress({ phase: "loading", percent: 0, label: "" });
-        globalWorker.postMessage({ type: "load_bundle", url: path, preload: opts?.preload === true, io: opts?.io, args: opts?.args });
+        const wwtWarm = opts?.wwtWarm ? new URL(opts.wwtWarm, document.baseURI).href : undefined;
+        const options = { ...opts, wwtWarm, skipStartImage: opts?.skipStartImage || coldStartOnce };
+        coldStartOnce = false;
+        lastBundleLaunch = { path, options };
+        globalWorker.postMessage({ type: "load_bundle", url: path, ...options });
         return;
       }
       try {
@@ -2618,7 +2699,22 @@ export default function App() {
     // lands on a page that boots no game by itself, so replay the URL now that loadApp
     // exists. The worker already holds the launcher's command line (set_boot_args above);
     // a registered `?game=<id>` boot needs nothing here — its normal path picks the args up.
-    if (reExecBundleUrl) {
+    let retryLaunch: BundleLaunch | null = null;
+    try {
+      const raw = sessionStorage.getItem(START_IMAGE_RETRY_KEY);
+      if (raw) {
+        const retry = JSON.parse(raw) as { url: string; launch: BundleLaunch | null };
+        if (retry.url === location.href) {
+          sessionStorage.removeItem(START_IMAGE_RETRY_KEY);
+          coldStartOnce = true;
+          retryLaunch = retry.launch;
+        }
+      }
+    } catch { /* storage is unavailable */ }
+    if (retryLaunch) {
+      autoLoadDoneRef.current = true;
+      void (window as any).loadApp(retryLaunch.path, { ...retryLaunch.options, skipStartImage: true });
+    } else if (reExecBundleUrl) {
       const url = reExecBundleUrl;
       reExecBundleUrl = null;
       void (window as any).loadApp(url);
@@ -3083,6 +3179,30 @@ export default function App() {
     // Silence/restore audio at once instead of waiting for the worker's echo.
     await audioPauseSync?.set(newPausedState);
   }, [isPaused]);
+
+  const [emulationStalled, setEmulationStalled] = useState(false);
+  useEffect(() => {
+    if (workerStatus !== "ready" || loadingProgress || exitInfo || isPaused) { setEmulationStalled(false); return; }
+    if (!STALL_HINT_ENABLED) return;
+    const worker = globalWorker;
+    if (!worker) return;
+    const watch = createStallWatch(
+      (seq) => worker.postMessage({ type: "liveness_ping", seq }),
+      setEmulationStalled,
+    );
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === "liveness_pong") {
+        watch.pong(event.data.seq, event.data.presents, event.data.busyMs, performance.now());
+      }
+    };
+    worker.addEventListener("message", onMessage);
+    const timer = window.setInterval(() => watch.tick(performance.now()), 250);
+    return () => {
+      window.clearInterval(timer);
+      worker.removeEventListener("message", onMessage);
+      setEmulationStalled(false);
+    };
+  }, [workerStatus, loadingProgress, exitInfo, isPaused]);
 
   // A running game is not user activity as far as the OS is concerned, so the screen
   // dims mid-session on a phone or tablet. The lock is dropped by the browser on tab
@@ -3626,9 +3746,11 @@ export default function App() {
           ref={canvasRef}
           tabIndex={-1}
           className={cx(s, "app__canvas", uiSettings.canvasFiltering === "pixelated" && "app__canvas--pixelated")}
-          style={{ aspectRatio: `${guestResolution.width} / ${guestResolution.height}` }}
+          style={{
+            aspectRatio: `${guestResolution.width} / ${guestResolution.height}`,
+            cursor: NATIVE_CURSOR_ENABLED ? "auto" : undefined,
+          }}
         />
-        {/* The guest's pointer — the canvas hides the OS one unconditionally. See ./guest-cursor. */}
         <canvas ref={cursorCanvasRef} className={s["app__cursor"]} aria-hidden />
         {workerStatus === "ready" && showTouchControls && (
           <TouchControlLayer
@@ -3669,6 +3791,12 @@ export default function App() {
         {/* The HUD's keyboard action only exists on this screen, so the sheet has to be
             mounted here too — not only in the library return. */}
         <VirtualKeyboardSheet open={oskOpen} onClose={() => setOskOpen(false)} />
+        {emulationStalled && !loadingProgress && !errorMessage && !exitInfo && (
+          <div className={s["stall-hint"]} role="status" aria-live="polite">
+            <span className={s["stall-hint__spinner"]} aria-hidden />
+            {stallHintLabel(document.documentElement.lang || new URLSearchParams(window.location.search).get("lang"))}
+          </div>
+        )}
         {loadingProgress && !errorMessage && !exitInfo && (() => {
           const activeStage = loadPhaseStageIndex(loadingProgress.phase);
           const { peAot, indeterminate } = loadingProgress;

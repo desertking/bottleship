@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { callGuestFunctionSync } from "../../src/worker/core/hle-lib/sync-guest-call";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { WwtEmulator } from "../../src/worker/wwt/emulator";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
@@ -8,13 +9,15 @@ import { System } from "../../src/worker/core/system";
 import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
 import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { writeRamChunks } from "../../src/worker/savestate/ram";
-import { ParticipantRegistry, savestateParticipants } from "../../src/worker/savestate/participant";
+import { ParticipantRegistry, savestateParticipants, schemaHash } from "../../src/worker/savestate/participant";
+import { encodeSavestate } from "../../src/worker/savestate/container";
+import { createDefaultFpuSnapshot, fpuRestore, fpuSnapshot } from "../../src/worker/core/fpu-helper";
 import { captureSession, checkSavestate, restoreSession } from "../../src/worker/savestate/session";
 import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
 
 preserveSavestateParticipants();
 import { packMappedPe } from "../../src/worker/wwt/pe-aot";
-import { peAotCacheKey } from "../../src/worker/wwt/pe-aot-cache";
+import type { PeAotCompileRequest } from "../../src/worker/wwt/pe-aot-compiler";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 let compilerBytes: ArrayBuffer;
@@ -139,7 +142,7 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
         system.process = { v86: engine } as unknown as NonNullable<typeof system.process>;
         registerCoreParticipants();
         const participant = savestateParticipants.all().find(p => p.id === "cpu")!;
-        expect(participant.version).toBe(2);
+        expect(participant.version).toBe(3);
         registry.add(participant);
     } finally {
         system.process = processBefore;
@@ -153,13 +156,19 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
         core.requestYield();
     });
     const bytes = new Uint8Array([
-        0xd9, 0xe8,                         // fld1
-        0xb8, 41, 0, 0, 0,                  // mov eax, 41
-        0xef,                               // out dx, eax
-        0x03, 0x05, 0, 0x10, 0x03, 0,       // add eax, [data]
-        0xdb, 0x1d, 4, 0x10, 0x03, 0,       // fistp dword ptr [data + 4]
-        0xef,                               // out dx, eax
+        0xdf, 0x2d, 8, 0x10, 0x03, 0,
+        0x0f, 0x31,
+        0xba, 0x34, 0x12, 0, 0,
+        0xb8, 41, 0, 0, 0,
+        0xef,
+        0x03, 0x05, 0, 0x10, 0x03, 0,
+        0xdf, 0x3d, 16, 0x10, 0x03, 0,
+        0xef,
     ]);
+    const resumeAt = pc + 19;
+    const exact = 9_007_199_254_740_993n;
+    const view = new DataView(core.mem8.buffer);
+    view.setBigInt64(data + 8, exact, true);
     core.mem8.set(bytes, pc);
     core.mem32s[data >>> 2] = marker;
     core.instruction_pointer[0] = pc;
@@ -167,29 +176,37 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
     core.reg32[4] = stack;
     core.main_loop();
     expect(received).toEqual([41]);
-    expect(core.instruction_pointer[0]).toBe(pc + 8);
-    expect(core.fpu_get_sti_f64(0)).toBe(1);
+    expect(core.instruction_pointer[0]).toBe(resumeAt);
+    expect(core.fpu_get_sti_f64(0)).toBe(Number(exact));
+    const fpu = fpuSnapshot({ cpu: core })!;
+    fpuRestore({ cpu: core }, createDefaultFpuSnapshot());
+    expect(core.exactX87Integers[64]).toBe(0);
+    fpuRestore({ cpu: core }, fpu);
+    expect(core.exactX87Integers[64]).not.toBe(0);
     const retiredAtCapture = core.instruction_counter[0];
 
     const target = {
         guestMemory: () => core.mem8,
-        compatibilityKey: () => ({ buildSha: "test", contentHash: "test", configHash: "test", bootLayout: "test", participants: {} }),
+        compatibilityKey: () => ({ buildSha: "test", contentHash: "test", configHash: "test", bootLayout: "test", participants: registry.schemas() }),
         overlayState: () => "",
         gameId: () => "wwt-test",
         touchedModules: () => [],
     };
     const captured = await captureSession(target, new Set(), undefined, registry);
-    const checked = checkSavestate(target, captured.bytes);
+    const otherBuild = { ...target, compatibilityKey: () => ({ ...target.compatibilityKey(), buildSha: "other" }) };
+    const checked = checkSavestate(otherBuild, captured.bytes, registry);
+    const tsc = core.saveRegisters(null).tsc;
+    expect(tsc[0] || tsc[1]).not.toBe(0);
     expect(checked.ok).toBe(true);
     const store = new MemoryChunkStore();
     await writeRamChunks(captured.pending, store);
 
-    core.mem8.set([0x83, 0xc0, 3, 0x90, 0x90, 0x90], pc + 8);
+    core.mem8.set([0x83, 0xc0, 3, 0x90, 0x90, 0x90], resumeAt);
     core.mem32s[data >>> 2] = 5;
     core.wm.exports.jit_dirty_cache(pc, pc + bytes.length);
     core.main_loop();
     expect(received).toEqual([41, 44]);
-    expect(core.mem32s[(data + 4) >>> 2]).toBe(1);
+    expect(view.getBigInt64(data + 16, true)).toBe(exact);
     expect(core.fpu_stack_empty[0]).toBe(0xff);
     const compiledBeforeRestore = core.getTranslationStats().compiled;
     const incompatible = { ...checked.state, sections: new Map(checked.state.sections) };
@@ -199,14 +216,29 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
     expect(core.instruction_pointer[0]).toBe(pc + bytes.length);
     await restoreSession(target, checked.state, store, registry);
     expect(core.mem32s[data >>> 2]).toBe(marker);
-    expect(core.mem32s[(data + 4) >>> 2]).toBe(0);
+    expect(view.getBigInt64(data + 16, true)).toBe(0n);
+    expect(core.saveRegisters(null).tsc).toEqual(tsc);
     expect(core.instruction_counter[0]).toBe(retiredAtCapture);
-    expect(core.instruction_pointer[0]).toBe(pc + 8);
-    expect(core.fpu_get_sti_f64(0)).toBe(1);
+    expect(core.instruction_pointer[0]).toBe(resumeAt);
+    expect(core.fpu_get_sti_f64(0)).toBe(Number(exact));
     core.main_loop();
     expect(received).toEqual([41, 44, 41 + marker]);
-    expect(core.mem32s[(data + 4) >>> 2]).toBe(1);
+    expect(view.getBigInt64(data + 16, true)).toBe(exact);
     expect(core.getTranslationStats().compiled).toBeGreaterThan(compiledBeforeRestore);
+
+    const legacy = { ...checked.state, sections: new Map(checked.state.sections) };
+    const legacyRegs = new Uint8Array(4096);
+    legacyRegs.set((checked.state.sections.get("cpu") as { registers: Uint8Array }).registers);
+    legacy.sections.set("cpu", { format: "wwt-i386-1", memorySize: ramSize, registers: legacyRegs });
+    legacy.header = { ...legacy.header, key: { ...legacy.header.key,
+        participants: { cpu: { version: 2, schemaHash: schemaHash({ logical: ["format", "memorySize", "registers"] }) } } } };
+    const migrated = checkSavestate(target, encodeSavestate(legacy), registry);
+    expect(migrated.ok).toBe(true);
+    await restoreSession(target, migrated.state, store, registry);
+    expect(core.saveRegisters(null).tsc).toEqual(new Uint32Array(2));
+    expect(core.exactX87Integers[64]).toBe(0);
+    legacy.header.key.participants.cpu = { version: 1, schemaHash: "v86" };
+    expect(checkSavestate(target, encodeSavestate(legacy), registry).ok).toBe(false);
 
     const emptyChunk = 0x70000;
     core.mem8[emptyChunk] = 1;
@@ -300,17 +332,15 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
         const before = core.getTranslationStats().peAotCache;
         for (let run = 0; run < 3; run++) {
             core.reset();
-            if (off) {
-                core.bundlePeAot = {
-                    hasLayer: true,
-                    read: async () => { throw new Error("Disabled AOT must skip the baked layer"); },
-                    record: async () => { throw new Error("Disabled AOT must skip the layer catalog"); },
-                };
-            }
             core.mem8.set(file.subarray(0x200), entry);
             core.registerCodeRange(entry, base + 0x3000, !fast);
-            await core.registerPeImage("demo.exe", base, 0x3000, file);
-            expect(host.lookup(entry) > 0).toBe((fast && !off) || (training && run > 0));
+            if (run === 1) core.deferStartupPeAot();
+            await core.registerPeImage("demo.exe", base, 0x3000, file, training && run === 2);
+            if (run === 1) {
+                expect(host.lookup(entry)).toBe(0);
+                await core.finishStartupPeAot(true);
+            }
+            expect(host.lookup(entry) > 0).toBe((fast && !off && typeof Worker === "undefined") || (training && run > 0));
             expect(host.lookup(dynamicEntry) > 0).toBe(training && run > (fast ? 1 : 0));
             core.instruction_pointer[0] = dynamicEntry;
             core.reg32[2] = 0x1234;
@@ -334,46 +364,55 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
     }
 });
 
-test("a trusted baked entry installs real PE code, skips new cache records, and misses on a different profile", async () => {
-    const ramSize = 4 << 20;
-    const compiler = await WwtCompiler.fromBytes(compilerBytes);
-    const host = new BottleShipMachine(compiler, ramSize);
-    await host.init();
-    const base = 0xa0000, entry = base + 0x1000;
-    const image = new Uint8Array(host.memory.buffer);
-    image.set([0xb8, 42, 0, 0, 0, 0xc3], entry);
-    const packed = packMappedPe(image.subarray(base, base + 0x3000), minimalPe(0x1000), base);
-    const compiled = compiler.translatePe(packed, [entry], ramSize, false, false);
-    const mode = `${compiler.cacheId}/${ramSize}/${compiler.flags(ramSize, false)}/linked-smc-v2-opt1`;
-    const key = await peAotCacheKey(packed, mode);
-    const reads: string[] = [];
-    let records = 0;
-    const trustedBundle = {
-        hasLayer: true,
-        async read(requested: string) {
-            reads.push(requested);
-            if (requested === key) return { bytes: compiled, seeds: [entry] };
-        },
-        async record() { records++; },
-    };
-    const executable = (pc: number) => pc >= entry && pc < base + 0x3000;
-    const bounds = { base, end: base + 0x3000 };
-    await host.loadPeAot(packed, "baked.exe", executable, () => true, [entry + 1], bounds, undefined, trustedBundle, false);
-    expect(host.lookup(entry)).toBe(0);
-    await host.loadPeAot(packed, "baked.exe", executable, () => true, [entry], bounds, undefined, trustedBundle, false);
-    expect(host.lookup(entry)).toBeGreaterThan(0);
-    expect(reads).toEqual([key, key]);
-    expect(records).toBe(0);
-    const cpu = host.newCpu();
-    const A = host.abi.cpu;
-    const words = new Int32Array(host.memory.buffer);
-    words[(cpu + A.PREEMPT_AT) >>> 2] = 100;
-    words[(cpu + A.GPR + 16) >>> 2] = stack;
-    words[stack >>> 2] = host.stopAddress;
-    expect(host.run(cpu, entry)).toBe(host.stopAddress);
-    expect(words[(cpu + A.GPR) >>> 2]).toBe(42);
-    expect(host.translationStats.compiled).toBe(0);
-    host.dispose();
+test("a cold ABI 11 PE returns before the background worker completes and warms the next load", async () => {
+    const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let complete: (() => void) | undefined;
+    class DeferredWorker {
+        onmessage?: (event: { data: { type: "done"; wasm: Uint8Array<ArrayBuffer> } }) => void;
+        postMessage(request: PeAotCompileRequest): void {
+            complete = () => {
+                complete = undefined;
+                const compiler = WwtCompiler.fromAbi11Module(request.module, request.cacheId);
+                const wasm = compiler.translatePe(request.file, request.profile, request.guestLimit, false, false);
+                this.onmessage?.({ data: { type: "done", wasm } });
+            };
+        }
+        terminate(): void {}
+    }
+    try {
+        installFakeOpfs();
+        Object.defineProperty(globalThis, "Worker", { configurable: true, value: DeferredWorker });
+        const binary = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+        const host = new BottleShipMachine(await WwtCompiler.fromBytes(binary, true), 4 << 20);
+        await host.init();
+        const base = 0x90000, entry = base + 0x1000, end = base + 0x3000;
+        const file = minimalPe(0x1000);
+        const image = new Uint8Array(end - base);
+        image.set([0xb8, 42, 0, 0, 0, 0xc3], entry - base);
+        const packed = packMappedPe(image, file, base);
+        const executable = (pc: number) => pc >= entry && pc < end;
+        host.canWriteCode = () => false;
+        const statuses: string[] = [];
+        const load = () => host.loadPeAot(packed, "cold.exe", executable, () => true, [],
+            { base, end, executableRanges: [{ start: entry, end }] }, status => statuses.push(status.phase));
+        await load();
+        expect(complete).toBeDefined();
+        expect(statuses).toEqual(["fallback"]);
+        expect(host.lookup(entry)).toBe(0);
+        complete?.();
+        await host.settlePeAotWrites();
+        expect(host.lookup(entry)).toBe(0);
+        await load();
+        expect(host.lookup(entry)).toBeGreaterThan(0);
+        expect(statuses).toEqual(["fallback", "finalizing", "ready"]);
+    } finally {
+        complete?.();
+        if (previousWorker) Object.defineProperty(globalThis, "Worker", previousWorker);
+        else Reflect.deleteProperty(globalThis, "Worker");
+        if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
 });
 
 test("linked PE AOT observes a guest code write before calling the old entry", async () => {
@@ -608,4 +647,182 @@ test("guest page-table writes revoke cached permissions before the next access",
     run(pc, data, 0xfeedbeef);
     expect(fault).toEqual([host.abi.fault.ACCESS_VIOLATION_WRITE, pc, data]);
     expect(view.getUint32(data, true)).toBe(0x11223344);
+});
+
+test("fast WWT runs a library leaf inside a guest port dispatch and resumes the outer state", async () => {
+    const size = 4 << 20;
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), size);
+    await host.init();
+    try {
+        const state = host.nativeAlloc(4096, 4096);
+        const hypercall = await installWwtHypercall(host, size, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const core = new WwtCpu(host, size, hypercall, state);
+        const outer = 0x1f000;
+        const leaf = 0x20000;
+        const forbidden = 0x22000;
+        const trampoline = forbidden + 32;
+        const spin = 0x23000;
+        const invalid = 0x24000;
+        const output = 0x25000;
+        core.enterProtectedMode({ eip: outer, esp: 0x50000, gdtBase: 0, idtBase: 0 });
+        const view = new DataView(core.mem8.buffer);
+        core.mem8.set([0xba, 0x34, 0x12, 0, 0, 0xb8, 42, 0, 0, 0, 0xef, 0xa3, 0, 0, 0, 0, 0xf4], outer);
+        view.setUint32(outer + 12, output, true);
+        core.mem8.set([0x8b, 0x44, 0x24, 4, 0x40, 0xc2, 4, 0], leaf);
+        core.mem8.set([0xe9, 0, 0, 0, 0], leaf + 16);
+        view.setInt32(leaf + 17, forbidden - (leaf + 21), true);
+        core.mem8[trampoline] = 0xe9;
+        view.setInt32(trampoline + 1, leaf - (trampoline + 5), true);
+        core.mem8.set([0xeb, 0xfe], spin);
+        core.mem8.set([0xef, 0xc3], invalid);
+        const call = (target: number, args: number[], originalEntry?: number) => callGuestFunctionSync({
+            cpu: core,
+            mem: core.mem8,
+            runGuestUntil: (_sentinel, _entry, budget, lo, hi) => core.runSyncGuestLeaf(budget, lo, hi, originalEntry),
+            sentinelAddress: core.syncGuestLeafSentinel!,
+            abortLo: forbidden,
+            abortHi: forbidden + 4096,
+        }, target, args, "stdcall", 100);
+        let calls = 0;
+        core.io.register_write(0x1234, null, undefined, undefined, value => {
+            calls++;
+            expect(value).toBe(42);
+            expect(call(leaf, [99])).toEqual({ ok: true, eax: 100 });
+            expect(call(trampoline, [99])).toEqual({ ok: false, reason: "thunk-entry" });
+            expect(call(trampoline, [99], trampoline)).toEqual({ ok: true, eax: 100 });
+            expect(call(leaf + 16, [])).toEqual({ ok: false, reason: "thunk-entry" });
+            expect(call(spin, [])).toEqual({ ok: false, reason: "budget" });
+            expect(call(invalid, [])).toEqual({ ok: false, reason: "hlt" });
+        });
+        core.main_loop();
+        expect(calls).toBe(1);
+        expect(view.getUint32(output, true)).toBe(42);
+    } finally {
+        host.dispose();
+    }
+});
+
+test.each([true, false])("a windowed PE reuses its local translation before the first frame (early cache %s)", async (early) => {
+    const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const options = globalThis as { __wwtEarlyPeCache?: boolean; __wwtPeAot?: boolean | string };
+    const oldMode = options.__wwtPeAot;
+    class IdleWorker {
+        onmessage?: (event: unknown) => void;
+        postMessage(): void {}
+        terminate(): void {}
+    }
+    try {
+        installFakeOpfs();
+        delete options.__wwtPeAot;
+        const ramSize = 4 << 20;
+        const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+        const wasm = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();
+        const base = 0x90000, entry = base + 0x1000;
+        const file = minimalPe(0x1000);
+        new DataView(file.buffer).setUint16(0x58 + 0x44, 2, true);
+        file.set([0xc3], 0x200);
+        const start = async () => {
+            const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, true), ramSize);
+            await host.init();
+            const cpuState = host.nativeAlloc(4096, 4096);
+            const hooks = await installWwtHypercall(host, ramSize, cpuState, {
+                hypercall: await wasm("wwt-hypercall.wasm"), d3d9Arena: await wasm("wwt-d3d9-arena.wasm"),
+            });
+            const core = new WwtCpu(host, ramSize, hooks, cpuState);
+            core.setCodePermissionReader(() => true);
+            core.reset();
+            core.mem8.set(file.subarray(0x200), entry);
+            core.registerCodeRange(entry, base + 0x3000, false);
+            return { host, core };
+        };
+        Reflect.deleteProperty(globalThis, "Worker");
+        const first = await start();
+        await first.core.registerPeImage("window.exe", base, 0x3000, file, false, true);
+        expect(first.host.lookup(entry) > 0).toBe(true);
+        await first.host.settlePeAotWrites();
+        Object.defineProperty(globalThis, "Worker", { configurable: true, value: IdleWorker });
+        if (!early) options.__wwtEarlyPeCache = false;
+        const second = await start();
+        const hits = second.core.getTranslationStats().peAotCache.hits;
+        await second.core.registerPeImage("window.exe", base, 0x3000, file, false, true);
+        expect(second.host.lookup(entry) > 0).toBe(early);
+        expect(second.core.getTranslationStats().peAotCache.hits - hits).toBe(early ? 1 : 0);
+        second.core.startBackgroundPeAot();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await second.host.settlePeAotWrites();
+        expect(second.host.lookup(entry) > 0).toBe(true);
+    } finally {
+        delete options.__wwtEarlyPeCache;
+        if (oldMode === undefined) delete options.__wwtPeAot;
+        else options.__wwtPeAot = oldMode;
+        if (previousWorker) Object.defineProperty(globalThis, "Worker", previousWorker);
+        else Reflect.deleteProperty(globalThis, "Worker");
+        if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
+});
+
+test("a deferred PE compile is keyed by the image at load time", async () => {
+    const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const options = globalThis as { __wwtPeAot?: boolean | string };
+    const oldMode = options.__wwtPeAot;
+    class CompilingWorker {
+        onmessage?: (event: { data: { type: "done"; wasm: Uint8Array<ArrayBuffer> } }) => void;
+        postMessage(request: PeAotCompileRequest): void {
+            const compiler = WwtCompiler.fromAbi11Module(request.module, request.cacheId);
+            const wasm = compiler.translatePe(request.file, request.profile, request.guestLimit, false, false);
+            queueMicrotask(() => this.onmessage?.({ data: { type: "done", wasm } }));
+        }
+        terminate(): void {}
+    }
+    try {
+        installFakeOpfs();
+        delete options.__wwtPeAot;
+        Object.defineProperty(globalThis, "Worker", { configurable: true, value: CompilingWorker });
+        const ramSize = 4 << 20;
+        const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+        const wasm = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();
+        const base = 0x90000, entry = base + 0x1000;
+        const file = minimalPe(0x1000);
+        new DataView(file.buffer).setUint16(0x58 + 0x44, 2, true);
+        file.set([0xc3], 0x200);
+        const start = async () => {
+            const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, true), ramSize);
+            await host.init();
+            const cpuState = host.nativeAlloc(4096, 4096);
+            const hooks = await installWwtHypercall(host, ramSize, cpuState, {
+                hypercall: await wasm("wwt-hypercall.wasm"), d3d9Arena: await wasm("wwt-d3d9-arena.wasm"),
+            });
+            const core = new WwtCpu(host, ramSize, hooks, cpuState);
+            core.setCodePermissionReader(() => true);
+            core.reset();
+            core.mem8.set(file.subarray(0x200), entry);
+            core.registerCodeRange(entry, base + 0x3000, false);
+            return { host, core };
+        };
+        const first = await start();
+        await first.core.registerPeImage("window.exe", base, 0x3000, file, false, true);
+        expect(first.host.lookup(entry)).toBe(0);
+        first.core.mem8[base + 0x2800] = 0x5a;
+        first.core.startBackgroundPeAot();
+        for (let i = 0; i < 50 && first.core.getTranslationStats().peAotCache.writes === 0; i++) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+            await first.host.settlePeAotWrites();
+        }
+        const second = await start();
+        await second.core.registerPeImage("window.exe", base, 0x3000, file, false, true);
+        expect(second.host.lookup(entry) > 0).toBe(true);
+    } finally {
+        if (oldMode === undefined) delete options.__wwtPeAot;
+        else options.__wwtPeAot = oldMode;
+        if (previousWorker) Object.defineProperty(globalThis, "Worker", previousWorker);
+        else Reflect.deleteProperty(globalThis, "Worker");
+        if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
 });

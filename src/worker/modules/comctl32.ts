@@ -140,7 +140,7 @@ function suspendForIStreamRead(
 }
 
 export const COMCTL32_FIELDS = {
-    name: 'transient', exports: 'host', nextImageListHandle: 'save', nextIconHandle: 'save', imageLists: 'transient',
+    name: 'transient', exports: 'host', nextImageListHandle: 'save', nextIconHandle: 'save', imageLists: 'save',
     nextPropPageHandle: 'save', propPageHandles: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
@@ -151,15 +151,17 @@ export interface Comctl32State {
     propPageHandles: Array<[number, number]>;
     nextSheetId: number;
     flatSb: FlatSbState;
+    imageLists: Array<[number, ImageListState]>;
 }
 
 export const COMCTL32_SCHEMA = {
     module: COMCTL32_FIELDS,
     propPageRow: ['handle', 'guestCopy'],
+    imageList: stateKeys<ImageListState>({ count: true, bkColor: true, cx: true, cy: true, flags: true, cGrow: true, cInitial: true }),
     flatSb: stateKeys<FlatSbState>({ windows: true, props: true }),
     flatSbPropRow: ['hwnd', ['index', 'value']],
     state: stateKeys<Comctl32State>({
-        nextImageListHandle: true, nextIconHandle: true, nextPropPageHandle: true, propPageHandles: true, nextSheetId: true, flatSb: true,
+        nextImageListHandle: true, nextIconHandle: true, nextPropPageHandle: true, propPageHandles: true, nextSheetId: true, flatSb: true, imageLists: true,
     }),
 };
 
@@ -178,10 +180,6 @@ export class Comctl32 implements IModule {
     private propPageHandles: Map<number, number> = new Map();
 
     captureSavestate(sheets = openPropSheetCount()): Comctl32State {
-        if (this.imageLists.size > 0) {
-            const handles = [...this.imageLists.keys()].slice(0, 4).map(h => `0x${h.toString(16)}`).join(', ');
-            throw new Error(`comctl32: ${this.imageLists.size} image list(s) are not part of a v1 savestate (${handles}${this.imageLists.size > 4 ? ', …' : ''})`);
-        }
         if (sheets > 0) throw new Error(`comctl32: ${sheets} open property sheet(s) are not part of a v1 savestate`);
         return {
             nextImageListHandle: this.nextImageListHandle,
@@ -190,6 +188,7 @@ export class Comctl32 implements IModule {
             propPageHandles: [...this.propPageHandles],
             nextSheetId: capturePropSheetCounter(),
             flatSb: captureFlatSbState(),
+            imageLists: [...this.imageLists].map(([h, l]) => [h, { ...l }]),
         };
     }
 
@@ -201,11 +200,12 @@ export class Comctl32 implements IModule {
         this.propPageHandles = new Map(s.propPageHandles);
         restorePropSheetState(s.nextSheetId);
         restoreFlatSbState(s.flatSb);
+        for (const [h, l] of s.imageLists) this.imageLists.set(h, { ...l });
     }
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'comctl32', version: 1, order: 75, covers: ['comctl32'], schema: COMCTL32_SCHEMA as unknown as SaveValue,
+            id: 'comctl32', version: 2, order: 75, covers: ['comctl32'], schema: COMCTL32_SCHEMA as unknown as SaveValue,
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;

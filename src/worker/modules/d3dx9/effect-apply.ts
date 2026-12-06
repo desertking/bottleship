@@ -64,6 +64,7 @@ const MATERIAL_FIELD_SIZE = [16, 16, 16, 16, 4];
 /** A pass's shader object, created once and reused for the life of the effect. */
 interface ShaderBinding {
     handle: number;
+    vertex: boolean;
     table: CtabTable | null;
     preshader?: ShaderPreshader;
     /** d3dx does not fail the effect when a shader will not create; it binds NULL. */
@@ -89,7 +90,34 @@ export interface EffectApplyDeps {
     publishObject(index: number): number;
 }
 
+// @participant(d3dx9)
 const shaderCaches = new WeakMap<EffectInstance, Map<number, ShaderBinding>>();
+
+export interface SavedEffectShader {
+    objectIndex: number;
+    vertex: boolean;
+    bound: boolean;
+}
+
+export function captureEffectShaders(inst: EffectInstance, device: D3D9Device): SavedEffectShader[] {
+    return Array.from(shaderCaches.get(inst) ?? [], ([objectIndex, shader]) => ({
+        objectIndex,
+        vertex: shader.vertex,
+        bound: shader.handle !== 0 && (shader.vertex
+            ? device.getVertexShader() === shader.handle
+            : device.getPixelShader() === shader.handle),
+    }));
+}
+
+export function restoreEffectShaders(deps: EffectApplyDeps, inst: EffectInstance, shaders: SavedEffectShader[]): void {
+    for (const { objectIndex, vertex, bound } of shaders) {
+        const shader = shaderFor(deps, inst, objectIndex, vertex);
+        if (!bound) continue;
+        if (!shader?.handle) throw new Error('d3dx9: could not recreate a bound effect shader');
+        if (vertex) deps.device.setVertexShader(shader.handle);
+        else deps.device.setPixelShader(shader.handle);
+    }
+}
 
 /** Lights and material accumulate across a pass and are flushed once; see the file header. */
 interface DeferredState {
@@ -101,6 +129,7 @@ interface DeferredState {
     passAppliedAt: Map<EffectPass, number>;
 }
 
+/** @transient(active passes are refused; BeginPass rebuilds this state) */
 const deferredByInstance = new WeakMap<EffectInstance, DeferredState>();
 
 function deferredFor(inst: EffectInstance): DeferredState {
@@ -128,6 +157,7 @@ export function resetDeferredState(inst: EffectInstance): void {
     state.materialTouched = false;
 }
 
+/** @transient(diagnostics only) */
 let warnedOnce = new Set<string>();
 
 function warnOnce(key: string, message: string): void {
@@ -146,6 +176,7 @@ export function effectApplyWarnings(): string[] {
     return [...warnedOnce];
 }
 
+/** @transient(cache derived from the effect model) */
 const parametersByName = new WeakMap<EffectModel, Map<string, EffectParameter | null>>();
 const APPLY_ALL = -1;
 
@@ -192,12 +223,16 @@ function assignmentWrittenSince(inst: EffectInstance, a: EffectStateAssignment, 
 }
 
 /** An object parameter's "value" is the interface pointer the app set, not a number block. */
+/** @transient(synchronous scratch storage) */
 const pointerScratch = new Uint8Array(4);
 /** One evaluated expression's result, reused: it is consumed before the next assignment. */
+/** @transient(synchronous scratch storage) */
 const expressionResult = new Float32Array(4);
+/** @transient(synchronous scratch storage) */
 const expressionScratch = new Uint8Array(16);
 
 /** Parsed once per assignment — a preshader owns its register files, so it is not shareable. */
+/** @transient(cache derived from the effect model) */
 const preshaders = new WeakMap<EffectStateAssignment, Preshader | null>();
 
 function preshaderFor(a: EffectStateAssignment, bytes: Uint8Array): Preshader | null {
@@ -402,7 +437,7 @@ function shaderFor(
     if (!data || data.length < 8) return null;
 
     const ptr = deps.publishObject(objectIndex);
-    const binding: ShaderBinding = { handle: 0, table: null, failed: true };
+    const binding: ShaderBinding = { handle: 0, vertex, table: null, failed: true };
     if (ptr) {
         const mem = deps.mem;
         const created = vertex
@@ -444,6 +479,7 @@ function shaderFor(
  * packed one to zero" (uploaded zero from a non-zero parameter) is the whole diagnosis —
  * the first is the app's own state, the second is our bug.
  */
+/** @transient(diagnostics only) */
 const zeroUploadCensus = new Map<string, { name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }>();
 
 export function effectZeroConstantCensus(): Array<{ name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }> {

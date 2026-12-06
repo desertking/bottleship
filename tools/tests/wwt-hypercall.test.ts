@@ -135,6 +135,37 @@ test("guarded memory reads decline on a non-present guest page", () => {
     expect(cpu.reg32[0]).toBe(1);
 });
 
+test("CharNext advances one ANSI byte or UTF-16 code unit on readable guest memory", () => {
+    const start = 0x20fff;
+    bytes.set([0xe9, 0x01, 0, 0], start);
+    for (const [handler, input, output] of [
+        [46, start, start + 1],
+        [46, start + 2, start + 2],
+        [47, start, start + 2],
+        [47, start + 2, start + 2],
+        [46, 0, 0],
+        [47, 0, 0],
+    ]) {
+        bind(12, handler, [input]);
+        expect(portable.dispatchInteger(12)).toBe(true);
+        expect(cpu.reg32[0]).toBe(output);
+    }
+
+    cpu.cr[0] = 0x80010000;
+    cpu.cr[3] = 0x30000;
+    set32(0x30000, 0x31007);
+    set32(0x31000 + (stack >>> 12) * 4, stack | 7);
+    set32(0x31000 + (start >>> 12) * 4, (start & ~0xfff) | 7);
+
+    bind(12, 46, [start]);
+    expect(portable.dispatchInteger(12)).toBe(true);
+    expect(cpu.reg32[0]).toBe(start + 1);
+
+    bind(12, 47, [start]);
+    expect(portable.dispatchInteger(12)).toBe(false);
+    expect(cpu.reg32[0]).toBe(12);
+});
+
 test("portable _ftol pops x87 and returns the full integer", () => {
     bytes[cpuStateBase + 816] = 0xfe;
     view.setFloat64(cpuStateBase + 1152, 0x1_00000005 + 0.75, true);
@@ -215,6 +246,54 @@ test("slab bump, free and reuse preserve the guest heap headers and counters", (
     expect(get32(control + 0x24)).toBe(0);
 });
 
+test("native CRT malloc and free share the FIFO slab with HeapAlloc", () => {
+    const control = 0x20000, base = 0x21000;
+    set32(page + 0x1444, control);
+    set32(control, base);
+    set32(control + 4, 0x29000);
+    set32(control + 8, base);
+    expect(portable.supportsHandler(87)).toBe(true);
+    expect(portable.supportsHandler(88)).toBe(true);
+
+    for (const size of [0, 4097]) {
+        bind(20, 87, [size]);
+        expect(portable.dispatchInteger(20)).toBe(false);
+        expect(get32(control + 8)).toBe(base);
+    }
+
+    bind(20, 87, [1024]);
+    expect(portable.dispatchInteger(20)).toBe(true);
+    const first = cpu.reg32[0];
+    expect(first).toBe(base + 16);
+    bind(20, 87, [1024]);
+    expect(portable.dispatchInteger(20)).toBe(true);
+    const second = cpu.reg32[0];
+    expect(second).toBe(first + 1040);
+
+    set32(first, 0x12345678);
+    bind(21, 88, [first]);
+    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(cpu.reg32[0]).toBe(0);
+    bind(21, 88, [second]);
+    expect(portable.dispatchInteger(21)).toBe(true);
+    bind(21, 88, [second]);
+    expect(portable.dispatchInteger(21)).toBe(false);
+
+    bind(22, 70, [0, 0, 1024]);
+    expect(portable.dispatchInteger(22)).toBe(true);
+    expect(cpu.reg32[0]).toBe(first);
+    expect(get32(first)).toBe(0x12345678);
+    bind(20, 87, [1024]);
+    expect(portable.dispatchInteger(20)).toBe(true);
+    expect(cpu.reg32[0]).toBe(second);
+
+    bind(21, 88, [0]);
+    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(cpu.reg32[0]).toBe(0);
+    expect(get32(control + 0x10)).toBe(4);
+    expect(get32(control + 0x14)).toBe(2);
+});
+
 test("EAGL token routing appends validated state and class-6 records to the existing WBUF", () => {
     const config = 0x20000, table = 0x21000, control = 0x22000, ring = 0x23000;
     const context = 0x24000, device = 0x25000, vtable = 0x26000, stub = 0x27000, node = 0x28000;
@@ -268,6 +347,96 @@ test("original D3D9 arena copies WWT guest vertices into a programmable draw", (
     expect(commandCount).toBeGreaterThanOrEqual(3);
     expect(d3d9WasmArena.getCommandTypes()[commandCount - 1]).toBe(7);
     expect(record(0, 3, guestSize - 32, 16, 48, 0)).toBe(-1n);
+});
+
+test("GM8 name lookup avoids Win32 dispatch and uses the original on unsafe reads", () => {
+    const id = 60000, handler = 135;
+    const native = 0x80000;
+    const { dispatch, configAddress } = portable.directInteger!;
+    function run(query: number) {
+        bind(id, handler, [0x20000, 0x20004, 0x20008, query]);
+        set32(native + 32, id);
+        set32(native + 40, 0xb077);
+        set32(native + 48, stack);
+        expect(dispatch(configAddress, native)).toBe(1);
+        return get32(native + 32) | 0;
+    }
+    function name(at: number, text: string) {
+        set32(at - 4, text.length);
+        bytes.set(new TextEncoder().encode(text), at);
+        return at;
+    }
+    set32(0x20000, 5);
+    set32(0x20004, 0x20100);
+    set32(0x20008, 0x20200);
+    const words = [name(0x21004, "speed"), name(0x21104, "speedy"), name(0x21204, "speed"), 0, name(0x21304, "dir")];
+    words.forEach((address, i) => {
+        set32(0x20100 + 4 * i, Number(i !== 0));
+        set32(0x20200 + 4 * i, address);
+    });
+    expect(run(words[0]!)).toBe(2);
+    expect(run(words[1]!)).toBe(1);
+    expect(run(name(0x21404, "missing"))).toBe(-1);
+    expect(run(0)).toBe(3);
+    expect(run(name(0x21504, ""))).toBe(3);
+    expect(run(guestSize + 4)).toBe(-2);
+    set32(guestSize - 7, 5);
+    expect(run(guestSize - 3)).toBe(-2);
+    set32(0x20000, 0x80000000);
+    expect(run(0)).toBe(-2);
+    expect(get32(page + 0x2000 + handler * 4)).toBe(5);
+});
+
+test("unscaled GM8 collision follows the guest's column-major byte masks", () => {
+    const mem = bytes.subarray(0x20000, 0x21000);
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    const frame = 0x200;
+    const base = mem.byteOffset;
+    const id = 60001, handler = 136;
+    const native = 0x80000;
+    const { dispatch, configAddress } = portable.directInteger!;
+    const run = () => {
+        bind(id, handler, [base + frame, base + 0x400, -1]);
+        set32(native + 32, id);
+        set32(native + 40, 0xb077);
+        set32(native + 48, stack);
+        expect(dispatch(configAddress, native)).toBe(1);
+        return get32(native + 32) | 0;
+    };
+    const width = 12, height = 10;
+    for (const offset of [0x48, 0x18, 0x40, 0x10]) view.setFloat64(frame + offset, 1, true);
+    const reg = (at: number, value: number) => view.setInt32(frame + at, value, true);
+    reg(-0x3c, 12); reg(-0x10, -2); reg(-0x14, 9); reg(0x34, base + 0x420);
+    const address = (mask: number, x: number, y: number) => 0x800 + mask * 0x200 + x * height + y;
+    for (let i = 0; i < 2; i++) {
+        const desc = 0x400 + i * 0x20;
+        const table = 0x500 + i * 0x40;
+        view.setInt32(desc + 4, width, true);
+        view.setInt32(desc + 8, height, true);
+        view.setUint32(desc + 12, base + table, true);
+        for (let x = 0; x < width; x++) view.setUint32(table + 4 * x, base + address(i, x, 0), true);
+    }
+    const bit = (mask: number, x: number, y: number) =>
+        x >= 0 && x < width && y >= 0 && y < height && mem[address(mask, x, y)] !== 0;
+    for (let seed = 0; seed < 40; seed++) {
+        const xBias = seed % 7 - 3, yBias = seed % 9 - 4;
+        reg(0x24, xBias); reg(0x20, yBias);
+        mem.fill(0, 0x800);
+        for (let i = 0; i < 7; i++) {
+            mem[address(0, (seed * 11 + i * 7) % width, (i * 7 + seed) % height)] = 1;
+            mem[address(1, (seed * 5 + i * 9) % width, (seed * 3 + i) % height)] = 128;
+        }
+        let hit = false;
+        for (let x = -1; x < 11; x++) for (let y = -2; y <= 9; y++) {
+            hit ||= bit(0, x, y) && bit(1, x + xBias, y + yBias);
+        }
+        expect(run()).toBe(Number(hit));
+    }
+    view.setUint32(0x420 + 12, guestSize, true);
+    expect(run()).toBe(-1);
+    view.setUint32(0x420 + 12, base + 0x540, true);
+    view.setFloat64(frame + 0x18, 0.5, true);
+    expect(run()).toBe(-1);
 });
 
 test("clock reads republish the guest clock as real time passes, not on the ticker cell", async () => {

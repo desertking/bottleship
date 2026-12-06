@@ -9,8 +9,9 @@ import { D3D9PresentationState } from "./presentation";
 import { resolvePixelShaderComPtr, resolveVertexDeclComPtr, resolveVertexShaderComPtr } from "./d3d9-com-objects";
 import { StreamBindingTable, MAX_VERTEX_STREAMS } from "../shared/vertex-streams";
 import { TexturePaletteStore } from "../shared/texture-palette-store";
-import { getD3DTextureLayout } from "../shared/texture-formats";
-import { isDxDepthStencilFormat } from "../shared/dx-format-support";
+import { D3DFMT_A16B16G16R16, getD3DTextureLayout, isD3DFloatFormat } from "../shared/texture-formats";
+import { FOURCC_NULL, isDxDepthStencilFormat } from "../shared/dx-format-support";
+import { Logger, LogCategory } from "../../../core/logger";
 import { releaseReadbackStaging, takeReadbackFailure } from "../shared/gpu-readback";
 import { System } from "../../../core/system";
 
@@ -19,9 +20,9 @@ export type D3D9FieldPolicy = FieldPolicy | "refuse";
 export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     isExtended: "save", role: "host", renderTwin: "host", splitFrontResult: "host", splitPresentGate: "host",
     splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitQueries: "host", splitLossSource: "host",
+    splitPresentReady: "host", presentParks: "transient", presentsReleased: "transient",
+    renderTargetShadowSerials: "derive", renderTargetWriteLedger: "derive", skipCleanLockReadback: "host",
     unregisterGpuObserver: "host", splitQueryHost: "host", suppressGdiOverlay: "derive",
-    splitPresentReady: "host", skipCleanLockReadback: "host", presentParks: "transient", presentsReleased: "transient",
-    renderTargetShadowSerials: "derive", renderTargetWriteLedger: "derive",
     frameCount: "transient", lastOverlayClearFrame: "transient", prevPresentTime: "transient",
     megaBatchCensus: "transient", wbufRunAccepted: "transient", wbufRunTryMs: "transient",
     wbufRunRecordMs: "transient", compactShadowDescriptors: "transient", compactShadowParityFailures: "transient",
@@ -43,7 +44,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     frameIdCounter: "transient", frameLogRing: "transient", frameLogSerial: "transient", rtSetsThisFrame: "transient",
     rtNonBackThisFrame: "transient", currentRtIndex: "derive", currentRtFace: "derive", renderTargetIndices: "save",
     renderTargetFaces: "save", depthTextureIndex: "save", renderTargetGpuFormats: "derive", srgbTextureViews: "derive",
-    cubeFaceRenderViews: "derive", rtDepthCache: "derive", rtResolveLog: "transient", rtCreateLog: "transient",
+    depthSamplingViews: "derive", cubeFaceRenderViews: "derive", rtDepthCache: "derive", rtResolveLog: "transient", rtCreateLog: "transient",
     rtResolveLast: "transient", deviceWindowHwnd: "save", deviceIsWindowed: "save", lastDepthClearSpace: "transient",
     depthResizeWarned: "transient", mipLevelLocks: "refuse", mipLevelData: "save", cubeFaceLocks: "refuse",
     cubeFaceData: "save", vertexConversionBuffer: "transient", vertexConversionBufferSize: "transient",
@@ -75,7 +76,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     samplerSpecCacheGeneration: "derive", pipelineStateGeneration: "derive", arenaBankCheckGeneration: "derive",
     arenaBankCheckVs: "derive", arenaBankCheckPs: "derive", arenaBankCheckResult: "derive", vsDeclRegistry: "derive",
     declDrawCounts: "transient", vsDeclNextHandle: "derive", activeVertexDecl: "derive", activeVertexDeclComPtr: "save",
-    activeVertexShaderComPtr: "save", activePixelShaderComPtr: "save", boundIndexPtr: "save",
+    activeVertexShaderComPtr: "save", activePixelShaderComPtr: "save", boundIndexPtr: "save", boundIndexSlot: "derive", boundIndexFormat: "derive",
     textureStageStates: "save", projectedSetCount: "transient", projectedFlagsSeen: "transient", samplerStates: "save",
     samplerCache: "derive", stageSamplers: "derive", stageSamplersValid: "derive", stageSamplerQualityToken: "derive",
     stageSamplerDevice: "derive", materialData: "save", lights: "save", lightEnables: "save", clipPlanes: "save",
@@ -128,14 +129,14 @@ export const D3D9_STREAM_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
 
 export const D3D9_VERTEX_BUFFER_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     capacity: "derive", count: "derive", freeList: "derive", sizes: "save", fvfs: "save", pools: "save", data: "save",
-    gpuBuffers: "derive", lockedPtrs: "refuse", lockedSizes: "refuse", lockedOffsets: "refuse", guestPtrs: "save",
+    gpuBuffers: "derive", lockedPtrs: "refuse", lockedSizes: "refuse", lockedOffsets: "refuse", nestedLocks: "refuse", guestPtrs: "save",
     dirtyFlags: "derive", dirtyStarts: "derive", dirtyEnds: "derive", lockedSinceUpload: "derive",
     generations: "derive", handleToIndex: "derive",
 };
 
 export const D3D9_INDEX_BUFFER_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     capacity: "derive", count: "derive", freeList: "derive", sizes: "save", formats: "save", pools: "save", data: "save",
-    gpuBuffers: "derive", lockedPtrs: "refuse", lockedSizes: "refuse", lockedOffsets: "refuse", guestPtrs: "save",
+    gpuBuffers: "derive", lockedPtrs: "refuse", lockedSizes: "refuse", lockedOffsets: "refuse", nestedLocks: "refuse", guestPtrs: "save",
     dirtyFlags: "derive", dirtyStarts: "derive", dirtyEnds: "derive", lockedSinceUpload: "derive",
     generations: "derive", handleToIndex: "derive",
 };
@@ -194,21 +195,24 @@ export function describeDevice(devicePtr: number): string {
     return `device 0x${(devicePtr >>> 0).toString(16)}`;
 }
 
-export function refuseIfLocked(device: D3D9Device, devicePtr: number): void {
+export function d3d9CaptureBlocker(device: D3D9Device, devicePtr: number): string | null {
     const d = priv(device);
     const who = describeDevice(devicePtr);
-    if (d.mipLevelLocks.size > 0) throw new CaptureRefusal(`d3d9: ${who} has a texture mip level locked`);
-    if (d.cubeFaceLocks.size > 0) throw new CaptureRefusal(`d3d9: ${who} has a cube face locked`);
-    if (d.suppressStateBlockRecording === true) throw new CaptureRefusal(`d3d9: ${who} is applying a state block`);
-    for (const [handle, index] of liveStoreEntries(d.vertexBuffers)) {
-        if (d.vertexBuffers.isLocked(index)) throw new CaptureRefusal(`d3d9: vertex buffer 0x${handle.toString(16)} is locked`);
-    }
+    if (d.mipLevelLocks.size > 0) return `d3d9: ${who} has a texture mip level locked`;
+    if (d.cubeFaceLocks.size > 0) return `d3d9: ${who} has a cube face locked`;
+    if (d.suppressStateBlockRecording === true) return `d3d9: ${who} is applying a state block`;
     for (const [handle, index] of liveStoreEntries(d.indexBuffers)) {
-        if (d.indexBuffers.lockedRange(index) !== null) throw new CaptureRefusal(`d3d9: index buffer 0x${handle.toString(16)} is locked`);
+        if (d.indexBuffers.lockedRange(index) !== null || priv(d.indexBuffers).nestedLocks.has(index)) return `d3d9: index buffer 0x${handle.toString(16)} is locked`;
     }
     for (const [handle, index] of liveStoreEntries(d.textures)) {
-        if (d.textures.isLocked(index)) throw new CaptureRefusal(`d3d9: texture 0x${handle.toString(16)} level 0 is locked`);
+        if (d.textures.isLocked(index)) return `d3d9: texture 0x${handle.toString(16)} level 0 is locked`;
     }
+    return null;
+}
+
+export function refuseIfLocked(device: D3D9Device, devicePtr: number): void {
+    const blocker = d3d9CaptureBlocker(device, devicePtr);
+    if (blocker) throw new CaptureRefusal(blocker);
 }
 
 export function liveStoreEntries(store: VertexBufferStore | IndexBufferStore | TextureStore): Array<[number, number]> {
@@ -223,12 +227,21 @@ export function liveStoreEntries(store: VertexBufferStore | IndexBufferStore | T
     return out.sort((a, b) => a[0] - b[0]);
 }
 
+export interface SavedVertexLock {
+    offset: number;
+    size: number;
+    nested: number;
+    flags: number;
+    discarded: boolean;
+}
+
 export interface SavedBuffer {
     size: number;
     pool: number;
     kind: number;
     guestPtr: number;
     data: string | null;
+    lock?: SavedVertexLock;
 }
 
 /** @transient(the last copy handed to the blob store per buffer array; reused while the bytes are equal, so an unchanged buffer is not hashed again) */
@@ -258,9 +271,17 @@ export function captureVertexBuffer(device: D3D9Device, ptr: number, io: Io): Sa
     const index = store.getIndex(ptr);
     if (index === null) return null;
     const data = store.getData(index);
+    const range = store.lockedRange(index);
+    const lock = range && {
+        ...range,
+        nested: priv(store).nestedLocks.get(index) ?? 0,
+        flags: priv(device).vbLastLockFlags.get(index) ?? 0,
+        discarded: priv(device).discardedVb.has(index),
+    };
     return {
         size: store.getSize(index), pool: store.getPool(index), kind: store.getFvf(index),
         guestPtr: store.getGuestPtr(index), data: data && data.length > 0 ? io.blob(stableCopy(data)) : null,
+        ...(lock && { lock }),
     };
 }
 
@@ -286,6 +307,10 @@ export function adoptVertexBuffer(device: D3D9Device, ptr: number, s: SavedBuffe
     if (device.createVertexBuffer(ptr, s.size, s.kind, s.pool, s.guestPtr) === 0) throw new Error(`d3d9: ${what} could not be recreated`);
     if (s.data !== null && !device.writeVertexBufferContents(ptr, savedBytes(s.data, blob, s.size, what))) {
         throw new Error(`d3d9: the contents of ${what} could not be written back`);
+    }
+    if (s.lock) {
+        const { offset, size, nested, flags, discarded } = s.lock;
+        device.restoreVertexBufferLock(ptr, offset, size, nested, flags, discarded);
     }
 }
 
@@ -326,7 +351,8 @@ const copyOfLevel = (data: Uint8Array): Uint8Array => {
 };
 
 export function isReadableRenderTargetFormat(format: number): boolean {
-    return format === 21 || format === 22 || format === 23 || format === 24 || format === 25 || format === 26 || format === 30;
+    return format === 21 || format === 22 || format === 23 || format === 24 || format === 25 || format === 26 || format === 30
+        || format === D3DFMT_A16B16G16R16 || isD3DFloatFormat(format);
 }
 
 export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTexture | null {
@@ -336,10 +362,12 @@ export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTe
     if (index === null) return null;
     const cube = store.isCubeMap(index);
     const renderTarget = store.isRenderTarget(index);
+    const format = store.getFormat(index);
+    const hasPixelData = !renderTarget || format !== FOURCC_NULL;
     const level0 = store.getData(index);
     const borrowed = (d.borrowedTextureMemory as Map<number, { ptr: number; bytes: number }> | undefined)?.get(ptr);
     let data: string | null = null;
-    if (level0 && level0.length > 0 && !borrowed && !isDxDepthStencilFormat(store.getFormat(index), 9)) {
+    if (hasPixelData && level0 && level0.length > 0 && !borrowed && !isDxDepthStencilFormat(format, 9)) {
         const serial = priv(store).dataSerials[index] as number;
         let copy = textureCopies.get(level0);
         if (!copy || copy.serial !== serial || copy.length !== level0.length) {
@@ -350,17 +378,19 @@ export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTe
     }
     const prefix = `${ptr}:`;
     const mips: Array<[number, string]> = [];
-    for (const [key, bytes] of d.mipLevelData as Map<string, Uint8Array>) {
-        if (key.startsWith(prefix)) mips.push([Number(key.slice(prefix.length)), io.blob(copyOfLevel(bytes))]);
-    }
     const faces: Array<[string, string]> = [];
-    for (const [key, bytes] of d.cubeFaceData as Map<string, Uint8Array>) {
-        if (key.startsWith(prefix)) faces.push([key.slice(prefix.length), io.blob(copyOfLevel(bytes))]);
+    if (hasPixelData) {
+        for (const [key, bytes] of d.mipLevelData as Map<string, Uint8Array>) {
+            if (key.startsWith(prefix)) mips.push([Number(key.slice(prefix.length)), io.blob(copyOfLevel(bytes))]);
+        }
+        for (const [key, bytes] of d.cubeFaceData as Map<string, Uint8Array>) {
+            if (key.startsWith(prefix)) faces.push([key.slice(prefix.length), io.blob(copyOfLevel(bytes))]);
+        }
     }
     return {
         guestPtr: store.getGuestPtr(index),
         width: store.getWidth(index), height: store.getHeight(index), levels: store.getLevels(index),
-        format: store.getFormat(index), pool: store.getPool(index), cube, renderTarget,
+        format, pool: store.getPool(index), cube, renderTarget,
         borrowedPtr: borrowed?.ptr ?? 0, borrowedBytes: borrowed?.bytes ?? 0,
         data, guestStale: store.guestCopyIsStale(index),
         mips: mips.sort((a, b) => a[0] - b[0]),
@@ -747,8 +777,10 @@ export async function readBackDevice(
             problems.push({ what, why: "a cube render target has six faces and no readback path" });
             continue;
         }
-        if (!isReadableRenderTargetFormat(store.getFormat(index))) {
-            problems.push({ what, why: `format ${store.getFormat(index)} has no readback conversion` });
+        const format = store.getFormat(index);
+        if (format === FOURCC_NULL) continue;
+        if (!isReadableRenderTargetFormat(format)) {
+            problems.push({ what, why: `format ${format} has no readback conversion` });
             continue;
         }
         try {
@@ -759,6 +791,7 @@ export async function readBackDevice(
             problems.push({ what, why: e instanceof Error ? e.message : String(e) });
         }
     }
+    if (lost) return { problems, backbuffer: null };
     let backbuffer: { rgba: Uint8Array; width: number; height: number } | null = null;
     try {
         backbuffer = await device.readSavestateBackbuffer();

@@ -58,9 +58,6 @@ const RECORDED = [
     "setVertexShaderConstantBFromArray", "setVertexShaderConstantF", "setVertexShaderConstantFFromArray",
     "setVertexShaderConstantI", "setVertexShaderConstantIFromArray", "setViewport", "setViewportValues",
     "restoreViewportSnapshot",
-    "createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
-    "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
-    "restoreTransform", "restoreDeviceWindow", "restoreRecordingEntries", "restoreShaderBooleanMasks",
     "stretchRect", "unlockCubeFace", "unlockIndexBuffer", "unlockTexture",
     "unlockVertexBuffer",
 ] as const;
@@ -78,13 +75,13 @@ const DELEGATED = [
 ] as const;
 
 /** Calls after which the twin must be current (the front's answer or the screen needs it). */
-// @transient(constant table, identical in every session)
+// @transient(fixed set of present methods)
 const FENCES = new Set<string>(["present", "presentEx"]);
 
 /** GPU readbacks: the front asks the twin for the result right after (adoptTwinReadback), so the
  *  call must reach it now — but only when it started one (a Promise): LockRect asks
  *  textureReadbackForLock of every texture and gets null for all but render targets. */
-// @transient(constant table, identical in every session)
+// @transient(fixed set of readback methods)
 const READBACK_FENCES = new Set<string>([
     "readTextureIntoGuestTexture", "readBackbufferIntoGuestTexture", "textureReadbackForLock", "stretchRect",
 ]);
@@ -97,13 +94,26 @@ const f32 = (mem: Uint8Array, ptr: number, count: number): Float32Array =>
 const i32 = (mem: Uint8Array, ptr: number, count: number): Int32Array =>
     new Int32Array(mem.slice(ptr, ptr + count * 4).buffer);
 
+const skipRedundant = (): boolean => !(globalThis as { __noSplitRedundantSkip?: boolean }).__noSplitRedundantSkip;
+
 const TRANSFORMS: Record<string, Transform> = {
+    setStreamSource: (front, args) =>
+        skipRedundant() && front.streamSourceUnchanged(args[0] as number, args[1] as number, args[2] as number, args[3] as number)
+            ? null : ["setStreamSource", args],
+    setIndices: (front, args) =>
+        skipRedundant() && front.indicesUnchanged(args[0] as number) ? null : ["setIndices", args],
     unlockVertexBuffer: (front, [vbPtr]) =>
         ["unlockVertexBufferBytes", [vbPtr, front.captureLockedVertexBytes(vbPtr as number)]],
     unlockIndexBuffer: (front, [ibPtr]) =>
         ["unlockIndexBufferBytes", [ibPtr, front.captureLockedIndexBytes(ibPtr as number)]],
-    unlockTexture: (front, [texPtr, level, _mem, options]) =>
-        ["unlockTextureBytes", [texPtr, level, front.captureLockedTextureBytes(texPtr as number, level as number), options]],
+    unlockTexture: (front, [texPtr, level, _mem, options]) => {
+        const lockOptions = options as boolean | { readOnly?: boolean } | undefined;
+        const readOnly = typeof lockOptions === "boolean" ? lockOptions : lockOptions?.readOnly === true;
+        // Level 0 keeps its guest bytes through UnlockRect. The stream copies the final
+        // argument directly into its queue before returning. Other levels free the lock.
+        const bytes = readOnly ? null : front.captureLockedTextureBytes(texPtr as number, level as number, true);
+        return ["unlockTextureBytes", [texPtr, level, options, bytes]];
+    },
     unlockCubeFace: (front, [cubePtr, face, level]) =>
         ["unlockCubeFaceBytes", [cubePtr, face, level,
             front.captureLockedCubeFaceBytes(cubePtr as number, face as number, level as number)]],
@@ -125,6 +135,11 @@ const TRANSFORMS: Record<string, Transform> = {
         ["setVertexShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
     setPixelShaderConstantF: (_f, [start, ptr, n, mem]) =>
         ["setPixelShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
+    // The array already owns the constants; the legacy third argument can be the entire guest RAM.
+    setVertexShaderConstantFFromArray: (_f, [start, data]) =>
+        ["setVertexShaderConstantFFromArray", [start, data]],
+    setPixelShaderConstantFFromArray: (_f, [start, data]) =>
+        ["setPixelShaderConstantFFromArray", [start, data]],
     setVertexShaderConstantI: (_f, [start, ptr, n, mem]) =>
         ["setVertexShaderConstantIFromArray", [start, i32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
     setPixelShaderConstantI: (_f, [start, ptr, n, mem]) =>
@@ -147,6 +162,19 @@ const TRANSFORMS: Record<string, Transform> = {
 };
 
 const POST_RECORDS: Record<string, SplitPostRecord<D3D9Device>> = {
+    setTextureLevelPixels: (front, args, result, emit) => {
+        if (result !== true) return;
+        const [ptr, level, src] = args as [number, number, Uint8Array];
+        const chunkBytes = 4 * 1024 * 1024;
+        if (src.byteLength <= chunkBytes) {
+            emit("setTextureLevelPixels", args, result);
+            return;
+        }
+        const { data } = front.getTextureLevelPixels(ptr, level)!;
+        for (let offset = 0; offset < data.length; offset += chunkBytes) {
+            emit("restoreTextureLevelBytes", [ptr, level, offset, data.subarray(offset, offset + chunkBytes)]);
+        }
+    },
     // Software vertex processing runs on the front (it owns the constants the twin may not
     // have yet); the twin takes the destination buffer as written.
     processVertices: (front, args, result, emit) => {
@@ -180,7 +208,7 @@ function emitVolumePixels(front: D3D9Device, ptr: number,
     }
 }
 
-// @transient(split only; capture refuses a split device)
+// @transient(front-device state-block lookup populated from the restored COM graph)
 const blockPointers = new WeakMap<object, number>();
 function blockByPointer(name: string, data: unknown): [string, Args] | null {
     const sbPtr = typeof data === "object" && data !== null ? blockPointers.get(data) : undefined;
@@ -188,7 +216,7 @@ function blockByPointer(name: string, data: unknown): [string, Args] | null {
 }
 
 /** Recorded calls the twin cannot perform yet: counted and named instead of desynchronizing. */
-// @transient(constant table, identical in every session)
+// @transient(fixed set of unsupported split methods)
 const UNSUPPORTED = new Set<string>();
 
 /** Getters both instances answer from their own state; equal after a flush, or the stream
@@ -206,7 +234,11 @@ const AUDITED: Array<[string, unknown[]]> = [
 export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
     kind: "d3d9",
     logCategory: LogCategory.D3D9,
-    recorded: RECORDED,
+    recorded: [...RECORDED,
+        "writeVertexBufferContents", "restoreVertexBufferLock", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
+        "restoreTransform", "restoreDeviceWindow", "restoreRecordingEntries", "restoreShaderBooleanMasks",
+        "createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
+    ],
     delegated: DELEGATED,
     fences: FENCES,
     readbackFences: READBACK_FENCES,
@@ -219,6 +251,12 @@ export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
         isExtended: front.isExtended,
         skipCleanLockReadback: front.skipCleanLockReadback,
     }),
+    attachLocal: (front, twin, settle) => {
+        front.splitReadSavestateBackbuffer = async () => {
+            await settle();
+            return twin.readSavestateBackbuffer();
+        };
+    },
     attachRemote: (front, link) => {
         // The per-present questions the screen is asked are the layer's to answer.
         const f = front as unknown as Record<string, unknown>;
@@ -226,6 +264,10 @@ export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
         f.getLastPresentDrawCount = () => link.screen.getLastPresentDrawCount();
         f.capturePresentedLayer = () => link.screen.capturePresentedLayer();
         f.readPresentedRgba = () => { link.flush(); return link.screen.readPresentedRgba(); };
+        front.splitReadSavestateBackbuffer = () => {
+            link.flush();
+            return link.screen.readSavestateBackbuffer();
+        };
         // The front's own query manager never submits: query.ts talks to the worker's instead,
         // through the stream (boundaries) and the result table (answers).
         f.getQueryManager = () => null;

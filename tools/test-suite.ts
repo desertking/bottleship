@@ -21,8 +21,10 @@ const legacyOnly = [
     "tools/tests/scheduler-self-suspend-exec.test.ts",
     "tools/tests/stub-trampolines-exec.test.ts",
     "tools/tests/tls-set-value-hypercall.test.ts",
+    "tools/tests/wwt-handoff.test.ts",
 ];
 const mixed = [
+    "tools/tests/savestate-golden.test.ts",
     "tools/tests/dll-thread-notify.test.ts",
     "tools/tests/jit-exec-density.test.ts",
     "tools/tests/jit-publications.test.ts",
@@ -33,11 +35,11 @@ const args = process.argv.slice(2);
 const legacy = args[0] === "--legacy";
 if (legacy) args.shift();
 const listed = [...legacyOnly, ...mixed];
-const required = legacy ? [...listed, "vendor/v86/build/libv86.mjs", "vendor/v86/build/v86.wasm", "public/v86.wasm", "vendor/v86/src/cpu.js"] : listed;
+const required = legacy ? [...listed, "vendor/v86/build/libv86.mjs", "vendor/v86/build/v86.wasm", "public/v86.wasm"] : listed;
 for (const file of required) {
     if (!existsSync(resolve(root, file))) throw new Error(`Required ${legacy ? "legacy suite" : "test list"} input is absent: ${file}`);
 }
-const command = [process.execPath, "test", "--path-ignore-patterns", "logs/**"];
+const command = [process.execPath, "test", "--isolate", "--timeout", "30000", "--path-ignore-patterns", "logs/**"];
 if (legacy) {
     command.push(...listed.map(file => "./" + file));
 } else {

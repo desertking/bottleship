@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor";
+import { guestMemoryBytes } from "../../src/worker/core/memory/guest-bytes";
 import { System } from "../../src/worker/core/system";
 import { DDSCAPS_TEXTURE } from "../../src/worker/modules/ddraw/constants";
 import { surfaceSyncManager } from "../../src/worker/modules/ddraw/surface-sync";
@@ -27,6 +28,7 @@ describe("DirectDraw uploads to fresh GPU textures", () => {
             };
             const executor = Object.assign(Object.create(DDrawWebGPUExecutor.prototype) as DDrawWebGPUExecutor, {
                 backend: { getDevice: () => device },
+                surfaceSync: surfaceSyncManager,
                 device,
                 queue,
                 surfaceSync: surfaceSyncManager,
@@ -35,6 +37,7 @@ describe("DirectDraw uploads to fresh GPU textures", () => {
                 lastStageSamplerKeys: new Int32Array(1),
                 textureConverter: { convertSync: () => new Uint8Array(8 * 8 * 4) },
             });
+            executor.setBytesSource(guestMemoryBytes);
             type Surface = Parameters<DDrawWebGPUExecutor["syncSurfaceFromMemory"]>[0];
             const dirty = { left: 4, top: 4, right: 6, bottom: 6 };
             const state = {

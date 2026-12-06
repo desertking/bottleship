@@ -9,8 +9,9 @@ import { System } from "../../src/worker/core/system";
 import { BaseComObject } from "../../src/worker/core/com/base-com-object";
 import { Direct3DDevice7Object } from "../../src/worker/modules/ddraw/com-objects";
 import {
-    D3DRENDERSTATE_ALPHABLENDENABLE, D3DRENDERSTATE_LIGHTING, D3DRENDERSTATE_ZENABLE, D3DTSS_COLOROP,
+    D3DRENDERSTATE_ALPHABLENDENABLE, D3DRENDERSTATE_AMBIENT, D3DRENDERSTATE_LIGHTING, D3DRENDERSTATE_ZENABLE, D3DTSS_COLOROP,
 } from "../../src/worker/modules/ddraw/constants";
+import { createDefaultLight } from "../../src/worker/modules/ddraw/d3d/types";
 import { createDeviceExports } from "../../src/worker/modules/ddraw/d3d/device-impl";
 
 const DEVICE = 0x100, OUT = 0x300;
@@ -68,6 +69,35 @@ describe("IDirect3DDevice7 recorded state blocks", () => {
         expect(restored.getRenderState(D3DRENDERSTATE_LIGHTING)).toBe(0);
         restored.resetToDefaults();
         expect(restored.getRenderState(D3DRENDERSTATE_LIGHTING)).toBe(1);
+    });
+
+    test("immediate draws reuse lighting storage and refresh it from the live device", () => {
+        const { device, call, view } = setup();
+        const bright = createDefaultLight();
+        device.setLight(3, bright);
+        device.setLightEnabled(3, true);
+        const snapshot = device.getFFPLightingState();
+        const scratch = device.getDrawLightingState();
+        const matrixStorage = scratch.worldViewMatrix;
+        const handle = record(call, view, () => call("SetRenderState", D3DRENDERSTATE_AMBIENT, 0xff8000ff));
+        expect(device.getDrawLightingState().ambientColor.r).toBe(0);
+        expect(call("ApplyStateBlock", handle)).toBe(0);
+
+        const dim = createDefaultLight();
+        device.setLight(1, dim);
+        device.setLightEnabled(1, true);
+        const matrix = device.getWorldMatrix().slice();
+        matrix[12] = 4;
+        device.setTransform(256, matrix);
+        const updated = device.getDrawLightingState();
+        expect(updated).toBe(scratch);
+        expect(updated.lights[0]).toBe(dim);
+        expect(updated.lights[1]).toBe(bright);
+        expect(updated.worldViewMatrix).toBe(matrixStorage);
+        expect(updated.worldViewMatrix?.[12]).toBe(4);
+        expect(updated.ambientColor).toEqual({ r: 128 / 255, g: 0, b: 1, a: 1 });
+        expect(snapshot.lights).toEqual([bright]);
+        expect(snapshot.worldViewMatrix?.[12]).toBe(0);
     });
 
     test("recorded texture survives release until its state block is deleted", () => {

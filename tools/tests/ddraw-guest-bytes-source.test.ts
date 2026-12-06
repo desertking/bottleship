@@ -77,6 +77,7 @@ function fakeGpu() {
         writeBuffer() {},
     };
     const device = {
+        createTexture: () => ({ createView: () => ({}), format: "rgba8unorm" }),
         createBuffer({ size }: { size: number }) {
             const data = new Uint8Array(size);
             return { size, data, mapAsync: async () => {}, getMappedRange: (o = 0, l = size) => data.buffer.slice(o, o + l), unmap() {}, destroy() {} };
@@ -84,6 +85,7 @@ function fakeGpu() {
         createCommandEncoder() {
             const ops: Array<() => void> = [];
             return {
+                beginRenderPass: () => ({ end() {} }),
                 copyTextureToBuffer(_s: unknown, dst: { buffer: { data: Uint8Array } }) {
                     ops.push(() => dst.buffer.data.fill(0xff));
                 },
@@ -197,6 +199,48 @@ describe.each(ARMS)("with %s installed", (name, bytes, mem) => {
         expect(gpu.writes.length).toBe(1);
         expectBorrows();
     });
+});
+
+test("the first GPU upload after restore includes pixels outside the first dirty rectangle", () => {
+    const gpu = fakeGpu();
+    const { exec, converted, priv } = executor(arenaBytes, gpu);
+    paint(arena);
+    const dirtyRegion = { left: 4, top: 4, right: 8, bottom: 8 };
+    const restored = surface({
+        mode: "CPU", gpuDirty: true, version: 1, dirtyRegion,
+        gpuTexture: undefined, gpuTextureView: undefined,
+    });
+    Object.assign(exec, {
+        backend: { getDevice: () => gpu.device },
+        resetBindFastPath() {},
+        ensureSurfaceGPUResources: Object.getOwnPropertyDescriptor(
+            DDrawWebGPUExecutor.prototype, "ensureSurfaceGPUResources",
+        )!.value,
+    });
+    priv.ensureSurfaceGPUResources!.call(exec, restored);
+    expect(restored.gpuTextureView).toBeDefined();
+    expect(restored.dirtyRegion).toBeUndefined();
+    exec.syncSurfaceFromMemory(restored);
+    expect(Array.from(converted[0]!)).toEqual([0xff, 0xff]);
+
+    restored.dirtyRegion = dirtyRegion;
+    priv.ensureSurfaceGPUResources!.call(exec, restored);
+    expect(restored.dirtyRegion).toEqual(dirtyRegion);
+});
+
+test("the first upload of a newly backed system-memory texture is also full", () => {
+    const gpu = fakeGpu();
+    const { exec, converted } = executor(arenaBytes, gpu);
+    paint(arena);
+    const texture = surface({
+        caps: DDSCAPS_TEXTURE, mode: "CPU", gpuDirty: true, version: 1,
+        gpuTexture: undefined, gpuTextureView: undefined,
+        dirtyRegion: { left: 4, top: 4, right: 8, bottom: 8 },
+    });
+    exec.syncSurfaceFromMemory(texture);
+    expect(texture.gpuTextureView).toBeDefined();
+    expect(gpu.writes).toHaveLength(0);
+    expect(Array.from(converted[0]!)).toEqual([0xff, 0xff]);
 });
 
 test("the default executor and sync manager read guest memory", () => {

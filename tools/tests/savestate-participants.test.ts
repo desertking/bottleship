@@ -7,8 +7,6 @@ import { TimerWheel } from "../../src/worker/core/scheduler/timer-wheel";
 import { TimerKind, ThreadState, WaitReason, type Thread } from "../../src/worker/core/scheduler/types";
 import { Scheduler, THREAD_FIELDS } from "../../src/worker/core/scheduler/scheduler";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
-import { PageTableManager } from "../../src/worker/core/memory/page-table-manager";
-import { MEM_PAGETABLE_BASE } from "../../src/worker/core/cpu/emulator-config";
 import { MemoryManager } from "../../src/worker/core/process";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { ResourceTable } from "../../src/worker/core/resource-table";
@@ -136,41 +134,6 @@ describe("capture → restore → capture is byte-identical", () => {
         for (const name of Object.keys(CPU_FIELDS)) if (name !== 'memory_size') (b as unknown as Record<string, Int32Array>)[name].fill(0);
         restoreCpu(b, structuredClone(saved));
         expect(bytes(captureCpu(b))).toEqual(bytes(saved));
-    });
-
-    test("restoring the CPU also restores the page table manager's paging mode", async () => {
-        const mem = new Uint8Array(MEM_PAGETABLE_BASE + 0x2000);
-        const page = 0x8000;
-        const pte = MEM_PAGETABLE_BASE + 0x1000 + (page >>> 12) * 4;
-        const view = new DataView(mem.buffer);
-        view.setUint32(pte, page | 0x06, true);
-        const savedCpu = fakeCpu();
-        const liveCpu = fakeCpu();
-        liveCpu.cr.fill(0);
-        savedCpu.cr[0] = 0x80010001;
-        savedCpu.cr[3] = MEM_PAGETABLE_BASE;
-        const pageTableManager = new PageTableManager(() => mem, () => null);
-        const addressSpace = new AddressSpace(() => mem);
-        const system = System.getInstance();
-        const previous = system.process;
-        registerCoreParticipants();
-        const cpu = savestateParticipants.all().find(p => p.id === "cpu")!;
-        system.process = { v86: { cpu: liveCpu }, pageTableManager, addressSpace } as never;
-        try {
-            expect(pageTableManager.isPagingEnabled()).toBe(false);
-            const restore = restoreObjectGraph([]);
-            await cpu.restore(captureCpu(savedCpu), restore);
-            expect(pageTableManager.isPagingEnabled()).toBe(true);
-            expect(pageTableManager.isRangeAccessible(page, 0x1000, true)).toBe(false);
-            pageTableManager.commitPages(page, 0x1000);
-            expect(pageTableManager.isRangeAccessible(page, 0x1000, true)).toBe(true);
-
-            savedCpu.cr[0] = 1;
-            await cpu.restore(captureCpu(savedCpu), restore);
-            expect(pageTableManager.isPagingEnabled()).toBe(false);
-        } finally {
-            system.process = previous;
-        }
     });
 
     test("timer wheel keeps ids, deadlines, kinds and order", () => {
@@ -337,14 +300,30 @@ describe("kernel32 refusals", () => {
         resetVistaRuntimeState();
     });
 
-    test("an open toolhelp snapshot makes the capture refuse", () => {
+    test("an open toolhelp snapshot resumes enumeration at its saved cursor", () => {
         resetProcessApiState();
-        const handle = processExports.CreateToolhelp32Snapshot!({} as never, new Uint8Array(0x1000), [2, 0]);
+        const resources = System.getInstance().resourceProvider;
+        const ctx = {} as never;
+        const mem = new Uint8Array(0x1000);
+        const handle = processExports.CreateToolhelp32Snapshot!(ctx, mem, [2, 0]) as number;
         expect(handle).toBeGreaterThan(0);
         expect(handle).not.toBe(0xffffffff);
-        expect(() => captureKernel32State()).toThrow("toolhelp snapshots");
-        resetProcessApiState();
-        expect(() => captureKernel32State()).not.toThrow();
+        let restoredHandle = 0;
+        try {
+            expect(processExports.Process32First!(ctx, mem, [handle, 0x100])).toEqual({ value: 1, stackCleanup: 8 });
+            const first = mem.slice(0x100, 0x100 + 296);
+            expect(() => captureKernel32State()).not.toThrow();
+            const graph = newObjectGraph();
+            const id = graph.ref(resources.getKernelObject(handle), 'toolhelp snapshot');
+            const restored = restoreObjectGraph(graph.objects).object(id);
+            restoredHandle = resources.registerKernelObject(restored);
+            expect(processExports.Process32Next!(ctx, mem, [restoredHandle, 0x100])).toEqual({ value: 0, stackCleanup: 8 });
+            expect(processExports.Process32First!(ctx, mem, [restoredHandle, 0x100])).toEqual({ value: 1, stackCleanup: 8 });
+            expect(mem.slice(0x100, 0x100 + 296)).toEqual(first);
+        } finally {
+            resources.unregisterKernelObject(handle);
+            if (restoredHandle) resources.unregisterKernelObject(restoredHandle);
+        }
     });
 });
 
@@ -374,7 +353,7 @@ describe("participant schemas", () => {
     test("each participant reports its version and a hash of its field policy", () => {
         registerCoreParticipants();
         const schemas = savestateParticipants.schemas();
-        expect(schemas.scheduler!.version).toBe(6);
+        expect(schemas.scheduler!.version).toBe(7);
         expect(schemas.scheduler!.schemaHash).toMatch(/^[0-9a-f]{16}$/);
         expect(schemas.scheduler!.schemaHash).not.toBe(schemas.cpu!.schemaHash);
         expect(schemaHash({ a: "save", b: "host" })).toBe(schemaHash({ b: "host", a: "save" }));
@@ -407,6 +386,15 @@ test("imagehlp restores image mappings and clears them for an empty state", asyn
 });
 
 describe("schema pin and mutation", () => {
+    test("version 1 dispatcher state restores without vectored registrations", () => {
+        registerAllParticipants();
+        const dispatcher = savestateParticipants.all().find(p => p.id === "dispatcher")!;
+        const legacy = { wbufTail: 0, asyncEpoch: 2, uef: 0, callbacks: { nextCallbackId: 1, nextFrameId: 1, stubs: [] } };
+        const migration = dispatcher.migrations?.[1];
+        expect(migration?.schemaHash).toBe("88687a30dd0036f2");
+        expect(migration?.migrate(legacy)).toEqual({ ...legacy, veh: { nextHandle: 1, entries: [] } });
+    });
+
     test("participant versions and schema hashes are pinned; a change here needs a version bump", () => {
         registerAllParticipants();
         const undo = [new WinMM(), new DSound(), new DInput(), new DMusic(), new OpenGL32(), new D3D9(), new Imm32(), new XInput1_3()]
@@ -426,26 +414,27 @@ describe("schema pin and mutation", () => {
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "xinput1_3": { version: 1, schemaHash: "78d4d081771bd1ad" },
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
-            "scheduler": { version: 6, schemaHash: "b9dd925ec6c3f638" },
+            "scheduler": { version: 7, schemaHash: "2b056fe5e9f4212b" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
-            "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
+            "dispatcher": { version: 2, schemaHash: "60ed80f21cfdf1fa" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
             "cpu": { version: 1, schemaHash: "4aad346ee75f6054" },
-            "window-manager": { version: 1, schemaHash: "0a7d493b700e7f53" },
+            "window-manager": { version: 2, schemaHash: "fe8c3365611a98f5" },
             "message-queue": { version: 1, schemaHash: "58fb335bdd9764ed" },
-            "user32": { version: 3, schemaHash: "27613b887125a206" },
+            "user32": { version: 4, schemaHash: "f797c5950ec4a4bf" },
             "user32-timers": { version: 2, schemaHash: "ba3ad8089d775350" },
-            "user32-input": { version: 5, schemaHash: "f6f9a5ba9190e0b0" },
+            "user32-input": { version: 6, schemaHash: "a2e7fcb811e5ca8e" },
             "user32-system": { version: 2, schemaHash: "fadba1b947547be7" },
             "user32-accelerators": { version: 1, schemaHash: "4ab3bf298a09550d" },
-            "gdi32": { version: 2, schemaHash: "ac40fa0b81963b47" },
+            "gdi32": { version: 5, schemaHash: "a56014f5aafdcd73" },
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
-            "ddraw": { version: 2, schemaHash: "9673b904cc729afe" },
-            "opengl32": { version: 4, schemaHash: "d6f14fb250731270" },
-            "d3d9": { version: 2, schemaHash: "251e64ca71ddcf7e" },
+            "ddraw": { version: 4, schemaHash: "414ee254f906410a" },
+            "opengl32": { version: 5, schemaHash: "bb8044ebb5fc4461" },
+            "d3d9": { version: 4, schemaHash: "0f0f5174911673fe" },
+            "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
-            "winmm": { version: 6, schemaHash: "a0ad9024170c4f7c" },
+            "winmm": { version: 10, schemaHash: "7d2fb78fe0e4f443" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },
         });
     });

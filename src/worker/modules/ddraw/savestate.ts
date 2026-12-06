@@ -1,11 +1,15 @@
 import { System } from '../../core/system';
+import { Logger, LogCategory } from '../../core/logger';
+import { onRestoredResume } from '../../savestate/resume-hooks';
 import { savestateParticipants, stateKeys, type FieldPolicy } from '../../savestate/participant';
 import { CaptureRefusal, objectCodecs } from '../../savestate/object-codecs';
 import type { SaveValue } from '../../savestate/value-codec';
 import type { DDrawContext } from './context';
+import { isDDrawExclusiveFullscreen } from './gdi-visibility';
 import { surfaceAt } from './helpers';
+import { DDSCAPS_3DDEVICE } from './constants';
 import {
-    BITMAP_TEXTURE_FIELDS, Direct3DDevice3Object, Direct3DDevice7Object, Direct3DTexture2Object, Direct3DViewport3Object, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
+    BITMAP_TEXTURE_FIELDS, Direct3DDevice3Object, Direct3DDevice7Object, Direct3DViewport3Object, DirectDrawSurfaceObject, PRIVATE_DATA_FIELDS, RENDER_SURFACE_FIELDS, SURFACE_FIELDS,
     gpuHoldsLatest, isRenderSurface, type DirectDrawSurfaceState, type SavedSurfaceObject,
 } from './com-objects';
 import { recountLostSurfaces } from '../../core/gpu/gpu-device-loss-contract';
@@ -13,7 +17,7 @@ import {
     DirectDrawClipperObject, DirectDrawObject, DirectDrawPaletteObject, type SavedClipper, type SavedPalette,
 } from './com-objects-ddraw';
 import { captureTearOffs, restoreTearOffs } from './com-tearoff';
-import { BaseComObject, type ComBaseState } from '../../core/com/base-com-object';
+import { type ComBaseState } from '../../core/com/base-com-object';
 
 import { registerImmediateModeCodecs } from './d3d/savestate';
 import type { TextureHandleEntry } from './context';
@@ -200,13 +204,6 @@ function refusing<T>(run: () => T): T {
 
 export function registerDDrawCodecs(): void {
     registerImmediateModeCodecs();
-    objectCodecs.add<Direct3DTexture2Object>({
-        tag: 'ddraw-texture2',
-        matches: (o): o is Direct3DTexture2Object => o instanceof Direct3DTexture2Object,
-        capture: (o) => ({ base: BaseComObject.captureComBase(o), surfaceHandle: o.getSurfaceHandle() }),
-        restore: (s: { base: ComBaseState; surfaceHandle: number }) =>
-            BaseComObject.restoreComBase(() => new Direct3DTexture2Object(0, s.surfaceHandle), s.base),
-    });
     objectCodecs.add<Direct3DViewport3Object>({
         tag: 'ddraw-viewport3',
         matches: (o): o is Direct3DViewport3Object => o instanceof Direct3DViewport3Object,
@@ -250,17 +247,38 @@ export function registerDDrawCodecs(): void {
     });
 }
 
+export function resumeRestoredDDrawPrimary(c: DDrawContext): void {
+    if (!isDDrawExclusiveFullscreen(c) || !c.gdiSurfaceVisible || c.surfaces.backBuffer
+        || c.suppressPresent || c.presenter.hasPresentedFrame()) return;
+    const primary = surfaceAt(c.resourceProvider, c.surfaces.primary)?.getState();
+    if (!primary || !isRenderSurface(primary) || !primary.surfacePtr || primary.surfaceLost
+        || !primary.surfaceEverWritten || (primary.caps & DDSCAPS_3DDEVICE) !== 0) return;
+    void c.presenter.present(primary, c.process.getCurrentMemory()).catch((error: unknown) =>
+        Logger.warn(LogCategory.DDRAW, 'Present restored primary failed: ' + String(error)));
+}
+
 export function registerDDrawParticipant(host: DDrawHost): void {
     registerDDrawCodecs();
     savestateParticipants.add({
-        id: 'ddraw', version: 2, order: 60, migrations: {
-            1: {
-                schemaHash: '844462508bc4ae1e',
-                migrate: (v) => ({ ...(v as object), textureHandles: [], matrices: [] }),
+        id: 'ddraw', version: 4, order: 60, migrations: {
+            1: { schemaHash: '844462508bc4ae1e', migrate: (v) => v },
+            2: (v) => v,
+            3: {
+                schemaHash: 'faa3a264620f20d2',
+                migrate: (v) => {
+                    const saved = v as unknown as Partial<DDrawState>;
+                    return { textureHandles: [], matrices: [], ...(saved as object) };
+                },
             },
         }, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
         prepare: async () => { await readBackGpuLatest(host); },
         capture: () => refusing(() => captureDDrawState(host)) as unknown as SaveValue,
-        restore: (s) => restoreDDrawState(host, s as unknown as DDrawState),
+        restore: (s) => {
+            restoreDDrawState(host, s as unknown as DDrawState);
+            const c = host.context();
+            onRestoredResume(() => {
+                if (System.getInstance().ddrawContext === c) resumeRestoredDDrawPrimary(c);
+            });
+        },
     });
 }

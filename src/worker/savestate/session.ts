@@ -2,7 +2,8 @@ import { savestateParticipants, uncoveredModules, type CaptureContext, type CpuO
 import { copyRam, hashRamCopy, restoreRam, validateRamManifest, type RamCaptureStats, type RamManifest, type RamPatch } from './ram';
 import type { ChunkStore } from './chunk-store';
 import {
-    decodeSavestate, encodeSavestateSections, incompatibilities, type CompatibilityKey, type Savestate,
+    decodeSavestate, encodeSavestateSections, incompatibilities, type CompatibilityKey, type Savestate, type SavestateHeader,
+    bindingPolicy,
 } from './container';
 import { encodeValue, type EncodedValue, type SaveValue } from './value-codec';
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from './object-codecs';
@@ -13,7 +14,9 @@ const OBJECTS = '$objects';
 export interface SavestateTarget {
     guestMemory(): Uint8Array;
     compatibilityKey(): CompatibilityKey;
+    acceptsBootLayout?(layout: string): boolean;
     overlayState(): string;
+    registryState?(): NonNullable<SavestateHeader['registry']>;
     gameId(): string;
     touchedModules(): Iterable<string>;
 }
@@ -95,7 +98,11 @@ export async function captureSession(
     const copy = copyRam(target.guestMemory(), known, run.ramPatches);
     const t1 = performance.now();
     stillReady();
-    const header = { key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId() };
+    const registry = target.registryState?.();
+    const header = {
+        key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId(),
+        ...(registry ? { registry } : {}),
+    };
     captured();
     const snap = await hashRamCopy(copy, known);
     const ramHashMs = performance.now() - t1;
@@ -117,12 +124,21 @@ export async function captureSession(
 
 export interface LoadCheck { ok: boolean; reasons: string[]; overlayChanged: boolean; state: Savestate }
 
-export function checkSavestate(
-    target: SavestateTarget, bytes: Uint8Array, participants: ParticipantRegistry = savestateParticipants,
-): LoadCheck {
+export function savestateIncompatibilities(
+    target: SavestateTarget, header: Savestate['header'], participants: ParticipantRegistry = savestateParticipants,
+): string[] {
+    const policy = bindingPolicy();
+    const current = target.compatibilityKey();
+    const saved = header.key;
+    const bootLayout = policy === 'schema' && target.acceptsBootLayout?.(saved.bootLayout) ? saved.bootLayout : current.bootLayout;
+    const reasons = incompatibilities(saved, { ...current, bootLayout }, policy, (id, from, to, hash) => participants.canMigrate(id, from, to, hash));
+    if (header.gameId !== target.gameId()) reasons.unshift(`snapshot is for ${header.gameId}`);
+    return reasons;
+}
+
+export function checkSavestate(target: SavestateTarget, bytes: Uint8Array, participants: ParticipantRegistry = savestateParticipants): LoadCheck {
     const state = decodeSavestate(bytes);
-    const reasons = incompatibilities(state.header.key, target.compatibilityKey(), (id, schema) => !!participants.migrationFor(id, schema));
-    if (state.header.gameId !== target.gameId()) reasons.unshift(`snapshot is for ${state.header.gameId}`);
+    const reasons = savestateIncompatibilities(target, state.header, participants);
     return { ok: reasons.length === 0, reasons, overlayChanged: state.header.overlay !== target.overlayState(), state };
 }
 
@@ -146,6 +162,15 @@ export async function restoreSession(
     target: SavestateTarget, state: Savestate, store: ChunkStore, participants: ParticipantRegistry = savestateParticipants,
 ): Promise<void> {
     validateRamManifest(state.header.ram, target.guestMemory().length);
+    const ids = new Set(participants.all().map(p => p.id as string));
+    for (const id of Object.keys(state.header.key.participants)) {
+        if (!ids.has(id) || !state.sections.has(id)) throw new Error(`savestate: unreadable participant ${id}`);
+    }
+    for (const id of state.sections.keys()) {
+        if (id !== OBJECTS && id !== BLOBS && !ids.has(id)) {
+            throw new Error(`savestate: unexpected section ${id}`);
+        }
+    }
     const missing = await missingChunks(state.header.ram, store);
     if (missing.length > 0) throw new Error(`savestate: ${missing.length} RAM chunk(s) are missing, e.g. ${missing[0]}`);
     const list = savedBlobs(state);
@@ -157,9 +182,8 @@ export async function restoreSession(
     for (const p of participants.all()) {
         const value = sections.get(p.id);
         if (value === undefined) continue;
-        const saved = state.header.key.participants[p.id];
-        const migration = saved && participants.migrationFor(p.id, saved);
-        const migrated = migration ? migration.migrate(value) : value;
+        const then = state.header.key.participants[p.id]?.version;
+        const migrated = then !== undefined && then < p.version ? participants.migrate(p.id, then, value) : value;
         sections.set(p.id, migrated);
         await p.verify?.(migrated, blob);
     }
@@ -177,7 +201,10 @@ async function restoreWritten(
     const ctx = restoreObjectGraph((state.sections.get(OBJECTS) ?? []) as unknown as Array<[string, SaveValue]>, blobs);
     for (const p of participants.all()) {
         const value = state.sections.get(p.id);
-        if (value === undefined) throw new Error(`savestate: no section for participant ${p.id}`);
+        if (value === undefined) {
+            if (bindingPolicy() === 'schema' && !Object.prototype.hasOwnProperty.call(state.header.key.participants, p.id)) continue;
+            throw new Error(`savestate: no section for participant ${p.id}`);
+        }
         await p.restore(value, ctx);
     }
 }

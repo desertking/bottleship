@@ -3,6 +3,8 @@ import "../../src/worker/modules/user32/index";
 import { registerWindowPropExports } from "../../src/worker/modules/user32/window-props";
 import { windows, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
 
+import { System } from "../../src/worker/core/system";
+
 const GWL_HWNDPARENT = -8;
 const DLG = 0x4000;
 const CTRL = 0x4001;
@@ -51,4 +53,23 @@ describe("GetWindowLong(GWL_HWNDPARENT)", () => {
     test("negative control: a window without parent or owner reports 0", () => {
         expect(getLong(DLG, GWL_HWNDPARENT)).toBe(0);
     });
+});
+
+
+test("GetWindowLong and SetWindowLong use the per-window instance", () => {
+    const wm = System.getInstance().windowManager;
+    const saved = wm.captureState();
+    try {
+        wm.registerClass({ name: "InstanceTest", wndProc: 0, hInstance: 0x400000, style: 0, hbrBackground: 0 });
+        const handle = wm.createWindow("InstanceTest", "", 0, 0, 0, 0, 10, 10, 0, 0, 0x522000, 0);
+        windows.set(handle, win({ handle }));
+        expect(getLong(handle, -6)).toBe(0x522000);
+        expect(setLong(handle, -6, 0)).toBe(0x522000);
+        expect(getLong(handle, -6)).toBe(0);
+        wm.restoreState(wm.captureState());
+        expect(getLong(handle, -6)).toBe(0);
+    } finally {
+        wm.restoreState(saved);
+        windows.clear();
+    }
 });

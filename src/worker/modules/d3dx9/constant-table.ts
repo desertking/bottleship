@@ -15,14 +15,17 @@ import { Process } from '../../core/process';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { InterfaceDescriptor, IUnknown, ModuleDescriptor, ParameterDescriptor } from '../../api/types';
-import { addComRef, createComObject, devices, forgetComObject, registerComFinalizer, releaseComRef } from '../d3d9/shared-state';
+import { adoptComObject, createComObject, devices } from '../d3d9/shared-state';
+import { addComRef, forgetComObject, getComRefCount, registerComFinalizer, releaseComRef, restoreAdoptedComRefCount } from '../d3d9/com-refs';
+import { registerComVtableOwner } from '../../core/com/com-memory';
+import { CaptureRefusal } from '../../savestate/object-codecs';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Logger, LogCategory } from '../../core/logger';
 import { normalizeGuid, readGuidFromMem } from '../../core/com/typelib/typelib-types';
 import {
     CtabConstant, CtabTable, ParameterClass, RegisterSet,
-    isPixelShaderVersion, parseShaderConstantTable, typeBytes,
+    isPixelShaderVersion, parseCtab, parseShaderConstantTable, typeBytes,
 } from './ctab';
 
 const S_OK = 0;
@@ -122,7 +125,9 @@ interface TableData {
     isPixelShader: boolean;
 }
 
+/** @participant(d3dx9) */
 const tables: Map<number, TableData> = new Map();
+/** @participant(d3dx9) */
 let tableVtable: VTableInfo | null = null;
 
 /**
@@ -252,36 +257,80 @@ export function createConstantTable(process: Process, tokens: Uint32Array): numb
     Mem.writeBytes(rawPtr, table.raw);
     Mem.writeBytes(namesPtr, new Uint8Array(nameBytes.length ? nameBytes : [0]));
 
-    const data: TableData = {
-        process, table, rawPtr, rawSize: table.raw.length,
-        namesPtr, namesSize,
-        scratchPtr: 0, scratchSize: 0,
-        nodes: new Map(), byName: new Map(), topLevel: [],
-        isPixelShader: isPixelShaderVersion(table.version),
-    };
-    nodes.forEach((n, i) => {
-        n.namePtr = namesPtr + nameOffsets[i]!;
-        data.nodes.set(n.namePtr, n);
-        // First writer wins: two constants cannot share a name, and a derived node's name
-        // is unique by construction.
-        if (!data.byName.has(n.name.toLowerCase())) data.byName.set(n.name.toLowerCase(), n);
-        if (n.topLevelIndex >= 0) data.topLevel.push(n);
-    });
-
     const objPtr = createComObject(vtableAddr);
-    tables.set(objPtr, data);
-    registerComFinalizer(objPtr, () => {
-        tables.delete(objPtr);
-        for (const p of [rawPtr, namesPtr, data.scratchPtr]) {
-            if (p) { try { process.memory.free(p); } catch { /* the address space outlives us */ } }
-        }
-    });
+    trackConstantTable(objPtr, process, table, { rawPtr, rawSize: table.raw.length, namesPtr,
+        namesSize, scratchPtr: 0, scratchSize: 0 }, nodes, nameOffsets);
     census.built++;
     census.constants += table.constants.length;
     Logger.log(LogCategory.D3D9,
         `D3DXGetShaderConstantTable: ${table.target || 'shader'} "${table.creator}" — ` +
         `${table.constants.length} constant(s), ${nodes.length} handle(s)`);
     return objPtr;
+}
+
+type TableStorage = Pick<TableData, 'rawPtr' | 'rawSize' | 'namesPtr' | 'namesSize' | 'scratchPtr' | 'scratchSize'>;
+
+function trackConstantTable(ptr: number, process: Process, table: CtabTable, storage: TableStorage,
+    nodes: Node[], nameOffsets: number[]): void {
+    const data: TableData = { ...storage, process, table, nodes: new Map(), byName: new Map(), topLevel: [],
+        isPixelShader: isPixelShaderVersion(table.version) };
+    nodes.forEach((node, i) => {
+        node.namePtr = data.namesPtr + nameOffsets[i]!;
+        data.nodes.set(node.namePtr, node);
+        const name = node.name.toLowerCase();
+        if (!data.byName.has(name)) data.byName.set(name, node);
+        if (node.topLevelIndex >= 0) data.topLevel.push(node);
+    });
+    tables.set(ptr, data);
+    registerComFinalizer(ptr, () => {
+        tables.delete(ptr);
+        for (const address of [data.rawPtr, data.namesPtr, data.scratchPtr]) {
+            if (address) { try { process.memory.free(address); } catch { /* address space retired */ } }
+        }
+    });
+}
+
+export interface SavedD3DXConstantTables {
+    vtable: VTableInfo | null;
+    entries: Array<TableStorage & { ptr: number; count: number; raw: Uint8Array }>;
+}
+
+export function ownsSavedConstantTable(ptr: number): boolean { return tables.has(ptr); }
+
+export function captureD3DXConstantTables(): SavedD3DXConstantTables {
+    return {
+        vtable: tableVtable,
+        entries: Array.from(tables, ([ptr, data]) => {
+            const count = getComRefCount(ptr);
+            if (!count) throw new CaptureRefusal('d3dx9: constant table has no COM reference count');
+            const { rawPtr, rawSize, namesPtr, namesSize, scratchPtr, scratchSize } = data;
+            return { ptr, count, raw: data.table.raw.slice(), rawPtr, rawSize, namesPtr, namesSize, scratchPtr, scratchSize };
+        }),
+    };
+}
+
+export function restoreD3DXConstantTables(process: Process, saved: SavedD3DXConstantTables): void {
+    resetD3DXConstantTables();
+    tableVtable = saved.vtable;
+    if (tableVtable) registerComVtableOwner(tableVtable.address, constantTableModuleDescriptor.name, ID3DXConstantTable.name);
+    for (const { ptr, count, raw, ...storage } of saved.entries) {
+        const table = parseCtab(raw);
+        if (!table || !count || raw.length !== storage.rawSize || !tableVtable || Mem.readUint32(ptr) !== tableVtable.address) {
+            throw new Error('d3dx9: invalid restored constant table');
+        }
+        const nodes: Node[] = [];
+        table.constants.forEach((constant, index) => buildNodes(constant, index, nodes));
+        let offset = 0;
+        const offsets = nodes.map(node => {
+            const start = offset;
+            offset += node.name.length + 1;
+            return start;
+        });
+        if (Math.max(1, offset) !== storage.namesSize) throw new Error('d3dx9: invalid restored constant names');
+        adoptComObject(ptr);
+        restoreAdoptedComRefCount(ptr, count);
+        trackConstantTable(ptr, process, table, storage, nodes, offsets);
+    }
 }
 
 /**

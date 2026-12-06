@@ -115,13 +115,16 @@ describe("msvcrt participant", () => {
             strtok: 0x7700, umask: 0x80, time: { gmtimeBuf: 0x7800, localtimeBuf: 0x7900, ctimeBuf: 0x7a00 },
             cvtBuffers: [[1, 0x7b00], [2, 0x7c00]], vc9Io: { nextFindHandle: 0x4005, asctimeBuf: 0x7d00, localtime64Buf: 0x7e00 },
             bootAddresses: base.bootAddresses,
+            files: [[3, { path: "C:\\sound\\title.ogg", position: 4096, access: 0x80000000, source: "rom", sequential: false }]],
+            streams: [[0x70000000, { fd: 3, ungetChar: -1, ungetWide: null, wideRead: false, text: false, eof: false, err: false, structPtr: 0x70000000, bufPtr: null }]],
+            fileMutexes: [[0x70000000, 0x1008]],
         };
         expect(Object.keys(values).sort()).toEqual(Object.keys(base).sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof MsvcrtState, unknown]>) {
-            if (field === "bootAddresses") continue;
+            if (field === "bootAddresses" || field === "streams") continue;
             expect({ field, same: bytes(value) === bytes(base[field]) }).toEqual({ field, same: false });
             const fresh = boot();
-            fresh.restoreSavestate(structuredClone({ ...base, [field]: value }) as MsvcrtState);
+            fresh.restoreSavestate(structuredClone({ ...base, [field]: value, ...(field === "files" ? { streams: values.streams } : {}) }) as MsvcrtState);
             expect({ field, value: bytes(fresh.captureSavestate()[field]) }).toEqual({ field, value: bytes(value) });
         }
     });
@@ -150,12 +153,13 @@ describe("msvcrt participant", () => {
 
     test("refuses open descriptors, streams, temporary files, searches and a running exit chain", () => {
         const crt = played();
-        (crt.fds as Map<number, unknown>).set(3, { path: "C:\\save.dat" });
-        expect(() => crt.captureSavestate()).toThrow("open file(s) are not part of a v1 savestate (C:\\save.dat)");
-        (crt.fds as Map<number, unknown>).clear();
-        (crt.fileStreams as Map<number, unknown>).set(0x70000000, {});
-        expect(() => crt.captureSavestate()).toThrow("open file(s)");
+        const handle = { kind: "file", path: "C:\\save.dat", position: 7, access: 0x80000000, source: "rom" };
+        (crt.fds as Map<number, unknown>).set(3, handle);
+        expect(crt.captureSavestate().files).toEqual([[3, { path: "C:\\save.dat", position: 7, access: 0x80000000, source: "rom", sequential: false }]]);
+        (crt.fileStreams as Map<number, unknown>).set(0x70000000, { fd: 3, handle: { ...handle } });
+        expect(() => crt.captureSavestate()).toThrow("does not use the handle of its descriptor");
         (crt.fileStreams as Map<number, unknown>).clear();
+        (crt.fds as Map<number, unknown>).clear();
         (crt.temporaryFiles as Map<string, unknown>).set("x", {});
         expect(() => crt.captureSavestate()).toThrow("tmpfile");
         (crt.temporaryFiles as Map<string, unknown>).clear();
@@ -284,7 +288,7 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 1, schemaHash: "1f2216ea6607ed22" });
+        expect(schema).toEqual({ version: 4, schemaHash: "add3811bd8f9fcc7" });
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {

@@ -7,7 +7,7 @@ import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
-import { createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_FLAGS, CMD_F32, createOpenGLContext, DF_GPU_LIGHTING, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
@@ -155,6 +155,71 @@ function readFloats(r: Rig, pname: number, n: number): number[] {
     return Array.from({ length: n }, (_, i) => dv.getFloat32(OUT + i * 4, true));
 }
 
+describe("texture coordinate generation", () => {
+    const texture0 = 0x84c0;
+    const texture1 = 0x84c1;
+    const genS = 0x0c60;
+    const genT = 0x0c61;
+    const genMode = 0x2500;
+    const sphereMap = 0x2402;
+
+    test("sphere mapping on the second unit preserves the first unit's coordinates across restore", () => {
+        const a = makeRig();
+        a.call("glActiveTexture", texture1);
+        a.call("glTexGeni", 0x2000, genMode, sphereMap);
+        a.call("glTexGeni", 0x2001, genMode, sphereMap);
+        a.call("glEnable", genS);
+        a.call("glEnable", genT);
+        a.call("glActiveTexture", texture0);
+        const { saved, graph } = capture(a);
+        const b = makeRig();
+        restoreInto(b, saved, graph);
+
+        for (const { call, ctx } of [a, b]) {
+            call("glTexCoord2f", bits(0.125), bits(0.25));
+            call("glBegin", GL_TRIANGLES);
+            call("glVertex3f", bits(0), bits(0), bits(-1));
+            call("glVertex3f", bits(1), bits(0), bits(-1));
+            call("glVertex3f", bits(0), bits(1), bits(-1));
+            call("glEnd");
+            expect(Array.from(ctx.vertArena.data.subarray(11, 15))).toEqual([0.125, 0.25, 0.5, 0.5]);
+            expect(ctx.vertArena.data[VERT_FLOATS + 13]).toBeGreaterThan(0.5);
+            expect(call("glIsEnabled", genS)).toBe(0);
+            call("glActiveTexture", texture1);
+            expect(call("glIsEnabled", genS)).toBe(1);
+            call("glDisable", genS);
+            expect(call("glIsEnabled", genS)).toBe(0);
+            expect(call("glIsEnabled", genT)).toBe(1);
+        }
+    });
+
+    test("restores shared texgen from older snapshots onto the first unit", () => {
+        const a = makeRig();
+        const { saved, graph } = capture(a);
+        const { context } = saved as { context: Record<string, SaveValue> };
+        const units = context.textureUnits as Array<Record<string, SaveValue>>;
+        const [s, t, r, q] = units[0].texGen as SaveValue[];
+        Object.assign(context, { texGenS: s, texGenT: t, texGenR: r, texGenQ: q, enableFlags: [genT] });
+        for (const unit of units) {
+            delete unit.texGen;
+            delete unit.texGenMask;
+        }
+        const b = makeRig();
+        expect(savestateParticipants.canMigrate("opengl32", 4, 5, "ca0bccc7148e42a1")).toBe(true);
+        restoreInto(b, savestateParticipants.migrate("opengl32", 4, saved), graph);
+        expect(b.call("glIsEnabled", genT)).toBe(1);
+        b.call("glActiveTexture", texture1);
+        expect(b.call("glIsEnabled", genT)).toBe(0);
+        b.call("glBegin", GL_TRIANGLES);
+        b.call("glVertex3f", bits(0), bits(0.25), bits(-1));
+        b.call("glVertex3f", bits(1), bits(0), bits(-1));
+        b.call("glVertex3f", bits(0), bits(1), bits(-1));
+        b.call("glEnd");
+        expect(b.ctx.vertArena.data[12]).toBeCloseTo(0.25);
+        expect(b.ctx.vertArena.data[14]).toBe(0);
+    });
+});
+
 describe("opengl32 savestate participant", () => {
     test("selection resumes with an already written record and a pending depth interval", () => {
         const a = makeRig();
@@ -250,7 +315,7 @@ describe("opengl32 savestate participant", () => {
         expect(Object.keys(ctx.textureUnits[0]!).sort()).toEqual(Object.keys(GL_TEXTURE_UNIT_FIELDS).sort());
         expect(Object.keys(ctx.lights[0]!).sort()).toEqual(Object.keys(GL_LIGHT_FIELDS).sort());
         expect(Object.keys(ctx.vertexArray).sort()).toEqual(Object.keys(GL_ARRAY_POINTER_FIELDS).sort());
-        expect(Object.keys(ctx.texGenS).sort()).toEqual(Object.keys(GL_TEXGEN_FIELDS).sort());
+        expect(Object.keys(ctx.textureUnits[0].texGen[0]).sort()).toEqual(Object.keys(GL_TEXGEN_FIELDS).sort());
         expect(Object.keys(ctx.cva).sort()).toEqual(Object.keys(GL_CVA_FIELDS).sort());
         expect(Object.keys(createCvaState().attribs[0]!).sort()).toEqual(Object.keys(GL_CVA_ATTRIB_FIELDS).sort());
         expect(Object.keys(createWglState()).sort()).toEqual(Object.keys(WGL_STATE_FIELDS).sort());
@@ -312,6 +377,31 @@ describe("opengl32 savestate participant", () => {
         b.ctx.vertArena.data.fill(12345);
         b.ctx.commands.i32.fill(7);
         expect([...stored]).toEqual(snapshot);
+    });
+
+    test("queued GPU-lit draws preserve the referenced lighting packets across restore", () => {
+        const a = makeRig();
+        a.ctx.executor = { supportsGpuLighting: () => true } as OpenGLBackendExecutor;
+        a.call("glEnable", 0x0b50);
+        a.call("glEnable", GL_LIGHT0);
+        for (let i = 0; i < 2; i++) {
+            a.call("glTranslatef", 0, 0, bits(.1));
+            a.call("glBegin", GL_TRIANGLES);
+            a.call("glVertex2f", 0, 0);
+            a.call("glVertex2f", bits(1), 0);
+            a.call("glVertex2f", 0, bits(1));
+            a.call("glEnd");
+        }
+        expect(a.ctx.commands.count).toBe(1);
+        expect(a.ctx.commands.i32[CI_FLAGS] & DF_GPU_LIGHTING).toBe(DF_GPU_LIGHTING);
+        const { saved, graph } = capture(a);
+        const b = makeRig(a.mem);
+        restoreInto(b, saved, graph);
+        const { lightingData, lightingUsed } = b.ctx.commands;
+        expect(lightingUsed).toBe(a.ctx.commands.lightingUsed);
+        expect(lightingData.slice(0, lightingUsed)).toEqual(a.ctx.commands.lightingData.slice(0, lightingUsed));
+        expect(b.ctx.vertArena.data.slice(0, b.ctx.vertArena.used)).toEqual(a.ctx.vertArena.data.slice(0, a.ctx.vertArena.used));
+        expect(bytes(capture(b).saved)).toBe(bytes(saved));
     });
 
     test("the immediate-mode buffer is saved only while a primitive is open", () => {
@@ -526,9 +616,31 @@ describe("opengl32 savestate participant", () => {
         expect(capture(r).saved).toHaveProperty("immediateMaterials", null);
     });
 
-    test("the schema is version 4 with a pinned hash", () => {
+    test("the schema is version 5 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(4);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 4, schemaHash: "d6f14fb250731270" });
+        expect(r.participant.version).toBe(5);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 5, schemaHash: "bb8044ebb5fc4461" });
     });
+});
+
+test("filled polygon offset is stored per draw and stops when disabled", () => {
+    const r = makeRig();
+    const offsetFill = 0x8037;
+    const draw = () => {
+        r.call("glBegin", GL_TRIANGLES);
+        r.call("glVertex3f", bits(0), bits(0), bits(0));
+        r.call("glVertex3f", bits(1), bits(0), bits(0));
+        r.call("glVertex3f", bits(0), bits(1), bits(0));
+        r.call("glEnd");
+    };
+    r.call("glEnable", offsetFill);
+    r.call("glPolygonOffset", bits(-1), bits(-2));
+    draw();
+    r.call("glDisable", offsetFill);
+    draw();
+    expect(r.ctx.commands.count).toBe(2);
+    expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(-1);
+    expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(-2);
+    expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_FACTOR]).toBe(0);
+    expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_UNITS]).toBe(0);
 });

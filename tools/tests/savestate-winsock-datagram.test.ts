@@ -91,6 +91,22 @@ describe("winsock idle datagram sockets", () => {
         expect(second.socket(2, 2, 17)).toBe(id + 1);
     });
 
+    test("pending UDP notifications survive restoration without a second notification", () => {
+        const first = table();
+        const sid = bound(first, 2611);
+        first.configureEvents(sid, FD_WRITE, () => undefined, WINDOW);
+        first.get(sid).pendingError = WSA.ECONNRESET;
+        const saved = throughCodec(provider(first).capture());
+        const second = table(new LanNetwork(nodeB));
+        const notifications: number[] = [];
+        const restored = second.restoreIdleDatagrams(saved.datagrams, () => bit => notifications.push(bit));
+        expect(restored.failed).toBeNull();
+        expect(notifications).toEqual([]);
+        expect(second.get(sid).pendingError).toBe(WSA.ECONNRESET);
+        expect(second.enumEvents(sid)).toEqual({ mask: FD_WRITE, errors: new Array(10).fill(0) });
+        expect(second.enumEvents(sid).mask).toBe(0);
+    });
+
     test("the restored socket sends, receives and notifies again", () => {
         const first = table(), saved = provider(first);
         const id = bound(first, 5000);
@@ -233,8 +249,8 @@ describe("winsock idle datagram sockets", () => {
 
         first.configureEvents(id, FD_READ, () => undefined);
         refuse(id, "has an event selection");
-        first.configureEvents(id, FD_WRITE, () => undefined, WINDOW);
-        refuse(id, "has a pending error or event");
+        first.configureEvents(id, FD_WRITE, () => undefined);
+        refuse(id, "has an event selection");
         first.configureEvents(id, FD_READ, () => undefined, WINDOW);
         expect(p.capture().datagrams.length).toBe(1);
         first.configureEvents(id, 0);
@@ -244,9 +260,9 @@ describe("winsock idle datagram sockets", () => {
         reset(id);
 
         id = bound(first, 7000);
-        any(first.get(id)).error = WSA.ECONNRESET;
-        refuse(id, "has a pending error or event");
-        any(first.get(id)).error = 0;
+        first.get(id).writeBlocked = true;
+        refuse(id, "is waiting to send data");
+        first.get(id).writeBlocked = false;
         any(first.get(id)).local.ip = Uint8Array.of(10, 1, 2, 3);
         refuse(id, "is bound to an address that cannot be recreated");
         reset(id);
@@ -320,11 +336,13 @@ describe("winsock idle datagram sockets", () => {
         const optional = new Set(["acceptListener", "acceptListenerObjectId", "originalLocal", "connectExCompleted", "connectTimer", "notify", "eventTarget"]);
         expect(Object.keys(t.get(id)).sort()).toEqual(Object.keys(WINSOCK_SOCKET_FIELDS).filter(key => !optional.has(key)).sort());
         const saved = Object.entries(WINSOCK_SOCKET_FIELDS).filter(([, policy]) => policy === "save").map(([key]) => key).sort();
-        const covered = ["af", "type", "protocol", "nonBlocking", "overlapped", "handleFlags", "local", "eventMask", "eventDisabled", "eventTarget", ...WSA_DATAGRAM_OPTION_KEYS].sort();
+        const covered = ["af", "type", "protocol", "nonBlocking", "overlapped", "handleFlags", "local", "eventMask", "eventDisabled", "eventTarget", ...WSA_DATAGRAM_OPTION_KEYS, ...WINSOCK_SCHEMA.datagramNotifications].sort();
         expect(saved).toEqual(covered);
+        t.get(id).pendingError = WSA.ECONNRESET;
         const config = idleDatagram(t, id).config;
         expect(Object.keys(config.options).sort()).toEqual([...WSA_DATAGRAM_OPTION_KEYS].sort());
         expect(Object.keys(config).sort()).toEqual(WINSOCK_SCHEMA.datagramConfig);
+        expect(Object.keys(config.notifications!).sort()).toEqual(WINSOCK_SCHEMA.datagramNotifications);
         expect(Object.keys(config.events).sort()).toEqual(WINSOCK_SCHEMA.datagramEvents);
         expect(Object.keys(idleDatagram(t, id)).sort()).toEqual(WINSOCK_SCHEMA.datagramRow);
     });

@@ -1,6 +1,7 @@
 import type { WwtMachine } from "./cpu-provider";
 
 const ABI_VERSION = 1;
+const ENABLED_OFFSET = 8;
 const PAGE_SIZE = 0x14000;
 const STACK_SIZE = 0x10000;
 /** Real time after which a clock read republishes the guest clock; bounds how far a polled
@@ -16,9 +17,13 @@ interface HypercallExports extends WebAssembly.Exports {
     dispatch_integer_native(config: number, wwtCpu: number): number;
 }
 
+export const HANDLER_WWT_GM8_NAME_LOOKUP = 135;
+export const HANDLER_WWT_GM8_UNSCALED_COLLISION = 136;
+
 export interface WwtHypercall {
     readonly pageAddress: number;
     readonly d3d9ArenaExports: WebAssembly.Exports;
+    suspendDispatch?(): () => void;
     readonly directInteger?: {
         readonly configAddress: number;
         dispatch(configAddress: number, wwtCpu: number): number;
@@ -41,6 +46,7 @@ export async function installWwtHypercall(
     cpuStateBase: number,
     assets?: { hypercall: BufferSource; d3d9Arena: BufferSource },
 ): Promise<WwtHypercall> {
+    if (machine.guestOffset) throw new Error("Native WWT hypercalls require zero-based guest RAM");
     const [bytes, arenaBytes] = await Promise.all([
         assets?.hypercall ?? loadWasmAsset("wwt-hypercall.wasm"),
         assets?.d3d9Arena ?? loadWasmAsset("wwt-d3d9-arena.wasm"),
@@ -60,10 +66,7 @@ export async function installWwtHypercall(
     wasm.__stack_pointer.value = stackBottom + STACK_SIZE;
     const storeMap = machine.storeMap;
     const page = new Uint8Array(machine.memory.buffer, pageAddress, PAGE_SIZE);
-    // Between publishes the clock handlers interpolate from retired instructions with an
-    // upper-bound slope, so a guest that polls the clock in a loop sees it nearly stand still
-    // and leaves the loop only at the next publish. The ticker cell steps every 3-5 ms in a
-    // browser worker, which made every QPC/timeGetTime wait overshoot by most of a step.
+    const enabled = new Uint32Array(machine.memory.buffer, pageAddress + ENABLED_OFFSET, 1);
     let publishedAtMs = -Infinity;
     const dispatch = (id: number) => {
         if (machine.refreshWallTimers && id > 0 && id < 0x10000) {
@@ -109,10 +112,15 @@ export async function installWwtHypercall(
         pageAddress,
         d3d9ArenaExports: arena.exports,
         directInteger,
+        suspendDispatch: () => {
+            const previous = enabled[0];
+            enabled[0] = 0;
+            return () => { enabled[0] = previous; };
+        },
         supportsHandler: id => supported[id] === 1,
         dispatch,
         dispatchInteger: id => {
-            if (id <= 0 || id >= 0x10000 || page[8] === 0) return null;
+            if (id <= 0 || id >= 0x10000 || enabled[0] === 0) return null;
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
             if ((handler >= 17 && handler <= 45) || supported[handler] !== 1) return null;
             return dispatch(id);

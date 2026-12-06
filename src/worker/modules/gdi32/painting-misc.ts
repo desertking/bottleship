@@ -9,10 +9,10 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { encodeAnsi } from '../codepage-utils';
 import { addFontResource, parseSfntFace, removeFontResource } from './font-resource';
 import { buildFot, parseFot } from './font-fot';
-import { registerFontExtraExports } from './font-extra';
 import { PS_STYLE_MASK } from './gdi-objects';
 import { DEFAULT_CHARSET, fontSignature, systemDefaultCharset } from './font-charset';
 import { enumerateFontFamilies } from './font-enumeration';
+import { registerFontExtraExports } from './font-extra';
 
 // @participant(gdi32)
 let nextMetafileHandle = 0x50000;

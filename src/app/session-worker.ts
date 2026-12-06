@@ -47,7 +47,7 @@ export class SessionWorker extends EventTarget implements Worker {
             this.ports.add(port);
             port.onmessage = next => this.receive(next, port);
             for (const setting of this.settings.values()) port.postMessage(setting);
-        } else if (source !== this.foreground && !reply && !roomUpdate) return;
+        } else if (source !== this.foreground && !reply && !roomUpdate && data?.type !== "start_image_failed") return;
         // A broker exit belongs to the parent. Its live child still owns the display.
         if (data?.type === 'process_exit' && data.broker) return;
         const childExit = data?.type === 'process_exit' && source !== null;

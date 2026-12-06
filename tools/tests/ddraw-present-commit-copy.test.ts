@@ -6,7 +6,8 @@
  * guest memory when they draw.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { nativeXrgbUploadStats } from "../../src/worker/modules/ddraw/gpu-texture-utils";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { DDrawPresenter, type PresentClock } from "../../src/worker/modules/ddraw/presenter";
@@ -16,6 +17,9 @@ import { DirectDrawSurfaceObject, type DirectDrawSurfaceState } from "../../src/
 import { DeferredUploadManager } from "../../src/worker/modules/ddraw/deferred-upload-manager";
 import { System } from "../../src/worker/core/system";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
+import { DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN } from "../../src/worker/modules/ddraw/constants";
+import { clearWindowUpdate, invalidateWindow } from "../../src/worker/modules/user32/paint-region";
+import { windows, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
 
 class ManualClock implements PresentClock {
     t = 0;
@@ -93,6 +97,84 @@ const commit = { throttle: true, commit: true };
 const flip = { throttle: true, frameAlreadyMarked: true, flip: true };
 
 beforeEach(() => { guest = new Uint8Array(0x10000); });
+
+describe("exclusive DirectDraw dialog paints", () => {
+    const owner = 0x3b000;
+    const dialog = owner + 1;
+    const control = owner + 2;
+    let system: ReturnType<typeof spyOn<typeof System, "getInstance">>;
+
+    beforeEach(() => {
+        windows.set(dialog, {
+            handle: dialog, parent: owner, visible: true, style: 0x40000000,
+            children: [control], width: 200, height: 100, overlayOnFlipScreen: true, guestValidatedPaint: true,
+        } as WindowInfo);
+        windows.set(owner, { handle: owner, visible: true, children: [dialog] } as WindowInfo);
+        windows.set(control, {
+            handle: control, parent: dialog, visible: true, style: 0x40000000,
+            children: [], width: 20, height: 20,
+        } as WindowInfo);
+        system = spyOn(System, "getInstance").mockReturnValue({
+            ddrawContext: {
+                cooperative: { hwnd: owner, flags: DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN },
+                surfaces: { backBuffer: 0 }, gdiSurfaceVisible: true,
+            },
+        } as never);
+    });
+
+    afterEach(() => {
+        system.mockRestore();
+        clearWindowUpdate(dialog);
+        clearWindowUpdate(control);
+        for (const hwnd of [owner, dialog, control]) windows.delete(hwnd);
+    });
+
+    test("presents the child paint with the dialog background that triggered it", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        const surface = primarySurface();
+        invalidateWindow(dialog, null, false);
+        fill(0x12);
+        void presenter.present(surface, guest, commit);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn).toHaveLength(0);
+
+        clearWindowUpdate(dialog);
+        invalidateWindow(control, null, false);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn).toHaveLength(0);
+
+        fill(0x34, 0, SIZE / 2);
+        void presenter.present(surface, guest, commit);
+        clearWindowUpdate(control);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn.map(frame => frame.shown)).toEqual([[...all(0x34, 0, SIZE / 2), ...all(0x12, SIZE / 2)]]);
+    });
+
+    test("bounds the wait for a visible child that leaves its update region pending", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        invalidateWindow(control, null, false);
+        void presenter.present(primarySurface(), guest, commit);
+        await clock.advance(150, REFRESH);
+        expect(drawn).toHaveLength(1);
+        expect(drawn[0]!.at).toBeGreaterThanOrEqual(100);
+    });
+
+    test("an explicit flip reaches the display while a dialog has pending paint", async () => {
+        const { presenter, drawn } = presenterWithDrawLog();
+        invalidateWindow(control, null, false);
+        await presenter.present(primarySurface(), guest, flip);
+        expect(drawn).toHaveLength(1);
+    });
+
+    test("an invalidated hidden child does not hold up the display", async () => {
+        const { presenter, drawn, clock } = presenterWithDrawLog();
+        windows.get(control)!.visible = false;
+        invalidateWindow(control, null, false);
+        void presenter.present(primarySurface(), guest, commit);
+        await clock.advance(REFRESH, REFRESH);
+        expect(drawn).toHaveLength(1);
+    });
+});
 
 describe("presenter: an implicit present draws the pixels of its commit point", () => {
     test("a write to half the front after the commit is not drawn at the refresh", async () => {
@@ -500,11 +582,73 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
             expect(fromCopy).toEqual(live41);
         });
     }
-    test("a GPU_ONLY primary uploads newer CPU pixels at present time without a subsequent draw", async () => {
-        const [name, format] = cases[2];
-        const expected = await upload(name, format, null, 0x41);
-        const gpuOnly = await upload(name, format, null, 0x41, true);
-        expect(gpuOnly).toEqual(expected);
+
+    test("XRGB8888 to BGRA: committed colours and opaque alpha survive guest overwrite", async () => {
+        const format = { bpp: 32, flags: 0x40, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0 };
+        const s = primarySurface({
+            width: PITCH / 4, format, mode: "CPU", version: 2, lastUploadVersion: 1,
+            everLocked: true, caps: 0x200,
+            gpuTexture: { width: PITCH / 4, height: HEIGHT, destroy: () => {} },
+            gpuTextureView: {}, gpuTextureFormat: "bgra8unorm",
+        });
+        const p = presenter();
+        p.compositeFrameOverlays = () => {};
+        for (let i = 0; i < SIZE; i += 4) {
+            guest.set([i + 1, i + 2, i + 3, i], BITS + i);
+        }
+        const expected = [...guest.subarray(BITS, BITS + SIZE)];
+        for (let i = 3; i < SIZE; i += 4) expected[i] = 255;
+        const committed = p.copyCommittedPixels(s);
+        expect(committed).not.toBeNull();
+        const copyBefore = [...committed];
+        fill(0xee);
+        (ddrawContext.deferredUploadManager as DeferredUploadManager).markDirty(s);
+        await p.drawFrame(s, { throttle: true }, committed);
+        expect(presents).toBe(1);
+        expect(uploaded).toHaveLength(1);
+        expect(uploaded[0]).toEqual(expected);
+        expect([...committed]).toEqual(copyBefore);
+        expect([...guest.subarray(BITS, BITS + SIZE)]).toEqual(all(0xee));
+        expect(s.gpuDirty).toBe(false);
+        expect(s.lastUploadVersion).toBe(s.version);
+    });
+
+    test("XRGB8888 to BGRA, native upload: same bytes, one queue write, no RGBA cache published", async () => {
+        (globalThis as { __ddrawNativeXrgbUpload?: boolean }).__ddrawNativeXrgbUpload = true;
+        const before = nativeXrgbUploadStats.uploads;
+        try {
+        const format = { bpp: 32, flags: 0x40, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0 };
+        const s = primarySurface({
+            width: PITCH / 4, format, mode: "CPU", version: 2, lastUploadVersion: 1,
+            everLocked: true, caps: 0x200,
+            gpuTexture: { width: PITCH / 4, height: HEIGHT, destroy: () => {} },
+            gpuTextureView: {}, gpuTextureFormat: "bgra8unorm",
+        });
+        const p = presenter();
+        p.compositeFrameOverlays = () => {};
+        for (let i = 0; i < SIZE; i += 4) {
+            guest.set([i + 1, i + 2, i + 3, i], BITS + i);
+        }
+        const expected = [...guest.subarray(BITS, BITS + SIZE)];
+        for (let i = 3; i < SIZE; i += 4) expected[i] = 255;
+        const committed = p.copyCommittedPixels(s);
+        expect(committed).not.toBeNull();
+        const copyBefore = [...committed];
+        fill(0xee);
+        (ddrawContext.deferredUploadManager as DeferredUploadManager).markDirty(s);
+        await p.drawFrame(s, { throttle: true }, committed);
+        expect(presents).toBe(1);
+        expect(uploaded).toHaveLength(1);
+        expect(uploaded[0]).toEqual(expected);
+        expect([...committed]).toEqual(copyBefore);
+        expect([...guest.subarray(BITS, BITS + SIZE)]).toEqual(all(0xee));
+        expect(s.gpuDirty).toBe(false);
+        expect(s.lastUploadVersion).toBe(s.version);
+        expect(nativeXrgbUploadStats.uploads).toBe(before + 1);
+        expect(s.rgbaScratchVersion).toBeUndefined();
+        } finally {
+            delete (globalThis as { __ddrawNativeXrgbUpload?: boolean }).__ddrawNativeXrgbUpload;
+        }
     });
 
     test("a CPU-only 24-bit image gets a full scanout texture on its first present", async () => {
@@ -524,5 +668,11 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
         expect(uploaded).toHaveLength(1);
         const row = Array.from({ length: 5 }, () => [0x41, 0x41, 0x41, 0xff]).flat();
         expect(uploaded[0]!.slice(0, row.length)).toEqual(row);
+    });
+    test("a GPU_ONLY primary uploads newer CPU pixels at present time without a subsequent draw", async () => {
+        const [name, format] = cases[2];
+        const expected = await upload(name, format, null, 0x41);
+        const gpuOnly = await upload(name, format, null, 0x41, true);
+        expect(gpuOnly).toEqual(expected);
     });
 });

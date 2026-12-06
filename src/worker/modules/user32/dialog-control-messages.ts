@@ -43,6 +43,7 @@ import { getBitmapObjectDimensions, getIconObjectDimensions } from '../gdi32/bit
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 import { clientSizeFromWindowSize } from './window-geometry';
 import { isValidAddress } from '../../core/memory/address-guard';
+import { clearWindowUpdate, hasPendingUpdate } from './paint-region';
 
 const SS_TYPEMASK = 0x001F;
 const SS_BITMAP = 0x000E;
@@ -875,4 +876,11 @@ function handleProgressMessage(child: WindowInfo, msg: number, wParam: number, l
         default:
             return 0;
     }
+}
+
+export function finishSubclassedControlPaint(hwnd: number, mem: Uint8Array | undefined): void {
+    const control = windows.get(hwnd);
+    if (!control || control.guestValidatedPaint || !hasPendingUpdate(hwnd)) return;
+    clearWindowUpdate(hwnd);
+    if (mem) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
 }

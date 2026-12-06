@@ -63,16 +63,26 @@ function guidToBytes(normalized: string): Uint8Array {
     return bytes;
 }
 
-/** Read HKCR\CLSID\{guid}\InprocServer32 default (empty name) value. */
-export function resolveInprocServerPath(clsidNormalized: string): string | null {
+function readClassRegistration(clsid: string, subkey: string) {
     const store = System.getInstance().registry;
     if (!store) return null;
+    const path = `CLSID\\{${normalizeGuid(clsid)}}\\${subkey}`;
+    const classesPath = `Software\\Classes\\${path}`;
+    for (const [root, keyPath] of [
+        ["HKEY_CURRENT_USER", classesPath],
+        ["HKEY_CLASSES_ROOT", path],
+        ["HKEY_LOCAL_MACHINE", classesPath],
+    ] as const) {
+        const key = store.open(root, keyPath);
+        const value = key ? store.getValue(key, "") : null;
+        if (value) return value;
+    }
+    return null;
+}
 
-    const guidBraced = `{${normalizeGuid(clsidNormalized)}}`;
-    const key = store.open("HKEY_CLASSES_ROOT", `CLSID\\${guidBraced}\\InprocServer32`);
-    if (!key) return null;
-
-    const val = store.getValue(key, "");
+/** Read the default InprocServer32 value from the COM registration view. */
+export function resolveInprocServerPath(clsidNormalized: string): string | null {
+    const val = readClassRegistration(clsidNormalized, "InprocServer32");
     if (!val || val.type !== "REG_SZ") return null;
 
     const path = String(val.data).trim();
@@ -118,9 +128,7 @@ export function resolveInprocDllPath(clsidNormalized: string): string | null {
 
 /** Resolve a valid immediate TreatAs target for native in-process activation. */
 function resolveTreatAsClass(clsid: string): string {
-    const store = System.getInstance().registry;
-    const key = store?.open("HKEY_CLASSES_ROOT", `CLSID\\{${normalizeGuid(clsid)}}\\TreatAs`);
-    const value = key ? store.getValue(key, "") : null;
+    const value = readClassRegistration(clsid, "TreatAs");
     if (!value) return normalizeGuid(clsid);
     const text = value.type === "REG_SZ" ? String(value.data).trim() : "";
     const guid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";

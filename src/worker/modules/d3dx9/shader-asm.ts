@@ -149,7 +149,9 @@ function slotCost(opcode: Op, ctx: ShaderCtx): number {
 }
 
 /** Instructions that open a block; their bodies are indented two spaces further. */
+/** @transient(read-only lookup data) */
 const BLOCK_OPEN = new Set<number>([Op.IF, Op.IFC, Op.ELSE, Op.LOOP, Op.REP]);
+/** @transient(read-only lookup data) */
 const BLOCK_CLOSE = new Set<number>([Op.ELSE, Op.ENDIF, Op.ENDLOOP, Op.ENDREP]);
 
 /** texkill is the one tex* opcode the slot summary counts as arithmetic. */
@@ -439,6 +441,7 @@ function dclText(dcl: SmDcl, ctx: ShaderCtx): string {
         if (usage === undefined) throw new Error(`unknown dcl usage ${dcl.usage}`);
         mnemonic += `_${usage}${dcl.usageIndex ? dcl.usageIndex : ''}`;
     }
+    if (dcl.partialPrecision) mnemonic += '_pp';
     return `${mnemonic} ${registerName(dcl.reg, ctx)}${maskSuffix(dcl.writeMask)}`;
 }
 
@@ -516,6 +519,26 @@ export function disassembleShader(tokens: Uint32Array): string {
 
 interface SourceLine { line: number; text: string }
 
+const INSTRUCTION_START = /(?:^|\s)(?:\+\s*)?([a-z][a-z0-9_]*)(?=\s|$)/gi;
+
+/** D3DX permits instruction separators made of spaces or tabs. Keep the
+ * physical line for diagnostics and leave operand whitespace untouched. */
+function* instructionStatements(lines: readonly SourceLine[]): Generator<SourceLine> {
+    for (const { line, text } of lines) {
+        let start = 0;
+        for (const match of text.matchAll(INSTRUCTION_START)) {
+            const name = match[1].toLowerCase().split('_', 1)[0];
+            if (!Object.hasOwn(OPCODE_BY_NAME, name) && !Object.hasOwn(COMPARISON_OPCODE, name)
+                && name !== 'dcl' && name !== 'end' && name !== 'texldp' && name !== 'texldb') continue;
+            const before = text.slice(start, match.index).trim();
+            if (before) yield { line, text: before };
+            start = match.index;
+        }
+        const last = text.slice(start).trim();
+        if (last) yield { line, text: last };
+    }
+}
+
 /**
  * Strip `//`, `;` and `/* … *​/` comments while preserving line numbers, so an
  * error can point at the guest's own line.
@@ -582,7 +605,12 @@ interface RegisterRef {
 }
 
 function parseRegisterRef(text: string, ctx: ShaderCtx, line: number): RegisterRef {
-    const relative = RELATIVE_RE.exec(text);
+    // Older assembly commonly puts a literal constant index inside brackets,
+    // or places the literal before the address register.
+    const normalized = text
+        .replace(/^c\[\s*([0-9]+)\s*\]$/i, 'c$1')
+        .replace(/^c\[\s*([0-9]+)\s*\+\s*([a-z]+[0-9]*(?:\s*\.\s*[xyzwrgba])?)\s*\]$/i, 'c[$2 + $1]');
+    const relative = RELATIVE_RE.exec(normalized);
     if (relative) {
         const [, kind, baseDigits, indexName, component, offsetDigits] = relative;
         const base = parseRegisterName(`${kind}0`, ctx, line);
@@ -612,7 +640,7 @@ function parseRegisterRef(text: string, ctx: ShaderCtx, line: number): RegisterR
             relSwizzle: swizzle,
         };
     }
-    const parsed = parseRegisterName(text, ctx, line);
+    const parsed = parseRegisterName(normalized, ctx, line);
     return { reg: { type: parsed.type, num: parsed.num, relative: false } };
 }
 
@@ -662,7 +690,8 @@ function parseSource(text: string, ctx: ShaderCtx, line: number): SmSource {
     let complement = false;
     let negated = false;
     let not = false;
-    if (rest.startsWith('1-')) { complement = true; rest = rest.slice(2).trim(); }
+    const complementPrefix = /^1\s*-\s*/.exec(rest);
+    if (complementPrefix) { complement = true; rest = rest.slice(complementPrefix[0].length); }
     else if (rest.startsWith('-')) { negated = true; rest = rest.slice(1).trim(); }
     else if (rest.startsWith('!')) { not = true; rest = rest.slice(1).trim(); }
 
@@ -758,14 +787,14 @@ function parseMnemonic(raw: string, ctx: ShaderCtx, line: number): Mnemonic {
 }
 
 function parseVersion(text: string, line: number): ShaderCtx {
-    const match = /^(vs|ps)_([0-9]+)_([0-9]+)$/i.exec(text.trim());
+    const match = /^(vs|ps)([_.])([0-9]+)\2([0-9]+)$/i.exec(text.trim());
     if (!match) {
         throw new ShaderAsmError(`expected a shader version (vs_1_1, ps_2_0, …) but found '${text.trim()}'`, line);
     }
     const ctx = {
         isPixelShader: match[1].toLowerCase() === 'ps',
-        major: Number(match[2]),
-        minor: Number(match[3]),
+        major: Number(match[3]),
+        minor: Number(match[4]),
     };
     if (ctx.major < 1 || ctx.major > 3) {
         throw new ShaderAsmError(`unsupported shader version '${text.trim()}'`, line);
@@ -792,8 +821,14 @@ function floatBits(value: number): number {
 }
 
 function encodeDcl(mnemonic: string, operand: string, ctx: ShaderCtx, line: number): number[] {
-    const suffix = mnemonic.slice(3).replace(/^_/, '');
     const dest = parseDest(operand, ctx, line);
+    const partialPrecision = mnemonic.endsWith('_pp');
+    const usageMnemonic = partialPrecision ? mnemonic.slice(0, -3) : mnemonic;
+    const suffix = usageMnemonic.slice(3).replace(/^_/, '');
+    if (partialPrecision && (!ctx.isPixelShader || ctx.major < 2 || dest.reg.type === RegType.SAMPLER)) {
+        throw new ShaderAsmError('partial precision requires a pixel shader input declaration', line);
+    }
+    dest.partialPrecision = partialPrecision;
     let dclToken = PARAM_TOKEN_BIT;
 
     if (dest.reg.type === RegType.SAMPLER) {
@@ -853,12 +888,16 @@ export function assembleShader(source: string): Uint32Array {
             directive.line);
     }
 
-    const ctx = parseVersion(lines[0].text, lines[0].line);
+    const header = lines[0];
+    const version = /^\S+/.exec(header.text.trimStart())![0];
+    const ctx = parseVersion(version, header.line);
+    const versionEnd = header.text.indexOf(version) + version.length;
+    lines[0] = { line: header.line, text: header.text.slice(versionEnd) };
     const tokens: number[] = [
         (((ctx.isPixelShader ? 0xFFFF : 0xFFFE) << 16) | (ctx.major << 8) | ctx.minor) >>> 0,
     ];
 
-    for (const entry of lines.slice(1)) {
+    for (const entry of instructionStatements(lines)) {
         const line = entry.line;
         let text = entry.text.trim();
         let coissue = false;
@@ -941,6 +980,14 @@ export function assembleShader(source: string): Uint32Array {
             dest.saturate = mnemonic.saturate;
             dest.partialPrecision = mnemonic.partialPrecision;
             dest.centroid = mnemonic.centroid;
+            const matrixMask = opcode === Op.M3x2 ? 0x3
+                : opcode === Op.M4x3 || opcode === Op.M3x3 ? 0x7 : 0;
+            if (matrixMask) {
+                if (dest.writeMask !== 0xf && dest.writeMask !== matrixMask) {
+                    throw new ShaderAsmError(`${NAME_BY_OPCODE[opcode]} requires a matching destination write mask`, line);
+                }
+                dest.writeMask = matrixMask;
+            }
             operandTokens.push(encodeDst(dest));
             operandCount += 1;
         }

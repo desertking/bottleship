@@ -9,7 +9,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { drawTextPrefixOptions, fillTextWithMnemonic, parseMnemonicText } from "../win32-text";
 import { refreshCanvasFromDibSectionRect, writeBackDibSectionRect } from "./bitmap-resolve";
 import type { GDIContext } from './context';
-import { fontBaselineDrop } from './text-extent-cache';
+import { fontBaselineDrop, measureWholeTextWidthCached, textCacheGeneration } from './text-extent-cache';
 
 const NONANTIALIASED_QUALITY = 3;
 
@@ -33,6 +33,13 @@ let aliasScratch: OffscreenCanvas | null = null;
 // @transient(host scratch canvas)
 let aliasScratchCtx: OffscreenCanvasRenderingContext2D | null = null;
 
+// @transient(host raster cache of non-antialiased text runs)
+const aliasedRuns = new Map<string, OffscreenCanvas>();
+// @transient(text-cache generation the raster cache belongs to)
+let aliasedGeneration = -1;
+// @transient(canvas constructor the raster cache was built with)
+let aliasedCanvasType: typeof OffscreenCanvas | undefined;
+
 /** Binary (alpha-thresholded) glyph fill: rasterize to a scratch canvas, then
  *  composite fully-opaque textColor pixels where coverage >= 50%. */
 function fillTextAliased(
@@ -43,23 +50,50 @@ function fillTextAliased(
     y: number
 ): void {
     const pad = 2;
-    const textWidth = ctx.measureText(text).width;
+    const textWidth = measureWholeTextWidthCached(ctx, text) ?? ctx.measureText(text).width;
     const w = Math.max(1, Math.ceil(textWidth) + pad * 2);
     const h = Math.max(1, Math.ceil(state.fontSize * 1.7) + pad * 2);
-    if (!aliasScratch || aliasScratch.width < w || aliasScratch.height < h) {
-        aliasScratch = new OffscreenCanvas(Math.max(w, aliasScratch?.width ?? 0), Math.max(h, aliasScratch?.height ?? 0));
-        aliasScratchCtx = aliasScratch.getContext('2d', { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D | null;
+    if (aliasedGeneration !== textCacheGeneration || aliasedCanvasType !== OffscreenCanvas) {
+        aliasedRuns.clear();
+        aliasedGeneration = textCacheGeneration;
+        aliasedCanvasType = OffscreenCanvas;
     }
-    const s = aliasScratchCtx;
-    if (!s) { ctx.fillText(text, x, y); return; }
-    s.clearRect(0, 0, w, h);
-    s.font = ctx.font;
-    s.textBaseline = 'top';
-    s.textAlign = 'left';
-    s.fillStyle = '#fff';
-    s.fillText(text, pad, pad);
-    const img = s.getImageData(0, 0, w, h);
-    const m = img.data;
+    const cv = state.textColorValue >>> 0;
+    const key = w * h <= 4096 && text.length <= 128 ? JSON.stringify([ctx.font, text, w, h, cv]) : null;
+    let raster = key === null ? undefined : aliasedRuns.get(key);
+    if (!raster) {
+        let scratch: OffscreenCanvasRenderingContext2D | null;
+        if (key === null) {
+            if (!aliasScratch || aliasScratch.width < w || aliasScratch.height < h) {
+                aliasScratch = new OffscreenCanvas(Math.max(w, aliasScratch?.width ?? 0), Math.max(h, aliasScratch?.height ?? 0));
+                aliasScratchCtx = aliasScratch.getContext('2d', { willReadFrequently: true });
+            }
+            scratch = aliasScratchCtx;
+            raster = aliasScratch!;
+            scratch?.clearRect(0, 0, w, h);
+        } else {
+            raster = new OffscreenCanvas(w, h);
+            scratch = raster.getContext('2d', { willReadFrequently: true });
+        }
+        if (!scratch) { ctx.fillText(text, x, y); return; }
+        scratch.font = ctx.font;
+        scratch.textBaseline = 'top';
+        scratch.textAlign = 'left';
+        scratch.fillStyle = '#fff';
+        scratch.fillText(text, pad, pad);
+        const img = scratch.getImageData(0, 0, w, h);
+        const m = img.data;
+        const r = cv & 0xff, g = (cv >> 8) & 0xff, b = (cv >> 16) & 0xff;
+        for (let i = 3; i < m.length; i += 4) {
+            if (m[i] >= 128) { m[i - 3] = r; m[i - 2] = g; m[i - 1] = b; m[i] = 255; }
+            else { m[i] = 0; }
+        }
+        scratch.putImageData(img, 0, 0);
+        if (key !== null) {
+            if (aliasedRuns.size === 64) aliasedRuns.delete(aliasedRuns.keys().next().value!);
+            aliasedRuns.set(key, raster);
+        }
+    }
     // The mask itself is always rasterized left-aligned, so translate Canvas' current
     // alignment into the destination's left edge. DrawText sets textAlign to center/right
     // for DT_CENTER/DT_RIGHT; treating its reference point as a left edge shifted every
@@ -68,22 +102,11 @@ function fillTextAliased(
     if (ctx.textAlign === 'center') left -= textWidth / 2;
     else if (ctx.textAlign === 'right' || ctx.textAlign === 'end') left -= textWidth;
     const x0 = Math.round(left) - pad, y0 = Math.round(y) - pad;
-    const cv = state.textColorValue >>> 0; // COLORREF 0x00BBGGRR
-    const r = cv & 0xff, g = (cv >> 8) & 0xff, b = (cv >> 16) & 0xff;
-    // Threshold the mask into opaque text color / fully transparent, in place, then
-    // COMPOSITE it with drawImage. putImageData is the one canvas primitive a clip does
-    // not reach, and this text has to obey the DC's clip like every other primitive;
-    // source-over of an all-or-nothing alpha reproduces the same replace-or-leave result.
-    for (let i = 3; i < m.length; i += 4) {
-        if (m[i] >= 128) { m[i - 3] = r; m[i - 2] = g; m[i - 1] = b; m[i] = 255; }
-        else { m[i] = 0; }
-    }
-    s.putImageData(img, 0, 0);
     // drawImage filters, and under an escapement transform that would re-introduce the
     // soft edges NONANTIALIASED_QUALITY just asked us to threshold away.
     const smoothing = ctx.imageSmoothingEnabled;
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(aliasScratch!, 0, 0, w, h, x0, y0, w, h);
+    ctx.drawImage(raster, 0, 0, w, h, x0, y0, w, h);
     ctx.imageSmoothingEnabled = smoothing;
 }
 
@@ -274,8 +297,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
 
-    // Single measure shared by alignment, OPAQUE fill, DIB sync and dirty rect.
-    const metrics = ctx.measureText(text);
+    const textWidth = ctx.measureText(text).width;
 
     // SetTextAlign: resolve TA_* flags to a left/top origin up front so the OPAQUE
     // fill, aliased path, DIB sync and dirty-rect code below all share one space.
@@ -289,15 +311,12 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     if (align !== 0) {
         const refY = y;
         const hAlign = align & TA_CENTER;
-        if (hAlign === TA_CENTER) x -= metrics.width / 2;
-        else if (hAlign === TA_RIGHT) x -= metrics.width;
+        if (hAlign === TA_CENTER) x -= textWidth / 2;
+        else if (hAlign === TA_RIGHT) x -= textWidth;
         const vAlign = align & TA_BASELINE;
-        // The reference point is the alphabetic baseline. `metrics` was measured with
-        // textBaseline 'top', where fontBoundingBoxAscent is the sliver above the em box,
-        // not the ascent: using it left the text a whole ascent too low.
         if (vAlign === TA_BASELINE) y -= fontBaselineDrop(ctx) ?? state.fontSize * 0.8;
         else if (vAlign === TA_BOTTOM) y -= state.fontSize;
-        if (updateCp) gdi.setCurrentPosition(hdc, x + metrics.width, refY);
+        if (updateCp) gdi.setCurrentPosition(hdc, x + textWidth, refY);
     }
 
     // Apply rotation if escapement is set
@@ -311,10 +330,10 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     // The rect mirrored into a DIB section afterwards is wider than the glyphs (rotated
     // glyphs land anywhere in the swept circle), so it first takes the section's current
     // bits: the app paints them directly, and the canvas only knows what it last saw.
-    const reach = hasRotation ? Math.max(metrics.width, state.fontSize * 1.7) + 4 : 0;
+    const reach = hasRotation ? Math.max(textWidth, state.fontSize * 1.7) + 4 : 0;
     const back = hasRotation
         ? gdi.clipCopyRect(hdc, x - reach, y - reach, reach * 2, reach * 2)
-        : gdi.clipCopyRect(hdc, x - 2, y - 2, metrics.width + 4, state.fontSize * 1.7 + 4);
+        : gdi.clipCopyRect(hdc, x - 2, y - 2, textWidth + 4, state.fontSize * 1.7 + 4);
     if (back) refreshCanvasFromDibSectionRect(gdi, hdc, state.hBitmap, ctx, back.x, back.y, back.w, back.h);
 
     const clipped = gdi.beginClipOn(hdc, ctx);
@@ -334,7 +353,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
             // Use cached font size to avoid regex parsing
             ctx.fillStyle = state.bkColor;
             state.appliedFillStyle = state.bkColor; // Mark fillStyle as changed
-            ctx.fillRect(0, 0, metrics.width, state.fontSize);
+            ctx.fillRect(0, 0, textWidth, state.fontSize);
 
             // Restore text color
             ctx.fillStyle = state.textColor;
@@ -356,7 +375,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
             // Use cached font size to avoid regex parsing
             ctx.fillStyle = state.bkColor;
             state.appliedFillStyle = state.bkColor;
-            ctx.fillRect(x, y, metrics.width, state.fontSize);
+            ctx.fillRect(x, y, textWidth, state.fontSize);
 
             // Restore text color
             ctx.fillStyle = state.textColor;
@@ -370,7 +389,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
 
     // Mark as dirty for ReleaseDC optimization
     // Approximate text bounds for dirty rect tracking
-    const width = metrics.width;
+    const width = textWidth;
     const height = state.fontSize * 1.5; // Safe margin
 
     if (state.textEscapement !== 0) {

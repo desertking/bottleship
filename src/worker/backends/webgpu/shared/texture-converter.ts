@@ -295,9 +295,10 @@ function generateTextureConverterShader(format: PixelFormat, textureFormat: GPUT
 `;
             break;
 
+        case PixelFormat.RGB888:
         case PixelFormat.XRGB8888:
             conversionCode = `
-    // XRGB8888: 32-bit, ignore alpha
+    // Packed BGR or XRGB8888: ignore alpha
     let b8 = pixel & 0xFFu;
     let g8 = (pixel >> 8u) & 0xFFu;
     let r8 = (pixel >> 16u) & 0xFFu;
@@ -358,12 +359,14 @@ function generateTextureConverterShader(format: PixelFormat, textureFormat: GPUT
     }
 `
             : `
-    // 24-bit not yet optimized
-    let pixel = 0u;
-    let a8 = 255u;
-    let r8 = 0u;
-    let g8 = 0u;
-    let b8 = 0u;
+    let byteOffset = srcBase + y * params.srcPitch + x * 3u;
+    let byteIdx = byteOffset >> 2u;
+    let shift = (byteOffset & 3u) * 8u;
+    var word = srcData[byteIdx] >> shift;
+    if (shift >= 16u) {
+        word |= srcData[byteIdx + 1u] << (32u - shift);
+    }
+    let pixel = word & 0xffffffu;
 `;
 
     return `
@@ -727,6 +730,8 @@ export class TextureConverter {
 
     // Buffers to destroy after next queue.submit() (avoid "used in submit while destroyed")
     private pendingDestroyBuffers: GPUBuffer[] = [];
+    private pendingPooledBuffers: Array<{ key: string; buffer: GPUBuffer }> = [];
+    private freeBuffers = new Map<string, GPUBuffer[]>();
 
     // Reusable GPU objects for reverse conversion, per source texture and readback shape.
     // Keyed by texture so a destroyed surface's set becomes unreachable with it.
@@ -1030,7 +1035,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         const srcRelOffset = srcAddr;
         const srcSize = pitch * height;
 
-        if (pixelFormat === PixelFormat.UNKNOWN || pixelFormat === PixelFormat.RGB888) {
+        if (pixelFormat === PixelFormat.UNKNOWN) {
             // Fall back to CPU for unsupported formats
             profiler.end("TextureConverter.convertToTexture");
             const rgba = this.convertCPU(memory, srcAddr, width, height, pitch, format, colorkey, undefined, textureFormat, palette);
@@ -1079,18 +1084,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         }
 
         // Create temp buffers per call (bind group per call); correct usage flags.
-        const tempSrc = this.device.createBuffer({
-            size: srcBindSize,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE,
-        });
-        const tempParams = this.device.createBuffer({
-            size: 48,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-        });
-        const tempDst = this.device.createBuffer({
-            size: dstSize,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-        });
+        const tempSrc = this.acquirePooledBuffer(srcBindSize, GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE);
+        const tempParams = this.acquirePooledBuffer(48, GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM);
+        const tempDst = this.acquirePooledBuffer(dstSize, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
 
         // Upload source data; zero tail so unaligned reads never OOB
         // srcRelOffset is just srcAddr (x86 address maps directly to memory index)
@@ -1099,8 +1095,13 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
             profiler.end("TextureConverter.convertToTexture");
             return;
         }
-        this.queue.writeBuffer(tempSrc, 0, memory.buffer, memory.byteOffset + srcRelOffset, srcSize);
-        this.queue.writeBuffer(tempSrc, srcSize, new Uint8Array(8), 0, 8);
+        const alignedSize = srcSize & ~3;
+        const tail = new Uint8Array(8);
+        if (alignedSize !== srcSize) {
+            tail.set(new Uint8Array(memory.buffer, memory.byteOffset + srcRelOffset + alignedSize, srcSize - alignedSize));
+        }
+        if (alignedSize > 0) this.queue.writeBuffer(tempSrc, 0, memory.buffer, memory.byteOffset + srcRelOffset, alignedSize);
+        this.queue.writeBuffer(tempSrc, alignedSize, tail);
 
         const textureFormatFlag = textureFormat === "bgra8unorm" ? 1 : 0;
         const ckMask = colorkey 
@@ -1138,10 +1139,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
             let lutBuffer: GPUBuffer;
             let lutSize: number;
             if (pixelFormat === PixelFormat.PALETTE8) {
-                tempPalette = this.device.createBuffer({
-                    size: 1024,
-                    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE,
-                });
+                tempPalette = this.acquirePooledBuffer(1024, GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE);
                 if (palette) {
                     this.queue.writeBuffer(tempPalette, 0, palette as unknown as GPUAllowSharedBufferSource);
                 } else {
@@ -1201,10 +1199,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
             ddraw.incrementFrameCounter("uploads");
             ddraw.incrementFrameCounter("textureBytes", dstSize);
         }
-
-        // Lifecycle invariant: push to pendingDestroy only after commands are recorded.
-        this.pendingDestroyBuffers.push(tempSrc, tempParams, tempDst);
-        if (tempPalette) this.pendingDestroyBuffers.push(tempPalette);
 
         profiler.end("TextureConverter.convertToTexture");
     }
@@ -1745,6 +1739,22 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
     destroyPendingAfterSubmit(): void {
         for (const b of this.pendingDestroyBuffers) b.destroy();
         this.pendingDestroyBuffers.length = 0;
+        for (const { key, buffer } of this.pendingPooledBuffers) {
+            const free = this.freeBuffers.get(key);
+            if (!free) this.freeBuffers.set(key, [buffer]);
+            else if (free.length < TextureConverter.POOLED_BUFFERS_PER_SHAPE) free.push(buffer);
+            else buffer.destroy();
+        }
+        this.pendingPooledBuffers.length = 0;
+    }
+
+    private static readonly POOLED_BUFFERS_PER_SHAPE = 4;
+
+    private acquirePooledBuffer(size: number, usage: number): GPUBuffer {
+        const key = `${size}:${usage}`;
+        const buffer = this.freeBuffers.get(key)?.pop() ?? this.device.createBuffer({ size, usage });
+        this.pendingPooledBuffers.push({ key, buffer });
+        return buffer;
     }
 
     /**
@@ -1752,6 +1762,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
      */
     destroy(): void {
         this.destroyPendingAfterSubmit();
+        for (const free of this.freeBuffers.values()) for (const b of free) b.destroy();
+        this.freeBuffers.clear();
         this.lutRGB565.destroy();
         this.lutRGB555.destroy();
         this.lutARGB1555.destroy();

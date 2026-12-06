@@ -4,9 +4,10 @@
  * Atomic implementation for input operations
  */
 
-import { type HleDispatcher, FastPathImplementation, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { type ThunkDispatcher, type HleDispatcher, FastPathImplementation, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Mem } from '../../core/memory/mem-accessor';
+import { PollKind } from '../../core/thunking/poll-spin-detector';
 import { Marshaler } from '../../core/memory/marshaler';
 import { System } from '../../core/system';
 import {
@@ -15,12 +16,14 @@ import {
 } from './shared-state';
 import { GUEST_INPUT_FLAG } from '../../../input/sab-layout';
 import type { CursorState } from '../../runtime/input/input-manager';
+import type { RawInputState } from '../../runtime/input/raw-input';
 
 const WS_DISABLED_ACCEL = 0x08000000;
 const WS_MINIMIZE_ACCEL = 0x20000000;
 import { savestateParticipants, savestatesEnabled, stateKeys } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
 import { ACCEL_WM_COMMAND, copyAccelerators, createAccelerators, destroyAcceleratorTable, findAcceleratorFor, loadAccelerators, registerAcceleratorParticipant } from './accelerators';
+import { createRawInputExports } from './raw-input';
 import { isSentinelWndProc } from './dialog';
 import { invokeGuestWndProcSync } from './message';
 
@@ -79,8 +82,22 @@ export interface User32InputState {
     heldKeys: number[];
     heldButtons: number;
     cursor: CursorState;
+    rawInput: RawInputState | null;
     ddeInstances: number[];
     ddeConversations: number[];
+}
+
+function windowFromPoint(x: number, y: number): number {
+    // Faithful Win32: walk the top-level Z-order front→back (skip invisible /
+    // WS_DISABLED), first containing window wins, then descend into its children.
+    const found = System.getInstance().windowManager.windowFromPoint(x, y);
+    Logger.verboseLazy(LogCategory.USER32, () => `WindowFromPoint(${x}, ${y}) -> 0x${found.toString(16)}`);
+    return found;
+}
+
+export function registerWin32InputFastPaths(dispatcher: ThunkDispatcher): void {
+    dispatcher.registerWin32FastPath("user32", "WindowFromPoint", 2, (esp, view) =>
+        windowFromPoint(view.getInt32(esp + 4, true), view.getInt32(esp + 8, true)));
 }
 
 export function createInputExports(): Record<string, ThunkImplementation> {
@@ -111,13 +128,20 @@ export function createInputExports(): Record<string, ThunkImplementation> {
     // @participant(user32-input)
     const ddeClientOnly = new Set<number>();
     if (savestatesEnabled()) savestateParticipants.add({
-        id: 'user32-input', version: 5, order: 42,
+        id: 'user32-input', version: 6, order: 42,
         schema: stateKeys<User32InputState>({
             windowProperties: true, nextDdeInstance: true, nextDdeStringHandle: true, nextDdeConv: true,
             ddeStrings: true, ddeServices: true, ddeLastError: true, ddeClientOnly: true, heldKeys: true, heldButtons: true,
-            ddeInstances: true, ddeConversations: true, cursor: true,
+            ddeInstances: true, ddeConversations: true, cursor: true, rawInput: true,
         }),
+        migrations: {
+            5: {
+                schemaHash: 'f6f9a5ba9190e0b0',
+                migrate: state => ({ ...(state as Record<string, SaveValue>), rawInput: null }),
+            },
+        },
         capture: () => {
+            const input = System.getInstance().inputManager;
             const state: User32InputState = {
                 windowProperties: [...windowProperties].map(([h, props]) => [h, [...props]]),
                 nextDdeInstance, nextDdeStringHandle, nextDdeConv,
@@ -125,9 +149,10 @@ export function createInputExports(): Record<string, ThunkImplementation> {
                 ddeServices: [...ddeServices].map(([name, insts]) => [name, [...insts]]),
                 ddeLastError: [...ddeLastError],
                 ddeClientOnly: [...ddeClientOnly],
-                heldKeys: System.getInstance().inputManager.captureHeldKeys(),
-                heldButtons: System.getInstance().inputManager.captureHeldButtons(),
-                cursor: System.getInstance().inputManager.captureCursor(),
+                heldKeys: input.captureHeldKeys(),
+                heldButtons: input.captureHeldButtons(),
+                cursor: input.captureCursor(),
+                rawInput: input.rawInput.captureState(),
                 ddeInstances: [...ddeInstances],
                 ddeConversations: [...ddeConversations],
             };
@@ -135,9 +160,15 @@ export function createInputExports(): Record<string, ThunkImplementation> {
         },
         restore: (saved) => {
             const s = saved as unknown as User32InputState;
-            System.getInstance().inputManager.restoreHeldKeys(s.heldKeys);
-            System.getInstance().inputManager.restoreHeldButtons(s.heldButtons);
-            System.getInstance().inputManager.restoreCursor(s.cursor);
+            const input = System.getInstance().inputManager;
+            input.restoreHeldKeys(s.heldKeys);
+            input.restoreHeldButtons(s.heldButtons);
+            input.restoreCursor(s.cursor);
+            if (s.rawInput) {
+                input.rawInput.restoreState(s.rawInput);
+                const { x, y } = input.getDInputAccum();
+                input.rawInput.seedMouse(x, y, input.getMouseState().buttons);
+            }
             self.postMessage({ type: "set_cursor_pos", x: s.cursor.x | 0, y: s.cursor.y | 0 });
             windowProperties.clear();
             for (const [h, props] of s.windowProperties) windowProperties.set(h, new Map(props));
@@ -327,16 +358,7 @@ export function createInputExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    exports['WindowFromPoint'] = (ctx, mem, args) => {
-        // POINT passed by value = 2 DWORDs on the stack (args[0]=x, args[1]=y).
-        const x = args[0] | 0;
-        const y = args[1] | 0;
-        // Faithful Win32: walk the top-level Z-order front→back (skip invisible /
-        // WS_DISABLED), first containing window wins, then descend into its children.
-        const found = System.getInstance().windowManager.windowFromPoint(x, y);
-        Logger.verbose(LogCategory.USER32, `WindowFromPoint(${x}, ${y}) -> 0x${found.toString(16)}`);
-        return found;
-    };
+    exports['WindowFromPoint'] = (_ctx, mem, args) => windowFromPoint(args[0] | 0, args[1] | 0);
 
     // HWND ChildWindowFromPoint(HWND hWndParent, POINT pt)
     // POINT passed by value = 2 DWORDs on stack (args[1]=x, args[2]=y)
@@ -752,76 +774,7 @@ export function createInputExports(): Record<string, ThunkImplementation> {
         return hConv; // non-NULL success token for compatibility
     };
 
-    // ── Raw Input (WM_INPUT) ────────────────────────────────────────────────
-    // Modern OldUnreal WinDrv initializes a "Raw Input" mouse handler and enumerates
-    // / queries raw-input devices. These were previously argcount-only stubs (no
-    // handler), so their OUT count/size params (puiNumDevices / pcbSize) were left
-    // UNINITIALISED — the engine then fed that garbage to appMalloc → _aligned_malloc
-    // returned NULL → `check(Ptr)` (FMallocAnsi.h:33) → "Critical: UInput::ReadInput".
-    // We report "no raw-input devices / no data", always writing 0 to the OUT params.
-    const writeU32 = (mem: Uint8Array, addr: number, value: number): void => {
-        if (addr && addr + 4 <= mem.length) Mem.writeUint32(addr >>> 0, value >>> 0);
-    };
-
-    // UINT GetRawInputDeviceList(PRAWINPUTDEVICELIST, PUINT puiNumDevices, UINT cbSize)
-    exports['GetRawInputDeviceList'] = (ctx, mem, args) => {
-        const puiNumDevices = args[1] >>> 0;
-        Logger.verbose(LogCategory.USER32, `GetRawInputDeviceList(0x${(args[0] >>> 0).toString(16)}, 0x${puiNumDevices.toString(16)}, ${args[2] >>> 0})`);
-        writeU32(mem, puiNumDevices, 0); // zero devices
-        return 0; // count copied / required = 0
-    };
-
-    // BOOL RegisterRawInputDevices(PCRAWINPUTDEVICE, UINT uiNumDevices, UINT cbSize)
-    // Must FAIL: we never deliver WM_INPUT, and claiming success makes SDL2 (2.0.18+)
-    // switch focused-window mouse motion to the raw-input path and ignore
-    // WM_MOUSEMOVE coordinates — frozen in-game cursor. A failed registration is
-    // the honest contract; callers fall back to normal window messages.
-    exports['RegisterRawInputDevices'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `RegisterRawInputDevices(uiNumDevices=${args[1] >>> 0}) -> FALSE (no WM_INPUT delivery)`);
-        System.getInstance().scheduler.setLastError(120); // ERROR_CALL_NOT_IMPLEMENTED
-        return 0;
-    };
-
-    // UINT GetRegisteredRawInputDevices(PRAWINPUTDEVICE, PUINT puiNumDevices, UINT cbSize)
-    exports['GetRegisteredRawInputDevices'] = (ctx, mem, args) => {
-        const puiNumDevices = args[1] >>> 0;
-        Logger.verbose(LogCategory.USER32, `GetRegisteredRawInputDevices(0x${puiNumDevices.toString(16)})`);
-        writeU32(mem, puiNumDevices, 0);
-        return 0;
-    };
-
-    // UINT GetRawInputData(HRAWINPUT, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader)
-    exports['GetRawInputData'] = (ctx, mem, args) => {
-        const pData = args[2] >>> 0;
-        const pcbSize = args[3] >>> 0;
-        Logger.verbose(LogCategory.USER32, `GetRawInputData(cmd=0x${(args[1] >>> 0).toString(16)}, pData=0x${pData.toString(16)})`);
-        // pData==NULL → size query: report 0 bytes required. pData!=NULL → 0 bytes copied.
-        if (pData === 0) writeU32(mem, pcbSize, 0);
-        return 0;
-    };
-
-    // UINT GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader)
-    exports['GetRawInputBuffer'] = (ctx, mem, args) => {
-        const pData = args[0] >>> 0;
-        const pcbSize = args[1] >>> 0;
-        Logger.verbose(LogCategory.USER32, `GetRawInputBuffer(pData=0x${pData.toString(16)})`);
-        if (pData === 0) writeU32(mem, pcbSize, 0);
-        return 0; // zero messages
-    };
-
-    // UINT GetRawInputDeviceInfoW/A(HANDLE hDevice, UINT uiCommand, LPVOID pData, PUINT pcbSize)
-    exports['GetRawInputDeviceInfoW'] = exports['GetRawInputDeviceInfoA'] = (ctx, mem, args) => {
-        const pcbSize = args[3] >>> 0;
-        Logger.verbose(LogCategory.USER32, `GetRawInputDeviceInfo(hDevice=0x${(args[0] >>> 0).toString(16)}, cmd=0x${(args[1] >>> 0).toString(16)})`);
-        writeU32(mem, pcbSize, 0);
-        return 0;
-    };
-
-    // LRESULT DefRawInputProc(PRAWINPUT* paRawInput, INT nInput, UINT cbSizeHeader)
-    exports['DefRawInputProc'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `DefRawInputProc(nInput=${args[1] | 0})`);
-        return 0;
-    };
+    Object.assign(exports, createRawInputExports());
 
     exports['UnpackDDElParam'] = (ctx, mem, args) => {
         const msg = args[0];
@@ -875,7 +828,7 @@ export function registerFastPathInputFunctions(dispatcher: HleDispatcher): void 
         if (esp + 8 > mem8.length) return null;
         return readAsyncKeyState(view.getUint32(esp + 4, true) & 0xFF);
     };
-    dispatcher.registerFastPath('user32', 'GetAsyncKeyState', asyncKeyState, { trivial: true });
+    dispatcher.registerFastPath('user32', 'GetAsyncKeyState', asyncKeyState, { trivial: true, poll: PollKind.WallClock });
 
     const keyState: FastPathImplementation = (esp: number, view: DataView, mem8: Uint8Array) => {
         if (esp + 8 > mem8.length) return null;

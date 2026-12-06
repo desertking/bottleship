@@ -44,9 +44,12 @@ export function postHostTask(cb: () => void): void {
  * task is in flight, and it runs whichever tick is latest when it fires; a tick that a later
  * timed yield superseded is still discarded by v86's own check.
  */
+const FAIR_YIELD_MS = 50;
+
 export function createTickYield(yieldCallback: (tick: number) => void): (t: number, tick: number) => void {
     let pendingTick = 0;
     let queued = false;
+    let busySince = 0;
     const runTick = (): void => {
         queued = false;
         yieldCallback(pendingTick);
@@ -56,10 +59,28 @@ export function createTickYield(yieldCallback: (tick: number) => void): (t: numb
             pendingTick = tick;
             if (!queued) {
                 queued = true;
+                if ((globalThis as { __hostYieldFairness?: boolean }).__hostYieldFairness !== false) {
+                    const now = performance.now();
+                    if (busySince === 0) busySince = now;
+                    else if (now - busySince >= FAIR_YIELD_MS) {
+                        busySince = now;
+                        fairYields++;
+                        viaMessageChannel(runTick);
+                        return;
+                    }
+                }
                 postHostTask(runTick);
             }
         } else {
+            busySince = 0;
             setTimeout(() => yieldCallback(tick), t);
         }
     };
+}
+
+/** @transient(diagnostic count of fairness yields, restarts at zero with the worker) */
+let fairYields = 0;
+
+export function hostTaskStats(): { fairYields: number } {
+    return { fairYields };
 }

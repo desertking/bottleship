@@ -64,6 +64,11 @@ let cacheOwnerProcess: any = null;
 // @transient(identity of the owning process object)
 let cacheOwnerResetGeneration = -1;
 
+export function clearGetProcAddressCache(): void {
+    getProcAddressCache.clear();
+    getProcAddressPointerCache.clear();
+}
+
 function ensureProcessLocalCaches(): void {
     const currentProcess = System.getInstance().process;
     // These caches store thunk-stub addresses. A new Process object is an obvious
@@ -77,8 +82,7 @@ function ensureProcessLocalCaches(): void {
     cacheOwnerResetGeneration = gen;
     loadLibraryHandleCache.clear();
     handleToPathCache.clear();
-    getProcAddressCache.clear();
-    getProcAddressPointerCache.clear();
+    clearGetProcAddressCache();
     loggedUnknownModuleHandles.clear();
     getProcAddressRegistry.clear();
     moduleHandleMissRegistry.clear();
@@ -1364,6 +1368,11 @@ function initModuleFunctions(): void {
         'encodepointer', 'decodepointer', 'encodesystempointer', 'decodesystempointer',
     ]);
 
+    const ACTIVATION_CONTEXT_APIS = new Set([
+        'createactctxa', 'createactctxw', 'releaseactctx', 'activateactctx', 'deactivateactctx',
+        'getcurrentactctx', 'findactctxsectionstringa', 'findactctxsectionstringw', 'findactctxsectionguid',
+    ]);
+
     const getProcAddressImpl = (ctx: any, mem: Uint8Array, args: number[]): any => {
         const hModule = args[0] >>> 0;
         const lpProcName = args[1] >>> 0;
@@ -1425,22 +1434,25 @@ function initModuleFunctions(): void {
             return { value: address >>> 0, stackCleanup: 8 };
         };
 
-        if (!isOrdinal
-            && EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS
-            && WIN9X_ABSENT_APIS.has(procName.toLowerCase())) {
+        const hleName = hleModuleNameByBase(hModule);
+        const config = EmulatorConfig.getInstance();
+        const win9x = config.osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS;
+        const procKey = isOrdinal ? "" : procName.toLowerCase();
+        const actCtxUnavailable = hleName === 'kernel32' && ACTIVATION_CONTEXT_APIS.has(procKey)
+            && (win9x || !config.osAtLeast(5, 1));
+        if (!isOrdinal && ((win9x && WIN9X_ABSENT_APIS.has(procKey)) || actCtxUnavailable)) {
             system.scheduler.setLastError(127); // ERROR_PROC_NOT_FOUND
             if (verbose) {
                 Logger.verbose(LogCategory.KERNEL32,
-                    `GetProcAddress("${procName}") -> NULL (absent on Win9x)`);
+                    `GetProcAddress("${procName}") -> NULL (absent in guest OS)`);
             }
             return finish(0);
         }
 
         // Export visibility is a module contract, so it must precede both the
         // warmed address cache and synthetic PE export tables.
-        const hleName = hleModuleNameByBase(hModule);
         if (!isOrdinal && hleName && RELEASE_CRT_MODULE_RE.test(hleName)
-            && DEBUG_CRT_ONLY_EXPORTS.has(procName.toLowerCase())) {
+            && DEBUG_CRT_ONLY_EXPORTS.has(procKey)) {
             system.scheduler.setLastError(127);
             return finish(0);
         }
@@ -1462,7 +1474,6 @@ function initModuleFunctions(): void {
         }
 
         let address = 0;
-        const procKey = isOrdinal ? "" : procName.toLowerCase();
         const isMainExeDebugCrtProbe = hModule === DEFAULT_EXE_BASE && EXE_DEBUG_CRT_PROBE_NAMES.has(procKey);
 
         // A real HMODULE scopes lookup to that PE image. Falling through to the global

@@ -135,6 +135,13 @@ export class PageTableManager {
      * Enable x86 paging by setting CR3 and CR0.PG + CR0.WP.
      * Must be called after protected mode + IDT are set up.
      */
+    adoptRestoredPaging(cpu?: { setIdentityPageTableDirectory(address: number): void }): void {
+        this.pagingEnabled = true;
+        cpu?.setIdentityPageTableDirectory(PAGE_DIR_ADDR);
+        const exports = this.getWasmExports();
+        if (exports?.full_clear_tlb) exports.full_clear_tlb();
+    }
+
     enablePaging(cpu: any): void {
         if (this.pagingEnabled) return;
 
@@ -458,10 +465,6 @@ export class PageTableManager {
 
     isPagingEnabled(): boolean {
         return this.pagingEnabled;
-    }
-
-    syncPagingFromCr0(cr0: number): void {
-        this.pagingEnabled = (cr0 & CR0_PG) !== 0;
     }
 
     /** Harness `footprint`: PTE census over guest RAM (present RW / present RO / not present). */

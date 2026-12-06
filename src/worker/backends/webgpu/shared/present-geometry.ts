@@ -290,8 +290,16 @@ export function contentRectFromPresentRect(
     rect: HostRect | null,
     published: PublishedPresentRect | null,
     backingW: number, backingH: number,
+    containBitmap = false,
 ): HostRect | null {
     if (!rect || rect.width <= 0 || rect.height <= 0) return rect;
+    if (containBitmap && backingW > 0 && backingH > 0) {
+        const scale = Math.min(rect.width / backingW, rect.height / backingH);
+        const width = backingW * scale, height = backingH * scale;
+        const left = rect.left + (rect.width - width) / 2;
+        const top = rect.top + (rect.height - height) / 2;
+        rect = { left, top, width, height, right: left + width, bottom: top + height };
+    }
     const p = published;
     if (!p || p.w <= 0 || p.h <= 0 || p.outW <= 0 || p.outH <= 0) return rect;
     if (p.outW !== backingW || p.outH !== backingH) return rect;

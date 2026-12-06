@@ -383,13 +383,16 @@ function needsOverlayRepaint(win: WindowInfo): boolean {
  */
 export function isWindowFullyCoveredByHigherTopLevel(
     win: WindowInfo,
-    bounds: DialogOverlayRect | null = getWindowVisualBounds(win.handle),
+    bounds?: DialogOverlayRect | null,
     excludeHwnd = 0,
 ): boolean {
     if (!bounds) return false;
     if ((win.style & WS_CHILD) !== 0) return false;
     if (hasOverlayForm(win.handle)) return false;
     const wm = System.getInstance().windowManager;
+    if (!wm.getZOrderWindow(win.handle, 'prev')) return false;
+    bounds ??= getWindowVisualBounds(win.handle);
+    if (!bounds) return false;
     const zOrder = wm.getZOrder();
     const index = zOrder.indexOf(win.handle);
     if (index <= 0) return false;

@@ -6,7 +6,7 @@ import { ThreadState } from "../core/scheduler/types";
 import { TimeService } from "../runtime/time";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { pickDefined, type FieldPolicy } from "../savestate/participant";
-import { MidiStream } from "./winmm-midi-stream";
+import { MidiStream, type MidiStreamState } from "./winmm-midi-stream";
 import { MidiSynthOutput, type MidiOutputData } from "./winmm-midi-synth";
 
 const MMSYSERR_NOERROR = 0;
@@ -68,7 +68,6 @@ const MMTIME_SIZE = 12;
 
 export const MIDI_HANDLE_FIELDS = {
     handle: 'save', output: 'derive', flags: 'save', callback: 'save', instance: 'save',
-    // A stream's queue and clock are refused, not saved: captureState throws while one is open.
     stream: 'transient', untick: 'transient',
 } as const satisfies Record<keyof MidiOutHandle, FieldPolicy>;
 
@@ -78,7 +77,7 @@ export const MIDI_OUT_FIELDS = {
 
 export interface MidiOutState {
     nextHandle: number;
-    handles: Array<Omit<MidiOutHandle, 'output' | 'stream' | 'untick'>>;
+    handles: Array<Omit<MidiOutHandle, 'output' | 'stream' | 'untick'> & { stream?: MidiStreamState }>;
     output: MidiOutputData | null;
 }
 
@@ -90,13 +89,17 @@ export class WinmmMidiOut {
 
     captureState(): MidiOutState {
         const handles = [...this.handles.values()];
-        if (handles.some(h => h.stream)) throw new Error('winmm: a MIDI stream is open; its queued buffers and clock are not part of a v1 savestate');
         const output = handles[0]?.output ?? null;
         if (handles.some(h => h.output !== output)) throw new Error('winmm: MIDI output handles play through more than one synthesizer');
+        const now = TimeService.getInstance().nowMs();
+        const streams = handles.filter(h => h.stream).length;
         return {
             nextHandle: this.nextHandle,
-            handles: handles.map(h => pickDefined(h, MIDI_HANDLE_FIELDS)),
-            output: output ? output.captureState() : null,
+            handles: handles.map(h => ({
+                ...pickDefined(h, MIDI_HANDLE_FIELDS),
+                ...(h.stream && { stream: h.stream.captureState(now) }),
+            })),
+            output: output ? output.captureState(streams) : null,
         };
     }
 
@@ -110,7 +113,12 @@ export class WinmmMidiOut {
         if (!process) throw new Error('winmm: MIDI output handles cannot be restored without a process');
         const finish = (): void => {
             const output = MidiSynthOutput.restore(process, saved, d.handles.length);
-            for (const h of d.handles) this.handles.set(h.handle, { ...h, output, stream: null, untick: null });
+            const now = TimeService.getInstance().nowMs();
+            for (const {stream, ...savedHandle} of d.handles) {
+                const handle = { ...savedHandle, output, stream: null, untick: null };
+                this.handles.set(handle.handle, handle);
+                if (stream) this.attachStream(handle).restoreState(stream, now);
+            }
         };
         if (saved.router.bank && !currentGmBank()) return loadGmBank().then(finish);
         finish();
@@ -253,14 +261,18 @@ export class WinmmMidiOut {
         const result = this.open(phms, Mem.readUint32(puDeviceId) ?? 0, callback, instance, flags);
         if (result !== MMSYSERR_NOERROR) return result;
         const h = this.handles.get(Mem.readUint32(phms) ?? 0)!;
-        const router = h.output.router;
-        const stream = new MidiStream(router, {
+        this.attachStream(h);
+        return MMSYSERR_NOERROR;
+    }
+
+    private attachStream(h: MidiOutHandle): MidiStream {
+        const stream = new MidiStream(h.output.router, {
             done: (hdr) => this.notify(h, MOM_DONE, hdr),
             position: (hdr) => this.notify(h, MOM_POSITIONCB, hdr),
         });
         h.stream = stream;
         h.untick = h.output.addTicker((now) => stream.tick(now));
-        return MMSYSERR_NOERROR;
+        return stream;
     }
 
     private streamOf(hms: number): MidiStream | null {

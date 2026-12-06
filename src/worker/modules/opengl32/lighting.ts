@@ -1,4 +1,4 @@
-import { type OpenGLContext, type GLLightState, VERT_FLOATS, VERT_SECONDARY_COLOR, mat4Multiply } from "./context";
+import { type OpenGLContext, type GLLightState, VERT_FLOATS, VERT_SECONDARY_COLOR, VERT_LIGHT_BACK, VERT_LIGHT_STATE, mat4Multiply } from "./context";
 
 // Vertex lighting is evaluated on owned object-space draw data, never on the CVA cache.
 // The scratch is synchronous and reused; no allocation occurs per vertex.
@@ -7,6 +7,13 @@ const COLOR_MATERIAL=0x0b57, FRONT=0x0404, BACK=0x0405, FRONT_AND_BACK=0x0408;
 const AMBIENT=0x1200, DIFFUSE=0x1201, SPECULAR=0x1202, EMISSION=0x1600, AMBIENT_AND_DIFFUSE=0x1602;
 const LOCAL_VIEWER=0x0b51, TWO_SIDE=0x0b52, COLOR_CONTROL=0x81f8, SEPARATE_SPECULAR=0x81fa;
 const CCW=0x0901;
+
+export const LIGHTING_HEADER_VECTORS = 14;
+export const LIGHT_VECTORS = 6;
+export const MATERIAL_VECTORS = 5;
+const MATERIAL_PAIR_FLOATS = 2 * MATERIAL_VECTORS * 4;
+const maxMaterialPairs = 64;
+const LIGHTING_PACKET_FLOATS = (LIGHTING_HEADER_VECTORS + 8 * LIGHT_VECTORS) * 4 + maxMaterialPairs * MATERIAL_PAIR_FLOATS;
 /** @transient(normal matrix scratch, overwritten before each lit draw) */
 const normalMatrix=new Float64Array(9);
 /** @transient(projected orientation scratch, overwritten before two-sided draws) */
@@ -108,7 +115,7 @@ export function applyLightingFlat(ctx:OpenGLContext,buf:Float32Array,offset:numb
     }
     const mv=ctx.modelviewStack.stack[ctx.modelviewStack.top];
     prepareNormalMatrix(mv,normalMatrix);
-    const twoSide=!!ctx.hints.get(TWO_SIDE) && mode!==0 && mode!==1 && mode!==2 && mode!==3;
+    const twoSide=twoSidedLighting(ctx, mode);
     if(twoSide) mat4Multiply(mvp,ctx.projectionStack.stack[ctx.projectionStack.top],mv);
     const normalize=ctx.enableFlags.has(NORMALIZE)||ctx.enableFlags.has(RESCALE_NORMAL);
     // GL permits RESCALE_NORMAL to normalize each transformed normal instead of
@@ -191,4 +198,180 @@ export function applyLightingFlat(ctx:OpenGLContext,buf:Float32Array,offset:numb
         buf[b+VERT_SECONDARY_COLOR+1]=separate?clamp(specG):0;
         buf[b+VERT_SECONDARY_COLOR+2]=separate?clamp(specB):0;
     }
+}
+
+function twoSidedLighting(ctx: OpenGLContext, mode: number): boolean {
+    return !!ctx.hints.get(TWO_SIDE) && mode !== 0 && mode !== 1 && mode !== 2 && mode !== 3;
+}
+
+function packMaterial(out: Float32Array, offset: number, mat: Material): void {
+    out.set(mat.ambient, offset);
+    out.set(mat.diffuse, offset + 4);
+    out.set(mat.specular, offset + 8);
+    out.set(mat.emission, offset + 12);
+    out[offset + 16] = mat.shininess;
+    out[offset + 17] = out[offset + 18] = out[offset + 19] = 0;
+}
+
+function trackedMaterialMask(ctx: OpenGLContext, face: number): number {
+    if (!ctx.enableFlags.has(COLOR_MATERIAL) || (ctx.colorMaterialFace !== face && ctx.colorMaterialFace !== FRONT_AND_BACK)) return 0;
+    switch (ctx.colorMaterialParam) {
+        case AMBIENT: return 1;
+        case DIFFUSE: return 2;
+        case SPECULAR: return 4;
+        case EMISSION: return 8;
+        case AMBIENT_AND_DIFFUSE: return 3;
+        default: return 0;
+    }
+}
+
+function packLight(out: Float32Array, offset: number, light: GLLightState): void {
+    const { position, spotDirection } = light;
+    const w = position[3];
+    const positionScale = w !== 0 ? 1 / w : 1 / (Math.hypot(position[0], position[1], position[2]) || 1);
+    const spotScale = 1 / (Math.hypot(spotDirection[0], spotDirection[1], spotDirection[2]) || 1);
+    for (let c = 0; c < 3; c++) {
+        out[offset + c] = position[c] * positionScale;
+        out[offset + 16 + c] = spotDirection[c] * spotScale;
+    }
+    out[offset + 3] = Number(w !== 0);
+    out.set(light.ambient, offset + 4);
+    out.set(light.diffuse, offset + 8);
+    out.set(light.specular, offset + 12);
+    out[offset + 19] = light.spotCutoff === 180 ? -2 : Math.cos(light.spotCutoff * Math.PI / 180);
+    out[offset + 20] = light.constantAttenuation;
+    out[offset + 21] = light.linearAttenuation;
+    out[offset + 22] = light.quadraticAttenuation;
+    out[offset + 23] = light.spotExponent;
+}
+
+function spotCutoffUncertain(
+    light: GLLightState, mv: Float32Array, buf: Float32Array, base: number, count: number,
+): boolean {
+    const [lx, ly, lz, lw] = light.position;
+    const [sx, sy, sz] = light.spotDirection;
+    const directionLength = Math.hypot(sx, sy, sz);
+    const cutoff = Math.cos(light.spotCutoff * Math.PI / 180);
+    const nearCutoff = (dx: number, dy: number, dz: number, error: number) => {
+        const distance = Math.hypot(dx, dy, dz);
+        const cosine = distance && directionLength ? -(dx * sx + dy * sy + dz * sz) / (distance * directionLength) : 0;
+        return Math.abs(cosine - cutoff) <= 1e-5 + (distance ? error / distance : error);
+    };
+    if (lw === 0) return nearCutoff(lx, ly, lz, 0);
+    const px = lx / lw, py = ly / lw, pz = lz / lw;
+    for (let v = 0, b = base; v < count; v++, b += VERT_FLOATS) {
+        const x = buf[b], y = buf[b + 1], z = buf[b + 2], w = buf[b + 3];
+        const ew = mv[3]*x + mv[7]*y + mv[11]*z + mv[15]*w;
+        const invW = ew === 0 ? 1 : 1 / ew;
+        const ex = (mv[0]*x + mv[4]*y + mv[8]*z + mv[12]*w) * invW;
+        const ey = (mv[1]*x + mv[5]*y + mv[9]*z + mv[13]*w) * invW;
+        const ez = (mv[2]*x + mv[6]*y + mv[10]*z + mv[14]*w) * invW;
+        const error = 1e-6 * Math.max(Math.abs(px), Math.abs(py), Math.abs(pz), Math.abs(ex), Math.abs(ey), Math.abs(ez));
+        if (nearCutoff(px - ex, py - ey, pz - ez, error)) return true;
+    }
+    return false;
+}
+
+function packDrawMatrices(ctx: OpenGLContext, packet: Float32Array): void {
+    const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
+    mat4Multiply(mvp, ctx.projectionStack.stack[ctx.projectionStack.top], mv);
+    packet.set(mvp, 0);
+    packet.set(mv, 16);
+}
+
+function appendDrawLighting(ctx: OpenGLContext, packet: Float32Array, offset: number): number {
+    for (let i = 0; i < offset; i++) {
+        if (!Number.isFinite(packet[i])) return -1;
+    }
+    const state = ctx.commands.lightingUsed / 4;
+    return ctx.commands.appendLighting(packet, offset) ? state : -1;
+}
+
+function packLitDraw(
+    ctx: OpenGLContext, snapshots?: readonly Pair[], buf?: Float32Array, base = 0, count = 0,
+): number {
+    const snapshotCount = snapshots?.length ?? 0;
+    const packet = ctx.commands.lightingScratch ??= new Float32Array(LIGHTING_PACKET_FLOATS);
+    const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
+    packDrawMatrices(ctx, packet);
+    prepareNormalMatrix(mv, normalMatrix);
+    for (let column = 0; column < 3; column++) {
+        for (let row = 0; row < 3; row++) packet[32 + column * 4 + row] = normalMatrix[column * 3 + row];
+    }
+    packet.set(ctx.lightModelAmbient, 44);
+    packet[48] = Number(ctx.enableFlags.has(NORMALIZE) || ctx.enableFlags.has(RESCALE_NORMAL));
+    packet[49] = Number(!!ctx.hints.get(LOCAL_VIEWER));
+    packet[50] = Number(ctx.hints.get(COLOR_CONTROL) === SEPARATE_SPECULAR);
+    packet[52] = trackedMaterialMask(ctx, FRONT);
+    packet[53] = trackedMaterialMask(ctx, BACK);
+    packet[54] = snapshotCount;
+
+    let offset = LIGHTING_HEADER_VECTORS * 4;
+    let needsEye = packet[49] !== 0;
+    for (let index = 0; index < 8; index++) {
+        if (!ctx.enableFlags.has(LIGHT0 + index)) continue;
+        const light = ctx.lights[index];
+        if (light.spotCutoff !== 180 && (!buf || spotCutoffUncertain(light, mv, buf, base, count))) return -1;
+        needsEye ||= light.position[3] !== 0;
+        packLight(packet, offset, light);
+        offset += LIGHT_VECTORS * 4;
+    }
+    packet[51] = (offset / 4 - LIGHTING_HEADER_VECTORS) / LIGHT_VECTORS;
+    packet[55] = Number(needsEye);
+    if (snapshots) {
+        for (const pair of snapshots) {
+            packMaterial(packet, offset, pair.front);
+            packMaterial(packet, offset + MATERIAL_VECTORS * 4, pair.back);
+            offset += MATERIAL_PAIR_FLOATS;
+        }
+    }
+    packMaterial(packet, offset, material(ctx, false));
+    packMaterial(packet, offset + MATERIAL_VECTORS * 4, material(ctx, true));
+    offset += MATERIAL_PAIR_FLOATS;
+    if (!buf) {
+        packet.set(ctx.currentColor, offset);
+        offset += 4;
+    }
+    return appendDrawLighting(ctx, packet, offset);
+}
+
+export function listLightingColorOffset(data: Float32Array, state: number): number {
+    const base = state * 4;
+    return data[base + 54] < 0 ? base + 44
+        : base + LIGHTING_HEADER_VECTORS * 4 + data[base + 51] * LIGHT_VECTORS * 4 + MATERIAL_PAIR_FLOATS;
+}
+
+export function queueListLighting(ctx: OpenGLContext): number {
+    if (ctx.enableFlags.has(LIGHTING)) {
+        if (ctx.hints.get(TWO_SIDE) ||
+            (globalThis as { __noOpenGLGpuLighting?: boolean }).__noOpenGLGpuLighting) return -1;
+        return packLitDraw(ctx);
+    }
+    const packet = ctx.commands.lightingScratch ??= new Float32Array(LIGHTING_PACKET_FLOATS);
+    packDrawMatrices(ctx, packet);
+    packet.fill(0, 32, LIGHTING_HEADER_VECTORS * 4);
+    packet.set(ctx.currentColor, 44);
+    packet[54] = -1; // The list vertex shader reads color from slot 11 for unlit draws.
+    return appendDrawLighting(ctx, packet, LIGHTING_HEADER_VECTORS * 4);
+}
+
+export function queueGpuLighting(ctx: OpenGLContext, buf: Float32Array, base: number, count: number, mode: number): boolean {
+    const disabled = (globalThis as { __noOpenGLGpuLighting?: boolean }).__noOpenGLGpuLighting;
+    if (disabled === true || !ctx.enableFlags.has(LIGHTING) || !ctx.executor?.supportsGpuLighting?.()) return false;
+    const snapshots = ctx.immediateFlatCount > 0 ? immediateMaterials.get(ctx)?.snapshots : undefined;
+    const snapshotCount = snapshots?.length ?? 0;
+    if (snapshotCount + 1 > maxMaterialPairs) return false;
+
+    const state = packLitDraw(ctx, snapshots, buf, base, count);
+    if (state < 0) return false;
+    const twoSide = twoSidedLighting(ctx, mode);
+    let back = 0;
+    for (let vertex = 0, b = base; vertex < count; vertex++, b += VERT_FLOATS) {
+        if (twoSide && vertex % 3 === 0 && vertex + 2 < count) {
+            back = Number(!triangleFrontFacing(buf, b, mvp, ctx.frontFace));
+        }
+        buf[b + VERT_LIGHT_BACK] = back;
+        buf[b + VERT_LIGHT_STATE] = state;
+    }
+    return true;
 }

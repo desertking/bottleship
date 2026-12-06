@@ -109,10 +109,20 @@ export interface ChildBoot extends ChildProcessRequest {
     ipcPort?: MessagePort;
     config?: Record<string, unknown>;
     registry?: ReturnType<RegistryStore['serialize']>;
+    savestate?: {
+        gameId: string;
+        contentHash: string;
+        configHash: string;
+        gameBase: string | null;
+        startImage: boolean;
+        dispatchFrame: boolean;
+        coldStart?: boolean;
+    };
     namedObjects?: NamedObjectSpec[];
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
     jitMode?: HostJitMode;
     cpuBackend?: 'v86' | 'wwt';
+    stagedWwt?: boolean;
     wwtFlatRam?: boolean;
     wwtMode?: import("../wwt/mode").WwtMode;
     /** Why the page chose it, so the child labels its own JIT mode the same way. */
@@ -195,7 +205,7 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'debugFlags'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'stagedWwt' | 'savestate'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
@@ -443,6 +453,7 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                 }
                 else if (message.type === 'child_io') void serve(message.request);
                 else if (message.type === 'child_registry') applyChildRegistry?.(message.mutation, registryId);
+                else if (message.type === 'start_image_failed') self.postMessage(message);
                 else if (message.type === 'child_session' && publishSession) {
                     // An already-exiting child can itself be the VFS broker for a live
                     // descendant. Forward its port without starting either image again.
@@ -479,14 +490,16 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                         (failure as Error & { win32Error?: number }).win32Error = message.win32Error;
                     }
                     finish(undefined, failure);
-                } else if ((message.type === 'window_title' && message.visible !== false) || message.type === 'show_message_box') {
+                } else if ((message.type === 'window_title' && message.visible !== false) || message.type === 'show_message_box' || message.type === 'child_start_image_restored') {
                     // MessageBox is a titled top-level window on Windows; ours is host-served
                     // DOM with no HWND, so it never reaches the window_title callback. Both are
                     // the child saying it wants the one screen, and the queued request replays
                     // to the page on attach.
                     const detail = message.type === 'window_title'
                         ? `it opened a titled top-level window (${JSON.stringify(message.title)})`
-                        : `it opened a message box (${JSON.stringify(message.caption)}: ${JSON.stringify(message.text)})`;
+                        : message.type === 'show_message_box'
+                            ? `it opened a message box (${JSON.stringify(message.caption)}: ${JSON.stringify(message.text)})`
+                            : 'its foreground start image was restored';
                     context.record.needsSession = detail;
                     if (!task.record.session && !(onSessionRequest?.(task.record) ?? task.promote?.())) {
                         finish(undefined, new ChildNeedsSession(context.record, detail));

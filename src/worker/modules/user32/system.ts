@@ -18,6 +18,7 @@ import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
 import { findResourceInPE } from '../kernel32/resource';
+import { caseMapLut } from '../kernel32/locale';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
 import { savestateParticipants, savestatesEnabled, stateKeys } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
@@ -439,6 +440,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             spiSettings: true,
             sysColors: true, sysColorBrushes: true,
         }),
+        migrations: {
+            1: { schemaHash: 'b93e806912786ec3', migrate: saved => ({ ...(saved as object), moduleIconHandles: [] }) },
+        },
         capture: () => {
             const state: User32SystemState = {
                 mouseButtonsSwapped,
@@ -899,6 +903,41 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         }
         return 1;
     };
+
+    // The guest process runs on the one interactive window station.
+    const processWindowStation = 0xd1000001;
+    /** @transient(fixed USEROBJECTFLAGS response for the interactive station) */
+    const userObjectFlags = new Uint8Array(12);
+    new DataView(userObjectFlags.buffer).setUint32(8, 1 /* WSF_VISIBLE */, true);
+    exports['GetProcessWindowStation'] = () => processWindowStation;
+
+    const getUserObjectInformation: ThunkImplementation = (_ctx, _mem, args) => {
+        const [handle, index, info, length, lengthNeeded] = args;
+        const scheduler = System.getInstance().scheduler;
+        if ((handle >>> 0) !== processWindowStation) {
+            scheduler.setLastError(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
+        if (index !== 1 /* UOI_FLAGS */) {
+            scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
+            return 0;
+        }
+        if (lengthNeeded && !Mem.writeUint32(lengthNeeded >>> 0, userObjectFlags.length)) {
+            scheduler.setLastError(998); // ERROR_NOACCESS
+            return 0;
+        }
+        if ((length >>> 0) < userObjectFlags.length) {
+            scheduler.setLastError(122); // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        if (!info || !Mem.writeBytes(info >>> 0, userObjectFlags)) {
+            scheduler.setLastError(998); // ERROR_NOACCESS
+            return 0;
+        }
+        return 1;
+    };
+    exports['GetUserObjectInformationA'] = getUserObjectInformation;
+    exports['GetUserObjectInformationW'] = getUserObjectInformation;
 
     // void SetLastErrorEx(DWORD dwErrCode, DWORD dwType)
     // On real Windows this just calls SetLastError, ignoring dwType.
@@ -3081,19 +3120,39 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return processed;
     };
 
-    // BOOL CharToOemBuffA(LPCSTR lpszSrc, LPSTR lpszDst, DWORD cchDstLength)
-    // For ASCII range, OEM and ANSI are identical (code page 437 ≈ Latin-1 for 0x00-0x7F)
-    exports['CharToOemBuffA'] = (ctx, mem, args) => {
-        const lpszSrc = args[0] >>> 0;
-        const lpszDst = args[1] >>> 0;
-        const cchDstLength = args[2] >>> 0;
-        if (!lpszSrc || !lpszDst) return 0;
-        // Simple copy — for games using ASCII range this is sufficient
-        for (let i = 0; i < cchDstLength; i++) {
-            mem[lpszDst + i] = mem[lpszSrc + i];
+    const convertWideCaseBuffer = (upper: boolean): ThunkImplementation => (_ctx, mem, args) => {
+        const address = args[0] >>> 0;
+        const length = args[1] >>> 0;
+        const bytes = length * 2;
+        if (!address || !length || address + bytes > mem.length) return 0;
+        const source = Mem.readBytes(address, bytes);
+        if (!source) return 0;
+        const output = source.slice();
+        const view = new DataView(output.buffer, output.byteOffset, output.byteLength);
+        const mapping = caseMapLut(upper);
+        for (let offset = 0; offset < bytes; offset += 2) {
+            view.setUint16(offset, mapping[view.getUint16(offset, true)]!, true);
         }
-        return 1; // TRUE
+        return Mem.writeBytes(address, output) === bytes ? length : 0;
     };
+
+    exports['CharUpperBuffW'] = convertWideCaseBuffer(true);
+    exports['CharLowerBuffW'] = convertWideCaseBuffer(false);
+
+    const convertCodePageBuffer = (toOem: boolean): ThunkImplementation => (_ctx, mem, args) => {
+        const src = args[0] >>> 0;
+        const dst = args[1] >>> 0;
+        const length = args[2] >>> 0;
+        if (!src || !dst || src + length > mem.length || dst + length > mem.length) return 0;
+        const { ansiCodePage, oemCodePage } = EmulatorConfig.getInstance();
+        const text = decodeAnsiString(mem, src, length, toOem ? ansiCodePage : oemCodePage);
+        const encoded = encodeAnsiString(text, toOem ? oemCodePage : ansiCodePage);
+        if (encoded.length > length) return 0;
+        return Mem.writeBytes(dst, encoded) === encoded.length ? 1 : 0;
+    };
+
+    exports['CharToOemBuffA'] = convertCodePageBuffer(true);
+    exports['OemToCharBuffA'] = convertCodePageBuffer(false);
 
     // BOOL CharToOemA(LPCSTR lpszSrc, LPSTR lpszDst)
     exports['CharToOemA'] = (ctx, mem, args) => {

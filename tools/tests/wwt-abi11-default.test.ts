@@ -46,6 +46,82 @@ describe("WWT execution mode", () => {
 });
 
 describe("fast ABI11 in the BottleShip runtime", () => {
+    test("executes the new immediate after a store changes the active code page", async () => {
+        const { machine } = await fastMachine();
+        try {
+            const cpu = machine.newCpu();
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            const memory = new Uint8Array(machine.memory.buffer);
+            const state = new DataView(memory.buffer);
+            const immediate = PARK + 11;
+            machine.canWriteCode = address => address === PARK;
+            machine.codeEnd = () => PARK + 16;
+            memory.set([0xc7, 0x05, 0, 0, 0, 0, 0x68, 0x24, 0, 0, 0xb8, 0x34, 0x12, 0, 0, 0xc3], PARK);
+            state.setUint32(PARK + 2, immediate, true);
+            state.setUint32(cpu + GPR + 16, STACK, true);
+            state.setUint32(cpu + PREEMPT_AT, 0xffffffff, true);
+            state.setUint32(STACK, machine.stopAddress, true);
+
+            expect(machine.run(cpu, PARK)).toBe(machine.stopAddress);
+            expect(state.getUint32(immediate, true)).toBe(0x2468);
+            expect(state.getUint32(cpu + GPR, true)).toBe(0x2468);
+        } finally {
+            machine.dispose();
+        }
+    });
+
+    test("invalidates code across a page boundary and unwinds a translated caller", async () => {
+        const { machine } = await fastMachine();
+        try {
+            const cpu = machine.newCpu();
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            const bytes = new Uint8Array(machine.memory.buffer);
+            const view = new DataView(bytes.buffer);
+            const start = PARK + 0x0ff9;
+            const immediate = start + 6;
+            const callee = PARK + 0x1010;
+            machine.canWriteCode = address => address === PARK || address === PARK + 0x1000;
+            machine.codeEnd = () => callee + 11;
+            bytes.set([0xe8, 0, 0, 0, 0, 0xb8, 0x34, 0x12, 0, 0, 0xc3], start);
+            view.setInt32(start + 1, callee - (start + 5), true);
+            bytes.set([0xc7, 0x05, 0, 0, 0, 0, 0x68, 0x24, 0, 0, 0xc3], callee);
+            view.setUint32(callee + 2, immediate, true);
+            view.setUint32(cpu + GPR + 16, STACK, true);
+            view.setUint32(cpu + PREEMPT_AT, 0xffffffff, true);
+            view.setUint32(STACK, machine.stopAddress, true);
+
+            expect(machine.run(cpu, start)).toBe(machine.stopAddress);
+            expect(view.getUint32(cpu + GPR, true)).toBe(0x2468);
+        } finally {
+            machine.dispose();
+        }
+    });
+
+    test("preserves a translation when a store only changes data on its code page", async () => {
+        const { machine } = await fastMachine();
+        try {
+            const cpu = machine.newCpu();
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            const bytes = new Uint8Array(machine.memory.buffer);
+            const view = new DataView(bytes.buffer);
+            const data = PARK + 0x300;
+            machine.canWriteCode = address => address === PARK;
+            machine.codeEnd = () => PARK + 0x400;
+            bytes.set([0xff, 0x05, 0, 0, 0, 0, 0xc3], PARK); // inc dword ptr [data]; ret
+            view.setUint32(PARK + 2, data, true);
+            view.setUint32(cpu + GPR + 16, STACK, true);
+            view.setUint32(cpu + PREEMPT_AT, 0xffffffff, true);
+            view.setUint32(STACK, machine.stopAddress, true);
+
+            expect(machine.run(cpu, PARK)).toBe(machine.stopAddress);
+            expect(view.getUint32(data, true)).toBe(1);
+            expect(machine.lookup(PARK)).toBeGreaterThan(1);
+            expect(machine.translationStats.compiled).toBe(1);
+        } finally {
+            machine.dispose();
+        }
+    });
+
     test("copies full-width integers through FILD, FXCH and FISTP", async () => {
         const { compiler, machine } = await fastMachine();
         try {
@@ -120,6 +196,32 @@ describe("fast ABI11 in the BottleShip runtime", () => {
             } finally { machine.dispose(); }
         });
     }
+
+    test("passes unsigned native CPU addresses to the preemption callback at 2 GiB", async () => {
+        const guestLimit = 0x80000000;
+        const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+        const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+        const machine = new BottleShipMachine(compiler, guestLimit);
+        try {
+            await machine.init();
+            const cpu = machine.newCpu();
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            const view = new DataView(machine.memory.buffer);
+            const code = Uint8Array.of(0xb9, 112, 0, 0, 0, 0x49, 0x75, 0xfd, 0xc3);
+            new Uint8Array(machine.memory.buffer).set(code, PARK);
+            machine.codeEnd = () => PARK + code.length;
+            view.setUint32(machine.tickAddr, 100, true);
+            view.setUint32(cpu + PREEMPT_AT, 99, true);
+            machine.onPreempt = (pointer) => {
+                expect(pointer).toBe(cpu);
+                expect(view.getUint32(pointer + GPR + 4, true)).toBe(111);
+                return true;
+            };
+            expect(machine.run(cpu, PARK)).toBe(machine.yieldAddress);
+        } finally {
+            machine.dispose();
+        }
+    });
 
     for (const opt of [0, 1]) {
         test(`an OSR loop at opt ${opt} yields with the live state and resumes at its header`, async () => {

@@ -15,10 +15,11 @@ The CPU compiler comes from the `wwt` and `wwt-wasm` crates in
 [WebWindows](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3).
 Both crates inherit the workspace's MIT OR Apache-2.0 license. The packaged compiler
 uses the Apache-2.0 option. `wwt_abi11.wasm` includes BottleShip's scheduler,
-flat data segment, x87, and PE progress changes. `wwt_wasm.wasm` is the protected
-compiler with BottleShip's memory and CPU-state changes. Source and reproducible
-build instructions are in [tools/build-wwt-cpu](tools/build-wwt-cpu/README.md).
-License notices for both binaries ship in `public/wwt-compiler-NOTICES.txt`. BottleShip supplies the worker and HLE.
+flat data segment, x87, and PE progress changes. The patches and reproducible
+build are in [tools/build-wwt-cpu](tools/build-wwt-cpu/README.md).
+`wwt_wasm.wasm` is the protected compiler with BottleShip's changes in
+`tools/build-wwt-cpu/bottleship.patch`. License notices for both binaries ship in
+`public/wwt-compiler-NOTICES.txt`. BottleShip supplies the worker and HLE.
 
 ### v86 (legacy comparison build, `vendor/v86`, `public/v86.wasm` and `libv86.mjs`)
 - x86 CPU/system emulator. Git submodule of the BottleShip fork of
@@ -53,6 +54,14 @@ License notices for both binaries ship in `public/wwt-compiler-NOTICES.txt`. Bot
 - Complete corresponding source: upstream FFmpeg (<https://ffmpeg.org/>) at the
   release pinned in `tools/build-ffmpeg-decoder/build.sh`, plus the build script
   and `decoder_api.c` in this repository.
+
+### V2 synthesizer (`public/v2synth.wasm`, source `tools/build-v2synth/v2synth.c`)
+- C port of the farbrausch ViruZ II synthesizer as linked into .kkrieger
+  (`werkkzeug3_kkrieger/_viruz2a.asm` in <https://github.com/farbrausch/fr_public>),
+  used as HLE for the guest's synthesizer.
+- **License:** BSD-2-Clause, Copyright (c) 2002-2012 Dierk Ohlerich, Fabian Giesen,
+  Thomas Mahlke, Christoph Muetze, Tammo Hinrichs, Bastian Zuehlke. Full text in
+  `licenses/NOTICE.txt` and `tools/build-v2synth/LICENSE-farbrausch.txt`.
 
 ### stb_vorbis (`packages/formats/src/audio/vorbis-wasm.generated.ts`)
 - Ogg Vorbis decoder by Sean Barrett, compiled to WebAssembly together with

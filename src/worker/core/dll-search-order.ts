@@ -130,6 +130,8 @@ export interface DllSearchContext {
     appDir: string;
     /** Current directory, with trailing separator. */
     currentDir: string;
+    /** Semicolon-delimited PATH from the guest process environment. */
+    pathEnv?: string;
     /** LoadLibraryEx dwFlags (0 for implicit loads). */
     loadFlags?: number;
     /** Top-level DLL's directory, used only while resolving its import closure. */
@@ -144,6 +146,7 @@ export interface DllSearchContext {
  * SetDllDirectory dir, System32 — never the current directory. Otherwise it is the
  * standard order, where SetDllDirectory's directory takes the current directory's place
  * right after the application directory, and SetDllDirectory("") drops that slot.
+ * The guest PATH is searched after the standard directories.
  */
 export function dllSearchDirectories(ctx: DllSearchContext): string[] {
     let flags = (ctx.loadFlags ?? 0) >>> 0;
@@ -174,5 +177,9 @@ export function dllSearchDirectories(ctx: DllSearchContext): string[] {
     else if (state.dllDirectory !== '') push(state.dllDirectory);
     push('C:\\');
     for (const d of SYSTEM_DIRS) push(d);
+    for (const part of ctx.pathEnv?.split(';') ?? []) {
+        const dir = part.trim().replace(/^"(.*)"$/, '$1');
+        if (dir) push(dir);
+    }
     return dirs;
 }

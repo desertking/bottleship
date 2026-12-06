@@ -1,3 +1,4 @@
+import { GL_TEXTURE_GEN_S } from "./constants";
 import type { CaptureContext, FieldPolicy, RestoreContext } from "../../savestate/participant";
 import { stateKeys } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
@@ -5,8 +6,8 @@ import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, VERT_FLOATS, resetOpenGLContext,
-    type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack, type GLPrebakedItem,
+    CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext, createTextureUnit,
+    type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
@@ -116,6 +117,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     immediateFlatBuf: "save",
     immediateFlatCount: "save",
     immediatePrimMode: "save",
+    drawMergeHint: "transient",
     currentColor: "save",
     currentNormal: "save",
     currentTexCoord: "save",
@@ -158,10 +160,6 @@ export const OPENGL_CONTEXT_FIELDS = {
     lineStipplePattern: "save",
     polygonOffsetFactor: "save",
     polygonOffsetUnits: "save",
-    texGenS: "save",
-    texGenT: "save",
-    texGenR: "save",
-    texGenQ: "save",
 } as const satisfies Record<keyof OpenGLContext, FieldPolicy>;
 
 export const GL_TEXTURE_FIELDS = {
@@ -180,6 +178,8 @@ export const GL_TEXTURE_FIELDS = {
 
 export const GL_TEXTURE_UNIT_FIELDS = {
     enabled2d: "save",
+    texGenMask: "save",
+    texGen: "save",
     boundTexture: "save",
     texEnvMode: "save",
     envColor: "save",
@@ -328,9 +328,6 @@ let colorReadback: { width: number; height: number; rgba: Uint8Array } | null = 
 /** @transient(copies handed to the blob store, so later in-place writes by the guest cannot change saved bytes; each copy is valid for one gpuVersion) */
 const textureCopies = new WeakMap<GLTextureObject, { version: number; source: Uint8Array; bytes: Uint8Array }>();
 
-/** @transient(copies handed to the blob store for baked list vertices, which are never written after baking) */
-const prebakedCopies = new WeakMap<Float32Array, Uint8Array>();
-
 type TypedCtor =
     | Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor
     | Int8ArrayConstructor | Int16ArrayConstructor | Int32ArrayConstructor
@@ -430,34 +427,19 @@ const encodePixels: Encoder = (value, _where, io, owner) => {
     return io.blob(copy.bytes);
 };
 
-const encodePrebaked: Encoder = (value, where, io) => {
-    if (value === null) return null;
-    const items = value as GLPrebakedItem[];
-    return items.map((item, i) => {
-        if (item.kind === "cmd") return encodePlain({ kind: item.kind, fn: item.fn, args: item.args }, `${where}[${i}]`);
-        let copy = prebakedCopies.get(item.flatVerts);
-        if (!copy) prebakedCopies.set(item.flatVerts, copy = ownedBytes(item.flatVerts));
-        return { kind: item.kind, mode: item.mode, count: item.count, flatVerts: copy.length > 0 ? io.blob(copy) : null };
-    });
-};
-
 const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     modelviewStack: record(GL_MATRIX_STACK_FIELDS),
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
     textureStack: record(GL_MATRIX_STACK_FIELDS),
     lights: listOf(record(GL_LIGHT_FIELDS)),
-    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
+    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)) })),
     vertexArray: record(GL_ARRAY_POINTER_FIELDS),
     normalArray: record(GL_ARRAY_POINTER_FIELDS),
     colorArray: record(GL_ARRAY_POINTER_FIELDS),
     texCoordArrays: listOf(record(GL_ARRAY_POINTER_FIELDS)),
-    texGenS: record(GL_TEXGEN_FIELDS),
-    texGenT: record(GL_TEXGEN_FIELDS),
-    texGenR: record(GL_TEXGEN_FIELDS),
-    texGenQ: record(GL_TEXGEN_FIELDS),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
     textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels })),
-    displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS, { prebaked: encodePrebaked })),
+    displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
 };
 
 function encodeTop(value: unknown, where: string): SaveValue {
@@ -469,11 +451,15 @@ function encodeTop(value: unknown, where: string): SaveValue {
 }
 
 function encodeStream(ctx: OpenGLContext, io: Io): SaveValue {
-    const count = ctx.commands.count;
+    const { count, lightingData, lightingUsed } = ctx.commands;
     return {
         count,
         i32: count > 0 ? io.blob(ownedBytes(ctx.commands.i32.subarray(0, count * CMD_I32))) : null,
         f32: count > 0 ? io.blob(ownedBytes(ctx.commands.f32.subarray(0, count * CMD_F32))) : null,
+        ...(lightingUsed > 0 ? {
+            lightingUsed,
+            lighting: io.blob(ownedBytes(lightingData.subarray(0, lightingUsed))),
+        } : {}),
     };
 }
 
@@ -562,15 +548,9 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
     };
 }
 
-function restoreDisplayList(saved: SaveValue, blob: RestoreContext["blob"]): GLDisplayList {
+function restoreDisplayList(saved: SaveValue): GLDisplayList {
     const s = saved as Record<string, SaveValue>;
-    const prebaked = s.prebaked === null ? null : (s.prebaked as Array<Record<string, SaveValue>>).map((item): GLPrebakedItem => {
-        if (item.kind === "cmd") return { kind: "cmd", fn: item.fn as string, args: [...(item.args as number[])] };
-        const count = item.count as number;
-        const bytes = typeof item.flatVerts === "string" ? blob(item.flatVerts).slice() : new Uint8Array(0);
-        return { kind: "verts", mode: item.mode as number, count, flatVerts: new Float32Array(bytes.buffer, 0, bytes.byteLength >> 2) };
-    });
-    return { commands: decodePlain(s.commands!) as GLDisplayList["commands"], prebaked };
+    return { commands: decodePlain(s.commands!) as GLDisplayList["commands"], prebaked: null };
 }
 
 function restoreCva(saved: SaveValue): GLCvaState {
@@ -594,6 +574,27 @@ function restoreCva(saved: SaveValue): GLCvaState {
     };
 }
 
+/** Older snapshots stored shared TexGen state and generated coordinates for unit zero. */
+export function migrateOpenGLTexGen(saved: SaveValue): SaveValue {
+    const state = saved as unknown as OpenGLSavedState;
+    const context = { ...state.context };
+    const units = context.textureUnits as Array<Record<string, SaveValue>>;
+    const flags = new Set(context.enableFlags as number[]);
+    const keys = ["texGenS", "texGenT", "texGenR", "texGenQ"];
+    const legacy = keys.map(key => context[key]);
+    let mask = 0;
+    for (let coord = 0; coord < keys.length; coord++) {
+        delete context[keys[coord]];
+        if (flags.delete(GL_TEXTURE_GEN_S + coord)) mask |= 1 << coord;
+    }
+    context.enableFlags = [...flags];
+    context.textureUnits = [
+        { ...units[0], texGen: legacy, texGenMask: mask },
+        { ...units[1], texGen: createTextureUnit().texGen as unknown as SaveValue, texGenMask: 0 },
+    ];
+    return { ...state, context } as unknown as SaveValue;
+}
+
 export function restoreOpenGL(
     ctx: OpenGLContext, wgl: WglState, state: OpenGLSavedState, blob: RestoreContext["blob"], debt: OpenGLRestoreDebt,
 ): void {
@@ -607,15 +608,35 @@ export function restoreOpenGL(
         if (saved === undefined) throw new Error(`opengl32: the saved state has no ${key}`);
         switch (key) {
             case "textures": target[key] = restoreMap(saved, v => restoreTexture(v, blob)); break;
-            case "displayLists": target[key] = restoreMap(saved, v => restoreDisplayList(v, blob)); break;
+            case "displayLists": target[key] = restoreMap(saved, restoreDisplayList); break;
             case "cva": ctx.cva = restoreCva(saved); break;
             case "commands": {
                 const s = saved as Record<string, SaveValue>;
                 const count = s.count as number;
                 if (count > 0) {
                     const i32 = copyBytes(blob, s.i32 as string, count * CMD_I32 * 4, "command stream");
-                    const f32 = copyBytes(blob, s.f32 as string, count * CMD_F32 * 4, "command stream");
-                    ctx.commands.restore(count, new Int32Array(i32.buffer), new Float32Array(f32.buffer));
+                    const bytes = blob(s.f32 as string).slice();
+                    let floats: Float32Array;
+                    if (bytes.byteLength === count * LEGACY_CMD_F32 * 4) {
+                        // Older states did not carry polygon offset in queued draw records.
+                        const legacy = new Float32Array(bytes.buffer);
+                        floats = new Float32Array(count * CMD_F32);
+                        for (let i = 0; i < count; i++) {
+                            floats.set(legacy.subarray(i * LEGACY_CMD_F32, (i + 1) * LEGACY_CMD_F32), i * CMD_F32);
+                        }
+                    } else {
+                        if (bytes.byteLength !== count * CMD_F32 * 4) throw new Error("opengl32: invalid command stream length");
+                        floats = new Float32Array(bytes.buffer);
+                    }
+                    ctx.commands.restore(count, new Int32Array(i32.buffer), floats);
+                    if (s.lightingUsed !== undefined) {
+                        const used = s.lightingUsed as number;
+                        if (!Number.isInteger(used) || used <= 0 || used % 4 || used * 4 > MAX_LIGHTING_BYTES) {
+                            throw new Error("opengl32: invalid saved lighting extent");
+                        }
+                        const data = copyBytes(blob, s.lighting as string, used * 4, "lighting data");
+                        ctx.commands.appendLighting(new Float32Array(data.buffer));
+                    }
                 }
                 break;
             }

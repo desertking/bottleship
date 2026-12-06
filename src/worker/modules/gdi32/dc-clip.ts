@@ -346,12 +346,16 @@ export function applyClipToContext(
 ): boolean {
     if (!region) return false;
     ctx.save();
+    const drawing = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
+    const shifted = !!drawing && !drawing.isIdentity;
+    if (shifted) ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.beginPath();
     for (let i = 0; i < region.rects.length; i += 4) {
         ctx.rect(region.rects[i], region.rects[i + 1],
             region.rects[i + 2] - region.rects[i], region.rects[i + 3] - region.rects[i + 1]);
     }
     ctx.clip();
+    if (shifted) ctx.setTransform(drawing!);
     return true;
 }
 

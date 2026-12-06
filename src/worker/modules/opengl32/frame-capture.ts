@@ -2,7 +2,10 @@
  * One-shot completed GL frame capture. Optional bounded emission metadata records
  * state before later UI calls change it and normals before fog reuses their slot.
  */
-import { type OpenGLContext, CMD_I32, CMD_F32, VERT_FLOATS } from "./context";
+import { type OpenGLContext, CMD_I32, CMD_F32, VERT_FLOATS, VERT_LIGHT_STATE,
+    CI_TYPE, CI_FLAGS, CI_VERT_OFFSET, CI_VERT_COUNT, DF_GPU_LIGHTING, DF_LIST_MESH, GLDrawCommandType,
+} from "./context";
+import { listLightingColorOffset } from "./lighting";
 import { GL_RENDER, GL_LIGHTING, GL_LIGHT0, GL_COLOR_MATERIAL, GL_NORMALIZE } from "./constants";
 
 export interface GLComponentRange {
@@ -102,14 +105,16 @@ export function cancelGLFrameCapture(): void {
     armedContext = undefined;
 }
 /** Hook BEFORE transformation. With metadata off, returns without reading ctx/allocating. */
-export function captureGLDrawEmissionIfArmed(ctx: OpenGLContext, offset: number, count: number): GLDrawEmissionCapture | undefined {
+export function captureGLDrawEmissionIfArmed(ctx: OpenGLContext, offset: number, count: number, listVertices?: Float32Array): GLDrawEmissionCapture | undefined {
     if (!armed || emissions === null) return;
     if ((armedContext && armedContext !== ctx) || ctx.renderMode !== GL_RENDER) return;
     if (emissions.length >= emissionLimit) { dropped++; return; }
     const capture: GLDrawEmissionCapture = {
         commandIndex: -1, vertexOffset: offset, vertexCount: count,
-        color: summarizeGLComponents(ctx.vertArena.data, offset, count, 4, 4),
-        normal: summarizeGLComponents(ctx.vertArena.data, offset, count, 8, 3),
+        color: listVertices ? {
+            min: Array.from(ctx.currentColor), max: Array.from(ctx.currentColor), nonFinite: [0, 0, 0, 0],
+        } : summarizeGLComponents(ctx.vertArena.data, offset, count, 4, 4),
+        normal: summarizeGLComponents(listVertices ?? ctx.vertArena.data, listVertices ? 0 : offset, count, 8, 3),
         state: snapshotDrawState(ctx),
     };
     emissions.push(capture);
@@ -122,11 +127,50 @@ export function captureGLFrameIfArmed(ctx: OpenGLContext, drawableW: number, dra
     if (!armed || (armedContext && armedContext !== ctx)) return;
     armed = false;
     const n = ctx.commands.count;
+    const stream = ctx.commands;
+    const { lightingData } = stream;
+    const i32 = stream.i32.slice(0, n * CMD_I32);
+    let length = ctx.vertArena.used;
+    for (const draw of stream.listMeshes.values()) length += draw.mesh.vertices.length * draw.instances;
+    const verts = new Float32Array(length);
+    verts.set(ctx.vertArena.data.subarray(0, ctx.vertArena.used));
+    let nextVertex = ctx.vertArena.used;
+    for (const [command, draw] of stream.listMeshes) {
+        const i = command * CMD_I32;
+        i32[i + CI_FLAGS] &= ~DF_LIST_MESH;
+        i32[i + CI_VERT_OFFSET] = nextVertex;
+        i32[i + CI_VERT_COUNT] *= draw.instances;
+        for (let instance = 0; instance < draw.instances; instance++) {
+            const state = stream.listInstances[draw.firstInstance + instance];
+            const colorOffset = listLightingColorOffset(lightingData, state);
+            const color = lightingData.subarray(colorOffset, colorOffset + 4);
+            verts.set(draw.mesh.vertices, nextVertex);
+            for (let vertex = 0; vertex < draw.mesh.count; vertex++, nextVertex += VERT_FLOATS) {
+                verts.set(color, nextVertex + 4);
+                verts[nextVertex + VERT_LIGHT_STATE] = state;
+            }
+        }
+    }
+    for (let command = 0; command < n; command++) {
+        const i = command * CMD_I32;
+        if (i32[i + CI_TYPE] !== GLDrawCommandType.DRAW || !(i32[i + CI_FLAGS] & DF_GPU_LIGHTING)) continue;
+        const begin = i32[i + CI_VERT_OFFSET];
+        const end = begin + i32[i + CI_VERT_COUNT] * VERT_FLOATS;
+        for (let b = begin; b < end; b += VERT_FLOATS) {
+            const m = verts[b + VERT_LIGHT_STATE] * 4;
+            const x = verts[b], y = verts[b + 1], z = verts[b + 2], w = verts[b + 3];
+            for (let row = 0; row < 4; row++) {
+                const r = m + row;
+                verts[b + row] = lightingData[r] * x + lightingData[r + 4] * y +
+                    lightingData[r + 8] * z + lightingData[r + 12] * w;
+            }
+        }
+    }
     last = {
         frameId: ctx.frameId, drawableW, drawableH, count: n,
-        i32: new Int32Array(ctx.commands.i32.subarray(0, n * CMD_I32)),
+        i32,
         f32: new Float32Array(ctx.commands.f32.subarray(0, n * CMD_F32)),
-        verts: new Float32Array(ctx.vertArena.data.subarray(0, ctx.vertArena.used)),
+        verts,
         drawEmissions: emissions ?? [],
         emissionCoverage: { enabled: emissions !== null, limit: emissionLimit, dropped, commandsBeforeArm },
     };

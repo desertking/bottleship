@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
 import { framePacer } from "../../src/worker/core/frame-pacer";
 import { System } from "../../src/worker/core/system";
+import type { RenderActive } from "../../src/worker/runtime/runtime-services";
 
 const realTry = framePacer.tryReleasePresent;
 const realWait = framePacer.waitForPresentInterval;
@@ -40,9 +41,17 @@ function makeFront(): any {
     return device;
 }
 
-function stubRender(): void {
-    const render = { notifyGuestPresent() {}, notifyPresent() {}, getGuestPresentSerial: () => 0 };
+function stubRender() {
+    let active: RenderActive | null = null;
+    const render = {
+        notifyGuestPresent() {},
+        notifyPresent() {},
+        getGuestPresentSerial: () => 0,
+        getActive: () => active,
+        setActive(presenter: RenderActive) { active = presenter; },
+    };
     (System as unknown as { getInstance: () => unknown }).getInstance = () => ({ services: { render } });
+    return render;
 }
 
 afterEach(() => {
@@ -53,13 +62,14 @@ afterEach(() => {
 
 describe("d3d9 present pacing", () => {
     test("a present the pacer releases completes synchronously", () => {
-        stubRender();
+        const render = stubRender();
         framePacer.tryReleasePresent = () => true;
         let waited = 0;
         framePacer.waitForPresentInterval = () => { waited++; return Promise.resolve(); };
         const device = makeFront();
         const hr = device.present();
         expect(hr).toBe(0);
+        expect(render.getActive()).toBe(device);
         expect(waited).toBe(0);
         expect(device.presentsReleased).toBe(1);
         expect(device.presentParks).toBe(0);

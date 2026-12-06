@@ -50,6 +50,7 @@ import {
 import { addBindingRef, adoptBindingRef, releaseBindingRef } from './com-refs';
 import {
     clearDeviceRenderTargets,
+    AUTO_DEPTH_STENCIL_SLOT,
     deviceBoundDepthStencil,
     dropDeviceBackBufferSurface,
     getDeviceBackBufferSurface,
@@ -172,12 +173,13 @@ function renderTargetSlot(index: number): string {
  *  identity before the census makes an app that merely kept its GetBackBuffer pointer look
  *  like it leaked a render target. */
 function releaseDeviceBindingRefs(devicePtr: number): void {
-    for (const held of takeAllDeviceSlotRefs(devicePtr)) releaseBindingRef(held);
+    for (const held of takeAllDeviceSlotRefs(devicePtr, true)) releaseBindingRef(held);
 }
 
-/** The above plus the implicit back buffers — device teardown, or a Reset that succeeded. */
+/** The above plus the implicit surfaces — device teardown, or a Reset that succeeded. */
 function releaseDeviceSurfaceRefs(devicePtr: number): void {
     releaseDeviceBindingRefs(devicePtr);
+    releaseSurfaceSlot(devicePtr, AUTO_DEPTH_STENCIL_SLOT);
     for (const surfacePtr of takeDeviceBackBufferSurfaces(devicePtr)) releaseComRef(surfacePtr);
 }
 
@@ -224,7 +226,7 @@ function recordBackBufferInfo(devicePtr: number, pPresentationParameters: number
  * a surface object identical to CreateDepthStencilSurface and binds it as the
  * device's current depth-stencil.
  */
-function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8Array, pPresentationParameters: number): void {
+export function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8Array, pPresentationParameters: number): void {
     if (!pPresentationParameters) return;
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     const enableAutoDS = view.getUint32(pPresentationParameters + PP_ENABLE_AUTO_DEPTHSTENCIL, true);
@@ -259,12 +261,20 @@ function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8A
         height: h,
         standalone: true,
     });
-    registerComFinalizer(surfacePtr, () => releaseSurfaceMetadata(surfacePtr));
+    registerAutoDepthStencilFinalizer(surfacePtr);
     device.setDepthStencilSurface(surfacePtr, w, h, format, multiSampleType);
     deviceBoundDepthStencil.set(devicePtr, surfacePtr);
-    // The implicit DS is device-owned: its creation reference IS the binding's.
-    adoptSurfaceSlot(devicePtr, 'ds', surfacePtr);
+    // The implicit surface survives binding a different depth surface or NULL.
+    adoptSurfaceSlot(devicePtr, AUTO_DEPTH_STENCIL_SLOT, surfacePtr);
+    rebindSurfaceSlot(devicePtr, 'ds', surfacePtr);
     Logger.log(LogCategory.D3D9, `auto depth-stencil ${w}x${h} fmt=${format} -> 0x${surfacePtr.toString(16)} (bound)`);
+}
+
+export function registerAutoDepthStencilFinalizer(surfacePtr: number): void {
+    registerComFinalizer(surfacePtr, () => {
+        resourceToDevice.get(surfacePtr)?.releaseStandaloneDepthSurface?.(surfacePtr);
+        releaseSurfaceMetadata(surfacePtr);
+    });
 }
 
 /**
@@ -375,7 +385,6 @@ export async function newD3D9Device(backend: WebGPUBackend, isExtended: boolean,
         const remote = d3d9SplitWorkerWanted() ? await acquireD3D9RenderClient(source) : null;
         if (remote) {
             d3d9WasmArena.suspend();
-            // False: the stream already replays in this worker (another API attached first).
             if (!attachD3D9Split(device, null, source, remote)) {
                 const twin = new D3D9Device(backend, getD3D9MsaaCapabilityContract());
                 twin.isExtended = isExtended;

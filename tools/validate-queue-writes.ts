@@ -51,12 +51,10 @@ const PINS: Record<string, Census> = {
     "src/worker/modules/ddraw/render-packets.ts": { writeTexture: 1, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // DepthTransfer uses private staging buffers and the executor flushes before attachment copies.
     "src/worker/backends/webgpu/ddraw/depth-transfer.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 4, guardedSubmit: 0 },
-    // canvas readback, canvas present, phase blend, palette convert (after flush), RGB565 convert (guarded).
-    "src/worker/modules/ddraw/presenter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 5, guardedSubmit: 2 },
-    // fresh-texture clear; partial, RGB565 x2 and full uploads (guarded).
-    "src/worker/modules/ddraw/gpu-texture-utils.ts": { writeTexture: 4, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
-    // Blt copy branch (after the GPU-path flush).
-    "src/worker/modules/ddraw/surface-blt-flip.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
+    // canvas readback, canvas present, last-frame repaint onto the canvas, phase blend, palette convert (after flush), RGB565 convert (guarded).
+    "src/worker/modules/ddraw/presenter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 6, guardedSubmit: 2 },
+    // fresh-texture clear; partial, RGB565 x2, packed RGB888 and full uploads (guarded).
+    "src/worker/modules/ddraw/gpu-texture-utils.ts": { writeTexture: 6, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // CPU-fallback upload x2 (guarded).
     "src/worker/backends/webgpu/shared/texture-converter.ts": { writeTexture: 2, copyExternalImageToTexture: 0, submit: 0, guardedSubmit: 0 },
     // every readback's copy (and conversion pass) into staging: buffers only, after the

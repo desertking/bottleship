@@ -112,7 +112,7 @@ describe("winsock idle participant", () => {
         try {
             const covered = savestateParticipants.coveredModules();
             expect([covered.has("wsock32"), covered.has("ws2_32")]).toEqual([true, true]);
-            expect(savestateParticipants.schemas().winsock).toEqual({ version: 2, schemaHash: "43ca4e1da044c1db" });
+            expect(savestateParticipants.schemas().winsock).toEqual({ version: 3, schemaHash: "8767e29b91f34199" });
             const participant = savestateParticipants.all().find(p => p.id === "winsock")!;
             expect(participant.order).toBe(77);
             expect(participant.capture({} as never)).toEqual(s.capture() as unknown as SaveValue);
@@ -274,7 +274,7 @@ describe("winsock idle participant", () => {
         expect(s.call(s.ws2_32, "WSAEventSelect", [watched, event, 1])).toBe(0);
         expect(s.capture().datagrams.map(d => d.config.events)).toEqual([{ mask: 1, disabled: 0, target: { kind: "event", handle: event } }]);
         expect(s.call(s.ws2_32, "WSAEventSelect", [watched, event, 2])).toBe(0);
-        expect(() => s.capture()).toThrow(`${NOT_IDLE}socket 0x${watched.toString(16)} (UDP): has a pending error or event`);
+        expect(s.capture().datagrams[0]?.config.notifications?.eventPending).toBe(2);
         expect(s.call(s.ws2_32, "closesocket", [watched])).toBe(0);
         expect(s.capture().startups).toBe(1);
     });

@@ -1,0 +1,204 @@
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -112,12 +112,17 @@
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.codegen.cache_indirect = cfg.codegen.smc_deopt && cfg.mode() == wwt::ir::Mode::X86
++        && !cfg.codegen.mem64;
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),
+         Err(_) => result(vec![]),
+     }
+ }
++
++#[no_mangle]
++pub extern "C" fn wwt_indirect_cache() {}
+ 
+ /// Translates a whole PE file ahead of time, with `profile` addresses (code
+ /// found at run time on earlier launches) as extra entry points. Returns an
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -19,7 +19,7 @@
+ 
+ use wasm_encoder::{
+     BlockType, CodeSection, ConstExpr, CustomSection, ElementSection, Elements, EntityType,
+-    ExportKind, ExportSection, FunctionSection, GlobalType, ImportSection, Instruction as W,
++    ExportKind, ExportSection, FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction as W,
+     MemArg, MemoryType, Module, NameMap, NameSection, RefType, TableType, TypeSection, ValType,
+ };
+ 
+@@ -40,6 +40,8 @@
+     pub mem_traps: bool,
+     pub smc_checks: bool,
+     pub smc_deopt: bool,
++    /// Cache an indirect target within a demand module.
++    pub cache_indirect: bool,
+     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
+     /// memory are zero-extended; with a 32-bit memory, x86-64 addresses are
+     /// checked against the guest limit and wrapped.
+@@ -67,6 +69,7 @@
+             mem_traps: false,
+             smc_checks: true,
+             smc_deopt: false,
++            cache_indirect: false,
+             mem64: false,
+             guest_limit: None,
+             osr: true,
+@@ -109,6 +112,11 @@
+ const G_TICK: u32 = 5;
+ /// 64-bit code only.
+ const G_CODE_PAGES: u32 = 6;
++// Indirect caching is restricted to 32-bit code and memory.
++const G_LOOKUP_EPOCH: u32 = 6;
++const G_CACHED_EPOCH: u32 = 7;
++const G_CACHED_PC: u32 = 8;
++const G_CACHED_SLOT: u32 = 9;
+ 
+ /// Translated calls nested in WebAssembly calls before one returns to the
+ /// dispatch loop instead (`call_depth_enter`). Browsers give a worker
+@@ -161,6 +169,7 @@
+     /// `wwt.traps`.
+     code: Option<&'a dyn CodeSource>,
+     smc_ranges: Option<Vec<u8>>,
++    cache_indirect: bool,
+ }
+ 
+ impl<'a> ModuleGen<'a> {
+@@ -198,6 +207,11 @@
+             }
+         }
+         let code64 = cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64);
++        let cache_indirect = cfg.cache_indirect && !cfg.mem64 && funcs.iter().any(|f| {
++            f.blocks.iter().any(|b| matches!(b.term,
++                Term::Call { target: CallTarget::Indirect(_), .. } | Term::JmpInd(_) | Term::Switch { .. }
++            ))
++        });
+         ModuleGen {
+             cfg,
+             func_index,
+@@ -208,6 +222,7 @@
+             names: HashMap::new(),
+             code: None,
+             smc_ranges: None,
++            cache_indirect,
+         }
+     }
+ 
+@@ -438,6 +453,10 @@
+                 },
+             );
+         }
++        let cache_global = GlobalType { val_type: ValType::I32, mutable: true, shared: false };
++        if self.cache_indirect {
++            imp.import(imports::MODULE, "lookup_epoch", EntityType::Global(cache_global));
++        }
+         module.section(&imp);
+ 
+         // Functions.
+@@ -449,6 +468,13 @@
+             fsec.function(T_FN);
+         }
+         module.section(&fsec);
++        if self.cache_indirect {
++            let mut globals = GlobalSection::new();
++            for _ in 0..3 {
++                globals.global(cache_global, &ConstExpr::i32_const(0));
++            }
++            module.section(&globals);
++        }
+ 
+         // Element segment placing translated functions at table_base.
+         let mut elems = ElementSection::new();
+@@ -1289,13 +1315,17 @@
+         self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
+     }
+ 
+-    fn call_lookup(&mut self, t: u32, tail: bool) {
++    fn call_lookup(&mut self, t: u32, tail: bool, dynamic: bool) {
+         self.residue.lookups += 1;
+         self.emit(W::LocalGet(0));
+         self.emit(W::LocalGet(t));
+         self.store_eip();
+         self.emit(W::LocalGet(0));
+-        self.lookup_index(t);
++        if dynamic && self.m.cache_indirect {
++            self.cached_lookup_index(t);
++        } else {
++            self.lookup_index(t);
++        }
+         if tail {
+             self.emit(W::ReturnCallIndirect {
+                 type_index: T_FN,
+@@ -1307,6 +1337,35 @@
+                 table_index: 0,
+             });
+         }
++    }
++
++    fn cached_lookup_index(&mut self, t: u32) {
++        self.emit(W::GlobalGet(G_LOOKUP_EPOCH));
++        self.emit(W::GlobalGet(G_CACHED_EPOCH));
++        self.emit(W::I32Xor);
++        self.emit(W::LocalGet(t));
++        self.emit(W::GlobalGet(G_CACHED_PC));
++        self.emit(W::I32Xor);
++        self.emit(W::I32Or);
++        self.emit(W::GlobalGet(G_LOOKUP_EPOCH));
++        self.emit(W::I32Eqz);
++        self.emit(W::I32Or);
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.lookup_index(t);
++        self.emit(W::LocalTee(self.tmp_i32b));
++        // A miss still has to enter the full lookup/miss handler next time.
++        self.emit(W::If(BlockType::Empty));
++        self.emit(W::GlobalGet(G_LOOKUP_EPOCH));
++        self.emit(W::GlobalSet(G_CACHED_EPOCH));
++        self.emit(W::LocalGet(t));
++        self.emit(W::GlobalSet(G_CACHED_PC));
++        self.emit(W::LocalGet(self.tmp_i32b));
++        self.emit(W::GlobalSet(G_CACHED_SLOT));
++        self.emit(W::End);
++        self.emit(W::LocalGet(self.tmp_i32b));
++        self.emit(W::Else);
++        self.emit(W::GlobalGet(G_CACHED_SLOT));
++        self.emit(W::End);
+     }
+ 
+ 
+@@ -1739,7 +1798,7 @@
+                 self.get_code(fallback);
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+-                self.call_lookup(t, true);
++                self.call_lookup(t, true, true);
+             }
+             Term::Call { target, ret, cont } => {
+                 self.sync(dirty);
+@@ -1755,14 +1814,14 @@
+                             self.code_const(addr);
+                             let t = self.tmp_code();
+                             self.emit(W::LocalSet(t));
+-                            self.call_lookup(t, false);
++                            self.call_lookup(t, false, false);
+                         }
+                     },
+                     CallTarget::Indirect(v) => {
+                         self.get_code(v);
+                         let t = self.tmp_code();
+                         self.emit(W::LocalSet(t));
+-                        self.call_lookup(t, false);
++                        self.call_lookup(t, false, true);
+                     }
+                 }
+                 // Continue inline only if the callee returned to us.
+@@ -1814,7 +1873,7 @@
+                 self.get_code(v);
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+-                self.call_lookup(t, true);
++                self.call_lookup(t, true, true);
+             }
+             Term::Fault { code, eip } => {
+                 self.emit(W::I32Const(0));

@@ -1,0 +1,904 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 259d532..7a68791 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -204,3 +204,18 @@ pub extern "C" fn wwt_pe_aot_policy_version() -> u32 { 2 }
+ pub extern "C" fn wwt_abi() -> *mut u8 {
+     result(wwt::abi::abi_json().into_bytes())
+ }
++
++unsafe extern "C" {
++    fn x87_eval(op: u32, cw: u32, a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> u64;
++    fn x87_result() -> u32;
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wwt_x87_eval(op: u32, cw: u32, a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> u64 {
++    unsafe { x87_eval(op, cw, a_lo, a_hi, b_lo, b_hi) }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wwt_x87_result() -> u32 {
++    unsafe { x87_result() }
++}
+diff --git a/crates/wwt/src/abi.rs b/crates/wwt/src/abi.rs
+index 93ecba7..0375ede 100644
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -82,7 +82,10 @@ pub mod cpu {
+     pub const SMC_END_PAGE: u32 = 460;
+     pub const FPU_I64: u32 = 512;
+     pub const FPU_I64_VALID: u32 = 576;
+-    pub const SIZE: u32 = 640;
++    pub const FPU_EXT_LO: u32 = 832;
++    pub const FPU_EXT_HI: u32 = 896;
++    pub const FPU_EXT_RESULT: u32 = 928;
++    pub const SIZE: u32 = 960;
+ 
+     pub const fn gpr(i: u32) -> u32 {
+         GPR + i * 4
+@@ -124,7 +127,7 @@ pub mod cpu64 {
+     /// The instruction pointer of 64-bit code (8 bytes); [`super::cpu::EIP`]
+     /// is unused in this layout.
+     pub const RIP: u32 = 816;
+-    pub const SIZE: u32 = 832;
++    pub const SIZE: u32 = super::cpu::SIZE;
+ 
+     pub const fn gpr(i: u32) -> u32 {
+         GPR + i * 8
+@@ -402,6 +405,9 @@ pub fn abi_json() -> String {
+         ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),
+         ("SMC_END_PAGE", SMC_END_PAGE),
+         ("PAGE_TLB_SLOTS", page_tlb::ALLOCATION_SLOTS),
++        ("FPU_EXT_LO", FPU_EXT_LO),
++        ("FPU_EXT_HI", FPU_EXT_HI),
++        ("FPU_EXT_RESULT", FPU_EXT_RESULT),
+         ("FPU_I64", FPU_I64),
+         ("FPU_I64_VALID", FPU_I64_VALID),
+         ("SIZE", SIZE),
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 7090cec..a3c589c 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -96,7 +96,8 @@ const T_FAULT: u32 = 1;
+ const T_MATH: u32 = 2;
+ const T_F64_F64: u32 = 3;
+ const T_PREEMPT: u32 = 4;
+-const T_FIRST_HELPER: u32 = 5;
++const T_X87: u32 = 5;
++const T_FIRST_HELPER: u32 = 6;
+ 
+ // Imported function indices. Native implementations (`Term::Native`,
+ // `Term::NativeTry`) follow, one import each, in the order of
+@@ -108,7 +109,8 @@ const F_MATH: u32 = 1;
+ const F_SIN: u32 = 2;
+ const F_COS: u32 = 3;
+ const F_PREEMPT: u32 = 4;
+-const F_FIRST_NATIVE: u32 = 5;
++const F_X87: u32 = 5;
++const F_FIRST_NATIVE: u32 = 6;
+ const F_MMIO: u32 = F_FIRST_NATIVE;
+ 
+ // Imported global indices.
+@@ -348,6 +350,10 @@ impl<'a> ModuleGen<'a> {
+         types.ty().function([ValType::F64], [ValType::F64]);
+         // preempt(cpu, eip) -> yield?
+         types.ty().function([at, ct], [ValType::I32]);
++        types.ty().function(
++            [at, ValType::I32, ValType::I32, ValType::I64, ValType::I32, ValType::I64, ValType::I32],
++            [ValType::I64],
++        );
+         let mut helper_type_idx = vec![];
+         for h in &self.helpers {
+             let (params, ret) = h.signature();
+@@ -409,6 +415,7 @@ impl<'a> ModuleGen<'a> {
+             imports::PREEMPT,
+             EntityType::Function(T_PREEMPT),
+         );
++        imp.import(imports::MODULE, "x87", EntityType::Function(T_X87));
+         if self.has_mmio() {
+             // With 32-bit memory, the fault signature is four i32 args and an i32 result.
+             imp.import(imports::MODULE, imports::MMIO, EntityType::Function(T_FAULT));
+@@ -3226,6 +3233,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.check_code_write_range(*dst, *len);
+                 }
+             }
++            Op::X87(args) => {
++                for &a in args {
++                    self.get(a);
++                }
++                self.emit(W::Call(F_X87));
++            }
+             Op::CallHelper(h, args) => {
+                 for &a in args {
+                     self.get(a);
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 3d07741..b25c830 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -758,6 +758,7 @@ pub enum Op {
+     /// Lowered away by the flag pass.
+     Eflags,
+     CallHelper(Helper, Vec<V>),
++    X87(Vec<V>),
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -797,7 +798,7 @@ impl Op {
+             } => vec![*addr, *expected, *new],
+             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
+             Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
+-            Op::CallHelper(_, args) => args.clone(),
++            Op::CallHelper(_, args) | Op::X87(args) => args.clone(),
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+@@ -821,7 +822,7 @@ impl Op {
+             } => vec![addr, expected, new],
+             Op::MemCopy { dst, src, len } => vec![dst, src, len],
+             Op::MemFill { dst, val, len } => vec![dst, val, len],
+-            Op::CallHelper(_, args) => args.iter_mut().collect(),
++            Op::CallHelper(_, args) | Op::X87(args) => args.iter_mut().collect(),
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+@@ -836,6 +837,7 @@ impl Op {
+             | Op::AtomicCmpxchg { .. }
+             | Op::MemCopy { .. }
+             | Op::MemFill { .. }
++            | Op::X87(_)
+             | Op::CheckFetch { .. }
+             | Op::SmcBarrier(_)
+             | Op::FaultIf { .. } => true,
+@@ -1325,6 +1327,7 @@ impl fmt::Display for Op {
+             ),
+             Op::Cond(cc) => write!(f, "cond.{}", cc.name()),
+             Op::Eflags => write!(f, "eflags"),
++            Op::X87(args) => write!(f, "x87 {args:?}"),
+             Op::CallHelper(h, args) => {
+                 write!(f, "helper.{h:?}(")?;
+                 for (i, a) in args.iter().enumerate() {
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index b37427d..3f67fa1 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -1,10 +1,8 @@
+ //! x87 floating point.
+ //!
+-//! Registers are kept as f64 in the CPU struct (physical order) and indexed
+-//! through the stack top, which lives in a local like the general registers.
+-//! The control word's rounding mode is honored by integer stores and
+-//! `frndint`; precision control is not (results are always f64), matching
+-//! the plan's default. 80-bit loads and stores convert exactly.
++//! The extended representation is authoritative for x87 arithmetic, comparison,
++//! and stores. A binary64 mirror serves the instructions still lowered through
++//! host math and accepts state from older snapshots.
+ 
+ use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
+ 
+@@ -26,6 +24,29 @@ const C1: u32 = 1 << 9;
+ const C2: u32 = 1 << 10;
+ const C3: u32 = 1 << 14;
+ 
++#[repr(u32)]
++enum X87 {
++    Add,
++    Sub,
++    Mul,
++    Div,
++    Atan,
++    Compare,
++    QuietCompare,
++    ToInt,
++    ToF32,
++    ToF64,
++    Sqrt,
++    Round,
++    FromInt,
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct Ext {
++    pub lo: V,
++    pub hi: V,
++}
++
+ fn sti(r: Register) -> u32 {
+     assert!(
+         r >= Register::ST0 && r <= Register::ST7,
+@@ -74,6 +95,124 @@ impl<'a> Lifter<'a> {
+             val: v,
+             mem: Mem::native(8, cpu::FPU_ST),
+         });
++        self.set_i64_valid(i, false);
++        let hi_addr = self.ext_hi_addr(i);
++        let invalid = self.c32(0);
++        self.effect(Op::Store {
++            addr: hi_addr,
++            val: invalid,
++            mem: Mem::native(4, cpu::FPU_EXT_HI),
++        });
++    }
++
++    fn ext_hi_addr(&mut self, i: u32) -> V {
++        let top = self.bini(BinOp::I32Add, FPU_TOP, i);
++        let slot = self.bini(BinOp::I32And, top, 7);
++        let offset = self.bini(BinOp::I32Shl, slot, 2);
++        self.aop(BinOp::I32Add, CPU, offset)
++    }
++
++    fn save_ext(&mut self, i: u32, ext: Ext) {
++        let lo_addr = self.st_addr(i);
++        let hi_addr = self.ext_hi_addr(i);
++        let hi = self.bini(BinOp::I32Or, ext.hi, 0x1_0000);
++        self.effect(Op::Store {
++            addr: lo_addr,
++            val: ext.lo,
++            mem: Mem::native(8, cpu::FPU_EXT_LO),
++        });
++        self.effect(Op::Store {
++            addr: hi_addr,
++            val: hi,
++            mem: Mem::native(4, cpu::FPU_EXT_HI),
++        });
++    }
++
++    fn ext_from_f64(&mut self, v: V) -> Ext {
++        let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
++        let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
++        Ext { lo, hi }
++    }
++
++    pub(super) fn ext_st(&mut self, i: u32) -> Ext {
++        let lo_addr = self.st_addr(i);
++        let hi_addr = self.ext_hi_addr(i);
++        let lo = self.emit(
++            Ty::I64,
++            Op::Load {
++                addr: lo_addr,
++                mem: Mem::native(8, cpu::FPU_EXT_LO),
++            },
++        );
++        let tagged = self.emit(
++            Ty::I32,
++            Op::Load {
++                addr: hi_addr,
++                mem: Mem::native(4, cpu::FPU_EXT_HI),
++            },
++        );
++        let hi = self.bini(BinOp::I32And, tagged, 0xffff);
++        let valid = self.bini(BinOp::I32Ne, tagged, 0);
++        let f = self.st(i);
++        let fallback = self.ext_from_f64(f);
++        Ext {
++            lo: self.select(valid, lo, fallback.lo),
++            hi: self.select(valid, hi, fallback.hi),
++        }
++    }
++
++    pub(super) fn set_ext(&mut self, i: u32, ext: Ext) {
++        let f = self.emit(
++            Ty::F64,
++            Op::CallHelper(Helper::F80ToF64, vec![ext.lo, ext.hi]),
++        );
++        self.set_st(i, f);
++        self.save_ext(i, ext);
++    }
++
++    fn ext_src(&mut self, i: &Instruction, n: u32) -> Option<Ext> {
++        match i.op_kind(n) {
++            OpKind::Register => Some(self.ext_st(sti(i.op_register(n)))),
++            OpKind::Memory if i.memory_size() == MemorySize::Float80 => {
++                let (addr, sp) = self.ea(i);
++                let lo = self.emit(
++                    Ty::I64,
++                    Op::Load {
++                        addr,
++                        mem: self.mem(8, sp),
++                    },
++                );
++                let addr = self.addr_add(addr, 8);
++                let hi = self.load(addr, 2, sp);
++                Some(Ext { lo, hi })
++            }
++            OpKind::Memory => {
++                let f = self.fload_mem(i)?;
++                Some(self.ext_from_f64(f))
++            }
++            _ => None,
++        }
++    }
++
++    fn ext_op(&mut self, op: X87, a: Ext, b: Ext, option: u32) -> Ext {
++        let op = self.c32(op as u32 | option << 8);
++        let cw = self.copy(FPU_CW);
++        let lo = self.emit(Ty::I64, Op::X87(vec![CPU, op, cw, a.lo, a.hi, b.lo, b.hi]));
++        let result = self.load_native(Ty::I32, 4, cpu::FPU_EXT_RESULT);
++        let flags = self.bini(BinOp::I32ShrU, result, 16);
++        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, flags));
++        let hi = self.bini(BinOp::I32And, result, 0xffff);
++        Ext { lo, hi }
++    }
++
++    fn ext_compare(&mut self, a: Ext, b: Ext, quiet: bool) -> V {
++        let op = if quiet {
++            X87::QuietCompare
++        } else {
++            X87::Compare
++        };
++        let result = self.ext_op(op, a, b, 0);
++        self.un(UnOp::I32WrapI64, result.lo)
+     }
+ 
+     fn tag_update(&mut self, set: bool) {
+@@ -102,12 +241,22 @@ impl<'a> Lifter<'a> {
+ 
+     fn i64_shadow(&mut self, i: u32) -> V {
+         let a = self.st_addr(i);
+-        self.emit(Ty::I64, Op::Load { addr: a, mem: Mem::native(8, cpu::FPU_I64) })
++        self.emit(
++            Ty::I64,
++            Op::Load {
++                addr: a,
++                mem: Mem::native(8, cpu::FPU_I64),
++            },
++        )
+     }
+ 
+     fn set_i64_shadow(&mut self, i: u32, v: V) {
+         let a = self.st_addr(i);
+-        self.effect(Op::Store { addr: a, val: v, mem: Mem::native(8, cpu::FPU_I64) });
++        self.effect(Op::Store {
++            addr: a,
++            val: v,
++            mem: Mem::native(8, cpu::FPU_I64),
++        });
+     }
+ 
+     fn i64_valid_mask(&mut self) -> V {
+@@ -132,7 +281,6 @@ impl<'a> Lifter<'a> {
+         self.emit_to(FPU_TOP, Op::Copy(t));
+         self.set_st(0, v);
+         self.tag_update(true);
+-        self.set_i64_valid(0, false);
+     }
+ 
+     fn fpop(&mut self) {
+@@ -204,29 +352,10 @@ impl<'a> Lifter<'a> {
+                 );
+                 self.un(UnOp::F64ConvertI32S, v)
+             }
+-            MemorySize::Int64 => {
+-                let v = self.emit(
+-                    Ty::I64,
+-                    Op::Load {
+-                        addr: a,
+-                        mem: m(self, 8),
+-                    },
+-                );
+-                self.un(UnOp::F64ConvertI64S, v)
+-            }
+             _ => return None,
+         })
+     }
+ 
+-    /// Source operand `n`: a stack register or memory.
+-    fn fsrc(&mut self, i: &Instruction, n: u32) -> Option<V> {
+-        match i.op_kind(n) {
+-            OpKind::Register => Some(self.st(sti(i.op_register(n)))),
+-            OpKind::Memory => self.fload_mem(i),
+-            _ => None,
+-        }
+-    }
+-
+     /// Rounds according to the control word's rounding mode.
+     pub(super) fn fround(&mut self, v: V) -> V {
+         let rc = self.bini(BinOp::I32ShrU, FPU_CW, 10);
+@@ -296,10 +425,18 @@ impl<'a> Lifter<'a> {
+                 let lo_v = self.select(ok, lo, ind_lo);
+                 let hi_v = self.select(ok, hi, ind_hi);
+                 let mm = self.mem(8, space);
+-                self.effect(Op::Store { addr: a, val: lo_v, mem: mm });
++                self.effect(Op::Store {
++                    addr: a,
++                    val: lo_v,
++                    mem: mm,
++                });
+                 let a8 = self.addr_add(a, 8);
+                 let mm = self.mem(2, space);
+-                self.effect(Op::Store { addr: a8, val: hi_v, mem: mm });
++                self.effect(Op::Store {
++                    addr: a8,
++                    val: hi_v,
++                    mem: mm,
++                });
+                 return;
+             }
+         }
+@@ -307,9 +444,21 @@ impl<'a> Lifter<'a> {
+ 
+     fn fbld_mem(&mut self, i: &Instruction) -> V {
+         let (a, space) = self.ea(i);
+-        let lo = self.emit(Ty::I64, Op::Load { addr: a, mem: self.mem(8, space) });
++        let lo = self.emit(
++            Ty::I64,
++            Op::Load {
++                addr: a,
++                mem: self.mem(8, space),
++            },
++        );
+         let a8 = self.addr_add(a, 8);
+-        let hi = self.emit(Ty::I32, Op::Load { addr: a8, mem: self.mem(2, space) });
++        let hi = self.emit(
++            Ty::I32,
++            Op::Load {
++                addr: a8,
++                mem: self.mem(2, space),
++            },
++        );
+         let mut acc = self.c64(0);
+         let ten = self.c64(10);
+         let mask = self.c64(15);
+@@ -340,127 +489,58 @@ impl<'a> Lifter<'a> {
+         self.select(s, nf, f)
+     }
+ 
+-    fn fstore_mem(&mut self, i: &Instruction, v: V) -> bool {
++    fn fstore_mem(&mut self, i: &Instruction, ext: Ext) -> bool {
+         let (a, space) = self.ea(i);
+         let mem = |l: &Self, size| l.mem(size, space);
+         match i.memory_size() {
+-            MemorySize::Float32 => {
+-                let f = self.un(UnOp::F32DemoteF64, v);
+-                let mm = mem(self, 4);
+-                self.effect(Op::Store {
+-                    addr: a,
+-                    val: f,
+-                    mem: mm,
+-                });
+-            }
+-            MemorySize::Float64 => {
+-                let mm = mem(self, 8);
++            MemorySize::Float32 | MemorySize::Float64 => {
++                let size = i.memory_size().size() as u32;
++                let op = if size == 4 { X87::ToF32 } else { X87::ToF64 };
++                let bits = self.ext_op(op, ext, ext, 0).lo;
++                let val = if size == 4 {
++                    self.un(UnOp::I32WrapI64, bits)
++                } else {
++                    bits
++                };
+                 self.effect(Op::Store {
+                     addr: a,
+-                    val: v,
+-                    mem: mm,
++                    val,
++                    mem: mem(self, size),
+                 });
+             }
+             MemorySize::Float80 => {
+-                let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
+-                let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
+-                let mm = mem(self, 8);
+                 self.effect(Op::Store {
+                     addr: a,
+-                    val: lo,
+-                    mem: mm,
++                    val: ext.lo,
++                    mem: mem(self, 8),
+                 });
+-                let a8 = self.addr_add(a, 8);
+-                let mm = mem(self, 2);
++                let ah = self.addr_add(a, 8);
+                 self.effect(Op::Store {
+-                    addr: a8,
+-                    val: hi,
+-                    mem: mm,
++                    addr: ah,
++                    val: ext.hi,
++                    mem: mem(self, 2),
+                 });
+             }
+             MemorySize::Int16 | MemorySize::Int32 | MemorySize::Int64 => {
+                 let size = i.memory_size().size() as u32;
+-                let r = if i.mnemonic() == Mnemonic::Fisttp {
+-                    self.un(UnOp::F64Trunc, v)
++                let trunc = (i.mnemonic() == Mnemonic::Fisttp) as u32;
++                let bits = self.ext_op(X87::ToInt, ext, ext, size | (trunc << 4)).lo;
++                let val = if size == 8 {
++                    bits
+                 } else {
+-                    self.fround(v)
++                    self.un(UnOp::I32WrapI64, bits)
+                 };
+-                // Out-of-range values and NaN store the "integer indefinite".
+-                let (lo, hi) = match size {
+-                    2 => (-32768.0, 32767.0),
+-                    4 => (-2147483648.0, 2147483647.0),
+-                    _ => (-9223372036854775808.0, 9223372036854775807.0),
+-                };
+-                let lo_c = self.f64c(lo);
+-                let hi_c = self.f64c(hi);
+-                let ge = self.fbin(BinOp::F64Ge, r, lo_c);
+-                let le = if size == 8 {
+-                    // 2^63 is not representable as i64; compare with <.
+-                    let lim = self.f64c(9223372036854775808.0);
+-                    self.fbin(BinOp::F64Lt, r, lim)
+-                } else {
+-                    self.fbin(BinOp::F64Le, r, hi_c)
+-                };
+-                let ok = self.bin(BinOp::I32And, ge, le);
+-                if size == 8 {
+-                    let x = self.un(UnOp::I64TruncSatF64S, r);
+-                    let ind = self.c64(1u64 << 63);
+-                    let x = self.select(ok, x, ind);
+-                    let shadow = self.i64_shadow(0);
+-                    let mask = self.i64_valid_mask();
+-                    let bit = self.phys_bit(0);
+-                    let valid = self.bin(BinOp::I32And, mask, bit);
+-                    let valid = self.bini(BinOp::I32Ne, valid, 0);
+-                    let back = self.un(UnOp::F64ConvertI64S, shadow);
+-                    let same = self.fbin(BinOp::F64Eq, back, v);
+-                    let use_shadow = self.bin(BinOp::I32And, valid, same);
+-                    let x = self.select(use_shadow, shadow, x);
+-                    let mm = mem(self, 8);
+-                    self.effect(Op::Store {
+-                        addr: a,
+-                        val: x,
+-                        mem: mm,
+-                    });
+-                } else {
+-                    let x = self.un(UnOp::I32TruncSatF64S, r);
+-                    let ind = self.c32(if size == 2 { 0x8000 } else { 0x8000_0000 });
+-                    let x = self.select(ok, x, ind);
+-                    let mm = mem(self, size);
+-                    self.effect(Op::Store {
+-                        addr: a,
+-                        val: x,
+-                        mem: mm,
+-                    });
+-                }
++                self.effect(Op::Store {
++                    addr: a,
++                    val,
++                    mem: mem(self, size),
++                });
+             }
+             _ => return false,
+         }
+         true
+     }
+ 
+-    /// Compares a and b, returning (C0, C2, C3) as 0/1 values.
+-    fn fcompare(&mut self, a: V, b: V) -> (V, V, V) {
+-        let lt = self.fbin(BinOp::F64Lt, a, b);
+-        let gt = self.fbin(BinOp::F64Gt, a, b);
+-        let eq = self.fbin(BinOp::F64Eq, a, b);
+-        let o1 = self.bin(BinOp::I32Or, lt, gt);
+-        let ordered = self.bin(BinOp::I32Or, o1, eq);
+-        let un = self.is_zero(ordered);
+-        let c0 = self.bin(BinOp::I32Or, lt, un);
+-        let c3 = self.bin(BinOp::I32Or, eq, un);
+-        (c0, un, c3)
+-    }
+-
+-    fn set_fcom_cc(&mut self, a: V, b: V) {
+-        let (c0, c2, c3) = self.fcompare(a, b);
+-        let b0 = self.bini(BinOp::I32Shl, c0, 8);
+-        let b2 = self.bini(BinOp::I32Shl, c2, 10);
+-        let b3 = self.bini(BinOp::I32Shl, c3, 14);
+-        let t = self.bin(BinOp::I32Or, b0, b2);
+-        let t = self.bin(BinOp::I32Or, t, b3);
+-        self.set_cc(t, C0 | C1 | C2 | C3);
+-    }
+-
+     pub(super) fn lift_fpu(&mut self, i: &Instruction) -> bool {
+         use Mnemonic as M;
+         let m = i.mnemonic();
+@@ -505,20 +585,40 @@ impl<'a> Lifter<'a> {
+                 }
+             }
+             M::Fld => {
+-                let v = match self.fsrc(i, i.op_count() - 1) {
++                let ext = match self.ext_src(i, i.op_count() - 1) {
+                     Some(v) => v,
+                     None => bail!(),
+                 };
++                let v = self.emit(
++                    Ty::F64,
++                    Op::CallHelper(Helper::F80ToF64, vec![ext.lo, ext.hi]),
++                );
+                 self.fpush(v);
++                self.save_ext(0, ext);
+             }
+             M::Fild => {
+                 if i.memory_size() == MemorySize::Int64 {
+                     let (addr, space) = self.ea(i);
+-                    let exact = self.emit(Ty::I64, Op::Load { addr, mem: self.mem(8, space) });
++                    let exact = self.emit(
++                        Ty::I64,
++                        Op::Load {
++                            addr,
++                            mem: self.mem(8, space),
++                        },
++                    );
+                     let v = self.un(UnOp::F64ConvertI64S, exact);
+                     self.fpush(v);
++                    // x87 loads a signed qword exactly. Retain its bits for an
++                    // integer store reached before any intervening computation.
+                     self.set_i64_shadow(0, exact);
+                     self.set_i64_valid(0, true);
++                    let null = self.c32(0);
++                    let raw = Ext {
++                        lo: exact,
++                        hi: null,
++                    };
++                    let ext = self.ext_op(X87::FromInt, raw, raw, 0);
++                    self.save_ext(0, ext);
+                 } else {
+                     let v = match self.fload_mem(i) {
+                         Some(v) => v,
+@@ -556,11 +656,11 @@ impl<'a> Lifter<'a> {
+                 self.fpush(v);
+             }
+             M::Fst | M::Fstp | M::Fist | M::Fistp | M::Fisttp => {
+-                let v = self.st(0);
++                let ext = self.ext_st(0);
+                 match i.op0_kind() {
+                     OpKind::Register => {
+                         let d = sti(i.op0_register());
+-                        self.set_st(d, v);
++                        self.set_ext(d, ext);
+                         if d != 0 || m == M::Fstp {
+                             // fst st(i) marks the target valid.
+                             let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
+@@ -573,7 +673,7 @@ impl<'a> Lifter<'a> {
+                         }
+                     }
+                     OpKind::Memory => {
+-                        if !self.fstore_mem(i, v) {
++                        if !self.fstore_mem(i, ext) {
+                             bail!();
+                         }
+                     }
+@@ -608,8 +708,12 @@ impl<'a> Lifter<'a> {
+                 let rest = self.bin(BinOp::I32And, mask, keep);
+                 let rest = self.bin(BinOp::I32Or, rest, na);
+                 let rest = self.bin(BinOp::I32Or, rest, nb);
++                let ea = self.ext_st(0);
++                let eb = self.ext_st(j);
+                 self.set_st(0, b);
+                 self.set_st(j, a);
++                self.save_ext(0, eb);
++                self.save_ext(j, ea);
+                 self.set_i64_shadow(0, xb);
+                 self.set_i64_shadow(j, xa);
+                 self.store_native(rest, 1, cpu::FPU_I64_VALID);
+@@ -636,38 +740,35 @@ impl<'a> Lifter<'a> {
+             | M::Fimul
+             | M::Fidiv
+             | M::Fidivr => {
+-                let (dst, a, b) = if i.op_count() == 0 {
+-                    // faddp with no operands: st(1) = st(1) op st(0)
+-                    (1, self.st(1), self.st(0))
++                let dst = if i.op_count() == 0 {
++                    1
+                 } else if i.op_count() == 1 {
+-                    // Memory source: st(0) = st(0) op m
+-                    let a = self.st(0);
+-                    let b = match self.fsrc(i, 0) {
+-                        Some(b) => b,
+-                        None => bail!(),
+-                    };
+-                    (0, a, b)
++                    0
+                 } else {
+-                    let d = match i.op0_kind() {
+-                        OpKind::Register => sti(i.op0_register()),
+-                        _ => bail!(),
+-                    };
+-                    let a = self.st(d);
+-                    let b = match self.fsrc(i, 1) {
+-                        Some(b) => b,
++                    if i.op0_kind() != OpKind::Register {
++                        bail!();
++                    }
++                    sti(i.op0_register())
++                };
++                let a = self.ext_st(dst);
++                let b = if i.op_count() == 0 {
++                    self.ext_st(0)
++                } else {
++                    match self.ext_src(i, i.op_count() - 1) {
++                        Some(v) => v,
+                         None => bail!(),
+-                    };
+-                    (d, a, b)
++                    }
+                 };
+-                let r = match m {
+-                    M::Fadd | M::Faddp | M::Fiadd => self.fbin(BinOp::F64Add, a, b),
+-                    M::Fsub | M::Fsubp | M::Fisub => self.fbin(BinOp::F64Sub, a, b),
+-                    M::Fsubr | M::Fsubrp | M::Fisubr => self.fbin(BinOp::F64Sub, b, a),
+-                    M::Fmul | M::Fmulp | M::Fimul => self.fbin(BinOp::F64Mul, a, b),
+-                    M::Fdiv | M::Fdivp | M::Fidiv => self.fbin(BinOp::F64Div, a, b),
+-                    _ => self.fbin(BinOp::F64Div, b, a),
++                let (op, a, b) = match m {
++                    M::Fadd | M::Faddp | M::Fiadd => (X87::Add, a, b),
++                    M::Fsub | M::Fsubp | M::Fisub => (X87::Sub, a, b),
++                    M::Fsubr | M::Fsubrp | M::Fisubr => (X87::Sub, b, a),
++                    M::Fmul | M::Fmulp | M::Fimul => (X87::Mul, a, b),
++                    M::Fdiv | M::Fdivp | M::Fidiv => (X87::Div, a, b),
++                    _ => (X87::Div, b, a),
+                 };
+-                self.set_st(dst, r);
++                let ext = self.ext_op(op, a, b, 0);
++                self.set_ext(dst, ext);
+                 if matches!(
+                     m,
+                     M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
+@@ -678,53 +779,56 @@ impl<'a> Lifter<'a> {
+                 self.set_cc(z, C1);
+             }
+             M::Fchs | M::Fabs | M::Fsqrt | M::Frndint => {
+-                let v = self.st(0);
+-                let r = match m {
+-                    M::Fchs => self.un(UnOp::F64Neg, v),
+-                    M::Fabs => self.un(UnOp::F64Abs, v),
+-                    M::Fsqrt => self.un(UnOp::F64Sqrt, v),
+-                    _ => self.fround(v),
+-                };
+-                self.set_st(0, r);
++                let mut ext = self.ext_st(0);
++                match m {
++                    M::Fchs => ext.hi = self.bini(BinOp::I32Xor, ext.hi, 0x8000),
++                    M::Fabs => ext.hi = self.bini(BinOp::I32And, ext.hi, 0x7fff),
++                    M::Fsqrt => ext = self.ext_op(X87::Sqrt, ext, ext, 0),
++                    _ => ext = self.ext_op(X87::Round, ext, ext, 0),
++                }
++                self.set_ext(0, ext);
+                 let z = self.c32(0);
+                 self.set_cc(z, C1);
+             }
+             M::Fcom | M::Fcomp | M::Fucom | M::Fucomp | M::Ficom | M::Ficomp => {
+-                let a = self.st(0);
++                let a = self.ext_st(0);
+                 let b = if i.op_count() == 0 {
+-                    self.st(1)
++                    self.ext_st(1)
+                 } else {
+-                    match self.fsrc(i, i.op_count() - 1) {
++                    match self.ext_src(i, i.op_count() - 1) {
+                         Some(b) => b,
+                         None => bail!(),
+                     }
+                 };
+-                self.set_fcom_cc(a, b);
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucom | M::Fucomp));
++                self.set_cc(bits, C0 | C1 | C2 | C3);
+                 if matches!(m, M::Fcomp | M::Fucomp | M::Ficomp) {
+                     self.fpop();
+                 }
+             }
+             M::Fcompp | M::Fucompp => {
+-                let a = self.st(0);
+-                let b = self.st(1);
+-                self.set_fcom_cc(a, b);
++                let a = self.ext_st(0);
++                let b = self.ext_st(1);
++                let bits = self.ext_compare(a, b, m == M::Fucompp);
++                self.set_cc(bits, C0 | C1 | C2 | C3);
+                 self.fpop();
+                 self.fpop();
+             }
+             M::Ftst => {
+-                let a = self.st(0);
+-                let z = self.f64c(0.0);
+-                self.set_fcom_cc(a, z);
++                let a = self.ext_st(0);
++                let zero = Ext {
++                    lo: self.c64(0),
++                    hi: self.c32(0),
++                };
++                let bits = self.ext_compare(a, zero, false);
++                self.set_cc(bits, C0 | C1 | C2 | C3);
+             }
+             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+-                let a = self.st(0);
+-                let b = self.st(sti(i.op1_register()));
+-                let (c0, c2, c3) = self.fcompare(a, b);
+-                let p = self.bini(BinOp::I32Shl, c2, 2);
+-                let z = self.bini(BinOp::I32Shl, c3, 6);
+-                let e = self.bin(BinOp::I32Or, c0, p);
+-                let e = self.bin(BinOp::I32Or, e, z);
+-                self.set_flags_explicit(e);
++                let a = self.ext_st(0);
++                let b = self.ext_st(sti(i.op1_register()));
++                let bits = self.ext_compare(a, b, matches!(m, M::Fucomi | M::Fucomip));
++                let bits = self.bini(BinOp::I32ShrU, bits, 8);
++                self.set_flags_explicit(bits);
+                 let zero = self.c32(0);
+                 self.set_cc(zero, C1);
+                 if matches!(m, M::Fcomip | M::Fucomip) {
+@@ -750,10 +854,11 @@ impl<'a> Lifter<'a> {
+                     _ => Cc::NP,
+                 };
+                 let c = self.cond(cc);
+-                let a = self.st(0);
+-                let b = self.st(sti(i.op1_register()));
+-                let v = self.select(c, b, a);
+-                self.set_st(0, v);
++                let a = self.ext_st(0);
++                let b = self.ext_st(sti(i.op1_register()));
++                let lo = self.select(c, b.lo, a.lo);
++                let hi = self.select(c, b.hi, a.hi);
++                self.set_ext(0, Ext { lo, hi });
+             }
+             M::Fxam => {
+                 let v = self.st(0);
+@@ -849,15 +954,10 @@ impl<'a> Lifter<'a> {
+                 let zero = self.f64c(0.0);
+                 match m {
+                     M::Fpatan => {
+-                        let r = self.emit(
+-                            Ty::F64,
+-                            Op::Math {
+-                                op: MathOp::Atan2,
+-                                a: b,
+-                                b: a,
+-                            },
+-                        );
+-                        self.set_st(1, r);
++                        let a = self.ext_st(0);
++                        let b = self.ext_st(1);
++                        let ext = self.ext_op(X87::Atan, b, a, 0);
++                        self.set_ext(1, ext);
+                         self.fpop();
+                     }
+                     M::Fyl2x | M::Fyl2xp1 => {
+@@ -976,9 +1076,7 @@ impl<'a> Lifter<'a> {
+             }
+             if i.mnemonic() == M::Fnsave {
+                 for r in 0..8u32 {
+-                    let v = self.st(r);
+-                    let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
+-                    let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
++                    let Ext { lo, hi } = self.ext_st(r);
+                     let p = at(self, 28 + r * 10);
+                     let mm = self.mem(8, sp);
+                     self.effect(Op::Store {
+@@ -1024,8 +1122,7 @@ impl<'a> Lifter<'a> {
+                     let lo = self.emit(Ty::I64, Op::Load { addr: p, mem: mm });
+                     let p = at(self, 36 + r * 10);
+                     let hi = self.load(p, 2, sp);
+-                    let v = self.emit(Ty::F64, Op::CallHelper(Helper::F80ToF64, vec![lo, hi]));
+-                    self.set_st(r, v);
++                    self.set_ext(r, Ext { lo, hi });
+                 }
+             }
+         }
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 327b7a2..bc17a11 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -1178,9 +1178,7 @@ impl<'a> Lifter<'a> {
+             let p = at(self, 28);
+             self.store(p, mask, 4, sp);
+             for r in 0..8u32 {
+-                let v = self.st(r);
+-                let lo = self.emit(Ty::I64, Op::CallHelper(Helper::F64ToF80Lo, vec![v]));
+-                let hi = self.emit(Ty::I32, Op::CallHelper(Helper::F64ToF80Hi, vec![v]));
++                let super::fpu::Ext { lo, hi } = self.ext_st(r);
+                 let p = at(self, 32 + r * 16);
+                 let mem = self.mem(8, sp);
+                 self.effect(Op::Store {
+@@ -1222,8 +1220,7 @@ impl<'a> Lifter<'a> {
+                 let lo = self.emit(Ty::I64, Op::Load { addr: p, mem });
+                 let p = at(self, 40 + r * 16);
+                 let hi = self.load(p, 2, sp);
+-                let v = self.emit(Ty::F64, Op::CallHelper(Helper::F80ToF64, vec![lo, hi]));
+-                self.set_st(r, v);
++                self.set_ext(r, super::fpu::Ext { lo, hi });
+             }
+             for r in 0..nxmm {
+                 let p = at(self, 160 + r * 16);

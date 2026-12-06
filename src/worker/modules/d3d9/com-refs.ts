@@ -472,6 +472,11 @@ export function captureComRefs(): ComRefsState {
     };
 }
 
+/** Restore the count of an object adopted by another savestate participant. */
+export function restoreAdoptedComRefCount(ptr: number, count: number): void {
+    storeCount(ptr, count);
+}
+
 export function restoreComRefs(state: ComRefsState): void {
     syncStorageMode();
     comRefCounts.clear();

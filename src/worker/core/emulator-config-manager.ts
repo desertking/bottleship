@@ -314,6 +314,9 @@ export class EmulatorConfig {
     // D3D Caps (merged with defaults)
     public d3dCaps = { ...EMU_D3D_DEFAULT_CAPS };
 
+    // D3D9 uses host caps by default. A WGB can request a smaller virtual adapter.
+    public d3d9TextureLimit: number | undefined;
+
     // DDraw Caps (merged with defaults)
     public ddrawCaps = { ...EMU_DDRAW_DEFAULT_CAPS };
 
@@ -549,6 +552,12 @@ export class EmulatorConfig {
 
         // Apply D3D caps override (merge with defaults)
         if (config.d3dCaps) {
+            const { dwMaxTextureWidth, dwMaxTextureHeight } = config.d3dCaps;
+            if (dwMaxTextureWidth !== undefined || dwMaxTextureHeight !== undefined) {
+                this.d3d9TextureLimit = this.validateTextureSize(
+                    Math.min(dwMaxTextureWidth ?? Infinity, dwMaxTextureHeight ?? Infinity),
+                );
+            }
             if (config.d3dCaps.dwMaxTextureWidth !== undefined) {
                 this.d3dCaps.dwMaxTextureWidth = this.validateTextureSize(config.d3dCaps.dwMaxTextureWidth);
             }
@@ -621,6 +630,13 @@ export class EmulatorConfig {
         if (config.skipVideo) {
             this.skipVideo = true;
             Logger.log(LogCategory.SYSTEM, "EmulatorConfig: Video playback DISABLED (skipVideo=true)");
+        }
+
+        if (typeof config.maxPresentFps === 'number' && config.maxPresentFps > 0) {
+            (globalThis as Record<string, unknown>).__minPresentIntervalMs = 1000 / config.maxPresentFps;
+            Logger.log(LogCategory.SYSTEM, `EmulatorConfig: present cap ${config.maxPresentFps} fps`);
+        } else {
+            delete (globalThis as Record<string, unknown>).__minPresentIntervalMs;
         }
 
         // Apply strict-FPU flag (boot with relaxed-FPU off → full 80-bit x87 precision).
@@ -761,6 +777,7 @@ export class EmulatorConfig {
             vram: EMU_DDRAW_DEFAULT_CAPS.dwVidMemTotal,
         };
         this.d3dCaps = { ...EMU_D3D_DEFAULT_CAPS };
+        this.d3d9TextureLimit = undefined;
         this.ddrawCaps = { ...EMU_DDRAW_DEFAULT_CAPS };
         this.screenBackgroundColor = { ...DEFAULT_SCREEN_BACKGROUND };
         this.skipVideo = false;
@@ -817,7 +834,7 @@ export class EmulatorConfig {
     }
 
     // Validation helpers
-    private validateRam(ram: number): number {
+    validateRam(ram: number): number {
         // Minimum 64MB, maximum 2GB
         const minRam = 64 * 1024 * 1024;
         const maxRam = 2 * 1024 * 1024 * 1024;

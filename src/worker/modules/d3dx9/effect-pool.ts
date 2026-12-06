@@ -44,6 +44,7 @@ const poolModuleDescriptor: ModuleDescriptor = {
     interfaces: [ID3DXEffectPool],
 };
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 let poolVtable: VTableInfo | null = null;
 
 /** D3DX_PARAMETER_SHARED. */
@@ -56,8 +57,10 @@ interface PoolStorage {
     groups: Map<string, EffectParameter[]>;
 }
 
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const pools = new Map<number, PoolStorage>();
 /** Reverse index: a shared parameter → the group it belongs to. */
+/** @refuse(savestate capture refuses after D3DX object or shader API use) */
 const groupOf = new WeakMap<EffectParameter, EffectParameter[]>();
 
 export function createEffectPool(poolPtr: number): void {

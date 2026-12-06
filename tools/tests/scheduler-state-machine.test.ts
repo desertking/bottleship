@@ -14,8 +14,8 @@
  */
 
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { createBootloader, PF_HALT_TARGET } from "../../src/worker/core/bootloader";
 import { describe, expect, spyOn, test } from "bun:test";
-import { System } from "../../src/worker/core/system";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { CallbackManager } from "../../src/worker/core/thunking/callback-manager";
 import {
@@ -1423,6 +1423,39 @@ describe("scheduler/thread-exit liveness — survivor switched in after a siblin
         (s as any).lastDeadlockCheckMs = Number.MAX_SAFE_INTEGER;
         return s;
     }
+
+    test("a pending switch waits for the hardware page-fault handler to return", () => {
+        const s = mkProcSched();
+        const main = inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        (s as any).mainThreadId = main.id;
+        const peer = mkThread(2, ThreadState.READY);
+        peer.context = createInitialContext(0x00402000, 0x00290000);
+        inject(s, peer, { runnable: true });
+        let fatalGuard = false;
+        s.reportFatalGuard = () => { fatalGuard = true; };
+        const boot = createBootloader(0x00401000, 0x0028ff00);
+        const idt = new DataView(boot.code.buffer);
+        const gate = boot.idtAddress - boot.loadAddress + 14 * 8;
+        const handler = idt.getUint16(gate, true) + idt.getUint16(gate + 6, true) * 0x10000;
+        const cpu = fakeCpu({ eip: handler, esp: 0x0028fef0 });
+        s.requestSwitch();
+
+        s.preemptAtTickBoundary(cpu);
+        expect(fatalGuard).toBe(false);
+        expect(s.hasRunningThread(handler)).toBe(true);
+        expect(s.hasRunningThread(handler - 1)).toBe(false);
+        expect(s.hasRunningThread(PF_HALT_TARGET)).toBe(false);
+        expect(s.getSwitchIntentSnapshot().active).toBe(true);
+        expect(s.getCurrentThreadId()).toBe(main.id);
+        expect(cpu.instruction_pointer[0]).toBe(handler);
+        expect(cpu.reg32[4]).toBe(0x0028fef0);
+
+        cpu.instruction_pointer[0] = 0x00401000;
+        cpu.reg32[4] = 0x0028ff00;
+        s.preemptAtTickBoundary(cpu);
+        expect(s.getCurrentThreadId()).toBe(peer.id);
+        expect(main.context?.eip).toBe(0x00401000);
+    });
 
     test("Gap B: current thread reaped (getCurrentThread→null) + runnable survivor → switch to survivor", () => {
         const s = mkProcSched();

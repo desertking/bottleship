@@ -22,8 +22,10 @@ import { invalidateGuestCode, invalidateAllGuestCode } from '../../../core/memor
 import { Marshaler } from '../../../core/memory/marshaler';
 import { SystemResourceProvider, IO_COMPLETION_ALL_ACCESS } from '../../../core/resources/system-resource-provider';
 import { exports as fileIo } from '../file-io';
+import { encodeUTF16LE } from '../file-io-strings';
 import { getWsaNativeSocketTable } from '../../wsa-stub-shared';
 import { encodeAnsi } from '../../codepage-utils';
+import { enumProcessModules } from '../../psapi';
 import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
@@ -33,6 +35,7 @@ import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
 import { SYSTEM32_DIR } from '../../../core/dll-search-order';
+import { objectCodecs } from '../../../savestate/object-codecs';
 import {
     cachedStartupStrings, getProcessStartupInfo, STARTF_USESHOWWINDOW,
     STARTUPINFO_OFFSETS, STARTUPINFO_SIZE, type ProcessStartupInfo,
@@ -46,6 +49,7 @@ const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_BAD_FORMAT = 11;
 const ERROR_BAD_EXE_FORMAT = 193;
 const ERROR_CALL_NOT_IMPLEMENTED = 120;
+const ERROR_ENVVAR_NOT_FOUND = 203;
 const ERROR_PARTIAL_COPY = 299;
 const ERROR_NO_MORE_FILES = 18;
 const ERROR_THREAD_MODE_ALREADY_BACKGROUND = 400;
@@ -101,6 +105,7 @@ let threadExecutionState = 0x80000000; // ES_CONTINUOUS
 // ==================== Toolhelp32 Snapshot internals ====================
 
 interface ToolhelpSnapshot {
+    kind: 'toolhelp_snapshot';
     flags: number;
     pid: number;
     processes: Array<{ pid: number; parentPid: number; exeName: string }>;
@@ -111,22 +116,24 @@ interface ToolhelpSnapshot {
     moduleIdx: number;
 }
 
-/** Active snapshots keyed by handle. Cleaned up on access if handle was closed. */
-// @refuse(open toolhelp snapshots are not part of a v1 savestate)
-const toolhelpSnapshots = new Map<number, ToolhelpSnapshot>();
+objectCodecs.add<ToolhelpSnapshot>({
+    tag: 'kernel32-toolhelp',
+    matches: (o: unknown): o is ToolhelpSnapshot => o !== null && typeof o === 'object' &&
+        (o as { kind?: unknown }).kind === 'toolhelp_snapshot',
+    capture: snapshot => structuredClone(snapshot),
+    restore: (data: ToolhelpSnapshot) => structuredClone(data),
+});
 
 export function resetProcessApiState(): void {
     currentPriorityClass = NORMAL_PRIORITY_CLASS;
     System.getInstance().scheduler?.setProcessPriorityClass(NORMAL_PRIORITY_CLASS);
     threadExecutionState = 0x80000000;
-    toolhelpSnapshots.clear();
     virtualProcessMemoryByPid.clear();
     childImageByPid.clear();
     childImagePathsByPid.clear();
 }
 
 export function captureProcessApiState(): { priorityClass: number; executionState: number } {
-    if (toolhelpSnapshots.size > 0) throw new Error('kernel32: open toolhelp snapshots are not part of a v1 savestate');
     if (childImageByPid.size > 0 || childImagePathsByPid.size > 0 || virtualProcessMemoryByPid.size > 0) throw new Error('kernel32: child process images are not part of a v1 savestate');
     return { priorityClass: currentPriorityClass, executionState: threadExecutionState };
 }
@@ -138,11 +145,8 @@ export function restoreProcessApiState(state: { priorityClass: number; execution
 }
 
 function getSnapshot(handle: number): ToolhelpSnapshot | null {
-    const snap = toolhelpSnapshots.get(handle);
-    if (snap) return snap;
-    // Handle may have been closed via CloseHandle — clean up stale entry
-    toolhelpSnapshots.delete(handle);
-    return null;
+    const snapshot = SystemResourceProvider.getInstance().getKernelObject(handle);
+    return snapshot?.kind === 'toolhelp_snapshot' ? snapshot : null;
 }
 
 /** Write PROCESSENTRY32 to guest memory. Returns TRUE/FALSE ThunkResult. */
@@ -1056,7 +1060,8 @@ const createVirtualProcess = (memory: Uint8Array, args: number[], isWide: boolea
     const system = System.getInstance();
     let imagePath: string, reExecArgs: string, lookupError = ERROR_FILE_NOT_FOUND;
     if (applicationName) {
-        imagePath = system.resolveImagePath(applicationName, currentDirectory || "");
+        // The child's working directory takes effect only after the parent has resolved the image.
+        imagePath = system.fileSystem.resolvePath(applicationName.trim().replace(/^"+|"+$/g, ""));
         reExecArgs = commandLine || "";
     } else {
         const resolved = resolveCommandLineImage(system, commandLine || "");
@@ -1232,7 +1237,45 @@ let rpmPartial = 0;
 // @transient(diagnostics)
 let lastRpmPartialLog = 0;
 
+function getEnvironmentVariable(wide: boolean): ThunkImplementation {
+    return (_ctx, mem, args) => {
+        const [namePtr, outPtr, capacity] = args;
+        const system = System.getInstance();
+        const environment = system.process?.environment;
+        if (!namePtr) {
+            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        const name = (wide ? Marshaler.readStringW(mem, namePtr) : Marshaler.readString(mem, namePtr)).toUpperCase();
+        let value = environment?.get(name);
+        if (value === undefined && environment) {
+            for (const [key, entry] of environment) {
+                if (key.toUpperCase() !== name) continue;
+                value = entry;
+                break;
+            }
+        }
+        if (value === undefined) {
+            system.scheduler.setLastError(ERROR_ENVVAR_NOT_FOUND);
+            return 0;
+        }
+        const bytes = wide ? encodeUTF16LE(value) : encodeAnsi(value + '\0');
+        const required = bytes.length / (wide ? 2 : 1);
+        if ((capacity >>> 0) < required) return required;
+        if (!outPtr || Mem.writeBytes(outPtr >>> 0, bytes) !== bytes.length) {
+            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (required === 1) system.scheduler.setLastError(0);
+        return required - 1;
+    };
+}
+
 export const exports: Record<string, ThunkImplementation> = {
+    K32EnumProcessModules: enumProcessModules,
+    K32EnumProcessModulesEx: enumProcessModules,
+    GetEnvironmentVariableA: getEnvironmentVariable(false),
+    GetEnvironmentVariableW: getEnvironmentVariable(true),
     ...createActCtxExports(),
 
     'IsProcessorFeaturePresent': (ctx, mem, args) => {
@@ -2417,18 +2460,18 @@ export const exports: Record<string, ThunkImplementation> = {
         }
 
         const snap: ToolhelpSnapshot = {
+            kind: 'toolhelp_snapshot',
             flags: dwFlags, pid: th32ProcessID,
             processes, threads, modules,
             procIdx: 0, threadIdx: 0, moduleIdx: 0,
         };
 
         const resourceProvider = SystemResourceProvider.getInstance();
-        const handle = resourceProvider.registerKernelObject({ kind: 'toolhelp_snapshot' });
+        const handle = resourceProvider.registerKernelObject(snap);
         if (!handle) {
             System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
             return 0xFFFFFFFF;
         }
-        toolhelpSnapshots.set(handle, snap);
 
         Logger.log(LogCategory.KERNEL32,
             `CreateToolhelp32Snapshot(flags=0x${dwFlags.toString(16)}, pid=${th32ProcessID}) -> 0x${handle.toString(16)} ` +

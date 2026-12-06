@@ -313,11 +313,10 @@ describe("overlay fps row and hint text", () => {
         expect(last.x + last.s.split("|")[1]!.length * size * 0.6).toBeLessThanOrEqual(216 - 6);
     });
 
-    test("hint text names the cause", () => {
-        expect(perfHintText({ jit: "off", reason: "query", mips: 20 }).body).toContain("?jit=0");
-        expect(perfHintText({ jit: "off", reason: "runtime", mips: 20 }).title).toContain("JIT is off");
-        const slow = perfHintText({ jit: "on", reason: "default", mips: 30 });
-        expect(slow.body).toContain("Enhance your security");
-        expect(slow.body).toContain("30 MIPS");
+    test("hint text names the cause in the page language", () => {
+        expect(perfHintText({ jit: "off", reason: "query", mips: 20 }, "en").body).toContain("?jit=0");
+        expect(perfHintText({ jit: "off", reason: "runtime", mips: 20 }, "en").title).toContain("JIT is off");
+        expect(perfHintText({ jit: "off", reason: "query", mips: 20 }, "de").title).toContain("JIT ist aus");
+        expect(perfHintText({ jit: "off", reason: "default", mips: 20 }, "es").body).toContain("20 MIPS");
     });
 });

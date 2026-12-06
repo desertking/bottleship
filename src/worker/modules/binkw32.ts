@@ -21,8 +21,8 @@ import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { System } from "../core/system";
 import { EmulatorConfig } from "../core/emulator-config-manager";
-import { videoEngine } from "../../video/video-engine";
-import { CTRL_PLAY_CURSOR, CTRL_BUFFER_BYTES, CTRL_BLOCK_ALIGN, CTRL_SAMPLE_RATE, CTRL_STATE, STATE_PLAYING } from "../../audio/audio-ring-buffer";
+import { videoEngine, type BinkDecoderState } from "../../video/video-engine";
+import { CTRL_PLAY_CURSOR, CTRL_BUFFER_BYTES, CTRL_BLOCK_ALIGN, CTRL_SAMPLE_RATE, CTRL_STATE, CTRL_VOLUME, STATE_PAUSED, STATE_PLAYING } from "../../audio/audio-ring-buffer";
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, isRenderSurface, type BitmapTextureSurface } from "./ddraw/com-objects";
 import { setAuthorityCpu, surfaceHasActiveWriteLease, unionSurfaceDirtyRegion } from "./ddraw/surface-sync";
 import { BB, BINKBUFFER_ALLOC_BYTES, binkSurfaceForPixelFormat, blitBinkRects, type BinkRect } from "./bink-buffer";
@@ -37,6 +37,7 @@ import { readPeVersionString, readPeFixedFileVersion } from "../core/pe-version"
 import { readStdcallRetBytes } from "@bottleship/formats/pe";
 import { APIRegistry } from "../core/api-registry";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
+import { sha256Hex } from "../savestate/chunk-store";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
 import {
@@ -59,6 +60,9 @@ const BINK_SET_VOLUME_EXPORT = "_BinkSetVolume@8";
 const BINK_HANDLE_SIZE = 2048;
 /** Bink container header: 'BIK'+version, size, frames, …, width@20, height@24, fps@28/32. */
 const BINK_HEADER_BYTES = 44;
+const BINK_MAX_FILE_BYTES = 256 * 1024 * 1024;
+const BINK_FILE_HANDLE = 0x00800000;
+const BINK_FULL_VOLUME = 32768;
 /** Copy→upload has to be one frame apart to be evidence the upload took those pixels. */
 const SAME_FRAME_MS = 34;
 /** Consecutive same-frame uploads before an app is believed to publish the movie itself.
@@ -382,7 +386,16 @@ function copyDecodedRow(
 }
 
 /** Per-open session: maps guest ptr → JS-side video engine handle */
+interface BinkFileSource {
+    path: string;
+    offset: number;
+    size: number;
+}
+
 interface BinkSession {
+    source?: BinkFileSource & { digest: string };
+    volume?: number;
+    soundOn?: boolean;
     guestPtr:    number;  // pointer returned to game
     engineHandle: number; // video engine handle
     width:       number;
@@ -470,20 +483,36 @@ interface BinkBufferSession {
     destY: number;
 }
 
+type SavedBinkHandle = Omit<BinkSession, 'audioSab' | 'audioCtrl' | 'explicitDdrawSurface' | 'framePlanes' | 'source' | 'volume' | 'soundOn'>;
+
+interface SavedBinkSession {
+    handle: SavedBinkHandle;
+    source: BinkFileSource & { digest: string };
+    decoder: BinkDecoderState;
+    volume: number;
+    soundOn: boolean;
+    surfacePtr: number;
+    framePlanes: Omit<BinkFramePlanes, 'scratch'> | null;
+}
+
 export const BINKW32_FIELDS = {
-    name: 'transient', exports: 'host', process: 'host', sessions: 'transient', lastSurfaceBpp: 'save', layout: 'derive',
-    buildResolution: 'derive', binkBuffers: 'transient', ddPrimary: 'save', pendingIoSize: 'save', apiCallLog: 'transient',
+    name: 'transient', exports: 'host', process: 'host', sessions: 'save', lastSurfaceBpp: 'save', layout: 'save',
+    buildResolution: 'derive', binkBuffers: 'save', ddPrimary: 'save', pendingIoSize: 'save', apiCallLog: 'transient',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface BinkW32State {
     lastSurfaceBpp: number;
     ddPrimary: number;
     pendingIoSize: number;
+    finishedSessions: SavedBinkHandle[];
+    activeSessions: SavedBinkSession[];
+    buffers: BinkBufferSession[];
+    layout: BinkStructLayout | null;
 }
 
 export const BINKW32_SCHEMA = {
     module: BINKW32_FIELDS,
-    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true }),
+    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true, finishedSessions: true, activeSessions: true, buffers: true, layout: true }),
 };
 
 export class BinkW32 implements IModule {
@@ -1225,25 +1254,136 @@ export class BinkW32 implements IModule {
     }
 
     captureSavestate(): BinkW32State {
-        if (this.sessions.size > 0) throw new Error(`binkw32: ${this.sessions.size} open Bink file(s) are not part of a v1 savestate`);
-        if (this.binkBuffers.size > 0) throw new Error(`binkw32: ${this.binkBuffers.size} open BinkBuffer(s) are not part of a v1 savestate`);
-        return { lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize };
+        const finishedSessions: SavedBinkHandle[] = [];
+        const activeSessions: SavedBinkSession[] = [];
+        let unsupported = 0;
+        for (const session of this.sessions.values()) {
+            const {
+                audioSab, audioCtrl, explicitDdrawSurface, framePlanes, source,
+                volume = BINK_FULL_VOLUME, soundOn = true, ...handle
+            } = session;
+            if (handle.engineHandle === -1 && handle.eof && !audioSab && !audioCtrl && !explicitDdrawSurface && !framePlanes) {
+                finishedSessions.push(handle);
+                continue;
+            }
+            const decoder = source && videoEngine.captureBink(handle.engineHandle, handle.eof);
+            if (!source || !decoder) {
+                unsupported++;
+                continue;
+            }
+            activeSessions.push({
+                handle: { ...handle, engineHandle: -1 }, source, decoder, volume, soundOn,
+                surfacePtr: explicitDdrawSurface?.surfacePtr ?? 0,
+                framePlanes: framePlanes && {
+                    base: framePlanes.base, geom: framePlanes.geom, filledForFrame: framePlanes.filledForFrame,
+                },
+            });
+        }
+        if (unsupported) throw new Error(`binkw32: ${unsupported} open Bink file(s) cannot be saved`);
+        return {
+            lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize,
+            finishedSessions, activeSessions, layout: this.sessions.size ? this.layout : null,
+            buffers: Array.from(this.binkBuffers.values(), buffer => ({ ...buffer, lastBlitAtMs: 0 })),
+        };
     }
 
-    restoreSavestate(s: BinkW32State): void {
-        this.sessions.clear();
+    async restoreSavestate(s: BinkW32State): Promise<void> {
+        this.closeDecoderSessions();
         this.binkBuffers.clear();
         this.apiCallLog.clear();
-        this.layout = BINK_LAYOUT_DEFAULT;
+        this.layout = s.layout ?? BINK_LAYOUT_DEFAULT;
         this.buildResolution = null;
         this.lastSurfaceBpp = s.lastSurfaceBpp;
         this.ddPrimary = s.ddPrimary;
         this.pendingIoSize = s.pendingIoSize;
+
+        try {
+            for (const session of s.activeSessions) await this.restoreActiveSession(session);
+            for (const session of s.finishedSessions) {
+                this.sessions.set(session.guestPtr, {
+                    ...session, audioCtrl: null, explicitDdrawSurface: null, framePlanes: null,
+                });
+            }
+            for (const buffer of s.buffers) this.binkBuffers.set(buffer.handle, { ...buffer });
+        } catch (error) {
+            this.closeDecoderSessions();
+            throw error;
+        }
+    }
+
+    private closeDecoderSessions(): void {
+        for (const session of this.sessions.values()) {
+            if (session.engineHandle < 0 || !session.source) continue;
+            videoEngine.close(session.engineHandle);
+            System.getInstance().videoRouting.closeSession("bink", session.guestPtr);
+        }
+        this.sessions.clear();
+    }
+
+    private async restoreActiveSession(saved: SavedBinkSession): Promise<void> {
+        const { handle, source, decoder, volume, soundOn, surfacePtr, framePlanes } = saved;
+        const bytes = await this.readSource(source);
+        if (!bytes) throw new Error(`binkw32: cannot reopen "${source.path}" at ${source.offset}`);
+        if (await sha256Hex(bytes) !== source.digest) throw new Error(`binkw32: media changed for "${source.path}"`);
+
+        const planes = framePlanes && { ...framePlanes, scratch: new Uint8Array(framePlanes.geom.totalBytes) };
+        const surface = surfacePtr ? this.resolveBitmapTextureTarget(surfacePtr) : null;
+        const engineHandle = await videoEngine.restoreBink(bytes, decoder);
+        const info = videoEngine.getInfo(engineHandle);
+        if (!info || info.width !== handle.width || info.height !== handle.height || info.frameCount !== handle.frameCount) {
+            videoEngine.close(engineHandle);
+            throw new Error(`binkw32: stream metadata changed for "${source.path}"`);
+        }
+        const audioSab = videoEngine.getAudioSab(engineHandle) ?? undefined;
+        const session: BinkSession = {
+            ...handle, engineHandle, source, volume, soundOn, audioSab,
+            audioCtrl: audioSab ? new Int32Array(audioSab, 0, 32) : null,
+            explicitDdrawSurface: surface, framePlanes: planes,
+            lastFrameMs: 0, lastCopyAtMs: 0, lastTextureUploadSeq: -1,
+        };
+        this.sessions.set(handle.guestPtr, session);
+        this.openRoutingSession(session);
+    }
+
+    private openRoutingSession(session: BinkSession): void {
+        System.getInstance().videoRouting.openSession({
+            codec: "bink", guestHandle: session.guestPtr,
+            width: session.width, height: session.height, fps: session.fps,
+        });
+    }
+
+    private async readSource(source: BinkFileSource): Promise<Uint8Array | null> {
+        const { path, offset, size } = source;
+        const vfs = System.getInstance().fileSystem;
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) ||
+            size < 8 || size > BINK_MAX_FILE_BYTES || size > vfs.getFileSize(path) - offset) return null;
+        const handle = await vfs.open(path, 0x80000000, 3);
+        if (!handle) return null;
+        vfs.setPosition(handle, offset, 0);
+        const bytes = await vfs.read(handle, size);
+        return bytes.length === size ? bytes : null;
+    }
+
+    private updateAudioVolume(session: BinkSession): void {
+        if (!session.audioCtrl) return;
+        const gain = (session.volume ?? BINK_FULL_VOLUME) / BINK_FULL_VOLUME;
+        const volume = session.soundOn === false || gain <= 0 ? -10000 : Math.max(-10000, Math.round(2000 * Math.log10(gain)));
+        Atomics.store(session.audioCtrl, CTRL_VOLUME, volume);
     }
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'binkw32', version: 1, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
+            id: 'binkw32', version: 3, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
+            migrations: {
+                1: {
+                    schemaHash: 'c59f0330c1e29a8c',
+                    migrate: saved => ({ ...(saved as Record<string, SaveValue>), finishedSessions: [], layout: null }),
+                },
+                2: {
+                    schemaHash: '093bfee0f4c07044',
+                    migrate: saved => ({ ...(saved as Record<string, SaveValue>), activeSessions: [], buffers: [] }),
+                },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
@@ -1324,7 +1464,7 @@ export class BinkW32 implements IModule {
             return 0;
         };
 
-        // BinkSetVolume — no-op. Two ABI generations ship under this name: pre-1.9
+        // BinkSetVolume — two ABI generations ship under this name: pre-1.9
         // BinkSetVolume(HBINK, S32 volume) and 1.9+ BinkSetVolume(HBINK, U32 trackid,
         // S32 volume). Both must be DECLARED: with only one, the registry's
         // single-variant base-name fallback sizes the other from it, and the stub's
@@ -1332,12 +1472,19 @@ export class BinkW32 implements IModule {
         // local in the caller's frame, so the fault lands far away with nothing pointing
         // back here; matching the decorated ABI keeps the caller's stack frame intact.
         this.exports["_BinkSetVolume@12"] = (_ctx, _mem, args) => {
-            console.log(`[BINK] BinkSetVolume(bink=0x${args[0].toString(16)}, track=${args[1]}, vol=${args[2]})`);
+            const session = this.sessions.get(args[0]);
+            if (session && args[1] === 0) {
+                session.volume = Math.min(BINK_FULL_VOLUME, args[2] | 0);
+                this.updateAudioVolume(session);
+            }
             return 0;
         };
         this.exports["_BinkSetVolume@8"] = (_ctx, _mem, args) => {
-            Logger.verbose(LogCategory.SYSTEM,
-                `[BINK] BinkSetVolume(bink=0x${args[0].toString(16)}, vol=${args[1]})`);
+            const session = this.sessions.get(args[0]);
+            if (session) {
+                session.volume = Math.min(BINK_FULL_VOLUME, args[1] | 0);
+                this.updateAudioVolume(session);
+            }
             return 0;
         };
 
@@ -1352,15 +1499,23 @@ export class BinkW32 implements IModule {
             const bink = args[0];
             const pause = args[1];
             const s = this.sessions.get(bink);
-            if (s) s.paused = !!pause;
+            if (s && s.paused !== !!pause) {
+                s.paused = !!pause;
+                if (s.audioCtrl && videoEngine.hasAudioPlaybackStarted(s.engineHandle)) {
+                    Atomics.store(s.audioCtrl, CTRL_STATE, s.paused ? STATE_PAUSED : STATE_PLAYING);
+                }
+            }
             console.log(`[BINK] BinkPause(bink=0x${bink.toString(16)}, pause=${pause})`);
             return 0;
         };
 
-        // BinkSetSoundOnOff — no-op
         this.exports["_BinkSetSoundOnOff@8"] = (_ctx, _mem, args) => {
-            console.log(`[BINK] BinkSetSoundOnOff(bink=0x${args[0].toString(16)}, on=${args[1]})`);
-            return 0;
+            const session = this.sessions.get(args[0]);
+            if (!session) return 0;
+            const previous = session.soundOn === false ? 0 : 1;
+            session.soundOn = args[1] !== 0;
+            this.updateAudioVolume(session);
+            return previous;
         };
 
         // BinkSetVideoOnOff(HBINK bink, int onoff) → previous onoff value
@@ -1419,102 +1574,37 @@ export class BinkW32 implements IModule {
 
             await this.ensureLayout();
 
-            // BINKFILEHANDLE is the only flag that changes arg0 from a filename pointer to a
-            // Win32 HANDLE; the neighbouring I/O flags do not change its argument type.
-            const isFileHandle = !!(flags & 0x00800000);
-
-            let bytes: Uint8Array | null = null;
-            let label: string;
-
-            if (isFileHandle) {
-                console.log(`[BINK] BinkOpen(HANDLE=0x${namePtr.toString(16)}, flags=0x${flags.toString(16)}) ← BINKFILEHANDLE`);
-                // Resolve Win32 file handle → read Bink stream at current position
-                const sys = System.getInstance();
-                const wrapper = sys.resourceProvider.getFileHandle(namePtr);
-                if (!wrapper || !wrapper.vfsHandle) {
-                    Logger.warn(LogCategory.SYSTEM,
-                        `BinkOpen: HANDLE 0x${namePtr.toString(16)} not found in resource table`);
-                    return 0;
-                }
-                const filePath = wrapper.vfsHandle.path;
-                const startPos = wrapper.position;
-                label = `HANDLE=0x${namePtr.toString(16)} (${filePath}@${startPos})`;
-
-                // Open a FRESH VFS handle to avoid shared buffer/prefetch state issues
-                // with the game's handle. The game seeked to the Bink offset; we read from there.
-                const vfs = sys.fileSystem;
-                const GENERIC_READ = 0x80000000;
-                const OPEN_EXISTING = 3;
-                const tempHandle = await vfs.open(filePath, GENERIC_READ, OPEN_EXISTING);
-                if (!tempHandle) {
-                    Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): failed to open fresh handle`);
-                    return 0;
-                }
-
-                // Seek to the Bink stream position and read the 8-byte header
-                vfs.setPosition(tempHandle, startPos, 0);
-                const header = await vfs.read(tempHandle, 8);
-                if (header.length < 8) {
-                    Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): couldn't read 8-byte header`);
-                    return 0;
-                }
-                const sig = String.fromCharCode(header[0], header[1], header[2]);
-                if (sig !== "BIK") {
-                    Logger.warn(LogCategory.SYSTEM,
-                        `BinkOpen(${label}): bad signature "${sig}" at offset ${startPos}`);
-                    return 0;
-                }
-                const dataSize = header[4] | (header[5] << 8) | (header[6] << 16) | ((header[7] << 24) >>> 0);
-                const totalSize = dataSize + 8;
-                Logger.log(LogCategory.SYSTEM,
-                    `BinkOpen(${label}): sig=${sig}${String.fromCharCode(header[3])} dataSize=${dataSize} totalSize=${totalSize}`);
-
-                // Read the remaining bytes
-                console.log(`[BINK] BinkOpen: header OK, reading remaining ${totalSize - 8} bytes...`);
-                bytes = new Uint8Array(totalSize);
-                bytes.set(header, 0);
-                const remaining = await vfs.read(tempHandle, totalSize - 8);
-                console.log(`[BINK] BinkOpen: read returned ${remaining?.length ?? 'null'} bytes`);
-                if (!remaining || remaining.length === 0) {
-                    Logger.warn(LogCategory.SYSTEM,
-                        `BinkOpen(${label}): read stalled at 8/${totalSize} bytes`);
-                    return 0;
-                }
-                bytes.set(remaining, 8);
-
-                // Advance the game's handle past the Bink data (real Bink library does this)
-                wrapper.seek(startPos + totalSize);
+            const vfs = System.getInstance().fileSystem;
+            let source: BinkFileSource;
+            let advance: (() => void) | undefined;
+            if (flags & BINK_FILE_HANDLE) {
+                const wrapper = System.getInstance().resourceProvider.getFileHandle(namePtr);
+                if (!wrapper?.vfsHandle) return 0;
+                const path = wrapper.vfsHandle.path;
+                const offset = wrapper.position;
+                const header = await this.readSource({ path, offset, size: 8 });
+                if (!header || String.fromCharCode(...header.subarray(0, 3)) !== "BIK") return 0;
+                const size = new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(4, true) + 8;
+                source = { path, offset, size };
+                advance = () => wrapper.seek(offset + size);
             } else {
-                const namePreview = namePtr ? this.readCString(mem, namePtr) : "(null)";
-                console.log(`[BINK] BinkOpen("${namePreview}", flags=0x${flags.toString(16)})`);
                 if (!namePtr) return 0;
-                const rawName = this.readCString(mem, namePtr);
-                label = `"${rawName}"`;
-
-                if (!rawName) {
-                    Logger.warn(LogCategory.SYSTEM, `BinkOpen: empty filename`);
-                    return 0;
-                }
-
-                Logger.log(LogCategory.SYSTEM,
-                    `BinkOpen("${rawName}", flags=0x${flags.toString(16)}) …`);
-                bytes = await this.readVfsFile(rawName);
-                if (!bytes) {
-                    Logger.warn(LogCategory.SYSTEM,
-                        `BinkOpen("${rawName}"): file not found, skipping video`);
-                    return 0;
-                }
+                const name = this.readCString(mem, namePtr);
+                if (!name) return 0;
+                const path = vfs.resolvePath(name);
+                source = { path, offset: 0, size: vfs.getFileSize(path) };
             }
 
+            const label = `"${source.path}"@${source.offset}`;
+            let engineHandle = -1;
             try {
-                const binkTag = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-                Logger.log(LogCategory.SYSTEM,
-                    `BinkOpen(${label}): variant="${binkTag}", size=${bytes.length}`);
-
-                const engineHandle = await videoEngine.open(bytes);
-
+                const bytes = await this.readSource(source);
+                if (!bytes) return 0;
+                advance?.();
+                const saveSource = savestatesEnabled() ? { ...source, digest: await sha256Hex(bytes) } : undefined;
+                engineHandle = await videoEngine.open(bytes);
                 const info = videoEngine.getInfo(engineHandle);
-                if (!info) { videoEngine.close(engineHandle); return 0; }
+                if (!info) throw new Error("Decoder returned no stream metadata");
 
                 /* Allocate guest BinkHandle struct */
                 const L = this.layout;
@@ -1533,7 +1623,7 @@ export class BinkW32 implements IModule {
                 this.writeU32(m, guestPtr + L.size, bytes.length);
 
                 const session: BinkSession = {
-                    guestPtr, engineHandle,
+                    guestPtr, engineHandle, source: saveSource, volume: BINK_FULL_VOLUME, soundOn: true,
                     width:  info.width, height: info.height,
                     frameCount: info.frameCount, fps: info.fps,
                     lastFrameMs: 0, paused: false, loggedCopy: false, eof: false,
@@ -1574,13 +1664,8 @@ export class BinkW32 implements IModule {
                 }
 
                 this.sessions.set(guestPtr, session);
-                System.getInstance().videoRouting.openSession({
-                    codec: "bink",
-                    guestHandle: guestPtr,
-                    width: info.width,
-                    height: info.height,
-                    fps: info.fps,
-                });
+                this.openRoutingSession(session);
+                if (saveSource) videoEngine.enableBinkSavestate(engineHandle);
                 console.log(`[BINK] BinkOpen → 0x${guestPtr.toString(16)} ${info.width}×${info.height} ${info.fps.toFixed(1)}fps ${info.frameCount}f audio=${!!sab}`);
 
                 Logger.log(LogCategory.SYSTEM,
@@ -1589,6 +1674,7 @@ export class BinkW32 implements IModule {
                 return guestPtr;
 
             } catch (e) {
+                if (engineHandle >= 0) videoEngine.close(engineHandle);
                 console.error(`[BINK] BinkOpen(${label}) error:`, e);
                 Logger.error(LogCategory.SYSTEM, `BinkOpen(${label}) error: ${e}`);
                 return 0;

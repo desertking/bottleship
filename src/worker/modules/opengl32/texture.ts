@@ -378,20 +378,80 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (!tex || !tex.data || pixels === 0) return 0;
 
         const mem = ctx.process.getCurrentMemory();
+        const data = tex.data;
+        const rowBytes = width * 4;
+        const packed = width > 0 && height > 0 && xoffset >= 0 && yoffset >= 0
+            && xoffset + width <= tex.width && yoffset + height <= tex.height
+            && ((yoffset + height - 1) * tex.width + xoffset + width) * 4 <= data.length;
+        const stride = tex.width * 4;
+        const dest = yoffset * stride + xoffset * 4;
+        const base = baseInternalFormat(tex.internalFormat);
+        if (texUploadDiagCount >= 8 && packed && type === GL_UNSIGNED_BYTE
+            && (format === GL_RGBA || format === GL_BGRA) && (base === BaseFormat.RGBA || base === BaseFormat.RGB)
+            && ctx.unpackSkipPixels >= 0 && ctx.unpackSkipRows >= 0 && data.buffer !== mem.buffer) {
+            const inputRowBytes = (ctx.unpackRowLength > 0 ? ctx.unpackRowLength : width) * 4;
+            const inputStride = (inputRowBytes + ctx.unpackAlignment - 1) & ~(ctx.unpackAlignment - 1);
+            const input = pixels + ctx.unpackSkipRows * inputStride + ctx.unpackSkipPixels * 4;
+            const end = input + (height - 1) * inputStride + rowBytes;
+            if (inputStride > 0 && end <= mem.length) {
+                if (format === GL_RGBA && base === BaseFormat.RGBA) {
+                    if (stride === rowBytes && inputStride === rowBytes) data.set(mem.subarray(input, end), dest);
+                    else if (rowBytes <= 64) {
+                        for (let y = 0; y < height; y++) {
+                            const src = input + y * inputStride, dst = dest + y * stride;
+                            for (let i = 0; i < rowBytes; i++) data[dst + i] = mem[src + i];
+                        }
+                    } else {
+                        for (let y = 0; y < height; y++) {
+                            const src = input + y * inputStride;
+                            data.set(mem.subarray(src, src + rowBytes), dest + y * stride);
+                        }
+                    }
+                    tex.dirty = true;
+                    tex.gpuVersion++;
+                    return 0;
+                }
+                if (((mem.byteOffset + input) & 3) === 0 && ((data.byteOffset | inputStride) & 3) === 0) {
+                    const source = new Uint32Array(mem.buffer, mem.byteOffset + input, (end - input) / 4);
+                    const target = new Uint32Array(data.buffer, data.byteOffset, data.length >>> 2);
+                    const alpha = base === BaseFormat.RGB ? 0xff000000 : 0;
+                    for (let y = 0; y < height; y++) {
+                        const src = y * (inputStride / 4), dst = dest / 4 + y * tex.width;
+                        for (let x = 0; x < width; x++) {
+                            const pixel = source[src + x];
+                            target[dst + x] = alpha | (format === GL_BGRA
+                                ? (pixel & 0xff00ff00) | ((pixel & 0xff) << 16) | ((pixel >>> 16) & 0xff)
+                                : pixel);
+                        }
+                    }
+                    tex.dirty = true;
+                    tex.gpuVersion++;
+                    return 0;
+                }
+            }
+        }
+
         const sub = convertPixelsToRGBA8(
             mem, pixels, width, height, format, type,
             ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows
         );
         applyInternalFormatComponents(sub, tex.internalFormat);
 
-        for (let y = 0; y < height; y++) {
-            for (let x = 0; x < width; x++) {
-                const si = (y * width + x) * 4;
-                const di = ((yoffset + y) * tex.width + (xoffset + x)) * 4;
-                tex.data[di] = sub[si];
-                tex.data[di + 1] = sub[si + 1];
-                tex.data[di + 2] = sub[si + 2];
-                tex.data[di + 3] = sub[si + 3];
+        if (packed) {
+            for (let y = 0; y < height; y++) {
+                const src = y * rowBytes;
+                data.set(sub.subarray(src, src + rowBytes), dest + y * stride);
+            }
+        } else {
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const si = (y * width + x) * 4;
+                    const di = ((yoffset + y) * tex.width + (xoffset + x)) * 4;
+                    data[di] = sub[si];
+                    data[di + 1] = sub[si + 1];
+                    data[di + 2] = sub[si + 2];
+                    data[di + 3] = sub[si + 3];
+                }
             }
         }
         tex.dirty = true;

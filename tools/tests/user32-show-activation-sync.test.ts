@@ -3,6 +3,8 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
+import { DDSCL_EXCLUSIVE, DDSCL_FULLSCREEN } from '../../src/worker/modules/ddraw/constants';
+import { clearWindowUpdate, hasPendingUpdate, invalidateWindow } from '../../src/worker/modules/user32/paint-region';
 
 const A = 0x74440, B = A + 4, ESP = 0x2000;
 const APP = 0x1c, NC = 0x86, ACT = 6, FOCUS = 7, KILL = 8;
@@ -165,4 +167,31 @@ test('nested SetWindowPos reuses its direct return through activation and change
     const result = pos() as any; expect(result.preserveCallbackReturnAddress).toBe(true); drain();
     expect(messages()).toHaveLength(4);
     expect(calls.every(c => c.options?.directThunkReturn?.returnAddr === 0xf0000010)).toBe(true);
+});
+
+test('UpdateWindow paints a DirectDraw dialog control before the next guest call', () => {
+    const system = System.getInstance();
+    const ddraw = system.ddrawContext;
+    system.ddrawContext = { cooperative: { hwnd: 0x74000, flags: DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN }, gdiSurfaceVisible: true } as never;
+    windows.set(A, { ...win(A, true), nativeClassName: '#32770', overlayOnFlipScreen: true, guestValidatedPaint: true, children: [B] });
+    windows.set(B, { ...win(B, true), parent: A, style: 0x50000000, isSystemControl: true, wndProcSubclassed: true });
+    clearWindowUpdate(B);
+    const api = createWindowExports();
+    const ctx = { esp: ESP } as never;
+    try {
+        expect(api.UpdateWindow!(ctx, mem, [B])).toBe(1);
+        expect(calls).toHaveLength(0);
+        invalidateWindow(B, null, false);
+        expect(api.UpdateWindow!(ctx, mem, [B])).toMatchObject({ suspendedForCallback: true, stackCleanup: 4 });
+        expect(calls.map(call => call.args)).toEqual([[B, 0x0f, 0, 0]]);
+        expect(hasPendingUpdate(B)).toBe(true);
+        expect(posts).toEqual([]);
+        api.ValidateRect!(ctx, mem, [B, 0]);
+        invalidateWindow(B, null, false);
+        expect(calls[0]!.complete?.(0)).toBe(1);
+        expect(hasPendingUpdate(B)).toBe(true);
+    } finally {
+        system.ddrawContext = ddraw;
+        clearWindowUpdate(B);
+    }
 });

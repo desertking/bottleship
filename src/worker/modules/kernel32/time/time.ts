@@ -1,7 +1,7 @@
 // Time-related functions for kernel32
 // GetTickCount, GetSystemTimeAsFileTime, QueryPerformanceCounter, QueryPerformanceFrequency
 
-import { type HleDispatcher, ThunkImplementation, FastPathImplementation } from '../../../core/thunking/thunk-dispatcher';
+import { overlapsThunkReturn, type ThunkDispatcher, type HleDispatcher, ThunkImplementation, FastPathImplementation } from '../../../core/thunking/thunk-dispatcher';
 import { TimeService } from '../../../runtime/time';
 import { fileTimeOf } from '../../../runtime/filesystem/file-time';
 import { publishFsChange, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_LAST_ACCESS, FILE_NOTIFY_CHANGE_LAST_WRITE } from '../../../runtime/filesystem/fs-change';
@@ -11,6 +11,7 @@ import { WAIT_BLOCKED_NO_SWITCH, WAIT_IO_COMPLETION } from '../../../core/schedu
 import { deliverPendingApcs } from '../sync';
 import { cpuViews } from '../../../core/cpu/cpu-views';
 import { getCPU } from '../../../core/thunking/thunk-utils';
+import { PollKind } from '../../../core/thunking/poll-spin-detector';
 
 
 export const exports: Record<string, ThunkImplementation> = {};
@@ -36,9 +37,9 @@ let lastSleepExStormWarnMs = 0;
  */
 export function registerFastPathTimeFunctions(dispatcher: HleDispatcher): void {
     if (dispatcher && typeof dispatcher.registerFastPath === 'function') {
-        dispatcher.registerFastPath('kernel32', 'GetTickCount', TimeService.fastPathGetTickCount);
-        dispatcher.registerFastPath('winmm', 'timeGetTime', TimeService.fastPathGetTickCount);
-        dispatcher.registerFastPath('kernel32', 'QueryPerformanceCounter', TimeService.fastPathQueryPerformanceCounter);
+        dispatcher.registerFastPath('kernel32', 'GetTickCount', TimeService.fastPathGetTickCount, { poll: PollKind.VirtualClock });
+        dispatcher.registerFastPath('winmm', 'timeGetTime', TimeService.fastPathGetTickCount, { poll: PollKind.VirtualClock });
+        dispatcher.registerFastPath('kernel32', 'QueryPerformanceCounter', TimeService.fastPathQueryPerformanceCounter, { poll: PollKind.VirtualClock });
         dispatcher.registerFastPath('kernel32', 'QueryPerformanceFrequency', TimeService.fastPathQueryPerformanceFrequency);
 
         // Sleep(0) fast path: skip full thunk when no context switch is needed.
@@ -60,6 +61,48 @@ export function registerFastPathTimeFunctions(dispatcher: HleDispatcher): void {
         dispatcher.registerFastPath('kernel32', 'Sleep', fastPathSleep);
 
         Logger.log(LogCategory.KERNEL32, 'Registered fast path for time functions');
+    }
+}
+
+function getSystemTime(lpSystemTime: number, view: DataView): number {
+    const now = new Date(TimeService.getInstance().nowUnixMs());
+
+    // GetSystemTime returns UTC
+    view.setUint16(lpSystemTime + 0,  now.getUTCFullYear(), true);
+    view.setUint16(lpSystemTime + 2,  now.getUTCMonth() + 1, true);
+    view.setUint16(lpSystemTime + 4,  now.getUTCDay(), true);
+    view.setUint16(lpSystemTime + 6,  now.getUTCDate(), true);
+    view.setUint16(lpSystemTime + 8,  now.getUTCHours(), true);
+    view.setUint16(lpSystemTime + 10, now.getUTCMinutes(), true);
+    view.setUint16(lpSystemTime + 12, now.getUTCSeconds(), true);
+    view.setUint16(lpSystemTime + 14, now.getUTCMilliseconds(), true);
+
+    return 0;
+}
+
+function getLocalTime(lpSystemTime: number, view: DataView): number {
+    const now = new Date(TimeService.getInstance().nowUnixMs());
+
+    view.setUint16(lpSystemTime + 0,  now.getFullYear(), true);
+    view.setUint16(lpSystemTime + 2,  now.getMonth() + 1, true);  // JS 0-11 -> Win 1-12
+    view.setUint16(lpSystemTime + 4,  now.getDay(), true);        // 0=Sun
+    view.setUint16(lpSystemTime + 6,  now.getDate(), true);
+    view.setUint16(lpSystemTime + 8,  now.getHours(), true);
+    view.setUint16(lpSystemTime + 10, now.getMinutes(), true);
+    view.setUint16(lpSystemTime + 12, now.getSeconds(), true);
+    view.setUint16(lpSystemTime + 14, now.getMilliseconds(), true);
+
+    return 0;
+}
+
+export function registerWin32SystemTimeFastPaths(dispatcher: ThunkDispatcher): void {
+    for (const [name, writeTime] of [["GetSystemTime", getSystemTime], ["GetLocalTime", getLocalTime]] as const) {
+        dispatcher.registerWin32FastPath("kernel32", name, 1, (esp, view, mem) => {
+            const ptr = view.getUint32(esp + 4, true);
+            if (ptr === 0) return 0;
+            if (ptr + 16 > mem.length || overlapsThunkReturn(esp, ptr, 16)) return null;
+            return writeTime(ptr, view);
+        });
     }
 }
 
@@ -123,48 +166,13 @@ function initTimeFunctions(): void {
         return TIME_ZONE_ID_UNKNOWN;
     };
 
-    exports['GetSystemTime'] = (ctx, mem, args) => {
-        const lpSystemTime = args[0];
-        if (!lpSystemTime) {
-            return { value: 0, stackCleanup: 4 };
-        }
+    exports['GetSystemTime'] = (_ctx, mem, args) => ({
+        value: args[0] ? getSystemTime(args[0], new DataView(mem.buffer, mem.byteOffset, mem.byteLength)) : 0, stackCleanup: 4,
+    });
 
-        const now = new Date();
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        // GetSystemTime returns UTC
-        view.setUint16(lpSystemTime + 0,  now.getUTCFullYear(), true);
-        view.setUint16(lpSystemTime + 2,  now.getUTCMonth() + 1, true);
-        view.setUint16(lpSystemTime + 4,  now.getUTCDay(), true);
-        view.setUint16(lpSystemTime + 6,  now.getUTCDate(), true);
-        view.setUint16(lpSystemTime + 8,  now.getUTCHours(), true);
-        view.setUint16(lpSystemTime + 10, now.getUTCMinutes(), true);
-        view.setUint16(lpSystemTime + 12, now.getUTCSeconds(), true);
-        view.setUint16(lpSystemTime + 14, now.getUTCMilliseconds(), true);
-
-        return { value: 0, stackCleanup: 4 };
-    };
-
-    exports['GetLocalTime'] = (ctx, mem, args) => {
-        const lpSystemTime = args[0];
-        if (!lpSystemTime) {
-            return { value: 0, stackCleanup: 4 };
-        }
-
-        const now = new Date();
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        view.setUint16(lpSystemTime + 0,  now.getFullYear(), true);
-        view.setUint16(lpSystemTime + 2,  now.getMonth() + 1, true);  // JS 0-11 -> Win 1-12
-        view.setUint16(lpSystemTime + 4,  now.getDay(), true);        // 0=Sun
-        view.setUint16(lpSystemTime + 6,  now.getDate(), true);
-        view.setUint16(lpSystemTime + 8,  now.getHours(), true);
-        view.setUint16(lpSystemTime + 10, now.getMinutes(), true);
-        view.setUint16(lpSystemTime + 12, now.getSeconds(), true);
-        view.setUint16(lpSystemTime + 14, now.getMilliseconds(), true);
-
-        return { value: 0, stackCleanup: 4 };
-    };
+    exports['GetLocalTime'] = (_ctx, mem, args) => ({
+        value: args[0] ? getLocalTime(args[0], new DataView(mem.buffer, mem.byteOffset, mem.byteLength)) : 0, stackCleanup: 4,
+    });
 
     exports['SetLocalTime'] = (ctx, mem, args) => {
         Logger.warn(LogCategory.KERNEL32, 'SetLocalTime: ignored (sandboxed)');

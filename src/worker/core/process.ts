@@ -1,3 +1,4 @@
+import { CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, specialFolderPath } from "../runtime/filesystem/special-folders";
 import { MemoryAllocationError } from './memory/allocation-error';
 
 import { ThunkDispatcher, type DeferredWrite } from './thunking/thunk-dispatcher';
@@ -6,7 +7,7 @@ import { PELoader } from './pe-loader';
 import { SystemResourceProvider } from './resources/system-resource-provider';
 import { APIRegistry } from './api-registry';
 import { ThunkMemoryManager } from './thunking/thunk-memory-manager';
-import { AddressSpace, RegionKind, RegionPerms } from './memory/address-space';
+import { AddressSpace, type RegionEntry, RegionKind, RegionPerms } from './memory/address-space';
 import { Mem } from './memory/mem-accessor';
 import { MAX_ALLOC_BYTES, MEM_LOWMEM_SIZE, MEM_HEAP_BASE } from './cpu/emulator-config';
 import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager';
@@ -170,6 +171,9 @@ export class MemoryManager {
         for (const [addr, size, bucket] of state.allocs) {
             this.allocs.setSize(addr, size);
             if (bucket !== null) this.allocs.setBucket(addr, bucket);
+            // Sparse RAM restore zeros omitted chunks. Live allocations can
+            // receive guest writes without another allocator handout.
+            markGuestPagesDirty(addr, size);
         }
         this.totalAllocated = state.totalAllocated;
         this.currentBytes = state.currentBytes;
@@ -189,8 +193,22 @@ export class MemoryManager {
         const free = this.sysPoolFree.get(aligned);
         if (free && free.length > 0) return free.pop()!;
         if (!this.sysPoolArena || this.sysPoolArena.next + aligned > this.sysPoolArena.limit) {
-            const arenaSize = Math.max(MemoryManager.SYS_POOL_ARENA_SIZE, this.alignUp(aligned, 0x10000));
-            const base = this.allocSlabArena(arenaSize);
+            let arenaSize = Math.max(MemoryManager.SYS_POOL_ARENA_SIZE, this.alignUp(aligned, 0x10000));
+            let base: number;
+            try {
+                base = this.allocSlabArena(arenaSize);
+            } catch {
+                // A full top-down frontier can leave released ranges in the heap.
+                // Take a smaller arena through the allocator that can reuse them.
+                arenaSize = Math.max(aligned, 0x10000);
+                try {
+                    base = this.alloc(arenaSize, "HEAP", "rw", 16);
+                } catch (error) {
+                    if (!(error instanceof MemoryAllocationError) || arenaSize === aligned) throw error;
+                    arenaSize = aligned;
+                    base = this.alloc(arenaSize, "HEAP", "rw", 16);
+                }
+            }
             this.sysPoolArena = { next: base, limit: base + arenaSize };
         }
         const addr = this.sysPoolArena.next;
@@ -301,6 +319,24 @@ export class MemoryManager {
         const floor = this.alignUp(heap.everMax + DLL_IMAGE_GRANULARITY, DLL_IMAGE_GRANULARITY);
         const ceiling = heap.slabTop ?? heap.limit;
         return start >= floor && end <= ceiling;
+    }
+
+    /** Find a DLL overflow mapping between the two heap allocation frontiers.
+     * The caller maps the image before yielding so later heap allocations skip it. */
+    findImageBaseInHeap(imageSize: number, isStaleImage: (region: RegionEntry) => boolean): number | undefined {
+        const span = this.alignUp(imageSize, DLL_IMAGE_GRANULARITY);
+        for (const kind of ['HEAP', 'HEAP_HIGH'] as const) {
+            const heap = this.bucketState.get(kind);
+            if (!heap) continue;
+            const limit = heap.slabTop ?? heap.limit;
+            let base = this.alignUp(heap.everMax + DLL_IMAGE_GRANULARITY, DLL_IMAGE_GRANULARITY);
+            while (base + span <= limit) {
+                const blocker = this.addressSpace.findBlockingRegion(base, span, isStaleImage);
+                if (!blocker) return base;
+                base = this.alignUp(blocker.base + blocker.size, DLL_IMAGE_GRANULARITY);
+            }
+        }
+        return undefined;
     }
 
     alloc(size: number, kind?: RegionKind, perms?: RegionPerms, alignment?: number): number {
@@ -1339,8 +1375,12 @@ export class Process {
     applyOsEnvironment(): void {
         if (EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT) {
             this.environment.set("OS", "Windows_NT");
+            this.environment.set("APPDATA", specialFolderPath(CSIDL_APPDATA)!);
+            this.environment.set("LOCALAPPDATA", specialFolderPath(CSIDL_LOCAL_APPDATA)!);
         } else {
             this.environment.delete("OS");
+            this.environment.delete("APPDATA");
+            this.environment.delete("LOCALAPPDATA");
         }
     }
 

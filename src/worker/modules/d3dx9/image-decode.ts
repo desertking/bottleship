@@ -20,6 +20,7 @@ import {
     D3DFMT_BC4U,
     D3DFMT_BC5S,
     D3DFMT_BC5U,
+    D3DFMT_CxV8U8,
     D3DFMT_DXT1,
     D3DFMT_DXT2,
     D3DFMT_DXT3,
@@ -130,6 +131,7 @@ function ddsFourCCToD3DFormat(fourCC: number): number {
  * accepted when the shared format table knows it, so an unrecognised one stays a refusal
  * rather than becoming a wrong layout.
  */
+/** @transient(read-only lookup data) */
 const NUMERIC_FOURCC_FORMATS = new Set<number>([
     36,   // D3DFMT_A16B16G16R16
     110,  // D3DFMT_Q16W16V16U16
@@ -139,6 +141,7 @@ const NUMERIC_FOURCC_FORMATS = new Set<number>([
     114,  // D3DFMT_R32F
     115,  // D3DFMT_G32R32F
     116,  // D3DFMT_A32B32G32R32F
+    D3DFMT_CxV8U8,
 ]);
 
 function numericFourCCFormat(fourCC: number): number {
@@ -343,14 +346,15 @@ function decodeDDS(data: Uint8Array): { width: number; height: number; rgba: Uin
     if (dataOffset >= data.length) return null;
 
     if ((pfFlags & DDPF_FOURCC) !== 0) {
-        let format = ddsFourCCToD3DFormat(fourCC);
+        let format = fourCC === D3DFMT_CxV8U8 ? D3DFMT_CxV8U8 : ddsFourCCToD3DFormat(fourCC);
         if (fourCC === FOURCC_DX10) {
             if (data.length < 148) return null;
             const dxgiFormat = readU32LE(data, 128);
             format = dxgiFormatToD3DFormat(dxgiFormat);
             dataOffset = 148;
         }
-        if (!format) return null;
+        if (!format || width > MAX_DDS_EXTENT || height > MAX_DDS_EXTENT) return null;
+        if (format === D3DFMT_CxV8U8 && dataOffset + width * height * 2 > data.length) return null;
         if (dataOffset >= data.length) return null;
         return {
             width,
@@ -618,7 +622,7 @@ export async function decodeImageBytes(data: Uint8Array): Promise<DecodedImage |
     }
 }
 
-export async function loadImageFromVfs(path: string): Promise<DecodedImage | null> {
+export async function loadImageBytesFromVfs(path: string): Promise<Uint8Array | null> {
     const vfs = System.getInstance().fileSystem;
     const normalized = path.replace(/\\/g, '/');
     const fh = await vfs.open(normalized, 0x80000000, 3);
@@ -628,6 +632,10 @@ export async function loadImageFromVfs(path: string): Promise<DecodedImage | nul
     }
     const size = vfs.getFileSize(normalized);
     if (size <= 0) return null;
-    const data = await vfs.read(fh, size);
-    return decodeImageBytes(data);
+    return vfs.read(fh, size);
+}
+
+export async function loadImageFromVfs(path: string): Promise<DecodedImage | null> {
+    const data = await loadImageBytesFromVfs(path);
+    return data ? decodeImageBytes(data) : null;
 }

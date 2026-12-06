@@ -1,0 +1,475 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 3c9dfc8..0e1aabb 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -26,6 +26,7 @@ const FLAG_NO_SMC_CHECKS: u32 = 2;
+ const FLAG_X64: u32 = 4;
+ const FLAG_MEM64: u32 = 8;
+ const FLAG_MEM_TRAPS: u32 = 16;
++const FLAG_SMC_DEOPT: u32 = 1 << 10;
+ 
+ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     let mut cfg = cfg;
+@@ -36,6 +37,8 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
+     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
+     cfg.lift.smc_checks = sc;
+     cfg.codegen.smc_checks = sc;
++    cfg.lift.smc_deopt = flags & FLAG_SMC_DEOPT != 0;
++    cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
+     let mode = if flags & FLAG_X64 != 0 {
+         wwt::ir::Mode::X64
+     } else {
+diff --git a/crates/wwt/src/abi.rs b/crates/wwt/src/abi.rs
+index 528d62f..0aeca3e 100644
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -188,6 +188,10 @@ pub mod fault {
+     /// Not a Windows code: a general protection fault (far transfers and
+     /// selector loads); the host raises ACCESS_VIOLATION [0, 0xffffffff].
+     pub const GENERAL_PROTECTION: u32 = 0xE057_0005;
++    /// Check a guest write range against installed translation inputs.
++    pub const SMC_CHECK: u32 = 0xE057_0009;
++    /// Leave the generated call stack and dispatch the next guest instruction.
++    pub const SMC_RESUME: u32 = 0xE057_0008;
+ }
+ 
+ /// Flags of an access in `TRAPS_SECTION`. With `OPERAND`, the x86
+@@ -401,6 +405,8 @@ pub fn abi_json() -> String {
+         ("ACCESS_VIOLATION_WRITE", fault::ACCESS_VIOLATION_WRITE),
+         ("ACCESS_VIOLATION_EXECUTE", fault::ACCESS_VIOLATION_EXECUTE),
+         ("GENERAL_PROTECTION", fault::GENERAL_PROTECTION),
++        ("SMC_CHECK", fault::SMC_CHECK),
++        ("SMC_RESUME", fault::SMC_RESUME),
+     ]
+     .into_iter()
+     .collect();
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index ab28c29..68e3e49 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -36,6 +36,7 @@ pub struct CodegenConfig {
+     /// instruction, with the registers as last written back.
+     pub mem_traps: bool,
+     pub smc_checks: bool,
++    pub smc_deopt: bool,
+     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
+     /// memory are zero-extended; with a 32-bit memory, x86-64 addresses are
+     /// checked against the guest limit and wrapped.
+@@ -62,6 +63,7 @@ impl Default for CodegenConfig {
+             mem_checks: true,
+             mem_traps: false,
+             smc_checks: true,
++            smc_deopt: false,
+             mem64: false,
+             guest_limit: None,
+             osr: true,
+@@ -153,6 +155,7 @@ pub struct ModuleGen<'a> {
+     /// The x86 code, to describe trapping accesses' memory operands in
+     /// `wwt.traps`.
+     code: Option<&'a dyn CodeSource>,
++    smc_ranges: Option<Vec<u8>>,
+ }
+ 
+ impl<'a> ModuleGen<'a> {
+@@ -198,6 +201,7 @@ impl<'a> ModuleGen<'a> {
+             natives,
+             names: HashMap::new(),
+             code: None,
++            smc_ranges: None,
+         }
+     }
+ 
+@@ -207,6 +211,11 @@ impl<'a> ModuleGen<'a> {
+         self
+     }
+ 
++    pub fn with_smc_ranges(mut self, ranges: Vec<u8>) -> Self {
++        self.smc_ranges = Some(ranges);
++        self
++    }
++
+     /// Sets whether code addresses are 64-bit (by default, whether the
+     /// first function is x86-64 code on a 64-bit memory).
+     pub fn with_code64(mut self, code64: bool) -> Self {
+@@ -517,6 +526,12 @@ impl<'a> ModuleGen<'a> {
+                 map.extend_from_slice(&(f.entry as u32).to_le_bytes());
+             }
+         }
++        if let Some(ranges) = self.smc_ranges.take() {
++            module.section(&CustomSection {
++                name: Cow::Borrowed("wwt.smc_ranges"),
++                data: Cow::Owned(ranges),
++            });
++        }
+         module.section(&CustomSection {
+             name: Cow::Borrowed(if self.code64 {
+                 abi::FUNCS64_SECTION
+@@ -591,6 +606,9 @@ impl<'a> ModuleGen<'a> {
+         };
+         let a = opt::analyze(f);
+         let mut g = FnGen::new(self, f, &a);
++        if self.cfg.smc_deopt && self.cfg.smc_checks && f.mode == Mode::X86 && !self.cfg.mem64 {
++            g.smc_pending = Some(g.new_local(ValType::I32));
++        }
+         g.lifted = lifted;
+         g.preempt = preempt;
+         g.osr_reentry = osr_reentry;
+@@ -733,6 +751,7 @@ struct FnGen<'g, 'a> {
+     /// `opt::preempt_points` of the lifted function, and whether it was
+     /// irreducible: where its back edges' state survived the optimizer.
+     preempt: Vec<bool>,
++    smc_pending: Option<u32>,
+     osr_reentry: Option<crate::osr::Reentry>,
+     irreducible: bool,
+     emitted: Vec<bool>,
+@@ -798,6 +817,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             label_local: 0,
+             lifted: n,
+             preempt: vec![],
++            smc_pending: None,
+             osr_reentry: None,
+             irreducible: false,
+             emitted: vec![false; n],
+@@ -2243,6 +2263,48 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.emit(W::End);
+     }
+ 
++    /// Notify the host only for a store that touches a page with code.
++    fn check_smc_store(&mut self, addr: V, mem: &Mem) {
++        let Some(pending) = self.smc_pending else { return };
++        if mem.space == Space::Native {
++            return;
++        }
++        self.code_writable();
++        self.emit(W::If(BlockType::Empty));
++        let at = self.tmp_i32b;
++        let addr = self.addr_local(addr);
++        self.emit(W::LocalGet(addr));
++        if mem.offset != 0 {
++            self.emit(W::I32Const(mem.offset as i32));
++            self.emit(W::I32Add);
++        }
++        self.emit(W::LocalSet(at));
++        self.store_map_byte(at);
++        self.emit(W::I32Const(store_map::CODE as i32));
++        self.emit(W::I32And);
++        if mem.size > 1 {
++            self.emit(W::LocalGet(at));
++            self.emit(W::I32Const(mem.size as i32 - 1));
++            self.emit(W::I32Add);
++            self.emit(W::LocalSet(self.tmp_i32));
++            self.store_map_byte(self.tmp_i32);
++            self.emit(W::I32Const(store_map::CODE as i32));
++            self.emit(W::I32And);
++            self.emit(W::I32Or);
++        }
++        self.emit(W::If(BlockType::Empty));
++        self.emit(W::LocalGet(pending));
++        self.emit(W::LocalGet(0));
++        self.emit(W::I32Const(fault::SMC_CHECK as i32));
++        self.emit(W::LocalGet(at));
++        self.emit(W::I32Const(mem.size as i32));
++        self.emit(W::Call(F_FAULT));
++        self.emit(W::I32Or);
++        self.emit(W::LocalSet(pending));
++        self.emit(W::End);
++        self.emit(W::End);
++    }
++
+     /// Pushes `cpu.CODE_WRITABLE`.
+     fn code_writable(&mut self) {
+         self.emit(W::LocalGet(0));
+@@ -2381,7 +2443,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             Op::Store { addr, val, mem }
+                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
+             {
+-                self.check_store(*addr, mem.offset, true, dirty, inst.eip);
++                if self.smc_pending.is_some() {
++                    self.check_smc_store(*addr, mem);
++                } else {
++                    self.check_store(*addr, mem.offset, true, dirty, inst.eip);
++                }
+                 let la = self.addr_local(*addr);
+                 self.trap_addr(la, mem.offset);
+                 self.get(*val);
+@@ -2392,12 +2458,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             Op::Store { addr, val, mem } => {
+                 if mem.space == Space::Guest {
+                     let covered = self.check_covered(*addr, mem.offset);
+-                    self.check_store(*addr, mem.offset, covered, dirty, inst.eip);
++                    if self.smc_pending.is_some() {
++                        if !covered && self.m.cfg.mem_checks {
++                            self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
++                        }
++                    } else {
++                        self.check_store(*addr, mem.offset, covered, dirty, inst.eip);
++                    }
+                     if self.m.cfg.mem_checks {
+                         self.checked(*addr, mem.offset);
+                     }
+                 }
+                 let la = self.addr_local(*addr);
++                self.check_smc_store(*addr, mem);
+                 let vty = self.f.ty(*val);
+                 if mem.atomic && mem.size > 1 {
+                     self.misaligned(la, mem.offset, mem.size);
+@@ -2421,6 +2494,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 if mem.space == Space::Guest && self.m.cfg.mem_checks {
+                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
+                 }
++                self.check_smc_store(*addr, mem);
+                 let mut la = self.addr_local(*addr);
+                 // The result may take over the address's local (the address
+                 // dies here), but the code-write check below still needs the
+@@ -2478,7 +2552,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.emit(rmw_instr(*op, mem, wide));
+                     self.emit(W::End);
+                 }
+-                if mem.space == Space::Guest && self.m.cfg.smc_checks {
++                if mem.space == Space::Guest && self.m.cfg.smc_checks && self.smc_pending.is_none() {
+                     if let Some(d) = inst.dst {
+                         self.set(d);
+                     } else {
+@@ -2502,6 +2576,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 }
+                 let la = self.addr_local(*addr);
+                 let ty = ty.unwrap_or(Ty::I32);
++                self.check_smc_store(*addr, mem);
+                 let (tmp, eq) = if ty == Ty::I64 {
+                     (self.tmp_i64, W::I64Eq)
+                 } else {
+@@ -2602,6 +2677,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.emit(vec_instr(op));
+                 }
+             }
++            Op::SmcBarrier(next) => {
++                let pending = self.smc_pending.expect("SMC barrier without write checks");
++                self.emit(W::LocalGet(pending));
++                self.emit(W::If(BlockType::Empty));
++                self.sync(dirty);
++                self.emit(W::LocalGet(0));
++                self.emit(W::I32Const(fault::SMC_RESUME as i32));
++                self.get_code(*next);
++                self.emit(W::I32Const(0));
++                self.emit(W::Call(F_FAULT));
++                self.emit(W::Return);
++                self.emit(W::End);
++            }
+             Op::FaultIf { cond, code, info } => {
+                 self.get(*cond);
+                 self.emit(W::If(BlockType::Empty));
+@@ -2761,6 +2849,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
+ 
+     /// Notifies the host for each code page in [addr, addr+len).
+     fn check_code_write_range(&mut self, addr: V, len: V) {
++        if let Some(pending) = self.smc_pending {
++            self.code_writable();
++            self.emit(W::If(BlockType::Empty));
++            self.emit(W::LocalGet(pending));
++            self.emit(W::LocalGet(0));
++            self.emit(W::I32Const(fault::SMC_CHECK as i32));
++            self.get_ma(addr);
++            self.get_ma(len);
++            self.emit(W::Call(F_FAULT));
++            self.emit(W::I32Or);
++            self.emit(W::LocalSet(pending));
++            self.emit(W::End);
++            return;
++        }
+         // if (code_writable) for (p = addr & ~0xfff; p < addr + len; p += 0x1000) check(p)
+         self.code_writable();
+         self.emit(W::If(BlockType::Empty));
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index ad66991..d5fd747 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -761,6 +761,8 @@ pub enum Op {
+     },
+     /// A 128-bit vector operation.
+     Vec(VecOp, Vec<V>),
++    /// Resume through a fresh dispatcher entry if the preceding instruction dirtied code.
++    SmcBarrier(V),
+     /// Raises a fault when `cond` is non-zero, after writing back registers.
+     FaultIf {
+         cond: V,
+@@ -774,7 +776,7 @@ impl Op {
+     pub fn uses(&self) -> Vec<V> {
+         match self {
+             Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
+-            Op::Copy(a) | Op::Un(_, a) => vec![*a],
++            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![*a],
+             Op::Bin(_, a, b) => vec![*a, *b],
+             Op::Select { cond, t, f } => vec![*cond, *t, *f],
+             Op::Load { addr, .. } => vec![*addr],
+@@ -798,7 +800,7 @@ impl Op {
+     pub fn uses_mut(&mut self) -> Vec<&mut V> {
+         match self {
+             Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
+-            Op::Copy(a) | Op::Un(_, a) => vec![a],
++            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![a],
+             Op::Bin(_, a, b) => vec![a, b],
+             Op::Select { cond, t, f } => vec![cond, t, f],
+             Op::Load { addr, .. } => vec![addr],
+@@ -827,6 +829,7 @@ impl Op {
+             | Op::AtomicCmpxchg { .. }
+             | Op::MemCopy { .. }
+             | Op::MemFill { .. }
++            | Op::SmcBarrier(_)
+             | Op::FaultIf { .. } => true,
+             // Checked guest loads can fault; atomic loads order memory.
+             Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,
+@@ -838,7 +841,7 @@ impl Op {
+     /// Operations that may raise a guest fault.
+     pub fn may_fault(&self) -> bool {
+         match self {
+-            Op::FaultIf { .. } => true,
++            Op::FaultIf { .. } | Op::SmcBarrier(_) => true,
+             Op::Load { mem, .. }
+             | Op::Store { mem, .. }
+             | Op::AtomicRmw { mem, .. }
+@@ -1334,6 +1337,7 @@ impl fmt::Display for Op {
+                 }
+                 write!(f, ")")
+             }
++            Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
+             Op::FaultIf { cond, code, info } => {
+                 write!(
+                     f,
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 1a1e8ae..590345d 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -60,6 +60,7 @@ pub struct LiftConfig {
+     pub mem_checks: bool,
+     /// Emit code-page checks on stores that might modify translated code.
+     pub smc_checks: bool,
++    pub smc_deopt: bool,
+     /// Make every guest memory access atomic (strict memory ordering).
+     pub strict_ordering: bool,
+     /// Upper bound on x86 basic blocks per function before splitting.
+@@ -81,6 +82,7 @@ impl Default for LiftConfig {
+         LiftConfig {
+             mem_checks: true,
+             smc_checks: true,
++            smc_deopt: false,
+             strict_ordering: false,
+             max_blocks: 4000,
+             mode: Mode::X86,
+@@ -1131,10 +1133,26 @@ impl<'a> Lifter<'a> {
+             if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp) {
+                 self.fpu_int64 = [None; 8];
+             }
++            let before = self.cur as usize;
++            let before_ops = self.f.blocks[before].insts.len();
++            let before_blocks = self.f.blocks.len();
+             if !self.lift_inst(i) {
+-                // The instruction ended the block (control flow or fault).
+                 return;
+             }
++            if self.smc_deopt() {
++                let writes = |inst: &Inst| match inst.op {
++                    Op::Store { mem, .. } | Op::AtomicRmw { mem, .. }
++                    | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
++                    Op::MemCopy { .. } | Op::MemFill { .. } => true,
++                    _ => false,
++                };
++                if self.f.blocks[before].insts[before_ops..].iter().any(writes)
++                    || self.f.blocks[before_blocks..].iter().any(|block| block.insts.iter().any(writes))
++                {
++                    let resume = self.ac(i.next_ip());
++                    self.effect(Op::SmcBarrier(resume));
++                }
++            }
+         }
+         match fall {
+             Some(n) => {
+@@ -1151,6 +1169,10 @@ impl<'a> Lifter<'a> {
+         }
+     }
+ 
++    fn smc_deopt(&self) -> bool {
++        self.cfg.smc_deopt && self.cfg.smc_checks && !self.x64() && !self.f.mem64
++    }
++
+     /// Lifts one instruction. Returns false when it terminated the block.
+     fn lift_inst(&mut self, i: &Instruction) -> bool {
+         use Mnemonic as M;
+@@ -3553,6 +3575,10 @@ impl<'a> Lifter<'a> {
+                 let t = branch_target(i, 0).unwrap();
+                 let r = self.ac(ret);
+                 self.push_val(r, ws);
++                if self.smc_deopt() {
++                    let resume = self.ac(t);
++                    self.effect(Op::SmcBarrier(resume));
++                }
+                 if t == ret {
+                     // get-PC idiom.
+                     let b = self.target_block(ret);
+@@ -3572,6 +3598,9 @@ impl<'a> Lifter<'a> {
+                 let target = self.read_op(i, 0);
+                 let r = self.ac(ret);
+                 self.push_val(r, ws);
++                if self.smc_deopt() {
++                    self.effect(Op::SmcBarrier(target));
++                }
+                 let cont = self.target_block(ret);
+                 self.terminate(Term::Call {
+                     target: CallTarget::Indirect(target),
+diff --git a/crates/wwt/src/opt.rs b/crates/wwt/src/opt.rs
+index 809c678..271ce39 100644
+--- a/crates/wwt/src/opt.rs
++++ b/crates/wwt/src/opt.rs
+@@ -834,7 +834,7 @@ fn block_live_in(
+             }
+         }
+         if inst.op.may_fault() {
+-            add_mask(&mut live, trace[k] & FAULT_SYNC);
++            add_mask(&mut live, trace[k] & if matches!(inst.op, Op::SmcBarrier(_)) { ALL_STATE } else { FAULT_SYNC });
+         }
+     }
+     live
+@@ -901,7 +901,7 @@ pub fn dce(f: &mut Function) -> usize {
+                     }
+                 }
+                 if inst.op.may_fault() {
+-                    add_mask(&mut live_g, trace[k] & FAULT_SYNC);
++                    add_mask(&mut live_g, trace[k] & if matches!(inst.op, Op::SmcBarrier(_)) { ALL_STATE } else { FAULT_SYNC });
+                 }
+             }
+             if round > 0 {
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index f077272..05a5fa9 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -612,6 +612,31 @@ fn translate_discovered_reporting(
+         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
+         .with_names(names)
+         .with_code(src);
++    let mut sources = Vec::new();
++    if cfg.codegen.smc_deopt && cfg.mode() == Mode::X86 {
++        let mut ranges: Vec<(u32, u32)> = d.insts.values()
++            .map(|inst| (inst.ip() as u32, inst.next_ip() as u32))
++            .chain(d.jump_tables.values().map(|table| {
++                let base = table.base as u32;
++                (base, base + table.targets.len() as u32 * table.entry_size)
++            }))
++            .collect();
++        // Merge adjacent decoded instructions and inline jump tables.
++        ranges.sort_unstable();
++        let mut merged: Vec<(u32, u32)> = Vec::new();
++        for (start, end) in ranges {
++            if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
++                last.1 = last.1.max(end);
++            } else {
++                merged.push((start, end));
++            }
++        }
++        for (start, end) in merged {
++            sources.extend(start.to_le_bytes());
++            sources.extend(end.to_le_bytes());
++        }
++    }
++    let gen = if cfg.codegen.smc_deopt { gen.with_smc_ranges(sources) } else { gen };
+     let wasm = if let Some(progress) = progress {
+         progress(PePhase::Emit, 0, total);
+         gen.build_reporting(&funcs, &meta_json, Some(&mut |n| progress(PePhase::Emit, n, total)))

@@ -1,5 +1,5 @@
 import { encodeValue, type SaveValue } from './value-codec';
-import type { ParticipantSchema } from './container';
+import { setMigrationCheck, type ParticipantSchema } from './container';
 import type { ParticipantId } from './participant-ids';
 
 export interface CpuOverride {
@@ -30,7 +30,7 @@ export interface RestoreContext {
 export type FieldPolicy = 'save' | 'derive' | 'host' | 'transient';
 
 interface ParticipantMigration {
-    readonly schemaHash: string;
+    readonly schemaHash: string | readonly string[];
     migrate(state: SaveValue): SaveValue;
 }
 
@@ -40,7 +40,7 @@ export interface Participant {
     readonly order?: number;
     readonly covers?: readonly string[];
     readonly schema?: SaveValue;
-    readonly migrations?: Readonly<Record<number, ParticipantMigration>>;
+    readonly migrations?: Readonly<Record<number, ParticipantMigration | ((state: SaveValue) => SaveValue)>>;
     prepare?(): Promise<void>;
     verify?(state: SaveValue, blob: (hash: string) => Uint8Array): void | Promise<void>;
     capture(ctx: CaptureContext): SaveValue;
@@ -115,6 +115,31 @@ export class ParticipantRegistry {
         };
     }
 
+    private acceptsMigrationHash(migration: ParticipantMigration, hash: string): boolean {
+        return typeof migration.schemaHash === "string" ? migration.schemaHash === hash : migration.schemaHash.includes(hash);
+    }
+
+    canMigrate(id: string, from: number, to: number, savedHash?: string): boolean {
+        const p = this.list.find(x => x.id === id);
+        if (!p || p.version !== to || from >= to) return false;
+        const first = p.migrations?.[from];
+        if (savedHash !== undefined && first && typeof first !== "function" && !this.acceptsMigrationHash(first, savedHash)) return false;
+        for (let v = from; v < to; v++) if (!p.migrations?.[v]) return false;
+        return true;
+    }
+
+    migrate(id: string, from: number, state: SaveValue): SaveValue {
+        const p = this.list.find(x => x.id === id);
+        if (!p) throw new Error(`savestate: no participant ${id} to migrate`);
+        let out = state;
+        for (let v = from; v < p.version; v++) {
+            const step = p.migrations?.[v];
+            if (!step) throw new Error(`savestate: participant ${id} has no migration from v${v}`);
+            out = typeof step === "function" ? step(out) : step.migrate(out);
+        }
+        return out;
+    }
+
     all(): readonly Participant[] {
         return [...this.list].sort((a, b) => (a.order ?? 50) - (b.order ?? 50));
     }
@@ -137,7 +162,7 @@ export class ParticipantRegistry {
     migrationFor(id: string, saved: ParticipantSchema): ParticipantMigration | undefined {
         const p = this.list.find(p => p.id === id);
         const migration = p && saved.version < p.version ? p.migrations?.[saved.version] : undefined;
-        return migration?.schemaHash === saved.schemaHash ? migration : undefined;
+        return typeof migration === 'object' && this.acceptsMigrationHash(migration, saved.schemaHash) ? migration : undefined;
     }
 
     schemas(): Record<string, ParticipantSchema> {
@@ -149,3 +174,4 @@ export class ParticipantRegistry {
 
 /** @transient(behaviour, not data: owners add their participant when they are created) */
 export const savestateParticipants = new ParticipantRegistry();
+setMigrationCheck((name, from, to, hash) => savestateParticipants.canMigrate(name, from, to, hash));

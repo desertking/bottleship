@@ -26,7 +26,7 @@ export interface TimerEntry {
 
 /** Minimum timer resolution — prevents timer storms */
 const COALESCE_MS = 1;
-const TIMER_KIND_COUNT = TimerKind.MIDI_SYNTH + 1;
+const TIMER_KIND_COUNT = TimerKind.AUDIO_RENDER + 1;
 
 export const TIMER_PHASE_EVERY = 0;
 export const TIMER_PHASE_DUE = 1;
@@ -99,8 +99,13 @@ export class TimerWheel {
     /**
      * Add a timer. Returns timer ID for cancellation.
      */
-    add(delayMs: number, periodic: boolean, kind: TimerKind, owner: number, nowMs: number, arg = 0): number {
-        const clamped = this.clampDelay(delayMs, kind);
+    add(
+        delayMs: number, periodic: boolean, kind: TimerKind, owner: number, nowMs: number, arg = 0,
+        minimumDelayMs?: number,
+    ): number {
+        const clamped = minimumDelayMs === undefined
+            ? this.clampDelay(delayMs, kind)
+            : Math.max(delayMs, minimumDelayMs);
         const id = this.nextId++;
         const entry: TimerEntry = {
             id,
@@ -172,6 +177,7 @@ export class TimerWheel {
 
             if (top.fireAt > nowMs) break;
 
+            const deadline = top.fireAt;
             this._heapPop();
             fired++;
             this._firedByKind[top.kind] = (this._firedByKind[top.kind] ?? 0) + 1;
@@ -196,7 +202,17 @@ export class TimerWheel {
 
             // Re-add periodic timers
             if (top.intervalMs > 0 && !top.cancelled) {
-                top.fireAt = nowMs + top.intervalMs;
+                if (top.kind === TimerKind.MSS_TIMER) {
+                    // Miles keeps the excess time beyond a due tick. Keep that phase
+                    // between polls and coalesce missed ticks while the pump is busy.
+                    if (top.fireAt === deadline) {
+                        const periods = Math.floor((nowMs - deadline) / top.intervalMs) + 1;
+                        top.fireAt = deadline + periods * top.intervalMs;
+                        if (top.fireAt <= nowMs) top.fireAt += top.intervalMs;
+                    }
+                } else {
+                    top.fireAt = nowMs + top.intervalMs;
+                }
                 this.entries.set(top.id, top);
                 this._heapPush(top);
             } else {

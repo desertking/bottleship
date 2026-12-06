@@ -73,6 +73,7 @@ describe('D3D8 CPU-written backbuffer presentation', () => {
         const result = await presentCpuFrame(false);
         expect(result.displayed).toBe(0x112233ff);
         expect(result.uploads).toBe(0);
+        expect(result.events).toEqual(['display', 'submit']);
     });
     test('reads the texture view after synchronization has supplied it', async () => {
         const result = await presentCpuFrame(true, false);
@@ -83,5 +84,6 @@ describe('D3D8 CPU-written backbuffer presentation', () => {
         const result = await presentCpuFrame(true, true, 2);
         expect(result.displayed).toBe(0xaabbccff);
         expect(result.uploads).toBe(1);
+        expect(result.events).toEqual(['sync', 'display', 'submit', 'display', 'submit']);
     });
 });

@@ -68,15 +68,16 @@ export interface FvfLayout {
  *  XYZBn carries n blend weights after the xyz triple; the last one may be packed as
  *  UBYTE4/D3DCOLOR instead of a float (D3DFVF_LASTBETA_*), which costs the same 4 bytes. */
 function fvfPositionBytes(fvf: number): number {
-    switch (fvf & 0x000e) {
-        case 0x0002: return (fvf & 0x4000) ? 16 : 12; // XYZ / XYZW
+    switch (fvf & 0x400e) {
+        case 0x0002: return 12;                       // XYZ
+        case 0x4002: return 16;                       // XYZW
         case 0x0004: return 16;                        // XYZRHW
         case 0x0006: return 16;                        // XYZB1
         case 0x0008: return 20;                        // XYZB2
         case 0x000a: return 24;                        // XYZB3
         case 0x000c: return 28;                        // XYZB4
         case 0x000e: return 32;                        // XYZB5
-        default: return 12;
+        default: return 0;
     }
 }
 
@@ -102,6 +103,17 @@ function fvfBetaCount(fvf: number): number {
     }
 }
 
+export function fvfVertexSize(fvf: number): number {
+    let size = fvfPositionBytes(fvf);
+    if (fvf & D3DFVF_NORMAL) size += 12;
+    if (fvf & D3DFVF_PSIZE) size += 4;
+    if (fvf & D3DFVF_DIFFUSE) size += 4;
+    if (fvf & D3DFVF_SPECULAR) size += 4;
+    const texCount = (fvf & D3DFVF_TEXCOUNT_MASK) >>> D3DFVF_TEXCOUNT_SHIFT;
+    for (let i = 0; i < texCount; i++) size += fvfTexCoordFloats(fvf, i) * 4;
+    return size;
+}
+
 export function parseFvf(fvf: number): FvfLayout {
     // XYZB1..XYZB5 share the XYZRHW bit numerically (0x0006, 0x0008, ...), so a
     // bit-test misclassifies every weighted FVF as pre-transformed. Compare the position
@@ -118,7 +130,7 @@ export function parseFvf(fvf: number): FvfLayout {
     const texOffs = new Array<number>(8).fill(0);
 
     let loc = 0, off = 0;
-    const posLoc = loc++; const posOff = off; off += fvfPositionBytes(fvf);
+    const posLoc = loc++; const posOff = off; off += fvfPositionBytes(fvf) || 12;
     let normalLoc = -1, normalOff = 0;
     if (hasNormal) { normalLoc = loc++; normalOff = off; off += 12; }
     let psizeLoc = -1, psizeOff = 0;

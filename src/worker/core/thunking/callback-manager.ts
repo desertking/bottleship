@@ -23,6 +23,8 @@ import { CALLBACK_STUB_SIZE, DEFAULT_STUBS_PER_CLEANUP } from './thunk-constants
 import { CallbackError, ERROR_INVALID_PARAMETER, ERROR_INSUFFICIENT_BUFFER } from './thunk-errors';
 import { MEM_THUNK_CODE_BASE, MEM_THUNK_CODE_SIZE } from '../cpu/emulator-config';
 
+import { callbackResumeFor, dispatchFrameSavestates, type CallbackResume } from './callback-resume';
+
 export interface CallbackInvocation {
     id: number;
     callbackAddress: number;
@@ -48,6 +50,7 @@ export interface CallbackInvocation {
     /** Return EIP was synthesized (e.g. winmm timer thread → spin loop); callerRet check skipped. */
     syntheticReturnEip?: boolean;
     /** Complete only the currently executing API thunk, preserving any outer callback frame. */
+    resume?: CallbackResume;
     directThunkReturn?: {
         returnAddr: number;
         postEsp: number;
@@ -55,6 +58,24 @@ export interface CallbackInvocation {
         cancel?: () => void;
         complete?: (callbackReturnValue: number) => number | null;
     };
+}
+
+export interface InFlightFrame {
+    slot: number; frameId: number; threadId: number; espEntry: number; returnAddr: number; thunkCleanup: number;
+    expectedPostEsp: number; callbackId: number; source: string; calleeSaved: number[]; calleeSavedValid: number;
+}
+
+export interface InFlightCallback {
+    stubId: number; id: number; callbackAddress: number; args: number[]; source: string; callerCleanup: number;
+    isCdecl: boolean; thunkContext: { esp: number; returnAddr: number; stackCleanup: number } | null;
+    espBeforeInvoke: number | null; frameId: number; ownerThreadId: number; syntheticReturnEip: boolean; resume: CallbackResume;
+}
+
+export interface InFlightState {
+    frames: InFlightFrame[];
+    stack: number[];
+    frameWriteIdx: number;
+    callbacks: InFlightCallback[];
 }
 
 export interface CallbackReturnStub {
@@ -234,6 +255,10 @@ export class CallbackManager {
     private lastInvokeForensics: CallbackForensicRecord | null = null;
     private lastReturnForensics: CallbackForensicRecord | null = null;
     private lastWinMmForensicLogMs = 0;
+
+    bindEmulator(v86: unknown): void {
+        this.v86 = v86;
+    }
 
     constructor(v86: any, thunkGenerator: ThunkGenerator, getMemory: () => Uint8Array) {
         this.v86 = v86;
@@ -875,7 +900,7 @@ export class CallbackManager {
     }
 
     captureState(): { nextCallbackId: number; nextFrameId: number; stubs: number[][] } {
-        if (this.pendingCallbacks.size > 0 || this.frameStackDepth > 0) throw new Error('callbacks: a guest callback is in flight');
+        if ((this.pendingCallbacks.size > 0 || this.frameStackDepth > 0) && !(dispatchFrameSavestates() && this.inFlightRefusal() === null)) throw new Error('callbacks: a guest callback is in flight');
         const stubs: number[][] = [];
         for (const st of this.stubsById.values()) stubs.push([st.address, st.callbackId, st.cleanup]);
         return { nextCallbackId: this.nextCallbackId, nextFrameId: this.nextFrameId, stubs };
@@ -892,6 +917,95 @@ export class CallbackManager {
             const list = this.stubsByCleanup.get(cleanup) ?? [];
             list.push(stub);
             this.stubsByCleanup.set(cleanup, list);
+        }
+    }
+
+    inFlightRefusal(): string | null {
+        if (this.deferredCompletions.size > 0 || this.deferredDispatches.size > 0) return 'a callback completion waits for its owner thread';
+        const framesWithCallback = new Set<number>();
+        for (const [stubId, cb] of this.pendingCallbacks) {
+            if (!cb.resume || !cb.completeThunk) return `callback ${cb.source ?? stubId} has no saved form`;
+            if (cb.enumerationState || cb.directThunkReturn) return `callback ${cb.source ?? stubId} is part of an enumeration or a direct return`;
+            const stub = this.stubsById.get(stubId);
+            if (!stub || !stub.inUse) return `callback ${cb.source ?? stubId} has no live return stub`;
+            if (cb.frameId === undefined || this.findFrameIndexById(cb.frameId) < 0) return `callback ${cb.source ?? stubId} has no suspended frame`;
+            framesWithCallback.add(cb.frameId >>> 0);
+        }
+        const onStack = new Set<number>();
+        for (let i = 0; i < this.frameStackDepth; i++) {
+            const slot = this.frameStack[i]!;
+            onStack.add(slot);
+            if (slot < 0 || this.frameActive[slot] !== 1) continue;
+            if (!framesWithCallback.has(this.frameIdRing[slot]! >>> 0)) return `frame ${frameLabel(this.frameSource[slot], this.frameIdRing[slot]! >>> 0)} has no callback in flight`;
+        }
+        for (let slot = 0; slot < SUSPENDED_FRAME_RING_SIZE; slot++) {
+            if (this.frameActive[slot] === 1 && !onStack.has(slot)) return 'a suspended frame is outside the frame stack';
+        }
+        return null;
+    }
+
+    captureInFlight(): InFlightState {
+        const refusal = this.inFlightRefusal();
+        if (refusal) throw new Error(`callbacks: ${refusal}`);
+        const frames: InFlightFrame[] = [];
+        for (let slot = 0; slot < SUSPENDED_FRAME_RING_SIZE; slot++) {
+            if (this.frameActive[slot] !== 1) continue;
+            frames.push({
+                slot, frameId: this.frameIdRing[slot]! >>> 0, threadId: this.frameThreadId[slot]! >>> 0, espEntry: this.frameEspEntry[slot]! >>> 0,
+                returnAddr: this.frameReturnAddr[slot]! >>> 0, thunkCleanup: this.frameThunkCleanup[slot]! >>> 0,
+                expectedPostEsp: this.frameExpectedPostEsp[slot]! >>> 0, callbackId: this.frameCallbackId[slot]! >>> 0,
+                source: this.frameSource[slot] ?? '', calleeSaved: [...this.frameCalleeSaved.subarray(slot * 4, slot * 4 + 4)],
+                calleeSavedValid: this.frameCalleeSavedValid[slot]!,
+            });
+        }
+        const callbacks: InFlightCallback[] = [...this.pendingCallbacks].map(([stubId, cb]) => ({
+            stubId, id: cb.id, callbackAddress: cb.callbackAddress >>> 0, args: cb.args.map(a => a >>> 0), source: cb.source ?? '',
+            callerCleanup: cb.callerCleanup, isCdecl: !!cb.isCdecl, thunkContext: cb.thunkContext ? { ...cb.thunkContext } : null,
+            espBeforeInvoke: cb.espBeforeInvoke ?? null, frameId: (cb.frameId ?? 0) >>> 0, ownerThreadId: (cb.ownerThreadId ?? 0) >>> 0,
+            syntheticReturnEip: !!cb.syntheticReturnEip, resume: { kind: cb.resume!.kind, data: { ...cb.resume!.data } },
+        }));
+        return { frames, stack: [...this.frameStack.subarray(0, this.frameStackDepth)], frameWriteIdx: this.frameWriteIdx, callbacks };
+    }
+
+    restoreInFlight(s: InFlightState): void {
+        if (this.pendingCallbacks.size > 0 || this.frameStackDepth > 0) throw new Error('callbacks: in-flight callbacks load only into a fresh worker');
+        const completions = s.callbacks.map(cb => {
+            const complete = callbackResumeFor(cb.resume);
+            if (!complete) throw new Error(`callbacks: no handler for the saved callback kind ${cb.resume.kind}`);
+            const stub = this.stubsById.get(cb.stubId);
+            if (!stub) throw new Error(`callbacks: return stub 0x${cb.stubId.toString(16)} is unknown`);
+            return { cb, complete, stub };
+        });
+        for (const f of s.frames) {
+            const slot = f.slot;
+            this.frameActive[slot] = 1;
+            this.frameIdRing[slot] = f.frameId;
+            this.frameThreadId[slot] = f.threadId;
+            this.frameEspEntry[slot] = f.espEntry;
+            this.frameReturnAddr[slot] = f.returnAddr;
+            this.frameThunkCleanup[slot] = f.thunkCleanup;
+            this.frameExpectedPostEsp[slot] = f.expectedPostEsp;
+            this.frameCallbackId[slot] = f.callbackId;
+            this.frameSource[slot] = f.source;
+            this.frameCalleeSaved.set(f.calleeSaved, slot * 4);
+            this.frameCalleeSavedValid[slot] = f.calleeSavedValid;
+        }
+        this.frameStack.fill(-1);
+        s.stack.forEach((slot, i) => { this.frameStack[i] = slot; });
+        this.frameStackDepth = s.stack.length;
+        this.frameWriteIdx = s.frameWriteIdx;
+        for (const { cb, complete, stub } of completions) {
+            stub.inUse = true;
+            const invocation: CallbackInvocation = {
+                id: cb.id, callbackAddress: cb.callbackAddress, args: [...cb.args], source: cb.source, callerCleanup: cb.callerCleanup,
+                resolve: () => { }, reject: () => { }, isCdecl: cb.isCdecl, completeThunk: complete,
+                ownerThreadId: cb.ownerThreadId, syntheticReturnEip: cb.syntheticReturnEip, frameId: cb.frameId,
+                resume: { kind: cb.resume.kind, data: { ...cb.resume.data } },
+                ...(cb.thunkContext ? { thunkContext: { ...cb.thunkContext } } : {}),
+                ...(cb.espBeforeInvoke !== null ? { espBeforeInvoke: cb.espBeforeInvoke } : {}),
+            };
+            this.pendingCallbacks.set(cb.stubId, invocation);
+            this.trackPendingCallback(cb.stubId, cb.ownerThreadId, cb.frameId, cb.source);
         }
     }
 

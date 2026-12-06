@@ -48,6 +48,14 @@ import { readD3D9GuidKey } from './object-contracts';
 import { notifyDeviceSubmission } from './query';
 
 const D3D_OK = 0;
+const FULL_BACK_BUFFER_PRESENT: PresentRequest9 = {
+    sourceRect: null,
+    destRect: null,
+    destWindow: 0,
+    dirtyRegion: 0,
+    flags: 0,
+    dirtyRects: null,
+};
 const E_NOINTERFACE = 0x80004002;
 const E_POINTER = 0x80004003;
 const D3DBACKBUFFER_TYPE_MONO = 0;
@@ -476,6 +484,11 @@ export function recordDevicePresent(
     dirtyRegion: number,
     flags: number,
 ): number {
+    if ((sourcePtr | destPtr | destWindow | dirtyRegion | flags) === 0) {
+        const record = getDeviceSwapChain(devicePtr, 0);
+        return record ? record.presentation.present(0, FULL_BACK_BUFFER_PRESENT) : D3DERR_INVALIDCALL;
+    }
+
     const prepared = prepareDevicePresent(
         devicePtr, memory, sourcePtr, destPtr, destWindow, dirtyRegion, flags,
     );
@@ -493,6 +506,12 @@ export function validateDevicePresent(
     dirtyRegion: number,
     flags: number,
 ): number {
+    // A full-buffer Present has no guest structures to decode. The backend still
+    // checks device loss, and history is recorded only after a successful submit.
+    if ((sourcePtr | destPtr | dirtyRegion) === 0) {
+        return getDeviceSwapChain(devicePtr, 0) ? D3D_OK : D3DERR_INVALIDCALL;
+    }
+
     return prepareDevicePresent(
         devicePtr, memory, sourcePtr, destPtr, destWindow, dirtyRegion, flags,
     ) ? D3D_OK : D3DERR_INVALIDCALL;

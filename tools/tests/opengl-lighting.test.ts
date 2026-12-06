@@ -181,7 +181,7 @@ describe("fixed lighting equations and invariants",()=>{
         const gl={...createImmediateExports(f.ctx),...createListExports(f.ctx)};
         (f.ctx.process as unknown as {getModule:()=>unknown}).getModule=()=>({exports:gl});
         const args:number[][]=[[bits(0),bits(0),bits(0)],[bits(1),bits(0),bits(0)],[bits(0),bits(1),bits(0)]];
-        f.ctx.displayLists.set(1,{prebaked:[{kind:"verts",mode:4,flatVerts:f.verts,count:3}],commands:[
+        f.ctx.displayLists.set(1,{prebaked:null,commands:[
             {fn:"glBegin",args:[4]},...args.map(args=>({fn:"glVertex3f",args})),{fn:"glEnd",args:[]}]});
         call(gl,"glColor3f",[bits(.2),bits(.4),bits(.6)]);call(gl,"glCallList",[1]);
         expect(f.ctx.vertArena.data[4]).toBeCloseTo(.2);expect(f.ctx.vertArena.data[5]).toBeCloseTo(.4);
@@ -197,16 +197,13 @@ describe("unclamped color-material inputs and list activation",()=>{
         f.ctx.colorMaterialParam=0x1600;f.verts[4]=-.2;f.ctx.lights[0].diffuse.fill(0);
         f.ctx.lightModelAmbient.fill(.5);expect(evaluate(f)[4]).toBeCloseTo(.3);
     });
-    it("an in-list lighting enable retains inherited color through raw replay",()=>{
+    it("an in-list lighting enable retains inherited color",()=>{
         const f=fixture();f.ctx.enableFlags.delete(LIGHTING);f.ctx.enableFlags.add(COLOR_MATERIAL);f.ctx.colorMaterialParam=0x1600;
         const gl={...createImmediateExports(f.ctx),...createStateExports(f.ctx),...createListExports(f.ctx)};
         (f.ctx.process as unknown as {getModule:()=>unknown}).getModule=()=>({exports:gl});
-        f.ctx.displayLists.set(2,{prebaked:[{kind:"cmd",fn:"glEnable",args:[LIGHTING]},{kind:"verts",mode:4,flatVerts:f.verts,count:3}],
-            commands:[{fn:"glEnable",args:[LIGHTING]},{fn:"glBegin",args:[4]},
+        f.ctx.displayLists.set(2,{prebaked:null,commands:[{fn:"glEnable",args:[LIGHTING]},{fn:"glBegin",args:[4]},
             {fn:"glVertex3f",args:[bits(0),bits(0),bits(0)]},{fn:"glVertex3f",args:[bits(1),bits(0),bits(0)]},
             {fn:"glVertex3f",args:[bits(0),bits(1),bits(0)]},{fn:"glEnd",args:[]}]});
-        // Real glEndList refuses baking an enabling list; this manually supplied legacy
-        // bake also exercises replay's guard for savestates containing old list data.
         call(gl,"glColor3f",[bits(.2),bits(.4),bits(.6)]);call(gl,"glCallList",[2]);
         expect(f.ctx.vertArena.data[4]).toBeCloseTo(.2);expect(f.ctx.vertArena.data[6]).toBeCloseTo(.6);
     });
@@ -223,8 +220,12 @@ it("unlit baked lists preserve final current color and persistent color-material
         f.ctx.compilingCommands=[{fn:"glBegin",args:[4]},{fn:"glColor3f",args:[bits(.8),bits(.2),bits(.1)]},
             {fn:"glVertex3f",args:[bits(0),bits(0),bits(0)]},{fn:"glVertex3f",args:[bits(1),bits(0),bits(0)]},
             {fn:"glVertex3f",args:[bits(0),bits(1),bits(0)]},{fn:"glEnd",args:[]}];
-        call(gl,"glEndList");expect(f.ctx.displayLists.get(3)?.prebaked).not.toBeNull();
+        call(gl,"glEndList");
+        let vertexCalls=0;
+        const vertex=gl.glVertex3f;
+        gl.glVertex3f=(...args)=>{vertexCalls++;return vertex(...args);};
         call(gl,"glColor3f",[bits(0),bits(0),bits(1)]);call(gl,"glCallList",[3]);
+        expect(vertexCalls).toBe(0);
         expect(f.ctx.currentColor[0]).toBeCloseTo(.8);
         if(!tracking)call(gl,"glEnable",[COLOR_MATERIAL]);
         expect(f.ctx.materialBackEmission[0]).toBeCloseTo(.8);

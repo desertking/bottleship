@@ -409,6 +409,13 @@ function ensureTextureLevelSurface(
     return surfPtr;
 }
 
+// @refuse(a texture or surface is locked)
+const openBitmapLocks = new Map<number, boolean>();
+
+export function d3d8OpenBitmapLocks(): Map<number, boolean> {
+    return openBitmapLocks;
+}
+
 export function createResourcesExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const releaseTextureStorage = (pTex: number): void => {
@@ -706,6 +713,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
 
     // Scratch buffers for mip levels > 0 to prevent overwriting level 0 data.
     // Key: `${pTex}_${level}` → guest memory pointer
+    // @transient(scratch buffers reused across calls)
     const mipScratchBuffers = new Map<string, { ptr: number; pitch: number }>();
 
     // A plain-texture/image-surface Lock has no lease-style state to hang the flag on
@@ -713,7 +721,8 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     // and out of scope here, so the flag is tracked keyed by the surface COM ptr instead.
     // Missing entry (no Lock recorded, or a non-bitmap surface) means "not read-only" —
     // the conservative choice, since a wrongly-skipped upload is silent corruption.
-    const bitmapLockReadOnly = new Map<number, boolean>();
+    openBitmapLocks.clear();
+    const bitmapLockReadOnly = openBitmapLocks;
 
     exports['IDirect3DTexture8_LockRect'] = (ctx, mem, args) => {
         const pTex = args[0];

@@ -1,4 +1,4 @@
-import { DirectDrawSurfaceState, isBitmapTexture, isRenderSurface, type RenderSurface } from "./com-objects";
+import { DirectDrawSurfaceState, gpuHoldsLatest, isBitmapTexture, isRenderSurface, type RenderSurface } from "./com-objects";
 import { registerSurfaceTeardownHook } from "./surface-teardown";
 import { System } from "../../core/system";
 import { Logger, LogCategory, LogLevel } from "../../core/logger";
@@ -1173,7 +1173,8 @@ export class SurfaceSyncManager {
             const readbackPtr = state.surfacePtr;
             const ledgerToken = ddrawGpuWrites.checkpoint();
             const guestMemoryStillThisVersion = (): boolean =>
-                state.version === readbackVersion && state.surfacePtr === readbackPtr;
+                state.version === readbackVersion && state.surfacePtr === readbackPtr &&
+                (!opts?.fromPrefetch || !surfaceHasActiveWriteLease(state));
 
             // The Lock's rect, or the whole surface. A PARTIAL download must never record
             // cpuSyncedVersion: the memo claims every byte of this version is in guest
@@ -1451,4 +1452,27 @@ export const surfaceSyncManager = new SurfaceSyncManager();
  */
 export function needsRenderTargetUploadBeforeDraw(state: DirectDrawSurfaceState): boolean {
     return surfaceSyncManager.needsGPUSync(state).needed;
+}
+
+
+/** Descriptors expose lpSurface outside Lock/Unlock. Once exposed, the guest RAM
+ * copy is the safe source of truth for future CPU-mode sprite operations. */
+export function exposeSpriteStorage(
+    state: DirectDrawSurfaceState,
+    executor: {
+        syncSurfaceToMemoryFromScratch(state: DirectDrawSurfaceState, mem: Uint8Array): boolean;
+        syncSurfaceToMemory(state: DirectDrawSurfaceState): Promise<void>;
+    } | undefined,
+    mem: Uint8Array,
+): Promise<void> | undefined {
+    if (!state.spriteBatchEligible && !state.surfacePtrAllocated) return;
+    // Once the first caller starts exposure, later Blts must write guest RAM.
+    // Other descriptor callers still have to wait for the GPU-owned pixels.
+    state.spriteBatchEligible = false;
+    if (executor && isRenderSurface(state) && state.mode === "CPU" &&
+        gpuHoldsLatest(state) && !executor.syncSurfaceToMemoryFromScratch(state, mem)) {
+        return executor.syncSurfaceToMemory(state).then(() => {
+            if (gpuHoldsLatest(state)) throw new Error("Unable to synchronize DirectDraw surface for descriptor access");
+        });
+    }
 }

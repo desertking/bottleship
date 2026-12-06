@@ -2,11 +2,12 @@
  * Surface Blt, BltFast, Flip, GetBltStatus, GetFlipStatus, SetColorKey, GetColorKey.
  */
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { Logger, LogCategory } from "../../core/logger";
+import { Logger, LogCategory, LogLevel } from "../../core/logger";
 import { System } from "../../core/system";
 import { profiler } from "../../core/profiler";
 import { frameProfiler } from "../../core/frame-profiler";
 import { framePacer, PRESENT_INTERVAL_ONE } from "../../core/frame-pacer";
+import { waitForVerticalBlankEdge } from "./raster-status";
 import { lockCostProfiler } from "./lock-cost-profiler";
 import { DDrawContext } from "./context";
 import {
@@ -24,9 +25,12 @@ import {
     DDSCAPS_3DDEVICE,
     DDSCAPS_ZBUFFER,
     DDSCAPS_TEXTURE,
+    DDSCAPS_SYSTEMMEMORY,
+    DDBLTFAST_DESTCOLORKEY,
     DDERR_NOTFLIPPABLE,
     DDERR_SURFACEBUSY,
     DDBLT_COLORFILL,
+    DDBLT_WAIT,
     DDERR_INVALIDPARAMS,
     D3DCLEAR_TARGET,
     D3DCLEAR_ZBUFFER,
@@ -47,11 +51,12 @@ import {
     DDGFS_CANFLIP,
 } from "./constants";
 import { readRect, surfaceAt, type Rect } from "./helpers";
+import { isDDrawExclusiveFullscreen, noteGuestPrimaryWrite } from "./gdi-visibility";
 import { absToRel } from "./helpers";
 import { copySurfaceRegion, copySurfaceRegionWithColorKey, copySurfaceRegionWithRop, copyCompressedSurfaceRegion, buildFullRect, rectCoversSurface } from "./surface-helpers";
 import { RectPool } from "./rect-pool";
-import { DirectDrawSurfaceObject, isBitmapTexture, isRenderSurface } from "./com-objects";
-import { convertRGBAToSurface, createGPUTexture, uploadToGPUTexture } from "./gpu-texture-utils";
+import { DirectDrawSurfaceObject, gpuHoldsLatest, isBitmapTexture, isRenderSurface } from "./com-objects";
+import { convertRGBAToSurface, createGPUTexture, detectPixelFormat, PixelFormat, uploadToGPUTexture } from "./gpu-texture-utils";
 import {
     decodeSurfaceFormatToRgba8,
     getSurfaceFormatLayout,
@@ -70,6 +75,7 @@ import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { markGpuSyncedFromCpu } from "./surface-sync";
 import { onFrameEnd as frameCaptureOnFrameEnd } from "./frame-capture";
 import { recordSurfaceOp } from "./surface-op-log";
+import { noteReadbackCandidate } from "./surface-readback-prefetch";
 import { clearDepthForZSurface, fillZSurfaceMemory, isZBufferSurface } from "./depth-fill";
 import { collectFlipChain, findFlipBlockingLease, flipStorageCompatible, rotateFlipChain } from "./flip-chain";
 import { ddrawWorkerCaptures } from "./worker-capture";
@@ -349,23 +355,14 @@ function clampRectsForBlt(
         return null;
     }
 
-    const resultSrc = rectPool.acquire();
-    resultSrc.left = s.left;
-    resultSrc.top = s.top;
-    resultSrc.right = s.right;
-    resultSrc.bottom = s.bottom;
+    return { src: s, dst: d, width: dstW, height: dstH };
+}
 
-    const resultDst = rectPool.acquire();
-    resultDst.left = d.left;
-    resultDst.top = d.top;
-    resultDst.right = d.right;
-    resultDst.bottom = d.bottom;
-
-    rectPool.release(s);
-    rectPool.release(d);
-
-    // width/height reflect the destination dimensions for presentation purposes
-    return { src: resultSrc, dst: resultDst, width: dstW, height: dstH };
+function nativeSpriteFormat(state: DirectDrawSurfaceState): "rgb565" | "rgb888" | undefined {
+    const f = state.format;
+    if (f.aMask || f.fourCC) return;
+    if (f.bpp === 16 && f.rMask === 0xf800 && f.gMask === 0x07e0 && f.bMask === 0x001f) return "rgb565";
+    if (f.bpp === 24 && f.rMask === 0xff0000 && f.gMask === 0xff00 && f.bMask === 0xff) return "rgb888";
 }
 
 /**
@@ -516,7 +513,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // Diagnostic: log flip resolution
         {
             const s = srcState as any;
-            Logger.log(LogCategory.DDRAW,
+            Logger.verboseLazy(LogCategory.DDRAW, () =>
                 `IDirectDrawSurface7_Flip: chain=${chain.length} src=0x${srcState.surfacePtr.toString(16)} dst=0x${dstState.surfacePtr.toString(16)} srcMode=${s.mode ?? '?'} srcGpuTex=${!!srcState.gpuTexture} dstGpuTex=${!!dstState.gpuTexture} srcGpuDirty=${s.gpuDirty ?? '?'} srcVer=${s.version ?? '?'} srcGpuWriteVer=${s.gpuWrittenVersion ?? '?'}`);
         }
 
@@ -524,9 +521,8 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         const finishFlip = (): number | Promise<number> => {
             // DEFERRED UPLOAD: Batch upload all dirty surfaces accumulated during frame
             profiler.start('Flip:deferredUploads');
-            const hasUploads = !!(context.backend && context.backend.getQueue());
-            if (hasUploads) {
-                const queue = context.backend!.getQueue()!;
+            const queue = context.deferredUploadManager.hasPendingUploads() ? context.backend?.getQueue() : null;
+            if (queue) {
                 return context.deferredUploadManager.flushAll(queue, mem).then(() => {
                     profiler.end('Flip:deferredUploads');
                     return doFramePacingAndPresent();
@@ -538,10 +534,6 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
 
         // Helper: frame pacing + present (always async — Flip MUST pace)
         const doFramePacingAndPresent = (): Promise<number> => {
-            profiler.start('Flip:flush');
-            if (context.executor) context.executor.flush();
-            profiler.end('Flip:flush');
-
             // The rotation has settled and the pacer wait below is dead time: start the
             // GPU→CPU copy for the chain members the guest read-Locks now, so the Lock
             // that follows finds the pixels already in guest memory.
@@ -561,10 +553,11 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                     // A primary-chain Flip puts the flip chain on screen: in exclusive
                     // fullscreen, GDI windows stop being visible (until FlipToGDISurface).
                     context.gdiSurfaceVisible = false;
-                    Logger.verbose(LogCategory.DDRAW,
+                    Logger.verboseLazy(LogCategory.DDRAW, () =>
                         `Flip: calling present dst=0x${dstState.surfacePtr.toString(16)} gpuDirty=${(dstState as any).gpuDirty} gpuTexView=${!!dstState.gpuTextureView}`);
                     void context.presenter.present(dstState, mem, { throttle: true, frameAlreadyMarked: true, flip: true });
                 } else {
+                    context.executor?.flush();
                     Logger.warn(LogCategory.DDRAW, `Flip: suppressPresent=true, skipping present!`);
                 }
                 profiler.end('Flip:present');
@@ -576,8 +569,8 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // Flip phase — rotate storage around the chain (DirectDraw renames surfaces,
         // it does not copy pixels; see flip-chain.ts).
         profiler.start('Flip:rotate');
-        // A pending render pass still targets the pre-rotation texture.
-        if (context.executor) context.executor.flush();
+        if (context.suppressPresent) context.executor?.flush();
+        else context.executor?.prepareFlip();
 
         // Two indexes are keyed by the storage that is about to move and would otherwise
         // describe the wrong surface afterwards: the surfacePtr→handle map (sibling
@@ -745,31 +738,22 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         return DD_OK;
     };
 
-    exports["IDirectDrawSurface7_Blt"] = function blt(ctx, mem, args): number | Promise<number> {
+    const blt = (
+        mem: Uint8Array, args: number[], dstState: DirectDrawSurfaceState, dstRect: Rect,
+    ): number | Promise<number> => {
         const thisPtr = args[0];
-        const lpDestRect = args[1];
         const lpSrcSurface = args[2];
         const lpSrcRect = args[3];
         const dwFlags = args[4];
         const lpDDBltFx = args[5];
 
-        const dstObj = surfaceAt(context.resourceProvider, thisPtr);
-        if (!dstObj) return E_FAIL;
-        const dstState = dstObj.getState();
-
-        if ((dstState.caps & DDSCAPS_TEXTURE) !== 0) {
-            const srcObj = lpSrcSurface ? surfaceAt(context.resourceProvider, lpSrcSurface) : null;
-            Logger.log(LogCategory.DDRAW, 
+        if ((dstState.caps & DDSCAPS_TEXTURE) !== 0 && Logger.isEnabled(LogCategory.DDRAW, LogLevel.NORMAL)) {
+            const src = lpSrcSurface ? surfaceAt(context.resourceProvider, lpSrcSurface)?.getState() : null;
+            Logger.log(LogCategory.DDRAW,
                 `Blt to TEXTURE: dst=0x${thisPtr.toString(16)} src=0x${(lpSrcSurface || 0).toString(16)} ` +
                 `flags=0x${dwFlags.toString(16)} dstSize=${dstState.width}x${dstState.height} ` +
-                `srcSize=${srcObj ? srcObj.getState().width + "x" + srcObj.getState().height : "N/A"}`);
+                `srcSize=${src ? src.width + "x" + src.height : "N/A"}`);
         }
-
-        const dstRect = lpDestRect ? readRect(mem, lpDestRect) : buildFullRect(dstState);
-        if (!dstRect) return DD_OK;
-        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(dstState,
-            lpSrcSurface ? surfaceAt(context.resourceProvider, lpSrcSurface)?.getState() : undefined);
-        if (workerFence) return workerFence.then(() => blt(ctx, context.process.getCurrentMemory(), args), () => E_FAIL);
 
         if (!lpSrcSurface) {
             // A source-less Blt is a fill, and a fill carries its value in DDBLTFX: without
@@ -868,14 +852,26 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 return DD_OK;
             }
 
-            if (rectWidth > 0 && rectHeight > 0) {
-                fillSurfaceRectCpu(mem, dstState, dstRect, rectWidth, rectHeight, bytesPerPixel, fillColor);
-                setAuthorityCpu(dstState);
-                unionSurfaceDirtyRegion(dstState, dstRect);
+            const fill = (memory: Uint8Array): number => {
+                if (rectWidth > 0 && rectHeight > 0) {
+                    fillSurfaceRectCpu(memory, dstState, dstRect, rectWidth, rectHeight, bytesPerPixel, fillColor);
+                    setAuthorityCpu(dstState);
+                    unionSurfaceDirtyRegion(dstState, dstRect);
+                }
+                recordSurfaceOp("fill", "cpu", dstState, null, dstRect, null);
+                return DD_OK;
+            };
+            // A partial CPU fill preserves the rest of a GPU-authored primary.
+            const executor = context.executor;
+            if (rectWidth > 0 && rectHeight > 0 && executor && !rectCoversSurface(dstRect, dstState) &&
+                gpuHoldsLatest(dstState) && !executor.syncSurfaceToMemoryFromScratch(dstState, mem)) {
+                return executor.syncSurfaceToMemory(dstState).then(() => {
+                    if (surfaceHasActiveWriteLease(dstState)) return DDERR_SURFACEBUSY;
+                    if (gpuHoldsLatest(dstState)) return E_FAIL;
+                    return fill(context.process.getCurrentMemory());
+                });
             }
-
-            recordSurfaceOp("fill", "cpu", dstState, null, dstRect, null);
-            return DD_OK;
+            return fill(mem);
         }
 
         const srcObj = surfaceAt(context.resourceProvider, lpSrcSurface);
@@ -945,7 +941,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         const dstWidth = effectiveDstRect.right - effectiveDstRect.left;
         const dstHeight = effectiveDstRect.bottom - effectiveDstRect.top;
         const isStretch = srcWidth !== dstWidth || srcHeight !== dstHeight;
-        if (isStretch) {
+        if (isStretch && Logger.isEnabled(LogCategory.DDRAW, LogLevel.VERBOSE)) {
             Logger.verbose(LogCategory.DDRAW,
                 `Blt STRETCH: src=${srcWidth}x${srcHeight} → dst=${dstWidth}x${dstHeight} (CPU nearest-neighbor)`
             );
@@ -956,7 +952,11 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // This enables GPU fast path for video playback and sprite blitting without
         // changing CreateSurface logic (safe for other games).
         // Use destination's format for copy compatibility (copyTextureToTexture requires same format).
-        if (context.backend && dstState.gpuTexture && !srcState.gpuTexture && w > 0 && h > 0) {
+        // CPU-to-CPU Blt has no consumer of the promoted texture, even when the
+        // CPU destination has a GPU texture for scanout.
+        const gpuDestination = isRenderSurface(dstState) && dstState.mode === "GPU_ONLY";
+        if (context.backend && context.executor && (gpuDestination || (isStretch && !useColorKey)) &&
+            rop3 === undefined && dstState.gpuTexture && !srcState.gpuTexture && w > 0 && h > 0) {
             profiler.start("Blt:lazyPromotion");
             const targetFormat = resolveSurfaceTextureFormat(dstState);
             ensureGpuTextureForBlt(srcState, context, mem, targetFormat);
@@ -971,14 +971,6 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             (isRenderSurface(srcState) && srcState.gpuDirty)
         );
 
-        if (needsResync) {
-            // Just mark dirty - upload will happen later in batch
-            context.deferredUploadManager.markDirty(srcState);
-            Logger.verbose(LogCategory.DDRAW,
-                `Blt: Deferring upload for src=0x${srcState.surfacePtr.toString(16)} until present`);
-        }
-        // ----------------------------
-
         // CPU-First: Deterministic GPU fast path decision
         const srcMode = isRenderSurface(srcState) ? srcState.mode : "bitmap";
         const dstMode = isRenderSurface(dstState) ? dstState.mode : "bitmap";
@@ -987,9 +979,9 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         const noRop = rop3 === undefined;
         const willUseGpu = shouldUseGpu && hasBackend && noRop;
 
-        Logger.verbose(LogCategory.DDRAW,
-            `IDirectDrawSurface7_Blt: src=0x${srcState.surfacePtr.toString(16)}(mode=${srcMode}) ` +
-            `dst=0x${dstState.surfacePtr.toString(16)}(mode=${dstMode}) ` +
+        Logger.verboseLazy(LogCategory.DDRAW, () =>
+            `IDirectDrawSurface7_Blt: src=0x${srcState.surfacePtr.toString(16)} ` +
+            `dst=0x${dstState.surfacePtr.toString(16)} ` +
             `srcRect=(${effSrcRect.left},${effSrcRect.top},${effSrcRect.right},${effSrcRect.bottom}) ` +
             `dstRect=(${effDstRect.left},${effDstRect.top},${effDstRect.right},${effDstRect.bottom}) ` +
             `canUseGpuFastPath=${shouldUseGpu} willUseGpu=${willUseGpu} useColorKey=${useColorKey} isStretch=${isStretch}`);
@@ -998,11 +990,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // PERF: Returns number directly when no present needed (common case).
         const finishBlt = (): number | Promise<number> => {
             if (context.surfaces.primary && thisPtr === context.surfaces.primary) {
-                // Blt to primary triggers present for games without explicit Flip.
-                // Non-blocking: yield at most once per rAF cycle. Without this, games that
-                // do many Blts per visual frame (background + sprites + text) would stall
-                // 16ms on EACH Blt, and the spin loop would inflate virtual time N× too fast.
-                return framePacer.waitForFrameSlot({ nonBlocking: true }).then(() => {
+                const commit = (): number => {
                     profiler.start("Blt:present");
                     if (!context.suppressPresent) {
                         void context.presenter.present(dstState, mem, { throttle: true, commit: true });
@@ -1011,7 +999,17 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                     rectPool.release(effSrcRect);
                     rectPool.release(effDstRect);
                     return DD_OK;
-                });
+                };
+                // A full exclusive primary copy delivers a new frame. Keep the
+                // guest's WAIT submission from overwriting the scanout slot on
+                // the same emulated refresh, even on a faster host monitor.
+                // Partial copies can compose within one refresh.
+                if ((dwFlags & DDBLT_WAIT) !== 0 && !context.suppressPresent && framePacer.isEnabled() &&
+                    isDDrawExclusiveFullscreen(context) && rectCoversSurface(effDstRect, dstState)) {
+                    commit();
+                    return waitForVerticalBlankEdge(context.display.refresh).then(() => DD_OK);
+                }
+                return framePacer.waitForFrameSlot({ nonBlocking: true }).then(commit);
             }
             rectPool.release(effSrcRect);
             rectPool.release(effDstRect);
@@ -1031,7 +1029,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             }
             const srcModeStr = isRenderSurface(srcState) ? srcState.mode : "bitmap";
             const dstModeStr = isRenderSurface(dstState) ? dstState.mode : "bitmap";
-            Logger.verbose(LogCategory.DDRAW,
+            Logger.verboseLazy(LogCategory.DDRAW, () =>
                 `IDirectDrawSurface7_Blt: Using CPU DEFAULT PATH (src mode=${srcModeStr} dst mode=${dstModeStr} ` +
                 `useColorKey=${useColorKey} isStretch=${isStretch})`);
 
@@ -1042,7 +1040,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             } else if (rop3 !== undefined) {
                 copySurfaceRegionWithRop(mem, srcState, dstState, effSrcRect, effDstRect, rop3);
             } else if (useColorKey && colorKey) {
-                copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey);
+                copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey, isStretch);
             } else {
                 copySurfaceRegion(mem, srcState, dstState, effSrcRect, effDstRect);
             }
@@ -1058,9 +1056,13 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
 
         // Helper: execute the GPU blit after optional upload completes
         const doGpuBlit = (): void => {
-            const srcFmt = srcState.gpuTextureFormat;
-            const dstFmt = dstState.gpuTextureFormat;
+            const srcFmt = srcState.gpuTextureFormat ?? srcState.gpuTexture?.format;
+            const dstFmt = dstState.gpuTextureFormat ?? dstState.gpuTexture?.format;
             const formatMismatch = !!(srcFmt && dstFmt && srcFmt !== dstFmt);
+            // A self-blit needs a scratch sample. The native copy also needs its
+            // whole source box in bounds after clipping the two surfaces.
+            const useShader = formatMismatch || srcState.gpuTexture === dstState.gpuTexture ||
+                effSrcRect.left + w > srcState.width || effSrcRect.top + h > srcState.height;
             // Not reached today: canUseGpuFastPath refuses a colour key, so keyed blits reach the
             // GPU only through the mixed path below and BltFast's composite.
             if (useColorKey && colorKey) {
@@ -1068,34 +1070,51 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 context.executor!.blitWithColorKey(srcState, dstState, effSrcRect, effDstRect, colorKey);
                 profiler.end("Blt:gpuPath:colorKeyBlit");
                 setAuthorityGpu(dstState);
-            } else if (formatMismatch) {
-                Logger.warn(LogCategory.DDRAW,
-                    `IDirectDrawSurface7_Blt: GPU format mismatch src=${srcFmt} dst=${dstFmt} - using shader copy`);
+            } else if (useShader) {
+                if (formatMismatch) {
+                    Logger.warn(LogCategory.DDRAW,
+                        `IDirectDrawSurface7_Blt: GPU format mismatch src=${srcFmt} dst=${dstFmt} - using shader copy`);
+                }
                 profiler.start("Blt:gpuPath:shaderCopy");
                 context.executor!.blitWithShaderCopy(srcState, dstState, effSrcRect, effDstRect);
                 profiler.end("Blt:gpuPath:shaderCopy");
                 setAuthorityGpu(dstState);
             } else {
                 profiler.start("Blt:gpuPath:copy");
-                // A copy in an encoder of its own: the executor's recorded work (and a deferred
-                // clear) has to land first.
                 ddrawPacketObservers.get(context.executor!)?.blit(srcState, dstState, effSrcRect, effDstRect);
-                context.executor!.flush();
-                const device = context.backend!.getDevice()!;
-                const encoder = device.createCommandEncoder();
-                encoder.copyTextureToTexture(
-                    { texture: srcState.gpuTexture!, origin: { x: effSrcRect.left, y: effSrcRect.top, z: 0 } },
-                    { texture: dstState.gpuTexture!, origin: { x: effDstRect.left, y: effDstRect.top, z: 0 } },
-                    { width: w, height: h, depthOrArrayLayers: 1 }
-                );
-                context.backend!.getQueue()?.submit([encoder.finish()]);
+                context.executor!.copySurfaceBlt(srcState, dstState, effSrcRect, effDstRect, w, h);
                 profiler.end("Blt:gpuPath:copy");
                 setAuthorityGpu(dstState);
             }
             recordSurfaceOp("blt",
-                useColorKey ? "gpu:colorkey" : formatMismatch ? "gpu:shadercopy" : "gpu",
+                useColorKey ? "gpu:colorkey" : useShader ? "gpu:shadercopy" : "gpu",
                 dstState, srcState, effDstRect, effSrcRect, colorKey);
         };
+
+        // Keep a full 32-bit present on the GPU while the primary's guest
+        // backing is private. Lock and descriptor exposure synchronize it on demand.
+        const srcTexture = srcState.gpuTexture;
+        const dstTexture = dstState.gpuTexture;
+        if (thisPtr === context.surfaces.primary && hasBackend && context.executor &&
+            (dwFlags & ~DDBLT_WAIT) === 0 && !srcState.surfaceLost && !dstState.surfaceLost &&
+            isRenderSurface(dstState) && dstState.mode === "CPU" && dstState.spriteBatchEligible &&
+            dstState.activeLeaseId === undefined && srcState.activeLeaseId === undefined && !dstState.srcColorKey &&
+            srcTexture && dstTexture && srcTexture !== dstTexture &&
+            (srcTexture.format === "rgba8unorm" || srcTexture.format === "bgra8unorm") &&
+            srcTexture.format === dstTexture.format &&
+            !isStretch && srcState.width === dstState.width && srcState.height === dstState.height &&
+            rectCoversSurface(effSrcRect, srcState) && rectCoversSurface(effDstRect, dstState) &&
+            !(globalThis as { __ddrawPrimaryGpuBltOff?: boolean }).__ddrawPrimaryGpuBltOff) {
+            const format = detectPixelFormat(dstState.format);
+            if ((format === PixelFormat.XRGB8888 || format === PixelFormat.ARGB8888) &&
+                detectPixelFormat(srcState.format) === format && gpuHoldsLatest(srcState) &&
+                context.backend!.getDevice()) {
+                doGpuBlit();
+                dstState.dirtyRegion = undefined;
+                dstState.surfaceEverWritten = true;
+                return finishBlt();
+            }
+        }
 
         if (willUseGpu) {
             profiler.start("Blt:gpuPath");
@@ -1130,7 +1149,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 recordSurfaceOp("blt", "skip:lease", dstState, srcState, effDstRect, effSrcRect, colorKey);
             } else {
                 if (useColorKey && colorKey) {
-                    copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey);
+                    copySurfaceRegionWithColorKey(mem, srcState, dstState, effSrcRect, effDstRect, colorKey, isStretch);
                 } else {
                     copySurfaceRegion(mem, srcState, dstState, effSrcRect, effDstRect);
                 }
@@ -1217,7 +1236,8 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 let needSrcReadback = surfaceSyncManager.needsCPUSync(srcState).needed;
                 const isPartial = (effDstRect.left > 0 || effDstRect.top > 0 ||
                     effDstRect.right < dstState.width || effDstRect.bottom < dstState.height);
-                let needDstReadback = isPartial && surfaceSyncManager.needsCPUSync(dstState).needed;
+                const preservesDst = isPartial || useColorKey || !noRop || srcState.format.bpp < dstState.format.bpp;
+                let needDstReadback = preservesDst && surfaceSyncManager.needsCPUSync(dstState).needed;
 
                 if (needSrcReadback && context.executor.syncSurfaceToMemoryFromScratch(srcState, mem)) {
                     needSrcReadback = false;
@@ -1227,6 +1247,11 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
                 }
 
                 if (needSrcReadback || needDstReadback) {
+                    if (needSrcReadback && thisPtr === context.surfaces.primary &&
+                        noRop && !useColorKey && !isStretch && !isPartial &&
+                        rectCoversSurface(effSrcRect, srcState)) {
+                        noteReadbackCandidate(srcState);
+                    }
                     const ss: any = srcState, ds: any = dstState;
                     Logger.log(LogCategory.DDRAW,
                         `READBACK-DIAG Blt-readback srcRB=${needSrcReadback} dstRB=${needDstReadback} ` +
@@ -1291,11 +1316,9 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             (dwTrans & DDBLTFAST_SRCCOLORKEY) !== 0 &&
             !!srcState.srcColorKey;
 
-        const srcMode = isRenderSurface(srcState) ? srcState.mode : "bitmap";
-        const dstMode = isRenderSurface(dstState) ? dstState.mode : "bitmap";
-        Logger.log(LogCategory.DDRAW,
-            `IDirectDrawSurface7_BltFast: src=0x${srcState.surfacePtr.toString(16)}(mode=${srcMode}) ` +
-            `dst=0x${dstState.surfacePtr.toString(16)}(mode=${dstMode}) ` +
+        Logger.verboseLazy(LogCategory.DDRAW, () =>
+            `IDirectDrawSurface7_BltFast: src=0x${srcState.surfacePtr.toString(16)}` +
+            `dst=0x${dstState.surfacePtr.toString(16)} ` +
             `srcRect=(${srcRect.left},${srcRect.top},${srcRect.right},${srcRect.bottom}) ` +
             `dstPos=(${dwX},${dwY}) useColorKey=${useColorKey} dwTrans=0x${dwTrans.toString(16)}`);
 
@@ -1325,45 +1348,68 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // Many 2D games use BltFast exclusively for rendering.
         // Non-blocking: yield at most once per rAF cycle (see Blt comment above).
         const finishBltFast = (): number | Promise<number> => {
+            const noteWrite = (): number => {
+                if (dstState.caps & DDSCAPS_PRIMARYSURFACE) {
+                    noteGuestPrimaryWrite(context, dstState.caps, dstRect, dstState.clipperHandle !== undefined);
+                }
+                return DD_OK;
+            };
             if (context.surfaces.primary && thisPtr === context.surfaces.primary) {
                 return framePacer.waitForFrameSlot({ nonBlocking: true }).then(() => {
                     if (!context.suppressPresent) {
                         void context.presenter.present(dstState, mem, { throttle: true, commit: true });
                     }
-                    return DD_OK;
+                    return noteWrite();
                 });
             }
-            return DD_OK;
+            return noteWrite();
         };
 
-        // Blt's mixed path, for the same reason: the destination's current pixels are on the
-        // GPU (a render target D3D drew into), so the copy composites there. The CPU copy
-        // would first have to download the whole destination — every frame, for a HUD blitted
-        // over a 3D scene.
-        const bltFastOnGpu = (): boolean => {
-            if (!context.backend || !context.executor) return false;
-            if (!isRenderSurface(dstState) || dstState.mode !== "GPU_ONLY" || !dstState.gpuTexture) return false;
-            if (surfaceHasActiveWriteLease(dstState)) return false;
-            if (!srcState.gpuTexture) ensureGpuTextureForBlt(srcState, context, mem, resolveSurfaceTextureFormat(dstState));
-            if (!srcState.gpuTexture) return false;
-            const colorKey = useColorKey ? srcState.srcColorKey : undefined;
-            if (colorKey) {
-                context.executor.blitWithColorKey(srcState, dstState, srcRect, dstRect, colorKey);
-            } else {
-                context.executor.blitWithShaderCopy(srcState, dstState, srcRect, dstRect);
+        const colorKey = useColorKey ? srcState.srcColorKey : undefined;
+        const executor = context.executor;
+        const width = Math.min(srcRect.right, srcState.width) - srcRect.left;
+        const height = Math.min(srcRect.bottom, srcState.height) - srcRect.top;
+        const copyWidth = Math.min(width, dstState.width - dwX);
+        const copyHeight = Math.min(height, dstState.height - dwY);
+        const validOrigin = srcRect.left >= 0 && srcRect.top >= 0 && dwX >= 0 && dwY >= 0;
+        const overwritesDst = validOrigin && !colorKey && dwX === 0 && dwY === 0 &&
+            copyWidth === dstState.width && copyHeight === dstState.height;
+
+        // An owned RGB565/RGB888 flip buffer can round-trip all native bits on Lock. Leave
+        // guest-exposed storage, indexed formats and unusual clipping on the CPU path.
+        const spriteFormat = colorKey && nativeSpriteFormat(dstState);
+        const gpuSpriteTarget = spriteFormat && isRenderSurface(dstState) &&
+            dstState.mode === "CPU" && dstState.implicitChainMember && dstState.spriteBatchEligible && !dstState.everLocked &&
+            dstState.activeLeaseId === undefined &&
+            (dstState.caps & (DDSCAPS_BACKBUFFER | DDSCAPS_SYSTEMMEMORY | DDSCAPS_3DDEVICE)) === DDSCAPS_BACKBUFFER &&
+            !dstState.srcColorKey && nativeSpriteFormat(srcState) === spriteFormat &&
+            isRenderSurface(srcState) && srcState.spriteBatchEligible &&
+            srcState.surfacePtr !== dstState.surfacePtr &&
+            (dwTrans & DDBLTFAST_DESTCOLORKEY) === 0 &&
+            !(globalThis as { __ddrawBltFastGpuOff?: boolean }).__ddrawBltFastGpuOff;
+
+        if (executor && context.backend && validOrigin && copyWidth > 0 && copyHeight > 0 &&
+            isRenderSurface(dstState) && dstState.gpuTexture &&
+            (gpuSpriteTarget || (!overwritesDst && dstState.mode === "GPU_ONLY" && surfaceSyncManager.needsCPUSync(dstState).needed)) &&
+            !surfaceHasActiveWriteLease(dstState) && !surfaceHasActiveWriteLease(srcState)) {
+            if (srcState.gpuTexture || ensureGpuTextureForBlt(srcState, context, mem, resolveSurfaceTextureFormat(dstState))) {
+                const clipped = copyWidth !== dstRect.right - dwX || copyHeight !== dstRect.bottom - dwY;
+                const source = clipped ? { ...srcRect, right: srcRect.left + copyWidth, bottom: srcRect.top + copyHeight } : srcRect;
+                const dest = clipped ? { ...dstRect, right: dwX + copyWidth, bottom: dwY + copyHeight } : dstRect;
+                if (colorKey) executor.blitWithColorKey(srcState, dstState, source, dest, colorKey, gpuSpriteTarget ? spriteFormat : "sprite");
+                else executor.blitWithShaderCopy(srcState, dstState, source, dest);
+                dstState.dirtyRegion = undefined;
+                dstState.surfaceEverWritten = true;
+                recordSurfaceOp("bltfast", colorKey ? "gpu:mixed:colorkey" : "gpu:mixed", dstState, srcState, dstRect, srcRect, colorKey);
+                return finishBltFast();
             }
-            setAuthorityGpu(dstState);
-            (dstState as { surfaceEverWritten?: boolean }).surfaceEverWritten = true;
-            recordSurfaceOp("bltfast", colorKey ? "gpu:mixed:colorkey" : "gpu:mixed", dstState, srcState, dstRect, srcRect, colorKey);
-            return true;
-        };
+        }
 
-        // Readback GPU-authoritative data before CPU copy to prevent stale pixels
+        // Readback is needed for CPU consumers and for keyed writes that leave
+        // holes in a GPU-authored destination, even when the rectangle is full.
         if (context.executor) {
             let needSrcReadback = surfaceSyncManager.needsCPUSync(srcState).needed;
-            const isPartial = (dstRect.left > 0 || dstRect.top > 0 ||
-                dstRect.right < dstState.width || dstRect.bottom < dstState.height);
-            let needDstReadback = isPartial && surfaceSyncManager.needsCPUSync(dstState).needed;
+            let needDstReadback = !overwritesDst && surfaceSyncManager.needsCPUSync(dstState).needed;
 
             if (needSrcReadback && context.executor.syncSurfaceToMemoryFromScratch(srcState, mem)) {
                 needSrcReadback = false;
@@ -1371,8 +1417,6 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             if (needDstReadback && context.executor.syncSurfaceToMemoryFromScratch(dstState, mem)) {
                 needDstReadback = false;
             }
-
-            if (needDstReadback && !needSrcReadback && bltFastOnGpu()) return finishBltFast();
 
             if (needSrcReadback || needDstReadback) {
                 // Async path: GPU→CPU readback needed
@@ -1393,5 +1437,25 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         return doBltFast();
     };
 
+    const bltWithInterop = (_ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, args: number[]): number | Promise<number> => {
+        const state = surfaceAt(context.resourceProvider, args[0])?.getState();
+        if (!state) return E_FAIL;
+        const rect = args[1] ? readRect(mem, args[1]) : buildFullRect(state);
+        const source = args[2] ? surfaceAt(context.resourceProvider, args[2])?.getState() : undefined;
+        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(state, source);
+        if (workerFence) {
+            return workerFence.then(() => bltWithInterop(_ctx, context.process.getCurrentMemory(), args), () => E_FAIL);
+        }
+        const result = rect ? blt(mem, args, state, rect) : DD_OK;
+        if ((state.caps & DDSCAPS_PRIMARYSURFACE) === 0) return result;
+
+        const writeRect = rect ?? buildFullRect(state);
+        const note = (hr: number): number => {
+            if (hr === DD_OK) noteGuestPrimaryWrite(context, state.caps, writeRect, state.clipperHandle !== undefined);
+            return hr;
+        };
+        return typeof result === "number" ? note(result) : result.then(note);
+    };
+    exports["IDirectDrawSurface7_Blt"] = bltWithInterop;
     return exports;
 }

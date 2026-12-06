@@ -262,7 +262,8 @@ objectCodecs.add({
     restore: (d: { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }) => {
         const handle: VfsFileHandle = { kind: 'file', path: d.path, position: d.position, access: d.access, source: d.source };
         if (d.sequential) handle.sequentialFlag = true;
-        return new FileHandleWrapper(handle, System.getInstance().fileSystem);
+        const vfs = System.getInstance().fileSystem;
+        return new FileHandleWrapper(vfs.rehydrateSavestateHandle(handle), vfs);
     },
 });
 
@@ -310,7 +311,7 @@ objectCodecs.add<FileMappingObject>({
     }),
     restore: (d: Omit<FileMappingObject, 'kind' | 'file'> & { file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null }) => ({
         kind: 'file_mapping', size: d.size, protect: d.protect, name: d.name,
-        file: d.file && { kind: 'file', position: 0, ...d.file },
+        file: d.file && System.getInstance().fileSystem.rehydrateSavestateHandle({ kind: 'file', position: 0, ...d.file }),
     }),
 });
 

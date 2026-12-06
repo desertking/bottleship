@@ -191,6 +191,8 @@ export async function hashRamCopy(copy: RamCopy, known: ReadonlySet<string>): Pr
 }
 
 export const STORE_LANES = 16;
+const COMPRESSION_WORKERS = 4;
+const COMPRESSION_BATCH = 32;
 
 export async function inLanes<T>(items: readonly T[], lanes: number, run: (item: T) => Promise<void>): Promise<void> {
     let next = 0;
@@ -206,19 +208,74 @@ export async function inLanes<T>(items: readonly T[], lanes: number, run: (item:
     if (stop) throw failed;
 }
 
+function deflateBatch(worker: Worker, input: Uint8Array[]): Promise<Uint8Array[]> {
+    let timeout: ReturnType<typeof setTimeout>;
+    return new Promise<Uint8Array[]>((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('savestate compression timed out')), 30_000);
+        worker.onmessage = (event: MessageEvent<Uint8Array[] | { error: string }>) => {
+            if (Array.isArray(event.data)) resolve(event.data);
+            else reject(new Error(event.data.error));
+        };
+        worker.onerror = event => {
+            event.preventDefault();
+            reject(new Error(event.message));
+        };
+        worker.onmessageerror = () => reject(new Error('savestate compression result unreadable'));
+        try { worker.postMessage(input); } catch (error) { reject(error); }
+    }).finally(() => clearTimeout(timeout));
+}
+
+async function compressInWorkers(items: ReadonlyArray<[string, Uint8Array]>,
+    output: (hash: string, body: Uint8Array) => void): Promise<void> {
+    let next = 0;
+    await inLanes(Array.from({ length: COMPRESSION_WORKERS }), COMPRESSION_WORKERS, async () => {
+        let worker: Worker | undefined;
+        try {
+            worker = new Worker(new URL('./deflate.worker.ts', import.meta.url), { type: 'module' });
+        } catch { /* use the same codec on this worker if the browser blocks subworkers */ }
+        try {
+            while (next < items.length) {
+                const batch = items.slice(next, next + COMPRESSION_BATCH);
+                next += batch.length;
+                let compressed: Uint8Array[] | undefined;
+                if (worker) {
+                    try {
+                        compressed = await deflateBatch(worker, batch.map(([, bytes]) => bytes));
+                    } catch {
+                        worker.terminate();
+                        worker = undefined;
+                    }
+                }
+                for (const [i, [hash, bytes]] of batch.entries()) {
+                    output(hash, compressed?.[i] ?? await deflate(bytes));
+                }
+            }
+        } finally {
+            worker?.terminate();
+        }
+    });
+}
+
 export async function writeRamChunks(pending: Map<string, Uint8Array>, store: ChunkStore, compress = true): Promise<Map<string, number>> {
     const sizes = new Map<string, number>();
     const batch: Array<[string, Uint8Array]> = [];
-    await inLanes([...pending], STORE_LANES, async ([hash, bytes]) => {
-        const body = compress ? await deflate(bytes) : bytes;
+    const encode = (body: Uint8Array) => {
         const file = new Uint8Array(body.byteLength + 1);
         file[0] = compress ? CODEC_DEFLATE_RAW : CODEC_RAW;
         file.set(body, 1);
-        if (store.putMany) { batch.push([hash, file]); return; }
-        await store.put(hash, file);
-        sizes.set(hash, file.byteLength);
-        pending.delete(hash);
-    });
+        return file;
+    };
+    if (compress && store.putMany && pending.size >= COMPRESSION_WORKERS * COMPRESSION_BATCH && typeof Worker === 'function') {
+        await compressInWorkers([...pending], (hash, body) => batch.push([hash, encode(body)]));
+    } else {
+        await inLanes([...pending], STORE_LANES, async ([hash, bytes]) => {
+            const file = encode(compress ? await deflate(bytes) : bytes);
+            if (store.putMany) { batch.push([hash, file]); return; }
+            await store.put(hash, file);
+            sizes.set(hash, file.byteLength);
+            pending.delete(hash);
+        });
+    }
     if (store.putMany && batch.length > 0) {
         await store.putMany(batch);
         for (const [hash, file] of batch) { sizes.set(hash, file.byteLength); pending.delete(hash); }

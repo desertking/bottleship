@@ -1,17 +1,25 @@
+import type { PersistedRegistryState } from '../runtime/filesystem/registry-persistence';
 import { System } from '../core/system';
+import { resolveThunkedDllAlias } from '../core/dll-aliases';
+import { restoreBootExceptionHandler } from '../core/bootloader';
+import { WwtEmulator } from '../wwt/emulator';
+import { urlmonFallbackExports } from '../api/urlmon-fallback';
 import { Logger, LogCategory } from '../core/logger';
 import { OpfsPackDir, PackedChunkStore, sha256Hex } from './chunk-store';
-import { inLanes, STORE_LANES, writeRamChunks } from './ram';
-import { captureSession, checkSavestate, coverageRefusal, restoreSession, RestoreFailed, type SavestateTarget } from './session';
+import { inLanes, STORE_LANES, validateRamManifest, writeRamChunks } from './ram';
+import { captureSession, checkSavestate, coverageRefusal, restoreSession, RestoreFailed, savestateIncompatibilities, type SavestateTarget } from './session';
 import { CaptureRefusal } from './object-codecs';
 import type { ChunkStore } from './chunk-store';
 import type { SafePoint } from './halt';
 import { savestateParticipants, savestatesEnabled, type ParticipantRegistry } from './participant';
+import { fetchStartImageBytes } from './stall-fetch';
 import { coverageModules } from './core-participants';
-import { incompatibilities, type CompatibilityKey } from './container';
+import type { CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
+import { gameBaseUrl, type DeploymentConfig } from '../../deployment-config';
+import { exportStartImage, markStartImageFailed, prefetchPackedStartImage, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, START_IMAGE_SLOT, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
 
 declare const __BUILD_SHA__: string;
 
@@ -20,6 +28,8 @@ export interface BootIdentity {
     contentHash: string;
     configHash: string;
     bootLayout: string;
+    legacyLayouts: string[];
+    child?: true;
 }
 
 /** @transient(identity of the current boot, recomputed at every entry point) */
@@ -39,6 +49,7 @@ const safeJson = (v: unknown): string => {
 };
 
 export interface BundleEntryKey { name: string; size: number; crc32?: number }
+export interface BootLayout { thunks: readonly (readonly [number, string])[]; modules: readonly string[] }
 
 const HOST_ONLY_CONFIG = ['quality', 'qualityUserPref', 'network'];
 
@@ -60,18 +71,198 @@ function withoutBlockIndex(manifest: unknown): unknown {
 }
 
 export async function noteBootIdentity(input: {
-    gameId: string; manifest: unknown; entries: BundleEntryKey[]; config: Record<string, unknown>; layout: unknown;
+    gameId: string; manifest: unknown; entries: BundleEntryKey[]; config: Record<string, unknown>; layout: BootLayout;
+    legacyMprImports?: ReadonlyMap<number, readonly string[]>;
+    child?: true;
 }): Promise<BootIdentity> {
     const entries = input.entries.filter(e => !isPackingOnlyEntry(e.name)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map(e => [e.name, e.size, e.crc32 ?? null]);
+    const layout = input.layout;
+    const legacyLayouts: string[] = [];
+    let thunks = layout.thunks;
+    let modules = layout.modules;
+    const wwt = System.getInstance().process?.v86 instanceof WwtEmulator;
+    const addLegacyLayout = async (current: BootLayout, includeCurrent = true): Promise<void> => {
+        if (includeCurrent) legacyLayouts.push(await sha256Hex(text(safeJson(current))));
+        // The layout-bound WWT images can predate the three transform HLE stubs.
+        const optionalFamilies = [/^gm8-(?:collision|name-lookup)-hle@/i];
+        if (wwt) optionalFamilies.push(/^dxa-transforms-hle@/i);
+        for (const family of optionalFamilies) {
+            const thunks: Array<[number, string]> = [];
+            let removed = 0;
+            for (const [id, name] of current.thunks) {
+                if (family.test(name)) removed++;
+                else thunks.push([id - removed, name]);
+            }
+            if (removed) legacyLayouts.push(await sha256Hex(text(safeJson({ thunks, modules: current.modules }))));
+        }
+    };
+    await addLegacyLayout(layout, false);
+    // Existing snapshots carry their own thunk table. Walk backwards through
+    // releases that added static exports and retain each intermediate layout.
+    let legacyMprImports = input.legacyMprImports;
+    const beforeCompatibilityExports = [
+        'd3dx9:d3dxloadsurfacefromfileinmemory', 'd3dx9:d3dxloadsurfacefromfilea',
+        'd3dx9:d3dxloadsurfacefromfilew', 'd3dx9:d3dxplanenormalize',
+        'd3dx9:d3dxmatrixscaling', 'd3dx9:d3dxmatrixrotationx',
+        'd3dx9:d3dxmatrixrotationz', 'd3dx9:d3dxmatrixrotationquaternion',
+        'd3dx9:d3dxquaternionslerp', 'd3dx9:d3dxvec3transformnormal', 'd3dx9:d3dxgetfvfvertexsize',
+        'dbghelp:imagervatova',
+        'gdiplus:gdipcreatebitmapfromstream', 'gdiplus:gdipcreatebitmapfromstreamicm',
+        'gdiplus:gdiploadimagefromstream', 'gdiplus:gdiploadimagefromstreamicm',
+        'gdiplus:gdipdrawimagerecti', 'gdiplus:gdipdrawimagerectrecti',
+        'gdiplus:gdipcreatefontfamilyfromname', 'gdiplus:gdipgetgenericfontfamilysansserif',
+        'gdiplus:gdipgetgenericfontfamilyserif', 'gdiplus:gdipgetgenericfontfamilymonospace',
+        'gdiplus:gdipgetfamilyname', 'gdiplus:gdipclonefontfamily',
+        'gdiplus:gdipdeletefontfamily', 'gdiplus:gdipisstyleavailable',
+        'gdiplus:gdipgetemheight', 'gdiplus:gdipgetcellascent',
+        'gdiplus:gdipgetcelldescent', 'gdiplus:gdipgetlinespacing',
+        'gdiplus:gdipcreatefont', 'gdiplus:gdipclonefont',
+        'gdiplus:gdipdeletefont', 'gdiplus:gdipgetfamily',
+        'gdiplus:gdipgetfontsize', 'gdiplus:gdipgetfontstyle',
+        'gdiplus:gdipgetfontunit', 'gdiplus:gdipgetfontheight',
+        'gdiplus:gdipgetfontheightgivendpi', 'gdiplus:gdipcreatefromhdc',
+        'gdiplus:gdipcreatefromhwnd', 'gdiplus:gdipgetdpix',
+        'gdiplus:gdipgetdpiy', 'gdiplus:gdipgetlogfontw',
+        'kernel32:k32enumprocessmodules', 'kernel32:k32enumprocessmodulesex',
+        'kernelbase:k32enumprocessmodules', 'kernelbase:k32enumprocessmodulesex',
+        'msvcrt:wcstok_s', 'msvcrt:_lock_file', 'msvcrt:_unlock_file',
+        'msvcr90:wcstok_s', 'msvcr90:_lock_file', 'msvcr90:_unlock_file',
+        'user32:getprocesswindowstation', 'user32:getuserobjectinformationa',
+        'user32:getuserobjectinformationw', 'user32:oemtocharbuffa',
+        'mscoree:_corexemain', 'mscoree:corbindtoruntimeex',
+        'powrprof:callntpowerinformation',
+        'uiautomationcore:uiareturnrawelementprovider',
+    ];
+    const addedModules = new Set(['msftedit', 'powrprof', 'uiautomationcore']);
+    const previousModules = modules.filter(name => !addedModules.has(name.toLowerCase().replace(/\.dll$/, '')));
+    const fontAndMmioExports = [
+        'gdi32:getcharwidthi', 'gdi32:getcharabcwidthsi', 'gdi32:getcharacterplacementw', 'winmm:mmioopenw',
+    ];
+    const exportKey = (name: string): string => {
+        const [dll, fn] = name.toLowerCase().split(':', 2);
+        return resolveThunkedDllAlias(dll!) === 'd3dx9' ? `d3dx9:${fn}` : name.toLowerCase();
+    };
+    const shaderSemanticsExports = ['d3dx9:d3dxgetshaderinputsemantics'];
+    const startupExports = [
+        'user32:charupperbuffw', 'user32:charlowerbuffw', 'msvcrt:_setjmp', 'msvcr90:_setjmp', 'oleaut32:oabuildversion',
+    ];
+    const transposeExports = ['d3dx9:d3dxmatrixtranspose', 'd3dx9:d3dxmatrixmultiplytranspose'];
+    const swabExports = ['msvcr90:_swab', 'msvcrt:_swab'];
+    const urlmonExports = urlmonFallbackExports.map(({ name }) => `urlmon:${name.toLowerCase()}`);
+    function withoutExports(source: BootLayout['thunks'], exports: ReadonlySet<string>): BootLayout['thunks'] {
+        const kept: Array<[number, string]> = [];
+        let removed = 0;
+        for (const [id, name] of source) {
+            if (exports.has(exportKey(name))) removed++;
+            else kept.push([id - removed, name]);
+        }
+        return kept;
+    }
+    // Older D3DX compatibility builds already had the mesh and OEM helpers,
+    // before the font/MMIO and CLR-host changes were combined with them.
+    const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
+        !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports,
+        ...urlmonExports, ...transposeExports, ...startupExports, ...shaderSemanticsExports]);
+    const previousD3dxThunks = withoutExports(thunks, beforeClrHost);
+    if (previousD3dxThunks.some(([, name]) => exportKey(name).startsWith('d3dx9:') &&
+        beforeCompatibilityExports.includes(exportKey(name)))) {
+        await addLegacyLayout({ thunks: previousD3dxThunks, modules: previousModules });
+    }
+    for (const exports of [
+        shaderSemanticsExports,
+        startupExports,
+        transposeExports,
+        urlmonExports,
+        beforeCompatibilityExports,
+        fontAndMmioExports,
+        swabExports,
+        ['gdi32:getbitmapdimensionex', 'gdi32:setbitmapdimensionex', 'ole32:cocreateinstanceex', 'ole32:gethglobalfromstream'],
+    ]) {
+        const firstExports = new Set(exports);
+        const previous: Array<[number, string]> = [];
+        const priorMprImports = new Map<number, readonly string[]>();
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            if (firstExports.delete(exportKey(name))) removed++;
+            else previous.push([id - removed, name]);
+            const imports = legacyMprImports?.get(id);
+            if (imports) {
+                const previousId = id - removed;
+                priorMprImports.set(previousId, [...(priorMprImports.get(previousId) ?? []), ...imports]);
+            }
+        }
+        const moduleCount = modules.length;
+        if (exports === beforeCompatibilityExports) modules = previousModules;
+        if (!removed && moduleCount === modules.length) continue;
+        thunks = previous;
+        legacyMprImports = priorMprImports;
+        await addLegacyLayout({ thunks, modules });
+        if (exports === beforeCompatibilityExports) {
+            const withoutSwab = withoutExports(thunks, new Set(swabExports));
+            if (withoutSwab.length !== thunks.length) await addLegacyLayout({ thunks: withoutSwab, modules });
+        }
+    }
+    const beforeUpstreamSync = new Set([
+        'kernel32:readdirectorychangesw', 'kernelbase:readdirectorychangesw',
+        'ddraw:acquireddthreadlock', 'ddraw:releaseddthreadlock', 'ddraw:ddinternallock', 'ddraw:ddinternalunlock',
+        'ddraw:completecreatesysmemsurface', 'ddraw:d3dparseunknowncommand',
+        'msvcrt:_ltow', 'msvcrt:_ltow_s', 'msvcrt:wcscpy_s', 'msvcrt:wcscat_s',
+        'msvcrt:wcsncpy_s', 'msvcrt:wcsncat_s', 'msvcrt:_wfullpath', 'msvcrt:_wmakepath_s',
+        'msvcrt:_wsplitpath_s', 'msvcrt:swprintf_s', 'msvcrt:_snwprintf_s',
+        'mss32:_ail_register_eob_callback@8',
+        'mss32:_ail_quick_load_mem@8', 'mss32:_ail_quick_play@8', 'mss32:_ail_quick_status@4',
+        'mss32:_ail_quick_set_volume@12', 'mss32:_ail_quick_halt@4', 'mss32:_ail_quick_unload@4',
+        'mss32:ail_quick_load_mem', 'mss32:ail_quick_play', 'mss32:ail_quick_status',
+        'mss32:ail_quick_set_volume', 'mss32:ail_quick_halt', 'mss32:ail_quick_unload',
+    ]);
+    const earlier: Array<[number, string]> = [];
+    let added = 0;
+    for (const [id, name] of thunks) {
+        const [dll, fn] = name.toLowerCase().split(':', 2);
+        const alias = resolveThunkedDllAlias(dll!);
+        const key = `${alias}:${fn}`;
+        if (alias === 'mpr' || beforeUpstreamSync.has(key)) added++;
+        else earlier.push([id - added, name]);
+        for (const legacy of legacyMprImports?.get(id) ?? []) {
+            earlier.push([id - --added, legacy]);
+        }
+    }
+    const earlierModules = modules.filter(name => name.toLowerCase().replace(/\.dll$/, '') !== 'mpr');
+    if (added || legacyMprImports?.size || earlierModules.length !== modules.length) {
+        thunks = earlier;
+        modules = earlierModules;
+        await addLegacyLayout({ thunks, modules });
+    }
+    for (const exports of [
+        ['kernel32:addvectoredexceptionhandler', 'kernel32:removevectoredexceptionhandler',
+            'kernelbase:addvectoredexceptionhandler', 'kernelbase:removevectoredexceptionhandler',
+            'ntdll:rtladdvectoredexceptionhandler', 'ntdll:rtlremovevectoredexceptionhandler'],
+        ['netapi32:netstatisticsget'],
+        ['kernel32:openfilemappingw', 'kernelbase:openfilemappingw'],
+    ]) {
+        const prior: Array<[number, string]> = [];
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            if (exports.includes(name.toLowerCase())) removed++;
+            else prior.push([id - removed, name]);
+        }
+        if (removed === 0) continue;
+        thunks = prior;
+        await addLegacyLayout({ thunks, modules });
+    }
     boot = {
         gameId: input.gameId,
         contentHash: await sha256Hex(text(safeJson([withoutBlockIndex(input.manifest), entries]))),
         configHash: await sha256Hex(text(safeJson(guestConfig(input.config)))),
-        bootLayout: await sha256Hex(text(safeJson(input.layout))),
+        bootLayout: await sha256Hex(text(safeJson(layout))),
+        legacyLayouts: [...new Set(legacyLayouts)],
+        ...(input.child && { child: true }),
     };
     return boot;
 }
+
+export function currentBootIdentity(): BootIdentity | null { return boot; }
 
 export { savestatesEnabled };
 
@@ -95,12 +286,15 @@ function target(overlay: string): SavestateTarget {
         },
         compatibilityKey: (): CompatibilityKey => ({
             buildSha: typeof __BUILD_SHA__ === 'string' ? __BUILD_SHA__ : 'dev',
+            ...(System.getInstance().process?.v86 instanceof WwtEmulator ? { cpuBackend: 'wwt-i386' as const } : {}),
             contentHash: identity.contentHash,
             configHash: identity.configHash,
             bootLayout: identity.bootLayout,
             participants: savestateParticipants.schemas(),
         }),
         overlayState: () => overlay,
+        registryState: () => System.getInstance().registry.serialize().keys,
+        acceptsBootLayout: (layout) => identity.legacyLayouts.includes(layout),
         gameId: () => identity.gameId,
         touchedModules: () => coverageModules(),
     };
@@ -134,7 +328,9 @@ function checkSlotName(slot: string): string {
 }
 
 function gameDir(): string {
-    return gameIdToContainerDir(requireBoot().gameId);
+    const identity = requireBoot();
+    const game = gameIdToContainerDir(identity.gameId);
+    return identity.child ? `${game}-child-${identity.contentHash.slice(0, 24)}` : game;
 }
 
 export interface SavestateStorage {
@@ -161,6 +357,10 @@ const gameStore = (game: string) => openGameStore(opfsStorage, game);
 const PENDING = 'pending-load.json';
 export const PENDING_TTL_MS = 15 * 60 * 1000;
 
+function decodePendingLoad(bytes: Uint8Array): { slot?: unknown; at?: unknown } {
+    try { return JSON.parse(new TextDecoder().decode(bytes)) ?? {}; } catch { return {}; }
+}
+
 export async function writePendingLoad(storage: SavestateStorage, game: string, slot: string, now: number): Promise<void> {
     await (await storage.gameDir(game)).write(PENDING, text(JSON.stringify({ slot, at: now })));
 }
@@ -178,7 +378,7 @@ export type PendingLoadOutcome =
     | { kind: 'none' }
     | { kind: 'needs-fresh-worker'; slot: string }
     | { kind: 'expired'; slot: string }
-    | { kind: 'restored'; name: string; ms: number; overlayChanged: boolean };
+    | { kind: 'restored'; name: string; ms: number; overlayChanged: boolean; participants: number };
 
 export interface PendingLoadInput {
     participants?: ParticipantRegistry;
@@ -203,8 +403,7 @@ async function runPendingLoadLocked(input: PendingLoadInput): Promise<PendingLoa
     const dir = await input.storage.gameDir(input.game);
     const bytes = await dir.read(PENDING);
     if (!bytes) return { kind: 'none' };
-    let pending: { slot?: unknown; at?: unknown };
-    try { pending = JSON.parse(new TextDecoder().decode(bytes)) as typeof pending; } catch { pending = {}; }
+    const pending = decodePendingLoad(bytes);
     const slot = typeof pending.slot === 'string' ? pending.slot : '';
     if (!input.freshWorker) {
         Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] load of ${slot} needs a fresh worker (reload the tab); the request stays pending`);
@@ -222,9 +421,14 @@ async function runPendingLoadLocked(input: PendingLoadInput): Promise<PendingLoa
     if (!check.ok) throw new Error(`savestate ${name} does not fit this boot: ${check.reasons.join('; ')}`);
     if (check.overlayChanged) Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${name}: the game's files changed since it was taken`);
     await restoreSession(input.target, check.state, store.chunkStore, input.participants);
-    // The host view is derived, not saved: the restored windows and mode give it again.
-    System.getInstance().refreshHostView();
-    return { kind: 'restored', name, ms: Math.round(performance.now() - t0), overlayChanged: check.overlayChanged };
+    try {
+        restoreBootExceptionHandler(input.target.guestMemory());
+        // The host view is derived from the restored windows and display mode.
+        System.getInstance().refreshHostView();
+    } catch (e) {
+        throw new RestoreFailed(e instanceof Error ? e.message : String(e));
+    }
+    return { kind: 'restored', name, ms: Math.round(performance.now() - t0), overlayChanged: check.overlayChanged, participants: Object.keys(check.state.header.key.participants).length };
 }
 
 export type LastLoad = PendingLoadOutcome | { kind: 'refused'; error: string } | { kind: 'failed'; error: string };
@@ -240,12 +444,8 @@ export function lastLoad(): LastLoad | null {
 export async function listSlots(): Promise<{ gameId: string; game: string; slots: SlotInfo[] }> {
     const game = gameDir();
     const t = target('');
-    const list = await withGameLock(game, async () => (await gameStore(game)).list((state) => {
-        const reasons = incompatibilities(state.header.key, t.compatibilityKey(),
-            (id, schema) => !!savestateParticipants.migrationFor(id, schema));
-        if (state.header.gameId !== t.gameId()) reasons.unshift('other game');
-        return reasons;
-    }));
+    const list = await withGameLock(game, async () =>
+        (await gameStore(game)).list(state => savestateIncompatibilities(t, state.header)));
     return { gameId: t.gameId(), game, slots: list };
 }
 
@@ -293,7 +493,6 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
         const store = await gameStore(game);
         await sweepChunks(store.chunkStore);
         const known = new Set(await store.chunkStore.list());
-        const t = target(await overlayDigest());
         const t0 = performance.now();
         const safe = await halt();
         const haltedAt = performance.now();
@@ -305,6 +504,7 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
         };
         let result;
         try {
+            const t = target(await overlayDigest());
             result = await captureSession(t, known, () => safe.stillReady(), undefined, resume);
         } finally {
             resume();
@@ -325,15 +525,295 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
     });
 }
 
+/** @transient(start image staged for this worker's entry-point load, named when that load fails) */
+let stagedStartImage: { key: string; registry?: PersistedRegistryState['keys'] } | null = null;
+
+/** @transient(outcome of this worker's start image staging, reported by startImageStatus) */
+let startImageOutcome: StartImageOutcome | null = null;
+
+/** @transient(bytes of the start image fetched so far by this worker's staging) */
+let startImageStaging: { done: number; total: number } | null = null;
+
+/** @transient(bytes received for this worker's start image, including unfinished requests) */
+let startImageReceived = { bytes: 0, postedAt: 0 };
+
+export function startImageStatus(): StartImageOutcome | { kind: 'staging'; done: number; total: number; received: number } | null {
+    if (startImageOutcome) return startImageOutcome;
+    return startImageStaging ? { kind: 'staging', ...startImageStaging, received: startImageReceived.bytes } : null;
+}
+
+function noteStartImageBytes(bytes: number): void {
+    startImageReceived.bytes += bytes;
+    if (performance.now() - startImageReceived.postedAt >= 1000) postStagingProgress();
+}
+
+function postStagingProgress(): void {
+    startImageReceived.postedAt = performance.now();
+    const total = startImageStaging?.total ?? 0;
+    const done = Math.max(startImageStaging?.done ?? 0, Math.min(startImageReceived.bytes, total));
+    postStartImageProgress('startimage', total > 0 ? Math.floor(done / total * 100) : 0,
+        `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
+}
+
+function startImageFileUrl(gameId: string, file: string): string | null {
+    const gameBase = gameBaseUrl();
+    const base = gameBase ?? globalThis.location?.href;
+    if (!base) return null;
+    const path = `startabbild/${gameIdToContainerDir(gameId)}/${file}`;
+    try { return new URL(gameBase ? path : `../${path}`, base).href; } catch { return null; }
+}
+
+async function fetchStartImageFile(gameId: string, file: string, limit: number, signal?: AbortSignal, onBytes = noteStartImageBytes): Promise<Uint8Array | null> {
+    const url = startImageFileUrl(gameId, file);
+    if (!url) return null;
+    return fetchStartImageBytes(url, file, limit, {
+        onRetry: (attempt, error) => Logger.warn(LogCategory.SYSTEM, `[STARTIMAGE] ${file}: attempt ${attempt} failed (${String(error)}), retrying`),
+        signal, onBytes,
+    });
+}
+
+export function prefetchStartImage(hint: DeploymentConfig['startImagePrefetch']) {
+    if (typeof hint?.gameId !== 'string' || typeof hint.key !== 'string' || !/^[a-f0-9]{16}$/.test(hint.key)) return;
+    const { gameId, key } = hint;
+    const controller = new AbortController();
+    let joined = false;
+    let received = 0;
+    const prefetch = prefetchPackedStartImage(key, (file, limit) =>
+        fetchStartImageFile(gameId, file, limit, controller.signal, bytes => {
+            if (joined) noteStartImageBytes(bytes);
+            else received += bytes;
+        }));
+    const stop = (): void => {
+        prefetch.stop();
+        controller.abort();
+    };
+    return {
+        stop,
+        join(actualGame: string, keys: readonly string[]) {
+            if (gameId !== actualGame || !keys.includes(key)) {
+                stop();
+                return undefined;
+            }
+            joined = true;
+            noteStartImageBytes(received);
+            return prefetch.take;
+        },
+    };
+}
+
+export async function stageStartImageAtEntry(
+    freshWorker: boolean, ownRegistry?: PersistedRegistryState | null, legacyMemoryBytes?: number,
+    prefetch?: ReturnType<typeof prefetchStartImage>,
+): Promise<StartImageOutcome> {
+    stagedStartImage = null;
+    startImageOutcome = null;
+    startImageStaging = null;
+    startImageReceived = { bytes: 0, postedAt: 0 };
+    if ((globalThis as { __startImage?: boolean }).__startImage !== true || !freshWorker) return (startImageOutcome = { kind: 'off' });
+    let keys: string[] = [];
+    let registry: PersistedRegistryState['keys'] | undefined;
+    let resizeForLegacyImage = false;
+    try {
+        const identity = requireBoot();
+        const game = gameDir();
+        const overlay = await overlayDigest();
+        const bootTarget = target(overlay);
+        keys = await startImageKeys(bootTarget.compatibilityKey(), identity.legacyLayouts);
+        startImageOutcome = await withGameLock(game, async () => {
+            const dir = await opfsStorage.gameDir(game);
+            const pending = await dir.read(PENDING);
+            if (pending) {
+                const { slot, at } = decodePendingLoad(pending);
+                const age = typeof at === 'number' ? Date.now() - at : Infinity;
+                if (typeof slot === 'string' && SLOT_NAME.test(slot) && age >= 0 && age <= PENDING_TTL_MS) {
+                    // A save made after restoring a legacy start image still uses the
+                    // former RAM size. Keep the pending request for the resized boot.
+                    if (legacyMemoryBytes !== undefined && legacyMemoryBytes !== bootTarget.guestMemory().length) {
+                        const bytes = await (await gameStore(game)).read(slot);
+                        if (bytes) {
+                            const check = checkSavestate(bootTarget, bytes);
+                            const ram = check.state.header.ram;
+                            if (check.ok && ram.length === legacyMemoryBytes) {
+                                validateRamManifest(ram, legacyMemoryBytes);
+                                return { kind: 'resize', memoryBytes: legacyMemoryBytes } as const;
+                            }
+                        }
+                    }
+                    return { kind: 'skipped', reason: 'a saved game was requested' };
+                }
+            }
+            const take = prefetch?.join(identity.gameId, keys);
+            return stageStartImageCandidates({
+                fetchBytes: async (file, limit) => await take?.(file, limit) ?? fetchStartImageFile(identity.gameId, file, limit),
+                store: await gameStore(game),
+                gameDir: dir,
+                verifySlot: (bytes) => {
+                    const check = checkSavestate(bootTarget, bytes);
+                    if (!check.ok) throw new Error(`start image does not fit this boot: ${check.reasons.join(', ')}`);
+                    registry = check.state.header.registry;
+                    if (registry && ownRegistry && !startImageRegistryFits(registry, ownRegistry.keys)) {
+                        return 'the game registry differs from the start image (own settings)';
+                    }
+                    const ram = check.state.header.ram;
+                    if (ram.length === legacyMemoryBytes && ram.length !== bootTarget.guestMemory().length) {
+                        validateRamManifest(ram, legacyMemoryBytes);
+                        resizeForLegacyImage = true;
+                        return 'the compatible start image was captured at the former default RAM size';
+                    }
+                },
+                writePending: (slot) => writePendingLoad(opfsStorage, game, slot, Date.now()),
+                now: () => performance.now(),
+                build: currentBuildSha(),
+                overlayFits,
+                importFiles: importOverlayFiles,
+                progress: (done, total) => { startImageStaging = { done, total }; postStagingProgress(); },
+            }, keys, overlay);
+        });
+        if (resizeForLegacyImage && legacyMemoryBytes !== undefined) {
+            startImageOutcome = { kind: 'resize', memoryBytes: legacyMemoryBytes };
+        }
+        if (startImageOutcome.kind === 'staged') postStartImageProgress('startimage-restore', 100, '');
+    } catch (e) {
+        startImageOutcome = { kind: 'failed', reason: e instanceof Error ? e.message : String(e) };
+    }
+    if (startImageOutcome.kind === 'staged') stagedStartImage = { key: startImageOutcome.key, registry };
+    Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${keys.join(', ')}: ${JSON.stringify(startImageOutcome)}`);
+    return startImageOutcome;
+}
+
+function postStartImageProgress(phase: string, percent: number, label: string): void {
+    try { (self as unknown as { postMessage(m: unknown): void }).postMessage({ type: "loading_progress", phase, percent, label }); } catch { return; }
+}
+
+function currentBuildSha(): string {
+    return typeof __BUILD_SHA__ === 'string' ? __BUILD_SHA__ : 'dev';
+}
+
+export const START_IMAGE_CHECK_MS = 6000;
+
+export async function checkStartImageAfterLoad(
+    presents: () => number | null, crashed: () => boolean, wait: (ms: number) => Promise<void>,
+    stillCurrent: () => boolean,
+): Promise<string | null> {
+    const key = stagedAfterLoad;
+    stagedAfterLoad = null;
+    if (!key) return null;
+    const game = gameDir();
+    const before = presents();
+    await wait(START_IMAGE_CHECK_MS);
+    if (!stillCurrent()) return null;
+    const after = presents();
+    const reason = crashed() ? 'the guest faulted right after the load'
+        : before !== null && after !== null && after <= before ? `no frame was presented within ${START_IMAGE_CHECK_MS} ms after the load` : null;
+    if (!reason) {
+        Logger.log(LogCategory.SYSTEM, `[STARTIMAGE] ${key} passed the check after the load (${(after ?? 0) - (before ?? 0)} presents)`);
+        return null;
+    }
+    await opfsStorage.gameDir(game).then(dir => markStartImageFailed(dir, key, reason, currentBuildSha())).catch(() => undefined);
+    if (stillCurrent()) startImageOutcome = { kind: 'failed', reason };
+    return reason;
+}
+
+/** @transient(start image that was restored in this worker and still awaits its check) */
+let stagedAfterLoad: string | null = null;
+
+const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, OPEN_EXISTING = 3, CREATE_ALWAYS = 2;
+
+const SAVE_FILE = /(^|[\\/])[^\\/]*(save|spielstand|slot)[^\\/]*([\\/]|$)|\.(sav|sv[0-9]|sgm|ssv|sg[0-9])$/i;
+
+export function isGameSaveFile(path: string): boolean {
+    return SAVE_FILE.test(path);
+}
+
+async function overlayFits(files: StartImageFile[], independentSaveDirectories: readonly string[]): Promise<string | null> {
+    const vfs = System.getInstance().fileSystem;
+    const image = new Map(files.map(f => [f.path.toLowerCase(), f]));
+    const savePrefixes = independentSaveDirectories.map(dir => dir.toLowerCase() + '\\');
+    for (const e of vfs.listOverlayEntries().entries) {
+        if (!isGameSaveFile(e.path)) continue;
+        const path = e.path.toLowerCase();
+        const f = image.get(path);
+        // A menu that discovers its saves on demand can reuse its image with
+        // additional save files. Entries captured by the image must still match.
+        if (!f && savePrefixes.some(prefix => path.startsWith(prefix))) continue;
+        if (!f || f.kind !== e.kind) return `${e.path} is not in the start image`;
+        if (e.kind === 'dir') continue;
+        if (f.size !== e.size) return `${e.path} differs from the start image`;
+        const h = await vfs.open(e.path, GENERIC_READ, OPEN_EXISTING);
+        const bytes = h && e.size > 0 ? await vfs.read(h, e.size) : new Uint8Array(0);
+        if ((await sha256Hex(bytes)) !== f.hash) return `${e.path} differs from the start image`;
+    }
+    return null;
+}
+
+async function importOverlayFiles(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void> {
+    const vfs = System.getInstance().fileSystem;
+    for (const f of files.filter(x => x.kind === 'dir')) await vfs.createDirectory(f.path);
+    for (const f of files.filter(x => x.kind === 'file')) {
+        vfs.ensureParentDirsSync(f.path);
+        const h = await vfs.open(f.path, (GENERIC_READ | GENERIC_WRITE) >>> 0, CREATE_ALWAYS);
+        if (!h) throw new Error(`start image: cannot create ${f.path}`);
+        if (f.bytes && f.bytes.length > 0) await vfs.write(h, f.bytes);
+        await vfs.flushFile(f.path);
+    }
+}
+
+export function startImageFileList(): { entries: Array<{ path: string; kind: 'file' | 'dir'; size: number }>; shadowed: string[] } {
+    requireBoot();
+    return System.getInstance().fileSystem.listOverlayEntries();
+}
+
+export async function readStartImageFile(path: string): Promise<Uint8Array> {
+    requireBoot();
+    const vfs = System.getInstance().fileSystem;
+    const entry = vfs.listOverlayEntries().entries.find(e => e.path === path && e.kind === 'file');
+    if (!entry) throw new Error(`start image: ${path} is not a file in the game's overlay`);
+    const h = await vfs.open(path, GENERIC_READ, OPEN_EXISTING);
+    if (!h) throw new Error(`start image: cannot open ${path}`);
+    const bytes = entry.size > 0 ? await vfs.read(h, entry.size) : new Uint8Array(0);
+    if (bytes.length !== entry.size) throw new Error(`start image: ${path} read ${bytes.length} of ${entry.size} bytes`);
+    return bytes;
+}
+
+export async function exportStartImageSlot(slot: string): Promise<StartImageExport> {
+    const identity = requireBoot();
+    const game = gameDir();
+    const overlay = await overlayDigest();
+    const key = await startImageKey(target(overlay).compatibilityKey());
+    return withGameLock(game, async () => exportStartImage(await gameStore(game), checkSlotName(slot), key, identity.gameId, overlay, Date.now()));
+}
+
+export async function readSavestateChunk(hash: string): Promise<Uint8Array> {
+    const game = gameDir();
+    const bytes = await (await gameStore(game)).chunkStore.get(hash);
+    if (!bytes) throw new Error(`savestate: chunk ${hash} is not stored`);
+    return bytes;
+}
+
 export async function restorePendingAtEntry(freshWorker: boolean): Promise<PendingLoadOutcome> {
     lastLoadOutcome = null;
     try {
         const outcome = await runPendingLoad({ storage: opfsStorage, game: gameDir(), target: target(await overlayDigest()), freshWorker, now: Date.now() });
         lastLoadOutcome = outcome;
+        if (outcome.kind === 'restored' && outcome.name === START_IMAGE_SLOT && stagedStartImage) {
+            const { key, registry } = stagedStartImage;
+            if (registry) {
+                const store = System.getInstance().registry;
+                store.restore({ version: 2, gameId: requireBoot().gameId, lastModified: Date.now(), keys: registry });
+                await store.flush();
+            }
+            stagedAfterLoad = key;
+        }
+        stagedStartImage = null;
         if (outcome.kind === 'restored') Logger.log(LogCategory.SYSTEM, `[SAVESTATE] restored ${outcome.name} in ${outcome.ms} ms`);
         return outcome;
     } catch (e) {
         const error = e instanceof Error ? e.message : String(e);
+        if (stagedStartImage) {
+            const { key } = stagedStartImage;
+            stagedStartImage = null;
+            await opfsStorage.gameDir(gameDir()).then(dir => markStartImageFailed(dir, key, error, currentBuildSha())).catch(() => undefined);
+        }
         if (e instanceof RestoreFailed) {
             lastLoadOutcome = { kind: 'failed', error };
             boot = null;

@@ -19,6 +19,7 @@ import {
     GL_UNPACK_ALIGNMENT, GL_PACK_ALIGNMENT, GL_FOG, GL_FOG_MODE, GL_FOG_DENSITY,
     GL_FOG_START, GL_FOG_END, GL_FOG_COLOR, GL_LIGHTING,
     GL_POLYGON_MODE, GL_LINE_WIDTH, GL_POINT_SIZE,
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
     GL_NUM_COMPRESSED_TEXTURE_FORMATS, GL_COMPRESSED_TEXTURE_FORMATS,
     GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
     GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
@@ -146,6 +147,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return addr;
     };
 
+    const isTexGenEnabled = (cap: number) =>
+        (ctx.textureUnits[ctx.activeTextureUnit].texGenMask & (1 << (cap - GL_TEXTURE_GEN_S))) !== 0;
+
     exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0;
         const ptr = args[1] >>> 0;
@@ -155,6 +159,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const writeInts = (vals: number[]) => { for (let i = 0; i < vals.length; i++) Mem.writeUint32(ptr + i * 4, vals[i]); };
 
         switch (pname) {
+            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+                writeInt(+isTexGenEnabled(pname));
+                break;
             case GL_MAX_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
             case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
             // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
@@ -239,6 +246,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const writeF32s = (vals: ArrayLike<number>) => { for (let i = 0; i < vals.length; i++) view.setFloat32(ptr + i * 4, vals[i], true); };
 
         switch (pname) {
+            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+                writeF32(+isTexGenEnabled(pname));
+                break;
             case GL_MODELVIEW_MATRIX: writeF32s(ctx.modelviewStack.stack[ctx.modelviewStack.top]); break;
             case GL_PROJECTION_MATRIX: writeF32s(ctx.projectionStack.stack[ctx.projectionStack.top]); break;
             case GL_TEXTURE_MATRIX: writeF32s(ctx.textureStack.stack[ctx.textureStack.top]); break;
@@ -266,6 +276,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const writeF64 = (v: number) => view.setFloat64(ptr, v, true);
 
         switch (pname) {
+            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+                writeF64(+isTexGenEnabled(pname));
+                break;
             case GL_MODELVIEW_MATRIX: {
                 const m = ctx.modelviewStack.stack[ctx.modelviewStack.top];
                 for (let j = 0; j < 16; j++) view.setFloat64(ptr + j * 8, m[j], true);
@@ -299,6 +312,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_SCISSOR_TEST: val = ctx.enableFlags.has(GL_SCISSOR_TEST) ? 1 : 0; break;
             case GL_FOG: val = ctx.enableFlags.has(GL_FOG) ? 1 : 0; break;
             case GL_LIGHTING: val = ctx.enableFlags.has(GL_LIGHTING) ? 1 : 0; break;
+            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+                val = +isTexGenEnabled(pname);
+                break;
             case GL_DEPTH_WRITEMASK: val = ctx.depthMask ? 1 : 0; break;
             case GL_DOUBLEBUFFER: val = 1; break;
             case GL_RGBA_MODE: val = 1; break;
@@ -316,7 +332,10 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     };
 
     exports['glIsEnabled'] = (_ctx, _mem, args): number => {
-        return ctx.enableFlags.has(args[0] >>> 0) ? GL_TRUE : GL_FALSE;
+        const cap = args[0] >>> 0;
+        const enabled = cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q
+            ? isTexGenEnabled(cap) : ctx.enableFlags.has(cap);
+        return enabled ? GL_TRUE : GL_FALSE;
     };
 
     // ---- Getters ----

@@ -5,7 +5,7 @@
  * segment load after entering protected mode faulted.
  */
 import { describe, expect, test } from "bun:test";
-import { createBootloader, createGDT } from "../../src/worker/core/bootloader";
+import { createBootloader, createGDT, restoreBootExceptionHandler } from "../../src/worker/core/bootloader";
 
 const LOAD = 0x7c00;
 
@@ -84,6 +84,20 @@ describe("bootloader DllMain table", () => {
         const gate = idtAddress - LOAD;
         const handler = (view.getUint16(gate, true) | view.getUint16(gate + 6, true) << 16) - LOAD;
         expect([...code.subarray(handler, handler + 9)]).toEqual([0x6a, 0x00, 0x50, 0x52, 0xb8, 0x00, 0x00, 0xad, 0xde]);
+    });
+
+    test("a restored legacy divide handler uses the current exception frame", () => {
+        const { code, idtAddress } = createBootloader(0x401000, 0x4108cc8);
+        const memory = new Uint8Array(LOAD + code.length);
+        memory.set(code, LOAD);
+        const view = new DataView(memory.buffer);
+        const handler = view.getUint16(idtAddress, true) | view.getUint16(idtAddress + 6, true) << 16;
+        memory.set([0xb8, 0, 0, 0xad, 0xde, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xcf], handler);
+
+        restoreBootExceptionHandler(memory);
+        expect(memory.subarray(LOAD)).toEqual(code);
+        restoreBootExceptionHandler(memory);
+        expect(memory.subarray(LOAD)).toEqual(code);
     });
 
     test("more DLLs than the image can list is an error, not a corrupt boot", () => {

@@ -124,7 +124,11 @@ type QueryRecord = {
     remoteFlushed: boolean;
     /** The ship carrying this generation's END (`remote.shipped`). */
     remoteShipMark: number;
+    /** A settled result from the saved generation, until the guest issues the next one. */
+    restoredMeasurement: SavedMeasurement;
 };
+
+type SavedMeasurement = { value: string; sampleScale: number; sampleScaleMixed: boolean } | false | null;
 
 /**
  * Query lifecycle ledger. A query that stops resolving is otherwise INVISIBLE: GetData
@@ -258,6 +262,12 @@ function managerNeedsRebegin(manager: D3D9QueryManager | undefined, id: number):
     return typeof hook?.needsRebegin === 'function' && hook.needsRebegin(id);
 }
 
+function observedSubmissionSerial(query: QueryRecord): number {
+    return hasManagerSubmissionDomain(query.gpuManager)
+        ? query.gpuManager!.getSubmittedSerial()
+        : (deviceSubmissionSerial.get(query.devicePtr) ?? 0);
+}
+
 /**
  * A GPU occlusion result counts PHYSICAL samples; D3D9's is a count in the guest's own
  * pixels. Above internalScale Native those differ by scale² and nothing downstream can
@@ -369,6 +379,7 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
     const query = queries.get(queryPtr >>> 0);
     if (!query) return null;
     if (query.begun || !query.issued) return null;
+    if (query.restoredMeasurement !== null) return null;
     if ((flags & D3DGETDATA_FLUSH) !== 0 && !(query.remote && query.remoteFlushed)) return null;
     if (!pData && size) return null;
     if (query.gpuManager?.isDeviceLost?.()) return null;
@@ -378,10 +389,7 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
         ledger.pending++;
         return S_FALSE;
     }
-    const observedSerial = hasManagerSubmissionDomain(query.gpuManager)
-        ? query.gpuManager!.getSubmittedSerial()
-        : (deviceSubmissionSerial.get(query.devicePtr) ?? 0);
-    if (query.issueSerial > observedSerial) {
+    if (query.issueSerial > observedSubmissionSerial(query)) {
         // Same counter the thunk's S_FALSE uses: a fast path that skips the ledger makes
         // the poll census disagree with the work it stands for.
         ledger.pending++;
@@ -410,6 +418,7 @@ function completeQueryEnd(query: QueryRecord): void {
     const hadOpenInterval = query.begun;
     query.begun = false;
     query.issued = true;
+    query.restoredMeasurement = null;
     ledger.end++;
     query.awaitingResult = true;
     query.lostNoted = false;
@@ -507,18 +516,21 @@ function remoteReadyOnShip(query: QueryRecord): boolean {
 const reportedRemoteQueryErrors = new Set<string>();
 function remoteGetData(query: QueryRecord, queryPtr: number, pData: number, count: number, flags: number): number {
     const remote = query.remote!;
-    // One ship per generation: the guest spins on GetData(FLUSH), and everything the END fences
-    // was recorded before it.
+    let result = remote.result(query.remoteToken);
+    // A measured result proves the worker already submitted this generation. FLUSH
+    // still reaches the worker for a pending query and for submission-only fences.
     if ((flags & D3DGETDATA_FLUSH) !== 0 && !query.remoteFlushed) {
         query.remoteFlushed = true;
-        remote.flush(queryPtr, query.remoteToken);
+        if (result?.state !== 'ready' || result.value === undefined) {
+            remote.flush(queryPtr, query.remoteToken);
+            result = remote.result(query.remoteToken);
+        }
     }
     if (remoteReadyOnShip(query)) {
         remote.noteShipReadyAnswered();
         if (count === 0) return D3D_OK;
         return writeQueryData(pData, count, issuedQueryValue(query)) ? D3D_OK : D3DERR_INVALIDCALL;
     }
-    const result = remote.result(query.remoteToken);
     if (!result) return S_FALSE;
     remote.noteAnswered();
     if (query.type === D3DQUERYTYPE_OCCLUSION || query.type === D3DQUERYTYPE_TIMESTAMP) {
@@ -559,6 +571,7 @@ function installQuery(
         remoteToken: 0,
         remoteFlushed: false,
         remoteShipMark: 0,
+        restoredMeasurement: null,
     };
     if (manager) {
         const handle = manager.acquire(queryPtr, record);
@@ -601,6 +614,30 @@ export interface SavedQuery {
     occlusionEndDraws: number | null;
     disjointBeginTime: string | null;
     disjointEndTime: string | null;
+    measurement: SavedMeasurement;
+}
+
+export function verifySavedQuery(query: SavedQuery): void {
+    const data = query.measurement;
+    if (data == null) return;
+    if (query.issued && (query.type === D3DQUERYTYPE_OCCLUSION || query.type === D3DQUERYTYPE_TIMESTAMP)
+        && (data === false || (typeof data.value === 'string' && /^\d{1,20}$/.test(data.value)
+            && BigInt(data.value) <= 0xffff_ffff_ffff_ffffn
+            && Number.isFinite(data.sampleScale) && data.sampleScale > 0
+            && typeof data.sampleScaleMixed === 'boolean'))) return;
+    throw new Error(`d3d9: invalid saved measurement for query 0x${query.ptr.toString(16)}`);
+}
+
+function captureMeasurement(ptr: number, query: QueryRecord): SavedMeasurement {
+    if (query.restoredMeasurement !== null) return query.restoredMeasurement;
+    const result = query.remote ? query.remote.result(query.remoteToken) : query.gpuManager?.poll(ptr);
+    if (!result || result.state === 'pending') return null;
+    if (result.state === 'unavailable' || result.value === undefined) return false;
+    return {
+        value: result.value.toString(),
+        sampleScale: 'sampleScale' in result ? result.sampleScale ?? 1 : 1,
+        sampleScaleMixed: 'sampleScaleMixed' in result && result.sampleScaleMixed === true,
+    };
 }
 
 export function captureQueries(): SavedQuery[] {
@@ -608,14 +645,22 @@ export function captureQueries(): SavedQuery[] {
     for (const [ptr, q] of [...queries].sort((a, b) => a[0] - b[0])) {
         const who = `d3d9: query 0x${ptr.toString(16)}`;
         if (q.begun) throw new CaptureRefusal(`${who} is between Begin and End`);
-        if (q.issued && q.awaitingResult) throw new CaptureRefusal(`${who} was issued and its result has not been read`);
-        const measured = q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP;
-        if (q.issued && (q.gpuMode || q.remote) && measured) throw new CaptureRefusal(`${who} holds a measured GPU result, which is not carried`);
+        const measured = q.issued && (q.restoredMeasurement !== null || q.gpuMode || q.remote)
+            && (q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP);
+        const measurement = measured ? captureMeasurement(ptr, q) : null;
+        if (measured && measurement === null) throw new CaptureRefusal(`${who} (type ${q.type}) is awaiting GPU readback`);
+        if (q.issued && q.awaitingResult && measurement === null) {
+            const complete = readyOnShip(q.type) && (q.remote
+                ? remoteReadyOnShip(q)
+                : q.issueSerial <= observedSubmissionSerial(q));
+            if (!complete) throw new CaptureRefusal(`${who} (type ${q.type}) still has an unread result`);
+        }
         out.push({
             ptr, devicePtr: q.devicePtr, type: q.type, issued: q.issued,
             occlusionBeginDraws: q.occlusionBeginDraws, occlusionEndDraws: q.occlusionEndDraws,
             disjointBeginTime: q.disjointBeginTime === null ? null : q.disjointBeginTime.toString(),
             disjointEndTime: q.disjointEndTime === null ? null : q.disjointEndTime.toString(),
+            measurement,
         });
     }
     return out;
@@ -633,6 +678,7 @@ export function restoreQuery(saved: SavedQuery): void {
     record.occlusionEndDraws = saved.occlusionEndDraws;
     record.disjointBeginTime = saved.disjointBeginTime === null ? null : BigInt(saved.disjointBeginTime);
     record.disjointEndTime = saved.disjointEndTime === null ? null : BigInt(saved.disjointEndTime);
+    record.restoredMeasurement = saved.measurement ?? null;
 }
 
 export function createQueryExports(): Record<string, ThunkImplementation> {
@@ -773,6 +819,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 query.lostNoted = false;
                 query.begun = true;
                 query.issued = false;
+                query.restoredMeasurement = null;
                 query.issueTime = 0n;
                 query.issueSerial = 0;
                 query.occlusionBeginDraws = query.type === D3DQUERYTYPE_OCCLUSION
@@ -858,6 +905,16 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
 
         if (!pData && size) return D3DERR_INVALIDCALL;
         const count = pData ? Math.min(size, query.dataSize) : 0;
+        const saved = query.restoredMeasurement;
+        if (saved !== null) {
+            if (saved === false) return D3DERR_NOTAVAILABLE;
+            if (count === 0) return D3D_OK;
+            const value = BigInt(saved.value);
+            const written = query.type === D3DQUERYTYPE_TIMESTAMP
+                ? writeQueryUint64(pData, count, value)
+                : writeQueryData(pData, count, occlusionPixelsFromGpu(query, value, saved.sampleScale, saved.sampleScaleMixed));
+            return written ? D3D_OK : D3DERR_INVALIDCALL;
+        }
         if (query.begun) {
             // A failed WebGPU begin is surfaced by the manager as an explicit
             // fallback/error. Do not leave the D3D9 record pending forever merely
@@ -895,10 +952,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 deviceSubmissionSerial.set(key, query.issueSerial);
             }
         }
-        const observedSerial = hasManagerSubmissionDomain(query.gpuManager)
-            ? query.gpuManager!.getSubmittedSerial()
-            : (deviceSubmissionSerial.get(query.devicePtr) ?? 0);
-        if (query.issueSerial > observedSerial) return S_FALSE;
+        if (query.issueSerial > observedSubmissionSerial(query)) return S_FALSE;
         if (query.gpuMode && query.gpuManager &&
             (query.type === D3DQUERYTYPE_OCCLUSION || query.type === D3DQUERYTYPE_TIMESTAMP)) {
             const gpu = query.gpuManager.poll(args[0] >>> 0);

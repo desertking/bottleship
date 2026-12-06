@@ -7,6 +7,7 @@ export interface HaltIo {
     resume(): void;
     isRunning(): boolean;
     flushWriteBuffer(): void;
+    flushOverlay(): Promise<void>;
     readiness(): Readiness;
     sleep(ms: number): Promise<void>;
 }
@@ -18,12 +19,24 @@ export interface SafePoint {
 
 export const HALT_ATTEMPTS = 200;
 const STOP_POLLS = 500;
+const OVERLAY_FLUSH_TIMEOUT_MS = 10000;
 
 const describe = (r: Readiness) => r.blockers.map(b => `${b.kind} (${b.detail})`).join(', ');
 
 async function stopped(io: HaltIo): Promise<void> {
     for (let i = 0; i < STOP_POLLS && io.isRunning(); i++) await io.sleep(2);
     if (io.isRunning()) throw new Error('savestate: v86 did not stop');
+}
+
+async function flushOverlay(io: HaltIo): Promise<void> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+        await Promise.race([io.flushOverlay(), new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => reject(new CaptureRefusal('savestate: overlay commit timed out')), OVERLAY_FLUSH_TIMEOUT_MS);
+        })]);
+    } finally {
+        clearTimeout(timeout);
+    }
 }
 
 export async function haltAtSafePoint(io: HaltIo): Promise<SafePoint> {
@@ -39,12 +52,19 @@ export async function haltAtSafePoint(io: HaltIo): Promise<SafePoint> {
         io.pause();
         try {
             await stopped(io);
+            io.flushWriteBuffer();
+            const state = io.readiness();
+            // A guest can keep an overlay writer active indefinitely. Once the other
+            // participants are quiescent, persist its bytes with the guest halted.
+            if (!state.ready && state.blockers.every(blocker => blocker.kind === 'overlay-flush')) {
+                await flushOverlay(io);
+                return io.readiness();
+            }
+            return state;
         } catch (e) {
             if (!wasPaused) io.resume();
             throw e;
         }
-        io.flushWriteBuffer();
-        return io.readiness();
     };
     if (wasPaused) {
         const once = await settle();

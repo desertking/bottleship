@@ -270,10 +270,14 @@ export function createDefaultFpuSnapshot(): Uint8Array {
 /** Copy the full x87 state out of WASM memory. Pass a reusable target buffer
  *  (length ≥ FPU_SNAPSHOT_BYTES) to avoid per-switch allocation, or omit it. */
 export function fpuSnapshot(v86: any, target?: Uint8Array): Uint8Array | null {
-    const views = wasmViews(getCPU(v86));
+    const cpu = getCPU(v86);
+    const views = wasmViews(cpu);
     if (!views) return null;
     const src = views.bytes;
-    const out = target && target.length >= FPU_SNAPSHOT_BYTES ? target : new Uint8Array(FPU_SNAPSHOT_BYTES);
+    const extra: Uint8Array | undefined = cpu?.exactX87Integers;
+    const bytes = FPU_SNAPSHOT_BYTES + (extra?.length ?? 0);
+    const out = target && target.length >= bytes ? target : new Uint8Array(bytes);
+    if (extra) out.set(extra, FPU_SNAPSHOT_BYTES);
     out.set(src.subarray(FPU_ST_OFFSET, FPU_ST_OFFSET + 128), 0);
     out[128] = src[FPU_STACK_PTR_OFFSET];
     out[129] = src[FPU_STACK_EMPTY_OFFSET];
@@ -444,8 +448,14 @@ export function applyD3dCreateDeviceFpuMode(v86: any, behaviorFlags: number): nu
 
 /** Write a previously captured x87 snapshot back into WASM memory. */
 export function fpuRestore(v86: any, snap: Uint8Array): boolean {
-    const views = wasmViews(getCPU(v86));
+    const cpu = getCPU(v86);
+    const views = wasmViews(cpu);
     if (!views || snap.length < FPU_SNAPSHOT_BYTES) return false;
+    const extra: Uint8Array | undefined = cpu?.exactX87Integers;
+    if (extra) {
+        if (snap.length >= FPU_SNAPSHOT_BYTES + extra.length) extra.set(snap.subarray(FPU_SNAPSHOT_BYTES, FPU_SNAPSHOT_BYTES + extra.length));
+        else extra.fill(0);
+    }
     const dst = views.bytes;
     dst.set(snap.subarray(0, 128), FPU_ST_OFFSET);
     dst[FPU_STACK_PTR_OFFSET] = snap[128];

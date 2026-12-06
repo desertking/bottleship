@@ -3,6 +3,7 @@ import { Logger, LogCategory } from "../core/logger";
 import { harnessBus } from "../harness/event-bus";
 import { frameProfiler } from "../core/frame-profiler";
 import { guestTimeSteps } from "../core/guest-time-steps";
+import { aotSeedNotePresent } from "../core/cpu/aot-page-seed";
 
 export interface RenderBackend {
     readonly kind: string;
@@ -252,6 +253,7 @@ export class RenderService {
         // Same boundary, the OTHER clock: how much GUEST time this frame delivered. Inert while
         // disarmed; see guest-time-steps.ts for why a rate cannot answer this question.
         guestTimeSteps.markPresent(this.presentSerial);
+        aotSeedNotePresent();
         this.emitFlipTraceMark();
         // Harness frameRendered event — gated so the perf-critical present path
         // stays zero-cost until a script opts in (watchFrames).

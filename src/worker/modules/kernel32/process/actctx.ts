@@ -15,6 +15,7 @@ import { APIRegistry } from '../../../core/api-registry';
 import { hleImageBase } from '../../../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
 import { findResourceInPE, getFirstResourceId } from '../resource';
+import { asBufferSource } from '../../../../dom-buffer';
 
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_SXS_SECTION_NOT_FOUND = 14100;
@@ -155,8 +156,8 @@ function buildSxSRedirectPath(asm: ParsedAssembly, dllFile: string): string {
 
 function parseAssemblyIdentityAttributes(attrs: string): ParsedAssembly {
     const read = (key: string): string => {
-        const m = attrs.match(new RegExp(`${key}\\s*=\\s*"([^"]*)"`, 'i'));
-        return m?.[1] ?? '';
+        const m = attrs.match(new RegExp(`(?:^|\\s)${key}\\s*=\\s*(["'])(.*?)\\1`, 'i'));
+        return m?.[2] ?? '';
     };
     return {
         name: read('name'),
@@ -180,6 +181,97 @@ function parseManifestDependencies(xml: string): ParsedAssembly[] {
     return deps;
 }
 
+const WINSXS_ROOT = 'C:\\Windows\\WinSxS';
+
+function compareAssemblyVersion(left: string, right: string): number {
+    const a = left.split('.').map(Number);
+    const b = right.split('.').map(Number);
+    for (let i = 0; i < 4; i++) {
+        const diff = (a[i] ?? 0) - (b[i] ?? 0);
+        if (diff) return diff;
+    }
+    return 0;
+}
+
+function readAssemblyIdentity(xml: string): ParsedAssembly | undefined {
+    const match = xml.match(/<assemblyIdentity\s+([^>/]+)\/?>/i);
+    return match && match[1] ? parseAssemblyIdentityAttributes(match[1]) : undefined;
+}
+
+function sameAssembly(left: ParsedAssembly, right: ParsedAssembly): boolean {
+    return left.name.toLowerCase() === right.name.toLowerCase()
+        && left.publicKeyToken.toLowerCase() === right.publicKeyToken.toLowerCase()
+        && left.processorArchitecture.toLowerCase() === right.processorArchitecture.toLowerCase()
+        && left.type.toLowerCase() === right.type.toLowerCase();
+}
+
+async function readSxSFile(path: string): Promise<string> {
+    const vfs = System.getInstance().fileSystem;
+    const entry = vfs.statEntry(path);
+    if (!entry || entry.kind !== 'file' || entry.size === 0 || entry.size > 1024 * 1024) return '';
+    const handle = await vfs.open(entry.path, 0x80000000, 3);
+    return handle ? new TextDecoder().decode(await vfs.read(handle, entry.size)) : '';
+}
+
+async function resolveInstalledSxSDlls(assemblies: ParsedAssembly[]): Promise<Map<string, string>> {
+    const dlls = new Map<string, string>();
+    if (!assemblies.length) return dlls;
+    const vfs = System.getInstance().fileSystem;
+    const folders = vfs.listDirectory(WINSXS_ROOT);
+    const policies = vfs.listDirectory(WINSXS_ROOT + '\\Policies');
+    const manifests = vfs.listDirectory(WINSXS_ROOT + '\\Manifests');
+
+    for (const assembly of assemblies) {
+        const {name, processorArchitecture, publicKeyToken, version} = assembly;
+        const prefix = `${processorArchitecture}_${name}_${publicKeyToken}_`.toLowerCase();
+        if (!/^\d+\.\d+\.\d+\.\d+$/.test(version) || !folders.some(e => e.name.toLowerCase().startsWith(prefix))) continue;
+
+        const policyPrefix = `${processorArchitecture}_policy.${version.split('.').slice(0, 2).join('.')}.${name}_${publicKeyToken}_`.toLowerCase();
+        let wanted = version;
+        for (const dir of policies.filter(e => e.kind === 'dir' && e.name.toLowerCase().startsWith(policyPrefix))) {
+            for (const file of vfs.listDirectory(dir.path).filter(e => e.kind === 'file' && e.name.toLowerCase().endsWith('.policy'))) {
+                const xml = await readSxSFile(file.path);
+                for (const section of xml.matchAll(/<dependentAssembly\b[^>]*>([\s\S]*?)<\/dependentAssembly>/gi)) {
+                    const identity = readAssemblyIdentity(section[1]);
+                    if (!identity || !sameAssembly(identity, assembly)) continue;
+                    for (const redirect of section[1].matchAll(/<bindingRedirect\b([^>]*)>/gi)) {
+                        const oldVersions = redirect[1].match(/\boldVersion\s*=\s*["'](\d+(?:\.\d+){3})(?:-(\d+(?:\.\d+){3}))?["']/i);
+                        const next = redirect[1].match(/\bnewVersion\s*=\s*["'](\d+(?:\.\d+){3})["']/i)?.[1];
+                        if (oldVersions && next && compareAssemblyVersion(version, oldVersions[1]) >= 0
+                            && compareAssemblyVersion(version, oldVersions[2] ?? oldVersions[1]) <= 0
+                            && (wanted === version || compareAssemblyVersion(next, wanted) > 0)) wanted = next;
+                    }
+                }
+            }
+        }
+
+        const versionPrefix = prefix + wanted + '_';
+        const assemblyManifests = manifests.filter(entry => entry.kind === 'file'
+            && entry.name.toLowerCase().startsWith(versionPrefix) && entry.name.toLowerCase().endsWith('.manifest'));
+        for (const folder of folders.filter(entry => entry.kind === 'dir' && entry.name.toLowerCase().startsWith(versionPrefix))) {
+            const files = vfs.listDirectory(folder.path);
+            const candidates = [...files.filter(entry => entry.kind === 'file' && entry.name.toLowerCase().endsWith('.manifest')), ...assemblyManifests];
+            for (const candidate of candidates) {
+                const xml = await readSxSFile(candidate.path);
+                const identity = readAssemblyIdentity(xml);
+                if (!identity || !sameAssembly(identity, assembly) || identity.version !== wanted) continue;
+                for (const file of xml.matchAll(/<file\s+[^>]*?\bname\s*=\s*["']([^"'<>\\/:]+\.dll)["']/gi)) {
+                    const name = file[1].toLowerCase();
+                    const installed = files.find(entry => entry.kind === 'file' && entry.name.toLowerCase() === name);
+                    if (installed && !dlls.has(name)) dlls.set(name, installed.path);
+                }
+                break;
+            }
+        }
+    }
+    return dlls;
+}
+
+export async function resolveProcessSxSDlls(mem: Uint8Array, exeBase: number): Promise<Map<string, string>> {
+    const xml = readManifestFromModule(mem, exeBase) ?? await readExternalManifest(exeBase);
+    return resolveInstalledSxSDlls(xml ? parseManifestDependencies(xml) : []);
+}
+
 function readManifestFromModule(mem: Uint8Array, moduleBase: number, resourceId?: number): string | null {
     const tryIds: number[] = [];
     if (resourceId !== undefined) tryIds.push(resourceId);
@@ -197,7 +289,7 @@ function readManifestFromModule(mem: Uint8Array, moduleBase: number, resourceId?
         if (!entry) continue;
         const start = entry.moduleBase + entry.dataRVA;
         const bytes = mem.subarray(start, start + entry.size);
-        let text = new TextDecoder('utf-8').decode(bytes);
+        let text = new TextDecoder('utf-8').decode(asBufferSource(bytes));
         if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
         text = text.replace(/^\uFEFF/, '').trim();
         if (text.length > 0) return text;
@@ -588,6 +680,12 @@ async function createActivationContext(
     const assemblies = manifestXml ? parseManifestDependencies(manifestXml) : [];
     const assemblyKeys = assemblies.map(buildAssemblyKey);
     const dllRedirects = assembliesToRedirects(assemblies);
+    const installedDlls = await resolveInstalledSxSDlls(assemblies);
+    for (const [dllBaseName, redirectPath] of installedDlls) {
+        const redirect = dllRedirects.find(entry => entry.dllBaseName === dllBaseName);
+        if (redirect) redirect.redirectPath = redirectPath;
+        else dllRedirects.push({ dllBaseName, redirectPath, guestBlob: 0, guestBlobSize: 0 });
+    }
 
     const guestHeader = allocGuest(8);
     if (!guestHeader) {
@@ -671,7 +769,7 @@ export async function readExternalManifest(exeBase: number): Promise<string | un
     const size = fs.getFileSize(manifestPath);
     const bytes = size > 0 ? await fs.read(handle, size) : null;
     if (!bytes || bytes.length === 0) return undefined;
-    return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+    return new TextDecoder('utf-8').decode(asBufferSource(bytes)).replace(/^\uFEFF/, '');
 }
 
 export function createActCtxExports(): Record<string, ThunkImplementation> {

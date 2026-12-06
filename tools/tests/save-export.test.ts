@@ -129,3 +129,25 @@ for (const flow of flows) {
         expect(await (await (await container.getFileHandle(SHADOW_INDEX_FILE)).getFile()).text()).toBe('{"stale":true}');
     });
 }
+
+for (const flow of flows) {
+    test(`${flow.name} rejects an export when a nested save cannot be read`, async () => {
+        const id = "test:locked-export";
+        await seed(id);
+        const container = (await getContainerDir(id, false))!;
+        const overlay = await container.getDirectoryHandle("overlay");
+        const saves = await overlay.getDirectoryHandle("saves");
+        const slot = await saves.getFileHandle("slot1.sav");
+        slot.getFile = async () => { throw new DOMException("file is locked", "NoModificationAllowedError"); };
+        await expect(flow.export(id)).rejects.toThrow("overlay/saves/slot1.sav");
+    });
+}
+
+test("a standalone ZIP reader can decode non-ASCII save paths", () => {
+    const name = "overlay/Spielstände/Größe.sav";
+    const bytes = buildZip(new Map([[name, new Uint8Array([42])]]));
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const centralOffset = view.getUint32(bytes.length - 22 + 16, true);
+    expect(view.getUint16(6, true) & 0x0800).toBe(0x0800);
+    expect(view.getUint16(centralOffset + 8, true) & 0x0800).toBe(0x0800);
+});

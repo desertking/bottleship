@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyPassStates } from "../../src/worker/modules/d3dx9/effect-apply";
+import { applyPassStates, captureEffectShaders, restoreEffectShaders } from "../../src/worker/modules/d3dx9/effect-apply";
 import { EFFECT_STATE_TABLE, EffectStateClass } from "../../src/worker/modules/d3dx9/effect-state-table";
 import { setMatrix, setObjectParam, setRawBytesAt, setRawValue, setVector } from "../../src/worker/modules/d3dx9/effect-values";
 import {
@@ -84,9 +84,11 @@ function scene() {
         annotations: [], devicePtr: 1, currentTechnique: 0, activePass: 0,
     };
     const calls: string[] = [];
+    let vertexShader = 0;
     const device = {
         createVertexShader: () => ({ hr: 0, handle: 7, bytecode: new Uint32Array(data.buffer) }),
-        setVertexShader: (h: number) => { calls.push(`vs ${h}`); },
+        getVertexShader: () => vertexShader,
+        setVertexShader: (h: number) => { vertexShader = h; calls.push(`vs ${h}`); },
         setVertexShaderConstantFFromArray: (start: number, values: Float32Array) => { calls.push(`c${start}x${values.length / 4} ${values[0]}`); },
         setRenderState: (op: number, value: number) => { calls.push(`rs ${value}`); },
         setSamplerState: (unit: number, _op: number, value: number) => { calls.push(`ss ${unit} ${value}`); },
@@ -107,6 +109,20 @@ test("BeginPass applies every state, constant and sampler of the pass", () => {
         "rs 1", "vs 7", "c5x1 0.25", "c8x4 0",
         `tex ${D3DVERTEXTEXTURESAMPLER0} 0`, `ss ${D3DVERTEXTEXTURESAMPLER0} 2`,
     ]);
+});
+
+test("restoring a materialized effect rebinds the shader with its new device handle", () => {
+    const before = scene();
+    expect(applyPassStates(before.deps, before.instance, before.pass)).toBe(0);
+    const saved = captureEffectShaders(before.instance, before.deps.device);
+    expect(saved).toEqual([{ objectIndex: 0, vertex: true, bound: true }]);
+
+    const after = scene();
+    const create = after.deps.device.createVertexShader;
+    after.deps.device.createVertexShader = () => ({ ...create(), handle: 19 });
+    restoreEffectShaders(after.deps, after.instance, saved);
+    expect(after.take()).toEqual(["vs 19"]);
+    expect(captureEffectShaders(after.instance, after.deps.device)).toEqual(saved);
 });
 
 test("CommitChanges with nothing written sends nothing", () => {

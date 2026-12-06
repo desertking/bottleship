@@ -99,4 +99,3 @@ function moveEntry(map: WeakMap<object, number>, from: object, to: object): void
     if (value === undefined) map.delete(to);
     else map.set(to, value);
 }
-

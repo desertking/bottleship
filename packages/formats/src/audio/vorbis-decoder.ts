@@ -11,6 +11,7 @@ interface VorbisExports {
     wv_channels(h: number): number;
     wv_sample_rate(h: number): number;
     wv_decode(h: number, packet: number, len: number, out: number, maxFrames: number): number;
+    wv_packet_blocksize(h: number, packet: number, len: number): number;
 }
 
 const MAX_PACKET_BYTES = 65024;
@@ -40,6 +41,8 @@ function runtime(): { ex: VorbisExports; packet: number; out: number } {
     shared = { ex, packet, out };
     return shared;
 }
+
+export const VORBIS_MAX_PACKET_BYTES = MAX_PACKET_BYTES;
 
 const decoderHandles = new FinalizationRegistry<number>(handle => runtime().ex.wv_close(handle));
 
@@ -89,6 +92,20 @@ export class VorbisPacketDecoder {
         if (want > out.length) throw new Error(`vorbis decoder: ${frames} frames overflow the output`);
         out.set(new Int16Array(rt.ex.memory.buffer, rt.out, samples), outFrame * this.channels);
         return frames;
+    }
+
+    packetBlocksize(packet: Uint8Array): number {
+        if (!this.handle) throw new Error("vorbis decoder: closed");
+        if (packet.length > MAX_PACKET_BYTES) throw new Error(`vorbis decoder: packet of ${packet.length} bytes`);
+        const rt = runtime();
+        new Uint8Array(rt.ex.memory.buffer).set(packet, rt.packet);
+        return rt.ex.wv_packet_blocksize(this.handle, rt.packet, packet.length);
+    }
+
+    decode(packet: Uint8Array): Int16Array {
+        const tmp = new Int16Array(MAX_FRAMES_PER_PACKET * this.channels);
+        const frames = this.decodeInto(packet, tmp, 0);
+        return tmp.slice(0, frames * this.channels);
     }
 
     close(): void {

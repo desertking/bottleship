@@ -6,7 +6,7 @@ import {
     Direct3DLightObject, Direct3DMaterial3Object,
     Direct3DViewportObject, Direct3DViewport2Object,
     Direct3DExecuteBufferObject, Direct3DVertexBufferObject,
-    Direct3DTextureObject, DirectDrawGammaControlObject,
+    Direct3DTextureObject, Direct3DTexture2Object, DirectDrawGammaControlObject,
     type ExecuteData,
 } from '../com-objects';
 import type { D3DLight7Data } from './types';
@@ -75,6 +75,7 @@ export function registerImmediateModeCodecs(): void {
         });
     }
     registerSurfaceAlias('ddraw-texture', Direct3DTextureObject);
+    registerSurfaceAlias('ddraw-texture2', Direct3DTexture2Object);
     registerSurfaceAlias('ddraw-gamma', DirectDrawGammaControlObject);
 
     objectCodecs.add<Direct3DDevice3Object>({

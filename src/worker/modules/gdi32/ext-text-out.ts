@@ -7,7 +7,9 @@ export function extTextOut(args: number[], wide: boolean): number {
     const [hdc, rawX, rawY, options, rectPtr, textPtr, count, spacingPtr] = args;
     const gdi = System.getInstance().gdiContext;
     const state = gdi.hdcStates.get(hdc);
-    if (!state || !gdi.getDC(hdc) || count > 8192 || (options & 0x10)) return 0;
+    if (!state || !gdi.contexts.has(hdc) || count > 8192) return 0;
+    // The W path reads the same UTF-16 glyph identifiers emitted by character placement.
+    if (!wide && (options & 0x10)) return 1;
     let text = '';
     if (count) {
         const bytes = textPtr && Mem.readBytes(textPtr, count * (wide ? 2 : 1));
@@ -16,6 +18,9 @@ export function extTextOut(args: number[], wide: boolean): number {
             const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             for (let i = 0; i < count; i++) text += String.fromCharCode(view.getUint16(i * 2, true));
         } else text = decodeAnsiString(bytes, 0, bytes.length, getAnsiCodePage());
+    }
+    if (!spacingPtr && (!rectPtr || !(options & 6))) {
+        return text ? +gdi.textOut(hdc, rawX | 0, rawY | 0, text) : 1;
     }
     const paired = (options & 0x2000) !== 0;
     const spacing = spacingPtr && count ? Mem.readBytes(spacingPtr, count * (paired ? 8 : 4)) : null;
@@ -30,8 +35,9 @@ export function extTextOut(args: number[], wide: boolean): number {
         const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         rect = { left: view.getInt32(0, true), top: view.getInt32(4, true), right: view.getInt32(8, true), bottom: view.getInt32(12, true) };
     }
-    const previousClip = gdi.getClip(hdc);
-    if (rect && (options & 4)) gdi.intersectClipRect(hdc, rect.left, rect.top, rect.right, rect.bottom);
+    const clipping = rect && (options & 4);
+    const previousClip = clipping ? gdi.getClip(hdc) : null;
+    if (rect && clipping) gdi.intersectClipRect(hdc, rect.left, rect.top, rect.right, rect.bottom);
     try {
         if (rect && (options & 2)) gdi.fillRect(hdc, rect.left, rect.top, rect.right, rect.bottom, state.bkColor);
         if (!text) return 1;
@@ -51,6 +57,6 @@ export function extTextOut(args: number[], wide: boolean): number {
         if (updatePosition) gdi.setCurrentPosition(hdc, x, y);
         return 1;
     } finally {
-        if (rect && (options & 4)) gdi.setClipRegion(hdc, previousClip);
+        if (clipping) gdi.setClipRegion(hdc, previousClip);
     }
 }

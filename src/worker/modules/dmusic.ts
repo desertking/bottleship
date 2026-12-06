@@ -106,6 +106,9 @@ const DMUS_PORTPARAMS_SAMPLERATE = 0x08;
 /** DMUS_OBJECTDESC field offsets (dmusici.h). */
 const DESC = { size: 0x350, validData: 4, guidObject: 8, guidClass: 0x18, version: 0x30, name: 0x38, category: 0xb8, fileName: 0x138, memLength: 0x340, memData: 0x348 } as const;
 const WAVE_CACHE_ENTRIES = 64;
+const WAVE_CACHE_BYTES = 160 * 1024 * 1024;
+const WAVE_STEP_MS = 6;
+const WAVE_STEP_BLOCKS = 64;
 const DMUS_APATH_DYNAMIC_3D = 6;
 const DMUS_APATH_DYNAMIC_MONO = 7;
 const DMUS_APATH_DYNAMIC_STEREO = 8;
@@ -152,6 +155,45 @@ function waveKey(bytes: Uint8Array): string {
         h2 = Math.imul(h2 ^ bytes[i]!, 0x85ebca6b) ^ (h2 >>> 13);
     }
     return `${bytes.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+// @transient(host-side decode work for wave data already owned by loaded objects; rebuilt from source on restore)
+const pendingWaveSteps: Array<(maxBlocks: number) => boolean> = [];
+// @transient(host timer for the background wave decode)
+let waveStepTimer: ReturnType<typeof setTimeout> | null = null;
+// @transient(size bookkeeping of the host decode cache)
+const waveCacheBytes = new WeakMap<Map<string, WaveData>, number>();
+
+function scheduleWaveSteps(): void {
+    if (waveStepTimer !== null || pendingWaveSteps.length === 0) return;
+    waveStepTimer = setTimeout(() => {
+        waveStepTimer = null;
+        const until = performance.now() + WAVE_STEP_MS;
+        while (pendingWaveSteps.length > 0 && performance.now() < until) {
+            if (pendingWaveSteps[0]!(WAVE_STEP_BLOCKS)) pendingWaveSteps.shift();
+        }
+        scheduleWaveSteps();
+    }, 0);
+}
+
+function deferWave(step: (maxBlocks: number) => boolean): void {
+    pendingWaveSteps.push(step);
+    scheduleWaveSteps();
+}
+
+function waveBytes(w: WaveData): number {
+    return w.left.byteLength + (w.right !== w.left ? w.right.byteLength : 0);
+}
+
+function rememberWave(cache: Map<string, WaveData>, key: string, wave: WaveData): void {
+    cache.set(key, wave);
+    let total = (waveCacheBytes.get(cache) ?? 0) + waveBytes(wave);
+    while (cache.size > 1 && (cache.size > WAVE_CACHE_ENTRIES || total > WAVE_CACHE_BYTES)) {
+        const oldest = cache.keys().next().value!;
+        total -= waveBytes(cache.get(oldest)!);
+        cache.delete(oldest);
+    }
+    waveCacheBytes.set(cache, total);
 }
 
 function validPointer(ptr: number, size: number, perms: "r" | "w" | "rw"): boolean {
@@ -895,14 +937,24 @@ export class DMusic implements IModule {
     }
 
     private readonly decodedWaves = new Map<string, WaveData>();
+    private static waveFast(): boolean {
+        return (globalThis as { __dmusicWaveFast?: boolean }).__dmusicWaveFast === true;
+    }
 
     private waveSegment(bytes: Uint8Array, key: string | null, fileName: string, into?: SegmentObject): SegmentObject | null {
         if ((globalThis as { __dmusicWaveSegments?: boolean }).__dmusicWaveSegments === false) return null;
+        const fast = DMusic.waveFast();
+        if (fast && !key) key = waveKey(bytes);
         let wave = key ? this.decodedWaves.get(key) ?? null : null;
+        if (wave && fast) {
+            this.decodedWaves.delete(key!);
+            this.decodedWaves.set(key!, wave);
+        }
         if (!wave) {
-            wave = decodeWave(bytes);
+            wave = decodeWave(bytes, fast ? deferWave : undefined);
             if (!wave) return null;
-            if (key) {
+            if (key && fast) rememberWave(this.decodedWaves, key, wave);
+            else if (key) {
                 if (this.decodedWaves.size >= WAVE_CACHE_ENTRIES) this.decodedWaves.delete(this.decodedWaves.keys().next().value!);
                 this.decodedWaves.set(key, wave);
             }

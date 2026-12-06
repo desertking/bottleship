@@ -9,10 +9,13 @@ import { sehDispatchInFlight } from "../../core/seh-dispatch";
 import { liveChildProcessCount } from "../../core/child-process";
 import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
+import { d3d9SavestateBlocker } from "../../modules/d3d9/savestate";
 import { videoEngine } from "../../../video/video-engine";
+import type { WinMM } from "../../modules/winmm";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
-import { deleteSlot, lastLoad, listSlots, requestLoadOnNextBoot, saveToSlot } from "../../savestate/host";
+import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, readStartImageFile, requestLoadOnNextBoot, saveToSlot, startImageFileList, startImageStatus } from "../../savestate/host";
 import { haltAtSafePoint, type HaltIo } from "../../savestate/halt";
+import { dispatchFrameSavestates } from "../../core/thunking/callback-resume";
 
 export function registerSavestateCommands(svc: HarnessService): void {
     svc.register("savestateReadiness", () => readiness());
@@ -24,24 +27,47 @@ export function registerSavestateCommands(svc: HarnessService): void {
         return { pending: String(args[0] ?? "quick"), reloadRequired: true, note: "the load runs when the game boots in a fresh worker: reload the tab" };
     });
     svc.register("savestateLastLoad", () => lastLoad());
+    svc.register("startImageStatus", () => startImageStatus());
+    svc.register("startImageExport", async (args) => {
+        const out = await exportStartImageSlot(String(args[0] ?? "startabbild"));
+        return { manifest: out.manifest, slot: toBase64(out.slot) };
+    });
+    svc.register("savestateChunk", async (args) => toBase64(await readSavestateChunk(String(args[0] ?? ""))));
+    svc.register("startImagePack", async (args) => {
+        const hashes = args[0];
+        if (!Array.isArray(hashes) || hashes.length > 512) throw new Error("Invalid start image pack");
+        const chunks = await Promise.all(hashes.map(hash => readSavestateChunk(String(hash))));
+        const bytes = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+        let offset = 0;
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset);
+            offset += chunk.length;
+        }
+        return bytes;
+    });
+    svc.register("startImageFiles", () => startImageFileList());
+    svc.register("startImageFile", async (args) => toBase64(await readStartImageFile(String(args[0] ?? ""))));
 }
 
 function readiness(): Readiness {
     const system = System.getInstance();
     const dispatcher = system.process?.dispatcher;
+    const winmm = system.process?.getModule?.('winmm') as WinMM | undefined;
     return assessReadiness({
         asyncParks: () => dispatcher?.asyncParks() ?? [],
         pendingAsyncRestores: () => dispatcher?.pendingAsyncRestoreCount() ?? 0,
-        pendingCallbacks: () => dispatcher?.callbackManager?.pendingCallbackCount() ?? 0,
-        suspendedFrames: () => dispatcher?.callbackManager?.suspendedFrames() ?? [],
+        pendingCallbacks: () => (inFlightSaved() ? 0 : dispatcher?.callbackManager?.pendingCallbackCount() ?? 0),
+        multimediaCallbackBlocker: () => winmm?.savestateCallbackBlocker() ?? null,
+        suspendedFrames: () => (inFlightSaved() ? [] : dispatcher?.callbackManager?.suspendedFrames() ?? []),
         modalPumpArmed: hasWaitingModalPump,
         pendingModals: () => pendingMessageBoxes().length,
         writeBufferPendingBytes: () => dispatcher?.writeBufferPendingBytes() ?? 0,
         sehDispatchInFlight,
         activeLeases: () => leaseRegistry.activeLeaseCount(),
+        graphicsCaptureBlocker: d3d9SavestateBlocker,
         pendingOverlayWrites: () => system.fileSystem.pendingOverlayWrites(),
         liveChildProcesses: liveChildProcessCount,
-        videoSessions: () => videoEngine.activeSessionCount(),
+        videoSessions: () => videoEngine.unsavedSessionCount(),
     });
 }
 
@@ -53,6 +79,7 @@ function haltIo(): HaltIo {
         resume: () => g.__harnessResume?.(),
         isRunning: () => (System.getInstance().process?.v86 as { is_running?: () => boolean } | undefined)?.is_running?.() ?? false,
         flushWriteBuffer: () => System.getInstance().process?.dispatcher?.executeWbufQueue(),
+        flushOverlay: () => System.getInstance().fileSystem.flushAll(true),
         readiness,
         sleep: (ms) => new Promise(r => setTimeout(r, ms)),
     };
@@ -61,6 +88,17 @@ function haltIo(): HaltIo {
 function permanentBlockers(): string[] {
     const out: string[] = [];
     if (liveChildProcessCount() > 0) out.push('a child process is running');
-    if (videoEngine.activeSessionCount() > 0) out.push('a video is playing');
+    if (videoEngine.unsavedSessionCount() > 0) out.push('a video is playing');
     return out;
+}
+
+function toBase64(bytes: Uint8Array): string {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+}
+
+function inFlightSaved(): boolean {
+    const cm = System.getInstance().process?.dispatcher?.callbackManager;
+    return dispatchFrameSavestates() && !!cm && cm.inFlightRefusal() === null;
 }

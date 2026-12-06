@@ -153,6 +153,12 @@ type CounterSnapshot = {
 };
 
 let windowBaseline: CounterSnapshot | null = null;
+// @transient(harness fault counter baseline for one measurement window; holds no guest state)
+let faultBaseline: { memTraps: number; guestFaults: number } | null = null;
+const readFaults = () => {
+    const stats = (cpu() as { getTranslationStats?: () => { memTraps?: number; guestFaults?: number } } | null)?.getTranslationStats?.();
+    return stats && stats.memTraps !== undefined ? { memTraps: stats.memTraps, guestFaults: stats.guestFaults ?? 0 } : null;
+};
 
 function snapshotCounters(render: RenderLike | undefined): CounterSnapshot {
     const sched = sys().scheduler as unknown as {
@@ -909,6 +915,7 @@ function armFrameWindow(opts: FrameWindowOptions): Record<string, unknown> {
     profiler.reset();
     render?.resetFlipCadence?.();
     windowBaseline = snapshotCounters(render);
+    faultBaseline = readFaults();
     mark(WINDOW_BEGIN_MARK);
     return {
         armed: true,
@@ -951,6 +958,12 @@ function readFrameWindow(opts: FrameWindowOptions): Record<string, unknown> {
             },
         },
         counters: counterDelta(windowBaseline, now),
+        wwtFaults: (() => {
+            const f = readFaults();
+            if (!f) return null;
+            const b = faultBaseline ?? { memTraps: 0, guestFaults: 0 };
+            return { memTraps: f.memTraps - b.memTraps, guestFaults: f.guestFaults - b.guestFaults, totalMemTraps: f.memTraps };
+        })(),
         crossCheck: crossCheckFlipCadence(render, tail, opts.refreshMs ?? 16.67),
         join: joinInfo(render, windowBaseline, now),
         blindSpots: LIVE_BLIND_SPOTS,
@@ -1459,7 +1472,18 @@ export function registerPerfCommands(svc: HarnessService): void {
      *
      * Flow: frameReport({reset:true, budgetMs:33.34}) -> play/tickFrames -> frameReport().
      */
+    svc.register("startImageProgress", () => {
+        const render = sys().services?.render;
+        const presenter = render?.getActive();
+        return {
+            instructions: readInsnCounter(),
+            presents: render?.getGuestPresentSerial(),
+            rendererFrames: presenter?.getCounters().frames,
+            renderer: render?.getLastPresenterKind(),
+        };
+    });
     svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
+    svc.register("wwtWarmFinish", async () => await cpu()?.closeWarmRecording?.() ?? null);
 
     svc.register("frameReport", (args) => {
         const opts = (args[0] ?? {}) as FrameWindowOptions & { reset?: boolean };

@@ -1,0 +1,77 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -214,6 +214,9 @@
+     result(wwt::abi::abi_json().into_bytes())
+ }
+ 
++#[no_mangle]
++pub extern "C" fn wwt_code_page_bits() {}
++
+ unsafe extern "C" {
+     fn x87_eval(op: u32, cw: u32, a_lo: u64, a_hi: u32, b_lo: u64, b_hi: u32) -> u64;
+     fn x87_result() -> u32;
+diff --git a/crates/wwt/src/abi.rs b/crates/wwt/src/abi.rs
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -240,6 +240,8 @@
+     /// The page holds translated code: a store invalidates the page's
+     /// translations (resets its lookup entry to `zero_l2`, clears this bit).
+     pub const CODE: u8 = 1;
++    /// The following guest page contains translated code.
++    pub const CODE_NEXT: u8 = 4;
+     /// The page is in the null region, is the last guest page (where an
+     /// access can straddle the guest limit) or lies above the guest limit.
+     pub const EDGE: u8 = 2;
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2352,20 +2352,31 @@
+             self.emit(W::I32Add);
+         }
+         self.emit(W::LocalSet(at));
++        let code = store_map::CODE as i32;
+         self.store_map_byte(at);
+-        self.emit(W::I32Const(store_map::CODE as i32));
++        if mem.size > 1 {
++            let code_next = store_map::CODE_NEXT as i32;
++            self.emit(W::LocalTee(self.tmp_map));
++            self.emit(W::I32Const(code | code_next));
++        } else {
++            self.emit(W::I32Const(code));
++        }
+         self.emit(W::I32And);
++        self.emit(W::If(BlockType::Empty));
+         if mem.size > 1 {
++            // A next-page marker requires an exact check only for stores
++            // starting near the end of the current page.
++            self.emit(W::LocalGet(self.tmp_map));
++            self.emit(W::I32Const(code));
++            self.emit(W::I32And);
+             self.emit(W::LocalGet(at));
+-            self.emit(W::I32Const(mem.size as i32 - 1));
+-            self.emit(W::I32Add);
+-            self.emit(W::LocalSet(self.tmp_i32));
+-            self.store_map_byte(self.tmp_i32);
+-            self.emit(W::I32Const(store_map::CODE as i32));
++            self.emit(W::I32Const(0xfff));
+             self.emit(W::I32And);
++            self.emit(W::I32Const(0x1000 - mem.size as i32));
++            self.emit(W::I32GtU);
+             self.emit(W::I32Or);
++            self.emit(W::If(BlockType::Empty));
+         }
+-        self.emit(W::If(BlockType::Empty));
+         if let Some((value, last_safe)) = value {
+             self.emit(W::LocalGet(at));
+             self.emit(W::I32Const(last_safe as i32));
+@@ -2395,6 +2406,9 @@
+         if value.is_some() {
+             self.emit(W::End);
+         }
++        if mem.size > 1 {
++            self.emit(W::End);
++        }
+         self.emit(W::End);
+         self.emit(W::End);
+     }

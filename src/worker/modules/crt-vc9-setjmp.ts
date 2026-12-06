@@ -1,7 +1,7 @@
 /**
  * VC9 setjmp/longjmp — guest jmp_buf layout (MSVC i386).
  *
- * jmp_buf is 16 × int: EBP, EBX, ESI, EDI, ESP, EIP, … (simplified layout for bring-up).
+ * Saved registers are laid out as in the 32-bit MSVC _JUMP_BUFFER.
  */
 
 import { Mem } from "../core/memory/mem-accessor";
@@ -10,16 +10,12 @@ import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-di
 import { getCPU } from "../core/thunking/thunk-utils";
 import type { Process } from "../core/process";
 
-const JBLEN = 16;
 const OFF_EBP = 0;
 const OFF_EBX = 1;
-const OFF_ESI = 2;
-const OFF_EDI = 3;
+const OFF_EDI = 2;
+const OFF_ESI = 3;
 const OFF_ESP = 4;
 const OFF_EIP = 5;
-// Real _JUMP_BUFFER's Registration field (the SEH frame live at setjmp() time) — same
-// byte offset (24) in both the real MS layout and our simplified one, since only the
-// first 6 slots (Ebp/Ebx/Edi/Esi/Esp/Eip, reordered here) are otherwise reused.
 const OFF_REGISTRATION = 6;
 
 export interface Vc9SetjmpHost {
@@ -27,9 +23,8 @@ export interface Vc9SetjmpHost {
 }
 
 export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementation>, host: Vc9SetjmpHost): void {
-    exports["_setjmp3"] = (_ctx, _mem, args) => {
+    const saveJumpContext: ThunkImplementation = (_ctx, _mem, args) => {
         const buf = args[0] ?? 0;
-        // args[1] = security cookie — ignored on 32-bit bring-up
         if (!buf) return -1;
         const cpu = getCPU(host.process.v86);
         if (!cpu?.reg32) return -1;
@@ -50,9 +45,12 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         return 0;
     };
 
+    exports["_setjmp"] = saveJumpContext;
+    exports["_setjmp3"] = saveJumpContext;
+
     exports["longjmp"] = (_ctx, _mem, args): ThunkResult | number => {
         const buf = args[0] ?? 0;
-        const val = args[1] ?? 1;
+        const val = (args[1] >>> 0) || 1;
         if (!buf) return 0;
         const cpu = getCPU(host.process.v86);
         if (!cpu?.reg32) return 0;
@@ -67,7 +65,9 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         reg[3] = ebx | 0;
         reg[6] = esi | 0;
         reg[7] = edi | 0;
-        reg[4] = esp | 0;
+        // Execution resumes at the saved return address, so the stack must
+        // match a completed cdecl RET. The caller still cleans its arguments.
+        reg[4] = (esp + 4) | 0;
         cpu.instruction_pointer[0] = eip;
         return { value: val >>> 0, skipStackCheck: true };
     };

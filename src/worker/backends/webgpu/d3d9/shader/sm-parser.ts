@@ -71,6 +71,8 @@ export interface SmDcl {
     reg: SmRegister;
     /** The declared register's write mask — a partial dcl (`dcl_texcoord1 v3.xy`) is legal. */
     writeMask: number;
+    /** Partial precision qualifier carried by the declaration register token. */
+    partialPrecision: boolean;
     /** Pixel-stage centroid interpolation qualifier carried by the register token. */
     centroid: boolean;
 }
@@ -483,6 +485,7 @@ export function parseShader(tokens: Uint32Array): SmProgram {
                 // A zero declaration mask is the assembler's omitted-mask form;
                 // explicit xy/xyz masks remain observable by the stage emitters.
                 writeMask: (regToken >>> 16) & 0xF || 0xF,
+                partialPrecision: (regToken & (1 << 21)) !== 0,
                 centroid: (regToken & (1 << 22)) !== 0,
             };
             declarations.push(decl);

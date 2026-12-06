@@ -1,7 +1,7 @@
 /** Bounded, opt-in completed-present work evidence; no game logic or GPU completion claim. */
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
-    CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, type OpenGLContext,
+    CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
@@ -45,7 +45,11 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
     // Typed views preserve exact F32 bits (including signed zero), not rounded min/max.
     const fb = hash ? new Uint32Array(F.buffer, F.byteOffset, F.length) : null;
     const vb = hash ? new Uint32Array(arena.data.buffer, arena.data.byteOffset, arena.data.length) : null;
-    let draws = 0, vertices = 0, words = 0;
+    let draws = 0, vertices = 0, words = s.lightingUsed;
+    if (h && s.lightingUsed > 0) {
+        const lighting = new Uint32Array(s.lightingData.buffer, 0, s.lightingUsed);
+        for (const word of lighting) h.add(word);
+    }
     for (let c = 0; c < s.count; c++) {
         const i = c * CMD_I32, f = c * CMD_F32, type = I[i + CI_TYPE]!;
         if (type < 0 || type > 3) throw new Error('unknown command type');
@@ -54,8 +58,24 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
         if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
         if (type === GLDrawCommandType.DRAW) {
             const off = I[i + CI_VERT_OFFSET]!, n = I[i + CI_VERT_COUNT]!;
+            const list = s.listMeshes.get(c);
+            if (list) {
+                draws++;
+                vertices += n * list.instances;
+                words += list.mesh.vertices.length + list.instances;
+                if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
+                if (h) {
+                    for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(I[i + k]!);
+                    for (let k = 0; k < CMD_F32; k++) h.add(fb![f + k]!);
+                    h.add(list.instances);
+                    for (let instance = 0; instance < list.instances; instance++) h.add(s.listInstances[list.firstInstance + instance]!);
+                    for (const word of new Uint32Array(list.mesh.vertices.buffer)) h.add(word);
+                }
+                continue;
+            }
             if (!Number.isSafeInteger(n) || n < 0 || off < 0 || off % VERT_FLOATS !== 0 || off + n * VERT_FLOATS > arena.used || arena.used > arena.data.length) throw new Error('invalid draw vertex extent');
-            draws++; vertices += n; words += n * 16;
+            const gpuLighting = (I[i + CI_FLAGS]! & DF_GPU_LIGHTING) !== 0;
+            draws++; vertices += n; words += n * (gpuLighting ? VERT_FLOATS : 16);
             if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
             if (!h) continue;
             // Arena offsets are storage, not work. Referenced data follows in draw order.
@@ -64,8 +84,8 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             for (let v = 0; v < n; v++) {
                 const b = off + v * VERT_FLOATS;
                 for (let k = 0; k < VERT_FLOATS; k++) {
-                    if (k === 9 || k === 10) continue; // normals are not GPU attributes
-                    h.add(k === 8 && !(I[i + CI_FLAGS]! & DF_FOG) ? 0 : vb![b + k]!);
+                    if (!gpuLighting && (k === 9 || k === 10)) continue;
+                    h.add(!gpuLighting && k === 8 && !(I[i + CI_FLAGS]! & DF_FOG) ? 0 : vb![b + k]!);
                 }
             }
         } else if (h && type === GLDrawCommandType.CLEAR) {

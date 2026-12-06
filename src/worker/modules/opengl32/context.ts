@@ -1,3 +1,4 @@
+import type { ListMeshDraw } from "./list-mesh";
 /**
  * OpenGL 1.3 context state machine.
  * Column-major 4x4 matrices (OpenGL convention). 16-element Float32Array per matrix.
@@ -28,12 +29,6 @@ export const VERT_SECONDARY_COLOR = 15;
 
 export const VERT_FOG_DIST = 8;
 
-// ---- Pre-baked display list types ----
-
-export type GLPrebakedItem =
-    | { kind: 'cmd'; fn: string; args: number[] }
-    | { kind: 'verts'; mode: number; flatVerts: Float32Array; count: number };
-
 export const enum GLDrawCommandType {
     CLEAR = 0,
     DRAW = 1,
@@ -53,7 +48,8 @@ export const enum GLDrawCommandType {
 /** Int32 slots per command record. */
 export const CMD_I32 = 37;
 /** Float32 slots per command record. */
-export const CMD_F32 = 18;
+export const LEGACY_CMD_F32 = 18;
+export const CMD_F32 = 20;
 
 export const CI_TYPE = 0;
 
@@ -117,6 +113,8 @@ export const CF_DEPTH_RANGE_FAR = 9;
 /** GL_TEXTURE_ENV_COLOR per unit — the GL_CONSTANT combiner argument. */
 export const CF_ENV_COLOR0 = 10; // ..13
 export const CF_ENV_COLOR1 = 14; // ..17
+export const CF_POLYGON_OFFSET_FACTOR = 18;
+export const CF_POLYGON_OFFSET_UNITS = 19;
 
 // CLEAR — float aliases
 export const CF_CLEAR_R = 0;
@@ -138,12 +136,99 @@ export const DF_COLOR_MASK_B = 1 << 8;
 export const DF_COLOR_MASK_A = 1 << 9;
 export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
+export const DF_QUADS_INDEXED = 1 << 12;
+export const DF_GPU_LIGHTING = 1 << 13;
+export const DF_LIST_MESH = 1 << 14;
+export const MAX_LIST_MESH_BYTES = 4 * 1024 * 1024;
+
+export const VERT_LIGHT_MATERIAL = VERT_SECONDARY_COLOR;
+export const VERT_LIGHT_BACK = 16;
+export const VERT_LIGHT_STATE = 17;
+export const MAX_LIGHTING_BYTES = 4 * 1024 * 1024;
+
+/** The enable set, with a byte table in front of it for the capability range the draw
+ *  path probes on every glEnd. Still a Set for every other consumer. */
+export class GLCapSet extends Set<number> {
+    private readonly bits = new Uint8Array(0x10000);
+    private readonly seen = new Uint8Array(0x10000);
+
+    override has(cap: number): boolean {
+        return cap >>> 0 < 0x10000 ? this.bits[cap] === 1 : super.has(cap);
+    }
+
+    override add(cap: number): this {
+        if (cap >>> 0 < 0x10000) {
+            this.bits[cap] = 1;
+            if (this.seen[cap] === 1) return this;
+            this.seen[cap] = 1;
+        }
+        return super.add(cap);
+    }
+
+    override delete(cap: number): boolean {
+        if (cap >>> 0 < 0x10000) {
+            const had = this.bits[cap] === 1;
+            this.bits[cap] = 0;
+            return had;
+        }
+        return super.delete(cap);
+    }
+
+    override clear(): void {
+        this.bits.fill(0);
+        this.seen.fill(0);
+        super.clear();
+    }
+
+    override get size(): number {
+        let n = 0;
+        for (const cap of super.values()) if (this.has(cap)) n++;
+        return n;
+    }
+
+    override *values(): SetIterator<number> {
+        for (const cap of super.values()) if (this.has(cap)) yield cap;
+    }
+
+    override keys(): SetIterator<number> {
+        return this.values();
+    }
+
+    override *entries(): SetIterator<[number, number]> {
+        for (const cap of this.values()) yield [cap, cap];
+    }
+
+    override [Symbol.iterator](): SetIterator<number> {
+        return this.values();
+    }
+
+    override forEach(fn: (value: number, key: number, set: Set<number>) => void, thisArg?: unknown): void {
+        for (const cap of this.values()) fn.call(thisArg, cap, cap, this);
+    }
+}
 
 export class GLCommandStream {
     count = 0;
     i32: Int32Array;
     f32: Float32Array;
     private capacity: number;
+    lightingData = new Float32Array(0);
+    lightingUsed = 0;
+    lightingScratch?: Float32Array;
+    readonly listMeshes = new Map<number, ListMeshDraw>();
+    listInstances = new Uint32Array(0);
+    listInstanceCount = 0;
+
+    appendListInstance(state: number): number {
+        const index = this.listInstanceCount++;
+        if (index === this.listInstances.length) {
+            const next = new Uint32Array(Math.max(64, index * 2));
+            next.set(this.listInstances);
+            this.listInstances = next;
+        }
+        this.listInstances[index] = state;
+        return index;
+    }
 
     constructor(capacity = 2048) {
         this.capacity = capacity;
@@ -169,8 +254,26 @@ export class GLCommandStream {
         return this.i32[idx * CMD_I32 + CI_TYPE];
     }
 
+    appendLighting(data: Float32Array, length = data.length): boolean {
+        const end = this.lightingUsed + length;
+        if (end * 4 > MAX_LIGHTING_BYTES) return false;
+        if (end > this.lightingData.length) {
+            let capacity = Math.max(256, this.lightingData.length);
+            while (capacity < end) capacity *= 2;
+            const next = new Float32Array(capacity);
+            next.set(this.lightingData.subarray(0, this.lightingUsed));
+            this.lightingData = next;
+        }
+        this.lightingData.set(data.subarray(0, length), this.lightingUsed);
+        this.lightingUsed = end;
+        return true;
+    }
+
     reset(): void {
         this.count = 0;
+        this.lightingUsed = 0;
+        this.listMeshes.clear();
+        this.listInstanceCount = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
@@ -255,6 +358,8 @@ export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 
 export interface GLTextureUnit {
     enabled2d: boolean;
+    texGenMask: number;
+    texGen: GLTexGenState[];
     boundTexture: number; // texture name (0 = the default texture object)
     texEnvMode: number;
     /** GL_TEXTURE_ENV_COLOR — the GL_CONSTANT combiner argument. */
@@ -271,6 +376,11 @@ export interface GLTextureUnit {
     alphaScale: number;    // GL_ALPHA_SCALE
 }
 
+/** Only S and T are consumed by the two-dimensional texture draw path. */
+export function hasTexGen(ctx: OpenGLContext): boolean {
+    return ((ctx.textureUnits[0].texGenMask | ctx.textureUnits[1].texGenMask) & 3) !== 0;
+}
+
 /** Storage key for whatever this unit has bound, the default object included. */
 export function boundTextureStorageId(unit: GLTextureUnit): number {
     return unit.boundTexture === 0 ? DEFAULT_TEXTURE_STORAGE_ID : unit.boundTexture;
@@ -279,6 +389,13 @@ export function boundTextureStorageId(unit: GLTextureUnit): number {
 export function createTextureUnit(): GLTextureUnit {
     return {
         enabled2d: false,
+        texGenMask: 0,
+        texGen: [
+            createTexGenState([1, 0, 0, 0]),
+            createTexGenState([0, 1, 0, 0]),
+            createTexGenState([0, 0, 0, 0]),
+            createTexGenState([0, 0, 0, 0]),
+        ],
         boundTexture: 0,
         texEnvMode: GL_MODULATE,
         envColor: new Float32Array([0, 0, 0, 0]),
@@ -391,6 +508,32 @@ export const COMBINER_WORD_DEFAULT = (COMBINER_FN_MODULATE
  * get the neutral word and a zero constant so two draws that differ only in combiner
  * state they never consult still merge.
  */
+export function texEnvSlotsEqual(
+    I: Int32Array, F: Float32Array, i: number, f: number,
+    unit0: GLTextureUnit, unit1: GLTextureUnit,
+): boolean {
+    return oneTexEnvSlotEqual(I, F, i + CI_COMBINE0_RGB, i + CI_COMBINE0_ALPHA, f + CF_ENV_COLOR0, unit0)
+        && oneTexEnvSlotEqual(I, F, i + CI_COMBINE1_RGB, i + CI_COMBINE1_ALPHA, f + CF_ENV_COLOR1, unit1);
+}
+
+function oneTexEnvSlotEqual(
+    I: Int32Array, F: Float32Array,
+    rgbSlot: number, alphaSlot: number, colorSlot: number, unit: GLTextureUnit,
+): boolean {
+    if (unit.texEnvMode === GL_COMBINE) {
+        const c = unit.envColor;
+        return I[rgbSlot] === (packCombinerRgb(unit) | 0)
+            && I[alphaSlot] === (packCombinerAlpha(unit) | 0)
+            && F[colorSlot] === Math.fround(c[0]!)
+            && F[colorSlot + 1] === Math.fround(c[1]!)
+            && F[colorSlot + 2] === Math.fround(c[2]!)
+            && F[colorSlot + 3] === Math.fround(c[3]!);
+    }
+    return I[rgbSlot] === (COMBINER_WORD_DEFAULT | 0)
+        && I[alphaSlot] === (COMBINER_WORD_DEFAULT | 0)
+        && F[colorSlot] === 0 && F[colorSlot + 1] === 0 && F[colorSlot + 2] === 0 && F[colorSlot + 3] === 0;
+}
+
 export function writeTexEnvSlots(
     I: Int32Array, F: Float32Array, i: number, f: number,
     unit0: GLTextureUnit, unit1: GLTextureUnit,
@@ -448,9 +591,14 @@ export interface GLTexGenState {
 
 // ---- Display list ----
 
+export type GLListCommand = {
+    fn: string;
+    args: number[];
+};
+
 export interface GLDisplayList {
-    commands: Array<{ fn: string; args: number[] }>;
-    prebaked: GLPrebakedItem[] | null;
+    commands: GLListCommand[];
+    prebaked: null;
 }
 
 // ---- Frame snapshot for debug ----
@@ -613,6 +761,7 @@ export interface OpenGLContext {
     immediateFlatBuf: Float32Array;
     immediateFlatCount: number;
     immediatePrimMode: number;
+    drawMergeHint: number;
     currentColor: Float32Array;
     currentNormal: Float32Array;
     currentTexCoord: Float32Array[]; // per texture unit
@@ -631,7 +780,7 @@ export interface OpenGLContext {
     listBase: number;
     compilingList: number | null;
     compilingListMode: number;
-    compilingCommands: Array<{ fn: string; args: number[] }>;
+    compilingCommands: GLListCommand[];
     replayingList: boolean;
 
     // Command stream for backend + the vertex arena its DRAW records point into
@@ -683,11 +832,6 @@ export interface OpenGLContext {
     polygonOffsetFactor: number;
     polygonOffsetUnits: number;
 
-    // TexGen
-    texGenS: GLTexGenState;
-    texGenT: GLTexGenState;
-    texGenR: GLTexGenState;
-    texGenQ: GLTexGenState;
 }
 
 function copyMaterialColor(target: Float32Array, color: ArrayLike<number>): void {
@@ -775,15 +919,14 @@ export function mat4Identity(out: Float32Array): void {
 }
 
 export function mat4Multiply(out: Float32Array, a: Float32Array, b: Float32Array): void {
-    // Column-major: out = a * b
-    for (let col = 0; col < 4; col++) {
-        for (let row = 0; row < 4; row++) {
-            let sum = 0;
-            for (let k = 0; k < 4; k++) {
-                sum += a[k * 4 + row] * b[col * 4 + k];
-            }
-            out[col * 4 + row] = sum;
-        }
+    const a0 = a[0]!, a1 = a[1]!, a2 = a[2]!, a3 = a[3]!, a4 = a[4]!, a5 = a[5]!, a6 = a[6]!, a7 = a[7]!;
+    const a8 = a[8]!, a9 = a[9]!, a10 = a[10]!, a11 = a[11]!, a12 = a[12]!, a13 = a[13]!, a14 = a[14]!, a15 = a[15]!;
+    for (let c = 0; c < 16; c += 4) {
+        const b0 = b[c]!, b1 = b[c + 1]!, b2 = b[c + 2]!, b3 = b[c + 3]!;
+        out[c] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+        out[c + 1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+        out[c + 2] = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+        out[c + 3] = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
     }
 }
 
@@ -819,7 +962,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
             return s.stack[s.top];
         },
 
-        enableFlags: new Set(),
+        enableFlags: new GLCapSet(),
 
         viewportX: 0, viewportY: 0, viewportW: 640, viewportH: 480,
         viewportFromGuest: false, scissorFromGuest: false,
@@ -910,6 +1053,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         immediateFlatBuf: new Float32Array(65536 * VERT_FLOATS),
         immediateFlatCount: 0,
         immediatePrimMode: 0,
+        drawMergeHint: -2,
         currentColor: new Float32Array([1, 1, 1, 1]),
         currentNormal: new Float32Array([0, 0, 1]),
         currentTexCoord: [new Float32Array([0, 0, 0, 1]), new Float32Array([0, 0, 0, 1])],
@@ -964,11 +1108,6 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         polygonOffsetFactor: 0,
         polygonOffsetUnits: 0,
-
-        texGenS: createTexGenState([1, 0, 0, 0]),
-        texGenT: createTexGenState([0, 1, 0, 0]),
-        texGenR: createTexGenState([0, 0, 0, 0]),
-        texGenQ: createTexGenState([0, 0, 0, 0]),
     };
 
     return ctx;

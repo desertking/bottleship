@@ -10,6 +10,7 @@ import { isValidAddress } from '../../core/memory/address-guard';
 
 import { devices, deviceBoundDepthStencil, addComRef, isComObjectLive, deviceRenderTargetOverride, surfaceInfo } from './shared-state';
 import { ensureBackBufferSurface } from './device-lifecycle';
+import { D3DCLEAR_STENCIL } from '../ddraw/constants';
 import type { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
 import { writeDeviceCaps8 } from './caps';
 import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
@@ -75,6 +76,9 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
 
         const Flags = args[3];
+        if ((Flags & D3DCLEAR_STENCIL) && device.activeRenderTarget?.gpuDepthFormat === "depth16unorm") {
+            return D3DERR_INVALIDCALL;
+        }
         const Color = args[4];
         // Z is passed as float bits in u32
         const zBits = new Uint32Array(1);

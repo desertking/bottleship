@@ -10,6 +10,7 @@ import { System } from "../core/system";
 import { Logger, LogCategory } from "../core/logger";
 import { readAnsiFromGuest, readWideFromGuest, encodeAnsi } from "./codepage-utils";
 import { startProcessRuntime } from "./kernel32/process/runtime-child";
+import { loadDeploymentConfig } from "../../deployment-config";
 import { getVirtualProcessManager } from "./kernel32/process/virtual-process-manager";
 import { Marshaler } from "../core/memory/marshaler";
 import { performShFileOperation, DE_INVALIDFILES } from "./shell32-fileop";
@@ -21,6 +22,55 @@ import {
     resolveModuleBaseForIconPath,
 } from "./kernel32/icon-extractor";
 import { specialFolderPath } from "../runtime/filesystem/special-folders";
+
+// CommandLineToArgvW gives the image token its own quoting rules. The
+// remaining tokens follow the shell rules for runs of backslashes and quotes.
+function splitCommandLineForShell(commandLine: string): string[] {
+    const quotedImage = commandLine.startsWith('"');
+    let cursor = quotedImage ? 1 : 0;
+    const isSpace = (char: string) => char === ' ' || char === '\t';
+    const imageEnd = quotedImage
+        ? commandLine.indexOf('"', cursor)
+        : commandLine.search(/[ \t\n\v\f\r]/);
+    const end = imageEnd < 0 ? commandLine.length : imageEnd;
+    const argv = [commandLine.slice(cursor, end)];
+    cursor = end + Number(imageEnd >= 0);
+
+    while (cursor < commandLine.length) {
+        while (isSpace(commandLine.charAt(cursor))) cursor++;
+        if (cursor === commandLine.length) break;
+
+        let token = '';
+        let quotes = 0;
+        while (cursor < commandLine.length) {
+            const char = commandLine[cursor];
+            if (!quotes && isSpace(char)) break;
+
+            const slashStart = cursor;
+            while (commandLine[cursor] === '\\') cursor++;
+            const slashes = cursor - slashStart;
+            if (commandLine[cursor] !== '"') {
+                token += commandLine.slice(slashStart, cursor);
+                if (cursor === commandLine.length || (!quotes && isSpace(commandLine[cursor]))) break;
+                token += commandLine[cursor++];
+                continue;
+            }
+
+            token += '\\'.repeat(Math.floor(slashes / 2));
+            const quoteStart = cursor;
+            while (commandLine[cursor] === '"') cursor++;
+            quotes += cursor - quoteStart;
+            if (slashes % 2) {
+                token += '"';
+                quotes--;
+            }
+            token += '"'.repeat(Math.floor(quotes / 3));
+            quotes = Number(quotes % 3 === 1);
+        }
+        argv.push(token);
+    }
+    return argv;
+}
 
 /**
  * SHFILEOPSTRUCTA/W field offsets. shellapi.h wraps the whole header in
@@ -279,6 +329,15 @@ export class Shell32 implements IModule {
             if (operation.toLowerCase() !== "open" && operation.toLowerCase() !== "runas") {
                 system.scheduler.setLastError(ERROR_ACCESS_DENIED);
                 return { value: SE_ERR_ACCESSDENIED };
+            }
+            const baseName = imagePath.slice(imagePath.lastIndexOf("\\") + 1).toLowerCase();
+            const reExecImages = (await loadDeploymentConfig()).reExecImages ?? [];
+            if (reExecImages.some((name) => name.toLowerCase() === baseName)
+                && system.requestReExec(parameters, imagePath, undefined, true)) {
+                system.scheduler.setLastError(0);
+                Logger.log(LogCategory.SYSTEM,
+                    "[SHELL32] " + apiName + " -> re-exec image=" + imagePath + " (deployment reExecImages)");
+                return { value: SHELL_EXEC_OK };
             }
             const manager = getVirtualProcessManager();
             const currentDirectory = directory || system.fileSystem.currentDir;
@@ -674,57 +733,55 @@ export class Shell32 implements IModule {
         // SHAppBarMessage - taskbar/appbar notifications (not modeled in HLE).
         this.exports["SHAppBarMessage"] = () => 0;
 
-        // LPWSTR* CommandLineToArgvW(LPCWSTR lpCmdLine, int *pNumArgs)
-        // Parses command line into argv array. Return a single-element array with the exe name.
-        this.exports["CommandLineToArgvW"] = (ctx, mem, args) => {
+        this.exports["CommandLineToArgvW"] = (_ctx, _mem, args) => {
             const lpCmdLine = args[0] >>> 0;
             const pNumArgs = args[1] >>> 0;
-
-            // Read the command line (or use a default)
-            let cmdLine = "program.exe";
-            if (lpCmdLine) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                const chars: number[] = [];
-                for (let i = 0; i < 1024; i++) {
-                    const ch = view.getUint16(lpCmdLine + i * 2, true);
-                    if (ch === 0) break;
-                    chars.push(ch);
-                }
-                if (chars.length > 0) cmdLine = String.fromCharCode(...chars);
-            }
-
-            // Allocate: pointer array + string data from process heap
-            const processObj = System.getInstance().process;
-            if (!processObj) {
-                if (pNumArgs) Mem.writeUint32(pNumArgs, 0);
-                return 0; // NULL
-            }
-
-            // 4 bytes for pointer + (cmdLine.length+1)*2 bytes for wide string
-            const strBytes = (cmdLine.length + 1) * 2;
-            const totalSize = 4 + strBytes;
-            let baseAddr: number;
-            try {
-                baseAddr = processObj.memory.alloc(totalSize);
-            } catch {
-                if (pNumArgs) Mem.writeUint32(pNumArgs, 0);
+            const system = System.getInstance();
+            if (!lpCmdLine || !pNumArgs) {
+                system.scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
                 return 0;
             }
-
-            const ptrArrayAddr = baseAddr;
-            const strAddr = baseAddr + 4;
-
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            // Write pointer to string
-            view.setUint32(ptrArrayAddr, strAddr, true);
-            // Write the wide string
-            for (let i = 0; i < cmdLine.length; i++) {
-                view.setUint16(strAddr + i * 2, cmdLine.charCodeAt(i), true);
+            let cmdLine = '';
+            for (let i = 0; i < 32768; i++) {
+                const ch = Mem.readUint16(lpCmdLine + i * 2);
+                if (ch === 0) break;
+                if (ch === null || i === 32767) {
+                    system.scheduler.setLastError(ch === null ? 998 : 87);
+                    return 0;
+                }
+                cmdLine += String.fromCharCode(ch);
             }
-            view.setUint16(strAddr + cmdLine.length * 2, 0, true);
 
-            if (pNumArgs) Mem.writeUint32(pNumArgs, 1);
-            return ptrArrayAddr;
+            const argv = cmdLine ? splitCommandLineForShell(cmdLine) : [system.executablePath];
+            const pointersSize = (argv.length + 1) * 4;
+            const totalSize = argv.reduce((size, arg) => size + (arg.length + 1) * 2, pointersSize);
+            const memory = system.process?.memory;
+            if (!memory) return 0;
+
+            // Both the pointers and the strings belong to a single LocalFree-able block.
+            let baseAddr: number;
+            try {
+                baseAddr = memory.alloc(totalSize);
+            } catch {
+                system.scheduler.setLastError(8); // ERROR_NOT_ENOUGH_MEMORY
+                return 0;
+            }
+            const buffer = new Uint8Array(totalSize);
+            const view = new DataView(buffer.buffer);
+            let offset = pointersSize;
+            for (const [index, arg] of argv.entries()) {
+                view.setUint32(index * 4, baseAddr + offset, true);
+                for (let i = 0; i < arg.length; i++, offset += 2) {
+                    view.setUint16(offset, arg.charCodeAt(i), true);
+                }
+                offset += 2;
+            }
+            if (!Mem.writeBytes(baseAddr, buffer) || !Mem.writeUint32(pNumArgs, argv.length)) {
+                memory.free(baseAddr);
+                system.scheduler.setLastError(998); // ERROR_NOACCESS
+                return 0;
+            }
+            return baseAddr;
         };
     }
 

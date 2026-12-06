@@ -115,6 +115,10 @@
   "src/worker/backends/webgpu/postfx/registry.ts": [
     "COLOR_GRADE"
   ],
+  "src/worker/backends/webgpu/shared/bgra-upload-swizzle.ts": [
+    "devicesByQueue",
+    "uploaders"
+  ],
   "src/worker/backends/webgpu/shared/capability-generation.ts": [
     "generation"
   ],
@@ -276,6 +280,8 @@
   ],
   "src/worker/core/cpu/hypercall-data.ts": [
     "BULK_MEMORY_HANDLERS",
+    "CHAR_NEXT_HANDLERS",
+    "POLL_BACKOFF_HANDLERS",
     "WASM_WRITE_HANDLERS",
     "handlerIdNames",
     "hypercallDataManager"
@@ -388,6 +394,43 @@
   "src/worker/core/hle-lib/lib-registry.ts": [
     "libRegistry"
   ],
+  "src/worker/core/hle-lib/libs/dxa-keyframe/descriptor.ts": [
+    "liveMem",
+    "liveMemViews"
+  ],
+  "src/worker/core/hle-lib/libs/dxa-keyframe/kernel.ts": [
+    "keyframeResult",
+    "normalTable",
+    "scratch",
+    "scratchF32"
+  ],
+  "src/worker/core/hle-lib/libs/dxa-model-box/descriptor.ts": [
+    "enableFlag",
+    "grannyChecked",
+    "grannyOk",
+    "importSlots",
+    "liveMem",
+    "liveMemViews",
+    "pendingCount",
+    "pendingModel"
+  ],
+  "src/worker/core/hle-lib/libs/dxa-model-box/kernel.ts": [
+    "modelBoxResult",
+    "part",
+    "partBits",
+    "union",
+    "unionBits"
+  ],
+  "src/worker/core/hle-lib/libs/dxa-transforms/descriptor.ts": [
+    "deviceAddr",
+    "matrix",
+    "pendingBank",
+    "pendingDevice",
+    "product",
+    "rendererAddr",
+    "storeBytes",
+    "storeView"
+  ],
   "src/worker/core/hle-lib/libs/eagl/descriptor.ts": [
     "CONVERTER_PATTERN"
   ],
@@ -403,9 +446,60 @@
     "structuralBailDone",
     "tokenTableBase"
   ],
+  "src/worker/core/hle-lib/libs/granny-deform/aabb-kernel.ts": [
+    "aabbResult",
+    "box",
+    "boxBits",
+    "corner",
+    "variant"
+  ],
+  "src/worker/core/hle-lib/libs/granny-deform/descriptor.ts": [
+    "aabbEntry",
+    "liveMem",
+    "liveMemViews",
+    "worldPosePending",
+    "worldPoseSites"
+  ],
+  "src/worker/core/hle-lib/libs/granny-deform/kernel.ts": [
+    "f64Bits",
+    "f64Value",
+    "f64Words",
+    "matrixSlotAddr",
+    "matrixSlotKnown",
+    "matrixSlotMin",
+    "weightScales"
+  ],
+  "src/worker/core/hle-lib/libs/granny-deform/sse-kernel.ts": [
+    "slotState"
+  ],
+  "src/worker/core/hle-lib/libs/granny-deform/wasm-kernel.ts": [
+    "current",
+    "failure",
+    "loading"
+  ],
+  "src/worker/core/hle-lib/libs/granny-deform/worldpose-kernel.ts": [
+    "C",
+    "CU",
+    "T",
+    "TU",
+    "W",
+    "WU",
+    "worldPoseComposite",
+    "worldPoseWorld"
+  ],
   "src/worker/core/hle-lib/libs/psx-adpcm/kernel.ts": [
     "coefTables",
     "scratch"
+  ],
+  "src/worker/core/hle-lib/libs/vorbis-mdct/descriptor.ts": [
+    "enableFlag",
+    "pendingN",
+    "pendingSingle"
+  ],
+  "src/worker/core/hle-lib/libs/vorbis-mdct/kernel.ts": [
+    "F",
+    "I",
+    "arena"
   ],
   "src/worker/core/hle-lib/libs/zlib/descriptor.ts": [
     "declineCount",
@@ -597,6 +691,9 @@
     "WBUF_NO_FENCE_MODULES",
     "WBUF_TRANSPORT_SAFE_MODULES"
   ],
+  "src/worker/core/thunking/wbuf-run.ts": [
+    "bindings"
+  ],
   "src/worker/core/thunking/winapi-call-ring.ts": [
     "NOISY_NAMES"
   ],
@@ -766,10 +863,6 @@
     "masterStatsSab",
     "statsSab"
   ],
-  "src/worker/modules/avifil32.ts": [
-    "nextAviFileHandle",
-    "nextAviHandle"
-  ],
   "src/worker/modules/crt-cbsearch.ts": [
     "sharedBsearchCodeAddr",
     "sharedBsearchGeneration"
@@ -784,120 +877,6 @@
   ],
   "src/worker/modules/crt-scanf.ts": [
     "warnedUnsupported"
-  ],
-  "src/worker/modules/d3d8/device-lifecycle.ts": [
-    "deviceInScene"
-  ],
-  "src/worker/modules/d3d8/factory.ts": [
-    "loggedD3D8AdapterIdentifier"
-  ],
-  "src/worker/modules/d3d8/resources.ts": [
-    "createResourcesExports.bitmapLockReadOnly",
-    "createResourcesExports.mipScratchBuffers"
-  ],
-  "src/worker/modules/d3d8/shared-state.ts": [
-    "comRefCounts",
-    "deviceBackBufferSurfaces",
-    "deviceBoundDepthStencil",
-    "deviceClipStatus",
-    "deviceRenderTargetOverride",
-    "deviceWindowed",
-    "devices",
-    "implicitDepthStencils",
-    "resourceToDevice",
-    "surfaceInfo",
-    "textureD3DFormat",
-    "textureLevelSurfaces",
-    "textureMeta",
-    "vtables"
-  ],
-  "src/worker/modules/d3d8/state.ts": [
-    "loggedViewportOverflow"
-  ],
-  "src/worker/modules/d3dx9/buffer.ts": [
-    "bufferVtable",
-    "buffers"
-  ],
-  "src/worker/modules/d3dx9/compile-shader.ts": [
-    "profileStrings",
-    "warnedLegacy"
-  ],
-  "src/worker/modules/d3dx9/constant-table.ts": [
-    "tableVtable",
-    "tables"
-  ],
-  "src/worker/modules/d3dx9/effect-apply.ts": [
-    "deferredByInstance",
-    "expressionResult",
-    "expressionScratch",
-    "parametersByName",
-    "pointerScratch",
-    "preshaders",
-    "shaderCaches",
-    "warnedOnce",
-    "zeroUploadCensus"
-  ],
-  "src/worker/modules/d3dx9/effect-pool.ts": [
-    "groupOf",
-    "poolVtable",
-    "pools"
-  ],
-  "src/worker/modules/d3dx9/effect-preshader.ts": [
-    "argScratch",
-    "indexScratch",
-    "lastError"
-  ],
-  "src/worker/modules/d3dx9/effect-shader-preshader.ts": [
-    "noFloatOutput",
-    "noGuestMemory"
-  ],
-  "src/worker/modules/d3dx9/effect-state.ts": [
-    "effectStampCounter",
-    "instances",
-    "objectParamStamps",
-    "valueBlockStamps"
-  ],
-  "src/worker/modules/d3dx9/effect-values.ts": [
-    "paramWriteCensus",
-    "pendingSourceCaller",
-    "pendingSourcePtr",
-    "writtenParams"
-  ],
-  "src/worker/modules/d3dx9/effects.ts": [
-    "HANDLE_RETURNING",
-    "createEffectExports.annotationReads",
-    "createEffectExports.annotationViews",
-    "createEffectExports.guestStrings",
-    "createEffectExports.scratch",
-    "createEffectExports.shaderBytes",
-    "dumpSeq",
-    "effectAnnotationReadCensus",
-    "effectVtable",
-    "loggedSkipLists",
-    "warnedNoSaveState"
-  ],
-  "src/worker/modules/d3dx9/image-decode.ts": [
-    "NUMERIC_FOURCC_FORMATS"
-  ],
-  "src/worker/modules/d3dx9/index.ts": [
-    "warnedStubs"
-  ],
-  "src/worker/modules/d3dx9/math.ts": [
-    "f32ScratchBuffer",
-    "f32ScratchF32",
-    "f32ScratchU32"
-  ],
-  "src/worker/modules/d3dx9/shader-asm.ts": [
-    "BLOCK_CLOSE",
-    "BLOCK_OPEN"
-  ],
-  "src/worker/modules/d3dx9/shaders.ts": [
-    "warnedColorCode",
-    "warnedNoCtab"
-  ],
-  "src/worker/modules/d3dx9/textures.ts": [
-    "infoAnswersLogged",
-    "substitutedFormats"
   ],
   "src/worker/modules/dpnet/executor.ts": [
     "executors"
@@ -967,17 +946,11 @@
     "texFloatBitsView",
     "texInfoView"
   ],
-  "src/worker/modules/iphlpapi.ts": [
-    "ZERO_BLOCK"
-  ],
   "src/worker/modules/openal/openal.ts": [
     "audioIdCounter"
   ],
   "src/worker/modules/openal/spatial.ts": [
     "listenerViews"
-  ],
-  "src/worker/modules/quartz/com-objects.ts": [
-    "static FilterGraphObject.nextAudioId"
   ],
   "src/worker/modules/win32-text.ts": [
     "gdiMetricsCache",
@@ -987,7 +960,8 @@
     "cached",
     "mutable",
     "omitted",
-    "operations"
+    "operations",
+    "readOnlyCommands"
   ],
   "src/worker/modules/wsa-actor-table.ts": [
     "commands"
@@ -1091,10 +1065,17 @@
   "src/worker/runtime/windowing/message-queue.ts": [
     "coalesceMouseMoveEnabled"
   ],
+  "src/worker/savestate/container.ts": [
+    "migrationCheck"
+  ],
   "src/worker/tools/api-coverage.ts": [
     "FORCE_STUB_DLLS"
   ],
   "src/worker/worker-handlers/audio-bridge.ts": [
     "hostAudioStats"
+  ],
+  "src/worker/wwt/warm-package.ts": [
+    "decoder",
+    "encoder"
   ]
 }

@@ -1,0 +1,447 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 9e35729..639c750 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -133,2 +133,4 @@ pub unsafe extern "C" fn wwt_translate(
+     }
++    cfg.codegen.cache_indirect = cfg.codegen.smc_checks && cfg.codegen.smc_deopt
++        && cfg.mode() == wwt::ir::Mode::X86 && !cfg.codegen.mem64;
+     let src = FlatCode { base, bytes: code };
+@@ -140,2 +142,5 @@ pub unsafe extern "C" fn wwt_translate(
+ 
++#[no_mangle]
++pub extern "C" fn wwt_indirect_cache() {}
++
+ /// Translates a whole PE file ahead of time, with `profile` addresses (code
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index e7cff0d..92556fb 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -13,2 +13,5 @@
+ 
++#[path = "codegen/indirect_cache.rs"]
++mod indirect_cache;
++
+ #[path = "codegen/x87.rs"]
+@@ -47,2 +50,3 @@ pub struct CodegenConfig {
+     pub smc_deopt: bool,
++    pub cache_indirect: bool,
+     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
+@@ -75,2 +79,3 @@ impl Default for CodegenConfig {
+             smc_deopt: false,
++            cache_indirect: false,
+             mem64: false,
+@@ -169,2 +174,3 @@ pub struct ModuleGen<'a> {
+     smc_ranges: Option<Vec<u8>>,
++    indirect_sites: indirect_cache::Sites,
+ }
+@@ -216,2 +222,3 @@ impl<'a> ModuleGen<'a> {
+             smc_ranges: None,
++            indirect_sites: indirect_cache::Sites::new(cfg, funcs),
+         }
+@@ -466,2 +473,3 @@ impl<'a> ModuleGen<'a> {
+         }
++        self.indirect_sites.import(&mut imp);
+         module.section(&imp);
+@@ -481,2 +489,3 @@ impl<'a> ModuleGen<'a> {
+         module.section(&fsec);
++        self.indirect_sites.declare(&mut module);
+ 
+@@ -523,5 +532,14 @@ impl<'a> ModuleGen<'a> {
+         if self.cfg.function_region {
+-            code.function(&function_unit::wrapper(
+-                self.translated_func_index(1), self.cfg.guest_limit.unwrap(),
+-            ));
++            let f = &funcs[0];
++            if self.cfg.cache_indirect && matches!(f.blocks.as_slice(), [b] if matches!(b.term, Term::Ret(_))) {
++                // A caller which fell back to the public ABI can enter a leaf
++                // directly. Its separate typed slot still carries private state.
++                let (body, _, traps) = self.gen_function_full(f);
++                debug_assert!(traps.is_empty());
++                code.function(&body);
++            } else {
++                code.function(&function_unit::wrapper(
++                    self.translated_func_index(1), self.cfg.guest_limit.unwrap(),
++                ));
++            }
+         }
+@@ -1321,9 +1339,3 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         }
+-        self.emit(W::LocalGet(t));
+-        self.emit(W::I32Const(12));
+-        self.emit(W::I32ShrU);
+-        self.emit(W::I32Const(2));
+-        self.emit(W::I32Shl);
+-        let o = self.native_table(G_LOOKUP_L1);
+-        self.emit(W::I32Load(memarg(o, 2)));
++        self.lookup_page32(t);
+         self.emit(W::LocalGet(t));
+@@ -1337,2 +1349,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
+ 
++    fn lookup_page32(&mut self, t: u32) {
++        self.emit(W::LocalGet(t));
++        self.emit(W::I32Const(12));
++        self.emit(W::I32ShrU);
++        self.emit(W::I32Const(2));
++        self.emit(W::I32Shl);
++        let o = self.native_table(G_LOOKUP_L1);
++        self.emit(W::I32Load(memarg(o, 2)));
++    }
++
+     /// Calls (or tail-calls) the x86 address in local `t` through the table.
+@@ -1372,3 +1394,3 @@ impl<'g, 'a> FnGen<'g, 'a> {
+ 
+-    fn call_lookup(&mut self, t: u32, tail: bool) {
++    fn call_lookup(&mut self, t: u32, tail: bool, dynamic_site: Option<u64>) {
+         self.residue.lookups += 1;
+@@ -1378,3 +1400,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         self.emit(W::LocalGet(0));
+-        self.lookup_index(t);
++        if let Some(site) = dynamic_site.and_then(|pc| self.m.indirect_sites.get(self.f.entry, pc)) {
++            self.cached_lookup_index(t, site);
++        } else {
++            self.lookup_index(t);
++        }
+         if tail {
+@@ -1825,11 +1851,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                 self.emit(W::End);
+-                self.sync(dirty);
+-                self.get_code(fallback);
+                 if self.unit_type.is_some() {
+-                    self.emit(W::Return);
++                    self.unit_tail_indirect(fallback, blk.addr, dirty);
+                     return;
+                 }
++                self.sync(dirty);
++                self.get_code(fallback);
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+-                self.call_lookup(t, true);
++                self.call_lookup(t, true, Some(blk.addr));
+             }
+@@ -1853,3 +1879,3 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                             self.emit(W::LocalSet(t));
+-                            self.call_lookup(t, false);
++                            self.call_lookup(t, false, None);
+                         }
+@@ -1860,3 +1886,3 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                         self.emit(W::LocalSet(t));
+-                        self.call_lookup(t, false);
++                        self.call_lookup(t, false, Some(blk.addr));
+                     }
+@@ -1917,11 +1943,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
+             Term::JmpInd(v) => {
+-                self.sync(dirty);
+-                self.get_code(v);
+-                if self.m.cfg.function_region {
+-                    self.emit(W::Return);
++                if self.unit_type.is_some() {
++                    self.unit_tail_indirect(v, blk.addr, dirty);
+                     return;
+                 }
++                self.sync(dirty);
++                self.get_code(v);
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+-                self.call_lookup(t, true);
++                self.call_lookup(t, true, Some(blk.addr));
+             }
+diff --git a/crates/wwt/src/codegen/function_unit.rs b/crates/wwt/src/codegen/function_unit.rs
+index 2d46c50..5a9145b 100644
+--- a/crates/wwt/src/codegen/function_unit.rs
++++ b/crates/wwt/src/codegen/function_unit.rs
+@@ -113,6 +113,13 @@ impl FnGen<'_, '_> {
+ 
+-    pub(super) fn unit_call(&mut self, target: CallTarget, ret: u64, cont: BlockId, from: BlockId, dirty: StateMask) {
++    pub(super) fn unit_call(
++        &mut self, target: CallTarget, ret: u64, cont: BlockId, from: BlockId, dirty: StateMask,
++    ) {
+         let destination = self.tmp_i32;
+-        match target {
+-            CallTarget::Direct(addr) => self.code_const(addr),
++        let slot = self.tmp_i32b;
++        let site = match target {
++            CallTarget::Direct(addr) => {
++                self.code_const(addr);
++                self.emit(W::LocalSet(destination));
++                None
++            }
+             CallTarget::Indirect(v) => {
+@@ -120,7 +127,48 @@ impl FnGen<'_, '_> {
+                 self.emit(W::LocalSet(destination));
+-                self.unit_call_exit(destination, dirty);
+-                return;
++                let pc = self.f.blocks[from as usize].addr;
++                let Some(site) = self.m.indirect_sites.get(self.f.entry, pc) else {
++                    self.unit_call_exit(destination, dirty);
++                    return;
++                };
++                Some(site)
+             }
++        };
++        self.guard_unit_target(destination, site, dirty);
++        self.push_unit_args(Some(ret), dirty);
++        self.emit(W::CallIndirect { type_index: self.unit_type.unwrap(), table_index: UNIT_TABLE });
++        self.emit(W::LocalSet(BUDGET));
++        for v in STATE.into_iter().rev() {
++            self.set(v);
+         }
++        self.emit(W::LocalSet(slot)); // status
++        self.emit(W::LocalSet(destination)); // actual EIP
++        self.emit(W::LocalGet(slot));
++        self.emit(W::If(BlockType::Empty));
++        // EXITED has already published the nested guest state.
++        self.emit(W::LocalGet(destination));
++        self.emit(W::Return);
++        self.emit(W::End);
++        self.unit_check_owner(ret, 0);
++        let live = self.a.state_live_in(cont) & ALL_STATE & !(STATE_MASK | opt::call_preserved(self.f));
++        self.reload(live);
++        self.do_branch(from, cont);
++    }
++
++    pub(super) fn unit_tail_indirect(&mut self, target: V, pc: u64, dirty: StateMask) {
++        let destination = self.tmp_i32;
++        self.get(target);
+         self.emit(W::LocalSet(destination));
++        let Some(site) = self.m.indirect_sites.get(self.f.entry, pc) else {
++            self.unit_call_exit(destination, dirty);
++            return;
++        };
++        self.guard_unit_target(destination, Some(site), dirty);
++        self.push_unit_args(None, dirty);
++        self.emit(W::ReturnCallIndirect {
++            type_index: self.unit_type.unwrap(),
++            table_index: UNIT_TABLE,
++        });
++    }
++
++    fn guard_unit_target(&mut self, destination: u32, site: Option<u32>, dirty: StateMask) {
+         let slot = self.tmp_i32b;
+@@ -141,3 +189,7 @@ impl FnGen<'_, '_> {
+         self.emit(W::End);
+-        self.lookup_index(destination);
++        if let Some(site) = site {
++            self.cached_lookup_index(destination, site);
++        } else {
++            self.lookup_index(destination);
++        }
+         self.emit(W::LocalTee(slot));
+@@ -149,2 +201,5 @@ impl FnGen<'_, '_> {
+ 
++    }
++
++    fn push_unit_args(&mut self, expected: Option<u64>, dirty: StateMask) {
+         // A private callee can read any of the carried values. Other state
+@@ -156,3 +211,7 @@ impl FnGen<'_, '_> {
+         }
+-        self.code_const(ret);
++        if let Some(ret) = expected {
++            self.code_const(ret);
++        } else {
++            self.emit(W::LocalGet(EXPECTED_EIP));
++        }
+         self.emit(W::LocalGet(BUDGET));
+@@ -161,22 +220,7 @@ impl FnGen<'_, '_> {
+         self.emit(W::LocalGet(DEPTH));
+-        self.emit(W::I32Const(1));
+-        self.emit(W::I32Add);
+-        self.emit(W::LocalGet(slot));
+-        self.emit(W::CallIndirect { type_index: self.unit_type.unwrap(), table_index: UNIT_TABLE });
+-        self.emit(W::LocalSet(BUDGET));
+-        for v in STATE.into_iter().rev() {
+-            self.set(v);
++        if expected.is_some() {
++            self.emit(W::I32Const(1));
++            self.emit(W::I32Add);
+         }
+-        self.emit(W::LocalSet(slot)); // status
+-        self.emit(W::LocalSet(destination)); // actual EIP
+-        self.emit(W::LocalGet(slot));
+-        self.emit(W::If(BlockType::Empty));
+-        // EXITED has already published the nested guest state.
+-        self.emit(W::LocalGet(destination));
+-        self.emit(W::Return);
+-        self.emit(W::End);
+-        self.unit_check_owner(ret, 0);
+-        let live = self.a.state_live_in(cont) & ALL_STATE & !(STATE_MASK | opt::call_preserved(self.f));
+-        self.reload(live);
+-        self.do_branch(from, cont);
++        self.emit(W::LocalGet(self.tmp_i32b));
+     }
+diff --git a/crates/wwt/src/codegen/indirect_cache.rs b/crates/wwt/src/codegen/indirect_cache.rs
+new file mode 100644
+index 0000000..a75e599
+--- /dev/null
++++ b/crates/wwt/src/codegen/indirect_cache.rs
+@@ -0,0 +1,156 @@
++use super::{CallTarget, CodegenConfig, FnGen, Function, Term, G_ZERO_L2, W};
++use std::collections::HashMap;
++use wasm_encoder::{
++    BlockType, ConstExpr, EntityType, GlobalSection, GlobalType, ImportSection, Module, ValType,
++};
++
++// 32-bit ABI-11 code imports six other globals before lookup_epoch.
++const LOOKUP_EPOCH: u32 = 6;
++const INDIRECT_TARGET: u32 = LOOKUP_EPOCH + 1;
++const FIRST_SITE: u32 = INDIRECT_TARGET + 1;
++const GLOBALS_PER_SITE: u32 = 4;
++const MAX_SITES: usize = 256;
++
++#[derive(Default)]
++pub(super) struct Sites(HashMap<(u64, u64), u32>);
++
++impl Sites {
++    pub(super) fn new(cfg: &CodegenConfig, funcs: &[Function]) -> Self {
++        let mut sites = Self::default();
++        if !cfg.cache_indirect || cfg.mem64 {
++            return sites;
++        }
++        for f in funcs {
++            for b in &f.blocks {
++                if sites.0.len() == MAX_SITES {
++                    return sites;
++                }
++                if matches!(
++                    b.term,
++                    Term::Call { target: CallTarget::Indirect(_), .. }
++                        | Term::JmpInd(_)
++                        | Term::Switch { .. }
++                ) {
++                    let global = FIRST_SITE + GLOBALS_PER_SITE * sites.0.len() as u32;
++                    sites.0.entry((f.entry, b.addr)).or_insert(global);
++                }
++            }
++        }
++        sites
++    }
++
++    pub(super) fn get(&self, entry: u64, site: u64) -> Option<u32> {
++        self.0.get(&(entry, site)).copied()
++    }
++
++    pub(super) fn import(&self, imports: &mut ImportSection) {
++        if !self.0.is_empty() {
++            imports.import(
++                super::imports::MODULE,
++                "lookup_epoch",
++                EntityType::Global(mutable(ValType::I32)),
++            );
++            imports.import(
++                super::imports::MODULE,
++                "unit_indirect_target",
++                EntityType::Global(mutable(ValType::I32)),
++            );
++        }
++    }
++
++    pub(super) fn declare(&self, module: &mut Module) {
++        if self.0.is_empty() {
++            return;
++        }
++        let mut globals = GlobalSection::new();
++        for _ in 0..self.0.len() {
++            for _ in 0..2 {
++                globals.global(mutable(ValType::I64), &ConstExpr::i64_const(0));
++                globals.global(mutable(ValType::I32), &ConstExpr::i32_const(0));
++            }
++        }
++        module.section(&globals);
++    }
++}
++
++fn mutable(val_type: ValType) -> GlobalType {
++    GlobalType { val_type, mutable: true, shared: false }
++}
++
++impl FnGen<'_, '_> {
++    /// Each way holds (publication epoch, target EIP, table index).
++    /// The first target stays resident until the epoch changes.
++    pub(super) fn cached_lookup_index(&mut self, target: u32, site: u32) {
++        let key = self.new_local(ValType::I64);
++        let slot = self.tmp_i32b;
++        self.emit(W::GlobalGet(LOOKUP_EPOCH));
++        self.emit(W::I64ExtendI32U);
++        self.emit(W::I64Const(32));
++        self.emit(W::I64Shl);
++        self.emit(W::LocalGet(target));
++        self.emit(W::I64ExtendI32U);
++        self.emit(W::I64Or);
++        self.emit(W::LocalTee(key));
++
++        self.emit(W::GlobalGet(site));
++        self.emit(W::I64Eq);
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.emit(W::GlobalGet(site + 1));
++        self.emit(W::Else);
++        self.emit(W::LocalGet(key));
++        self.emit(W::GlobalGet(site + 2));
++        self.emit(W::I64Eq);
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.emit(W::GlobalGet(site + 3));
++        self.emit(W::Else);
++        self.emit(W::I32Const(0));
++        self.emit(W::End);
++        self.emit(W::End);
++        self.emit(W::LocalTee(slot));
++
++        // Some translated stores clear L1 directly before the host observes
++        // the revocation. An epoch hit still needs a live page mapping.
++        self.emit(W::I32Const(0));
++        self.lookup_page32(target);
++        self.emit(W::GlobalGet(G_ZERO_L2));
++        self.emit(W::I32Ne);
++        self.emit(W::Select);
++        self.emit(W::If(BlockType::Result(ValType::I32)));
++        self.emit(W::LocalGet(slot));
++        self.emit(W::Else);
++        self.lookup_index(target);
++        self.emit(W::LocalTee(slot));
++        self.emit(W::I32Eqz);
++        self.emit(W::If(BlockType::Empty));
++        // The dispatcher consumes this only on a matching lookup miss.
++        self.emit(W::LocalGet(target));
++        self.emit(W::GlobalSet(INDIRECT_TARGET));
++        self.emit(W::Else);
++        self.emit(W::GlobalGet(LOOKUP_EPOCH));
++        self.emit(W::I32Const(0));
++        self.emit(W::I32Ne);
++        self.emit(W::If(BlockType::Empty));
++        self.emit(W::GlobalGet(site));
++        self.emit(W::I64Const(32));
++        self.emit(W::I64ShrU);
++        self.emit(W::I32WrapI64);
++        self.emit(W::GlobalGet(LOOKUP_EPOCH));
++        self.emit(W::I32Eq);
++        self.emit(W::If(BlockType::Empty));
++        self.store_indirect_way(site + 2, key, slot);
++        self.emit(W::Else);
++        self.store_indirect_way(site, key, slot);
++        self.emit(W::End);
++        self.emit(W::End);
++        self.emit(W::End);
++        self.emit(W::LocalGet(slot));
++        self.emit(W::End);
++    }
++
++    fn store_indirect_way(&mut self, way: u32, key: u32, slot: u32) {
++        self.emit(W::LocalGet(key));
++        self.emit(W::GlobalSet(way));
++        self.emit(W::LocalGet(slot));
++        self.emit(W::GlobalSet(way + 1));
++    }
++}
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -565,7 +565,10 @@
+     }
+     let unit_entry = if d.single_function {
+         let root = funcs.iter().find(|f| d.seed_kinds.get(&f.entry) == Some(&SeedKind::Profile)
+-            && f.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))));
++            && f.blocks.iter().any(|b| {
++                matches!(b.term, Term::Ret(_))
++                    || (cfg.codegen.cache_indirect && matches!(b.term, Term::JmpInd(_)))
++            }));
+         Some(root.ok_or_else(|| anyhow::anyhow!("no reachable return in demand function"))?.entry)
+     } else {
+         None

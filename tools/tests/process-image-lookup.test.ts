@@ -176,6 +176,30 @@ describe('CreateProcess image lookup for a bare command line', () => {
         expect(workers).toHaveLength(0);
     });
 
+    test('a relative explicit image is resolved against the parent working directory', async () => {
+        system.executablePath = 'C:\\Launcher\\parent.exe';
+        system.fileSystem.currentDir = 'C:\\Data\\';
+        system.process = { memory: { alloc: () => 3072, free: () => {} }, environment: [] } as never;
+        const result = await processApi.CreateProcessA!(undefined as never, memory,
+            [text('.\\helper.exe'), 0, 0, 0, 0, 0, 0, text('C:\\System', 700), 0, 2048]);
+        expect(typeof result === 'number' ? result : result.value).toBe(1);
+        const worker = await booted();
+        expect(worker.boot!.imagePath.toLowerCase()).toBe('c:\\data\\helper.exe');
+        expect(worker.boot!.currentDirectory).toBe('C:\\System');
+    });
+
+    test('an explicit image inherits the parent working directory when the child directory is null', async () => {
+        system.executablePath = 'C:\\Launcher\\parent.exe';
+        system.fileSystem.currentDir = 'C:\\Data\\';
+        system.process = { memory: { alloc: () => 3072, free: () => {} }, environment: [] } as never;
+        const result = await processApi.CreateProcessA!(undefined as never, memory,
+            [text('helper.exe'), 0, 0, 0, 0, 0, 0, 0, 0, 2048]);
+        expect(typeof result === 'number' ? result : result.value).toBe(1);
+        const worker = await booted();
+        expect(worker.boot!.imagePath.toLowerCase()).toBe('c:\\data\\helper.exe');
+        expect(worker.boot!.currentDirectory).toBe(system.fileSystem.currentDir);
+    });
+
     test('a pathless image is searched in the parent current directory and the child still gets lpCurrentDirectory', async () => {
         system.fileSystem.currentDir = 'C:\\Data';
         system.process = { memory: { alloc: () => 3072, free: () => {} }, environment: [] } as never;

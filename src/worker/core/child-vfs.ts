@@ -11,7 +11,7 @@ const methods = new Set([
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory',
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
-    'resolveRomMediaPath',
+    'resolveRomMediaPath', 'listOverlayEntries', 'describeOverlay', 'rehydrateSavestateHandle',
 ]);
 const pathMethods = new Set([
     'open', 'openSync', 'flushFile', 'truncateAt', 'fileExists', 'hasRomFile',
@@ -20,7 +20,7 @@ const pathMethods = new Set([
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
-const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'truncateAt']);
+const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'truncateAt', 'describeOverlay']);
 
 type RemoteHandle = VfsFileHandle & { childHandle: number };
 type Request = { method: string; args: unknown[] };
@@ -212,6 +212,16 @@ export function createChildVfsServer(vfs: VirtualFileSystem, buffer: SharedArray
     /** One request's answer. No await before the write unless an open has to go async. */
     const serve = async (method: string, args: unknown[]): Promise<unknown> => {
         if (!methods.has(method)) throw new Error(`Unsupported child VFS operation: ${method}`);
+        if (method === 'describeOverlay' && deferred.size) {
+            throw new Error('Child VFS: a file truncation is pending');
+        }
+        if (method === 'rehydrateSavestateHandle') {
+            const saved = args[0] as VfsFileHandle;
+            const handle = await vfs.open(saved.path, saved.access, 3);
+            if (!handle || handle.source !== saved.source) throw new Error(`Child VFS: cannot restore file ${saved.path}`);
+            vfs.setPosition(handle, saved.position, FILE_BEGIN);
+            return pack(handle);
+        }
         let settled = settleDeferred(method, args);
         if (settled instanceof Promise) settled = await settled;
         if (settled !== NOT_ANSWERED) return settled;
@@ -311,6 +321,7 @@ export function createChildVfsServer(vfs: VirtualFileSystem, buffer: SharedArray
 
 export function createChildVfsClient(
     buffer: SharedArrayBuffer, send: (request: Request) => void, cwd: string,
+    mapPath: (path: string, direction: 'toParent' | 'toChild') => string = path => path,
 ): VirtualFileSystem {
     const control = new Int32Array(buffer, 0, 2);
     const payload = new Uint8Array(buffer, 8);
@@ -319,7 +330,7 @@ export function createChildVfsClient(
     let failed = false;
     const call = (method: string, args: unknown[]): any => {
         if (failed) throw new Error('Child VFS transport is closed after timeout');
-        if (pathMethods.has(method)) args[0] = local.resolvePath(String(args[0]));
+        if (pathMethods.has(method)) args[0] = mapPath(local.resolvePath(String(args[0])), 'toParent');
         Atomics.store(control, 0, 0);
         send({ method, args: args.map(arg => arg && typeof arg === 'object' && 'childHandle' in arg
             ? { childHandle: (arg as RemoteHandle).childHandle } : arg) });
@@ -330,6 +341,7 @@ export function createChildVfsClient(
         const response = JSON.parse(decoder.decode(payload.slice(0, Atomics.load(control, 1))));
         if (response.error) throw new Error(response.error);
         const value = response.value;
+        if (value && typeof value.path === 'string') value.path = mapPath(value.path, 'toChild');
         if (value && typeof value === 'object' && 'childHandle' in value) {
             Object.defineProperty(value, 'position', {
                 get: () => call('tell', [value]),
@@ -378,6 +390,12 @@ export function createChildVfsClient(
             return bytes.length;
         },
         // Promise-returning methods retain their contract even though the transport is blocking.
+        rehydrateSavestateHandle: (saved: VfsFileHandle) => {
+            const path = mapPath(saved.path, 'toParent');
+            const handle = call('rehydrateSavestateHandle', [{ ...saved, path }]) as RemoteHandle;
+            handle.sequentialFlag = saved.sequentialFlag;
+            return handle;
+        },
         flushAll: async () => { call('flushAll', []); },
         flushFile: async (path: string) => { call('flushFile', [path]); },
         ensureOverlayIndex: async () => {},

@@ -11,10 +11,13 @@ import { Process } from '../../core/process';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { InterfaceDescriptor, IUnknown, ModuleDescriptor } from '../../api/types';
-import { addComRef, createComObject, forgetComObject, registerComFinalizer, releaseComRef } from '../d3d9/shared-state';
+import { adoptComObject, createComObject } from '../d3d9/shared-state';
+import { addComRef, forgetComObject, getComRefCount, registerComFinalizer, releaseComRef, restoreAdoptedComRefCount } from '../d3d9/com-refs';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Logger, LogCategory } from '../../core/logger';
 import { normalizeGuid, readGuidFromMem } from '../../core/com/typelib/typelib-types';
+import { registerComVtableOwner } from '../../core/com/com-memory';
+import { CaptureRefusal } from '../../savestate/object-codecs';
 
 const S_OK = 0;
 const E_POINTER = 0x80004003;
@@ -51,7 +54,9 @@ const bufferModuleDescriptor: ModuleDescriptor = {
 
 interface BufferData { dataPtr: number; size: number }
 
+/** @participant(d3dx9) */
 const buffers: Map<number, BufferData> = new Map();
+/** @participant(d3dx9) */
 let bufferVtable: VTableInfo | null = null;
 
 function ensureVtable(process: Process): number {
@@ -84,12 +89,48 @@ export function createD3DXBuffer(process: Process, size: number): number {
     if (view) view.fill(0, dataPtr, dataPtr + allocSize);
 
     const objPtr = createComObject(vtableAddr);
-    buffers.set(objPtr, { dataPtr, size });
+    trackBuffer(process, objPtr, { dataPtr, size });
+    return objPtr;
+}
+
+function trackBuffer(process: Process, objPtr: number, data: BufferData): void {
+    buffers.set(objPtr, data);
     registerComFinalizer(objPtr, () => {
         buffers.delete(objPtr);
-        try { process.memory.free(dataPtr); } catch { /* the address space outlives us anyway */ }
+        try { process.memory.free(data.dataPtr); } catch { /* the address space outlives us anyway */ }
     });
-    return objPtr;
+}
+
+export interface SavedD3DXBuffers {
+    vtable: VTableInfo | null;
+    entries: Array<BufferData & { ptr: number; count: number }>;
+}
+
+export function ownsSavedBuffer(ptr: number): boolean { return buffers.has(ptr); }
+
+export function captureD3DXBuffers(): SavedD3DXBuffers {
+    return {
+        vtable: bufferVtable,
+        entries: Array.from(buffers, ([ptr, data]) => {
+            const count = getComRefCount(ptr);
+            if (!count) throw new CaptureRefusal('d3dx9: buffer has no COM reference count');
+            return { ...data, ptr, count };
+        }),
+    };
+}
+
+export function restoreD3DXBuffers(process: Process, saved: SavedD3DXBuffers): void {
+    resetD3DXBuffers();
+    bufferVtable = saved.vtable;
+    if (bufferVtable) registerComVtableOwner(bufferVtable.address, bufferModuleDescriptor.name, ID3DXBuffer.name);
+    for (const { ptr, count, dataPtr, size } of saved.entries) {
+        if (!bufferVtable || Mem.readUint32(ptr) !== bufferVtable.address) {
+            throw new Error('d3dx9: restored buffer has an invalid vtable');
+        }
+        adoptComObject(ptr);
+        restoreAdoptedComRefCount(ptr, count);
+        trackBuffer(process, ptr, { dataPtr, size });
+    }
 }
 
 /** Allocate a buffer already filled with `bytes`. */

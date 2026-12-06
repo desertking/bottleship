@@ -120,7 +120,9 @@ function decodeImaAdpcm(data: Uint8Array, f: Format, out: Float32Array[]): numbe
     return frame;
 }
 
-export function decodeWave(bytes: Uint8Array): WaveData | null {
+export type WaveDefer = (step: (maxBlocks: number) => boolean) => void;
+
+export function decodeWave(bytes: Uint8Array, defer?: WaveDefer, firstSeconds = 15): WaveData | null {
     if (!isRiffWave(bytes)) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let format: Format | null = null;
@@ -182,9 +184,17 @@ export function decodeWave(bytes: Uint8Array): WaveData | null {
     else if (tag === WAVE_FORMAT_IMA_ADPCM) frames = decodeImaAdpcm(data, format, channels);
     else if (tag === WAVE_FORMAT_GSM610) {
         const decoder = new Gsm610Decoder();
-        for (let b = 0; b * GSM610_WAV49_SAMPLES_PER_BLOCK < capacity; b++) {
-            decoder.decodeWav49Block(data, b * GSM610_WAV49_BLOCK_BYTES, channels[0]!, b * GSM610_WAV49_SAMPLES_PER_BLOCK);
-        }
+        const blocks = Math.ceil(capacity / GSM610_WAV49_SAMPLES_PER_BLOCK);
+        let b = 0;
+        const step = (maxBlocks: number): boolean => {
+            const stop = Math.min(blocks, b + maxBlocks);
+            for (; b < stop; b++) {
+                decoder.decodeWav49Block(data!, b * GSM610_WAV49_BLOCK_BYTES, channels[0]!, b * GSM610_WAV49_SAMPLES_PER_BLOCK);
+            }
+            return b >= blocks;
+        };
+        const first = defer ? Math.max(1, Math.ceil((format.rate * firstSeconds) / GSM610_WAV49_SAMPLES_PER_BLOCK)) : blocks;
+        if (!step(first) && defer) defer(step);
     }
     else {
         const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);

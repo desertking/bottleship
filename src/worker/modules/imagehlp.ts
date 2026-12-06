@@ -11,7 +11,6 @@ import { savestateParticipants, savestatesEnabled } from "../savestate/participa
 
 const TRUE = 1;
 const FALSE = 0;
-const ERROR_INVALID_HANDLE = 6;
 const ERROR_MOD_NOT_FOUND = 126;
 const ERROR_BAD_EXE_FORMAT = 193;
 const ERROR_INVALID_PARAMETER = 87;
@@ -75,8 +74,7 @@ export class ImageHlp implements IModule {
         // imagehlp.dll exports the whole Sym*/StackWalk* surface in its own right (NT builds
         // both DLLs from one source and re-exports them here), and GetProcAddress is scoped
         // by HMODULE — so a crash handler that loads imagehlp rather than dbghelp must find
-        // them under THIS handle or it silently loses its stack walk. Assigned first so
-        // imagehlp's own MapAndLoad/UnMapAndLoad/ImageRvaToVa below always win.
+        // them under THIS handle or it silently loses its stack walk.
         Object.assign(this.exports, createDbgHelpExports());
 
         /**
@@ -276,36 +274,5 @@ export class ImageHlp implements IModule {
             return { value: TRUE, stackCleanup: 4 };
         };
 
-        // PVOID ImageRvaToVa(PIMAGE_NT_HEADERS NtHeaders, PVOID Base, ULONG Rva, PIMAGE_SECTION_HEADER* LastRvaSection)
-        this.exports["ImageRvaToVa"] = (_ctx, mem, args) => {
-            const ntHeaders = args[0] >>> 0;
-            const base = args[1] >>> 0;
-            const rva = args[2] >>> 0;
-            const lastRvaSectionOut = args[3] >>> 0;
-
-            if (lastRvaSectionOut !== 0 &&
-                lastRvaSectionOut + 4 <= mem.length &&
-                isValidAddress(mem, lastRvaSectionOut, 4, "rw")) {
-                Mem.writeUint32(lastRvaSectionOut, 0);
-            }
-
-            if (!base) {
-                system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
-                return { value: 0, stackCleanup: 16 };
-            }
-
-            const va = (base + rva) >>> 0;
-            if (va >= mem.length) {
-                system.scheduler.setLastError(ERROR_INVALID_HANDLE);
-                return { value: 0, stackCleanup: 16 };
-            }
-
-            Logger.verbose(
-                LogCategory.SYSTEM,
-                `ImageRvaToVa(nt=0x${ntHeaders.toString(16)}, base=0x${base.toString(16)}, rva=0x${rva.toString(16)}) -> 0x${va.toString(16)}`
-            );
-            system.scheduler.setLastError(0);
-            return { value: va >>> 0, stackCleanup: 16 };
-        };
     }
 }

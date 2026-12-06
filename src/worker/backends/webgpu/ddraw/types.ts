@@ -380,6 +380,7 @@ export type AmbientColor = RGBA;
  * Clear operation configuration
  */
 export interface ClearConfig {
+    depthFormat?: GPUTextureFormat;
     flags: number;
     color: number;
     depth: number;

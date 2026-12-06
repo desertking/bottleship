@@ -13,6 +13,9 @@
 
 import { describe, expect, test, beforeEach } from "bun:test";
 import { WindowManager } from "../../src/worker/runtime/windowing/window-manager";
+import { movementKeysGate } from "../../src/input/controls/move-keys";
+import { InputManager } from "../../src/worker/runtime/input/input-manager";
+import { INPUT_BUFFER_SIZE, INPUT_INDEX } from "../../src/input/sab-layout";
 import type { Message } from "../../src/worker/runtime/windowing/message-queue";
 
 // Window style bits used by the harness.
@@ -379,4 +382,49 @@ describe("WindowManager capture + destroy", () => {
         expect(wm.getActiveHwnd()).toBe(0);
         expect(wm.getZOrder()).toEqual([]);
     });
+});
+
+test("pauses movement keys on guest text focus and in custom dialogs", () => {
+    const wm = new WindowManager();
+    const input = new InputManager(wm);
+    const buffer = new SharedArrayBuffer(INPUT_BUFFER_SIZE);
+    const view = new Int32Array(buffer);
+    const parent = mkTopLevel(wm, 0, 0, 100, 100);
+    const edit = wm.createWindow("Edit", "", WS_CHILD | WS_VISIBLE, 0, 0, 0, 80, 20, parent, 0, 0, 0);
+    const readOnly = wm.createWindow("RichEdit20W", "", WS_CHILD | WS_VISIBLE | 0x0800, 0, 0, 0, 80, 20, parent, 0, 0, 0);
+    input.setInputBuffer(buffer);
+
+    const allowed = () => {
+        input.poll();
+        return Atomics.load(view, INPUT_INDEX.guestMovementKeys);
+    };
+
+    expect(allowed()).toBe(1);
+    wm.setFocus(edit);
+    expect(allowed()).toBe(0);
+    wm.getWindow(parent)!.visible = false;
+    expect(allowed()).toBe(1);
+    wm.getWindow(parent)!.visible = true;
+    expect(allowed()).toBe(0);
+    wm.setFocus(readOnly);
+    expect(allowed()).toBe(1);
+    wm.setFocus(edit);
+    wm.destroyWindow(edit);
+    expect(allowed()).toBe(1);
+
+    const memory = new Uint8Array([0, 0x80, 0x3d, 1, 0]);
+    const gate = movementKeysGate([
+        { address: 1, bytes: "803d" },
+        { address: 3, bytes: "0100" },
+    ])!;
+    input.setMovementKeysGate(() => gate(memory));
+    expect(allowed()).toBe(1);
+    memory[4] = 1;
+    expect(allowed()).toBe(0);
+    memory[4] = 0;
+    expect(allowed()).toBe(1);
+    memory[2] = 0;
+    expect(allowed()).toBe(0);
+    expect(gate(memory.subarray(0, 4))).toBe(false);
+    expect(movementKeysGate(null)!(memory)).toBe(false);
 });

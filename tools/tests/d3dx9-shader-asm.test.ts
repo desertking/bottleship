@@ -123,11 +123,73 @@ describe('the edits a D3D8→D3D9 wrapper makes between the two calls', () => {
         expect(program.instructions[0].src.length).toBe(1);
     });
 
+    test('legacy dotted version declarations use the canonical bytecode', () => {
+        for (const name of ['vs_1_1_skinned', 'ps_1_1_coissue']) {
+            const fixture = byName(name);
+            const dotted = fixture.asm!.replace(/\b([vp]s)_(\d+)_(\d+)\b/i, '$1.$2.$3');
+            expect(dotted).not.toBe(fixture.asm);
+            expect(hex(assembleShader(dotted))).toEqual(fixture.tokens);
+        }
+    });
+
+    test('bracketed constant indices and offset-first relative operands preserve tokens', () => {
+        const fixture = byName('vs_2_0_loop');
+        const legacy = fixture.asm!.replace('def c0,', 'def c[0],')
+            .replace('c[a0.x + 3]', 'c[3 + a0.x]')
+            .replace('c[aL + 1]', 'c[1+aL]');
+        expect(hex(assembleShader(legacy))).toEqual(fixture.tokens);
+    });
+
     test('CRLF, tabs, ; comments and uppercase mnemonics all assemble', () => {
         const canonical = assembleShader('vs_1_1\nmov oPos, v0\n');
         const foreign = '; a legacy comment\r\n\tVS_1_1\r\n\tMOV oPos, v0\t// trailing\r\n';
         expect(hex(assembleShader(foreign))).toEqual(hex(canonical));
     });
+
+    test('space- and tab-separated instructions preserve the native tokens', () => {
+        for (const name of ['ps_1_4_phases', 'ps_1_1_coissue', 'vs_2_0_loop']) {
+            const fixture = byName(name);
+            const compact = fixture.asm!.split('\n')
+                .map(line => line.replace(/\/\/.*$/, '').trim())
+                .filter(Boolean)
+                .join(' \t ');
+            expect(hex(assembleShader(compact))).toEqual(fixture.tokens);
+        }
+    });
+});
+
+describe('legacy pixel shader syntax accepted by D3DX9_33', () => {
+    test('partial precision declarations preserve the destination modifier', () => {
+        const shader = assembleShader('ps_2_0\ndcl_pp t0\nmov oC0, t0\n');
+        expect([...shader]).toEqual([
+            0xffff0200, 0x0200001f, 0x80000000, 0xb02f0000,
+            0x02000001, 0x800f0800, 0xb0e40000, 0x0000ffff,
+        ]);
+        expect(disassembleShader(shader)).toContain('dcl_pp t0');
+        const semantic = assembleShader('ps_3_0\ndcl_texcoord_pp v0\nmov oC0, v0\n');
+        expect([...semantic.slice(1, 4)]).toEqual([0x0200001f, 0x80000005, 0x902f0000]);
+        expect(disassembleShader(semantic)).toContain('dcl_texcoord_pp v0');
+    });
+
+    test('spaces around the complement operator preserve bytecode', () => {
+        expect([...assembleShader('ps_1_1\nmov r0, 1 - v0.a\n')]).toEqual([
+            0xffff0101, 0x00000001, 0x800f0000, 0x96ff0000, 0x0000ffff,
+        ]);
+    });
+});
+
+test('matrix instruction masks match Microsoft D3DX9_33', () => {
+    const source = 'vs_1_1\ndcl_position v0\nm4x3 r0, v0, c0\nmov oPos.xyz, r0\nmov oPos.w, v0.w\n';
+    const reference = [0xfffe0101, 0x0000001f, 0x80000000, 0x900f0000,
+        0x00000015, 0x80070000, 0x90e40000, 0xa0e40000,
+        0x00000001, 0xc0070000, 0x80e40000, 0x00000001, 0xc0080000,
+        0x90ff0000, 0x0000ffff];
+    for (const mask of ['', '.xyz', '.xyzw']) {
+        expect([...assembleShader(source.replace('m4x3 r0', 'm4x3 r0' + mask))]).toEqual(reference);
+    }
+    expect(() => assembleShader(source.replace('m4x3 r0', 'm4x3 r0.xy'))).toThrow('write mask');
+    const twoRows = 'vs_1_1\ndcl_position v0\nm3x2 r0, v0, c0\nmov oPos.xy, r0\nmov oPos.zw, v0\n';
+    expect(assembleShader(twoRows)[5]).toBe(0x80030000);
 });
 
 describe('the assembler fails honestly', () => {

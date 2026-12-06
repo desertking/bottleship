@@ -78,6 +78,8 @@ export interface FakeBuffer {
 }
 
 export class FakeGpu {
+    constructor() { this.device.queue = this.queue; }
+
     textures: FakeTexture[] = [];
     buffers: FakeBuffer[] = [];
     writes: Array<{ texture: FakeTexture; width: number; height: number }> = [];
@@ -86,6 +88,7 @@ export class FakeGpu {
     readonly limits = { maxTextureDimension2D: 8192, maxBufferSize: 1 << 28 };
 
     readonly device = {
+        queue: undefined as unknown as FakeGpu["queue"],
         limits: this.limits,
         createTexture: (desc: { size: { width: number; height: number; depthOrArrayLayers?: number }; format: string; mipLevelCount?: number }): FakeTexture => {
             const layers = desc.size.depthOrArrayLayers ?? 1;
@@ -274,7 +277,7 @@ let splitByDefault = false;
 export function runRigsSplit(on: boolean): void { splitByDefault = on; }
 
 
-export async function makeRig(opts: { mem?: Uint8Array; allocator?: { next: number }; gpu?: FakeGpu; device?: boolean; split?: boolean; depth?: boolean } = {}): Promise<Rig> {
+export async function makeRig(opts: { mem?: Uint8Array; allocator?: { next: number }; gpu?: FakeGpu; device?: boolean; split?: boolean } = {}): Promise<Rig> {
     const split = opts.split ?? splitByDefault;
     (globalThis as { __savestates?: boolean }).__savestates = true;
     (globalThis as { __d3d9Split?: boolean }).__d3d9Split = split;
@@ -307,7 +310,7 @@ export async function makeRig(opts: { mem?: Uint8Array; allocator?: { next: numb
     };
     if (opts.device !== false) {
         const parent = await rig.call("Direct3DCreate9", 32) as number;
-        writePresentParams(mem, PRESENT_PARAMS, 64, 48, opts.depth === true);
+        writePresentParams(mem, PRESENT_PARAMS, 64, 48, true);
         const hr = await rig.call("IDirect3D9_CreateDevice", parent, 0, 1, 0x5000, 0x40, PRESENT_PARAMS, OUT);
         if (hr !== 0) throw new Error(`CreateDevice failed with 0x${(hr >>> 0).toString(16)}`);
         rig.devicePtr = dv.getUint32(OUT, true);

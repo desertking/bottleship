@@ -1,4 +1,3 @@
-import { readD3D8ResetParams } from '../../src/worker/modules/d3d8/device-lifecycle';
 /**
  * A windowed D3D8/D3D9 frame is an image of its device window's client area. It is shown
  * where that client area lies inside the host view V, and a windowed device no longer
@@ -15,7 +14,7 @@ import {
 } from '../../src/worker/backends/webgpu/shared/present-geometry';
 import { publishPresentedClient } from '../../src/worker/runtime/windowing/fullscreen-window';
 import { writePlacedQuad } from '../../src/worker/backends/webgpu/postfx/post-fx-chain';
-import { publishCreateDeviceHostView } from '../../src/worker/modules/d3d8/device-lifecycle';
+import { publishCreateDeviceHostView, readD3D8ResetParams } from '../../src/worker/modules/d3d8/device-lifecycle';
 import { createDeviceExports } from '../../src/worker/modules/d3d8/device';
 import { devices } from '../../src/worker/modules/d3d8/shared-state';
 import { D3D9Device } from '../../src/worker/backends/webgpu/d3d9/d3d9-device';

@@ -110,8 +110,8 @@ const isDispatched = (id: number) => dispatched.has(id) || (id >= bandLo && id <
 
 // TS handler ids: `const HANDLER_FOO = 82;` (exported or not).
 const tsHandlers = new Map<string, number>();
-for (const m of ts.matchAll(/^\s*(?:export\s+)?const\s+(HANDLER_[A-Z0-9_]+)\s*=\s*(\d+)\s*;/gm)) {
-    tsHandlers.set(m[1]!, Number(m[2]!));
+for (const [, name, id] of ts.matchAll(/^\s*(?:export\s+)?const\s+((?:WWT_)?HANDLER_[A-Z0-9_]+)\s*=\s*(\d+)\s*;/gm)) {
+    if (!LEGACY || !name!.startsWith("WWT_")) tsHandlers.set(name!, Number(id));
 }
 
 const errors: string[] = [];
@@ -130,9 +130,6 @@ for (const [name, rv] of rOff) {
     }
 }
 
-// The backends have independent native capabilities. The legacy contract still requires
-// every TS handler. The WWT dispatcher exposes its own list and explicitly falls back on
-// other IDs, so validate that list against both the source dispatch and the actual Wasm.
 let checkedHandlers = tsHandlers.size;
 if (LEGACY) {
     for (const [name, id] of tsHandlers) {
@@ -153,6 +150,9 @@ if (LEGACY) {
     if (published === undefined) throw new Error("Cannot parse WWT supports_handler source");
     const supported = new Set<number>();
     insertIds(supported, published);
+    for (const [name, id] of tsHandlers) {
+        if (name.startsWith("WWT_") && !supported.has(id)) errors.push(`${name} = ${id}: no WWT dispatch arm`);
+    }
     const handle = dispatchRust.slice(dispatchRust.indexOf("unsafe fn handle("), dispatchRust.indexOf("pub extern \"C\" fn supports_handler"));
     const arms = new Set<number>();
     for (const [, arm] of handle.matchAll(/^ {8}([0-9 |.=]+) =>/gm)) insertIds(arms, arm!);

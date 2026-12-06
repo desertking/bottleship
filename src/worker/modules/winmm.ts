@@ -4,13 +4,14 @@ import { type HleDispatcher, ThunkImplementation } from "../core/thunking/thunk-
 import { captureWinmmJoystick, registerWinmmJoystickExports, resetWinmmJoystick, restoreWinmmJoystick, type JoyCapture, type JoystickState } from "./winmm-joystick";
 import { registerWinmmCapsExports } from "./winmm-caps";
 import { MIDI_FIRST_HANDLE, MIDI_HANDLE_FIELDS, MIDI_OUT_FIELDS, registerWinmmMidiOutExports, WinmmMidiOut, type MidiOutState } from "./winmm-midi";
+import type { MidiStreamState } from "./winmm-midi-stream";
 import { MIDI_OUTPUT_FIELDS, type MidiOutputData } from "./winmm-midi-synth";
 import type { MidiChannelState, MidiRouterData } from "../core/audio/midi-router";
 import { SYNTH_STATE_KEYS } from "../core/audio/directmusic/synth";
 import type { SinkData } from "./dmusic-sink";
 import { prefetchGmBankSources } from "../core/audio/gm-bank";
 import { registerWinmmMciExports } from "./winmm-mci";
-import type { WinmmMci } from "./winmm-mci";
+import { MCI_SAVED_DEVICE_KEYS, type MciState, type SavedSequencer, type WinmmMci } from "./winmm-mci";
 import { TimeService } from "../runtime/time";
 import { Logger, LogCategory } from "../core/logger";
 import { System } from "../core/system";
@@ -182,6 +183,11 @@ export class VfsMmioSource implements MmioByteSource {
         readonly size: number,
         private readonly vfs: Pick<VirtualFileSystem, "setPosition" | "readSync"> = System.getInstance().fileSystem,
     ) {}
+
+    captureFile(): SavedMmioFile {
+        const { path, source, access } = this.handle;
+        return { path, source, access, size: this.size };
+    }
 
     read(offset: number, length: number): Uint8Array | null {
         const from = Math.max(0, Math.min(offset, this.size));
@@ -389,6 +395,32 @@ interface MMIOHandle {
     unbuffered?: boolean;
 }
 
+type SavedMmioFile = Pick<VfsFileHandle, 'path' | 'source' | 'access'> & { size: number };
+
+const MMIO_HANDLE_FIELDS = {
+    filename: 'save', position: 'save', source: 'host', guestBuffer: 'save', guestBufferSize: 'save',
+    bufFileOffset: 'save', bufFilled: 'save', memoryBase: 'save', callerBuffer: 'save', unbuffered: 'save',
+} as const satisfies Record<keyof MMIOHandle, FieldPolicy>;
+
+type SavedMmioHandle = Omit<MMIOHandle, 'source'> & { file: SavedMmioFile | null };
+
+function captureMmio(handle: MMIOHandle): SavedMmioHandle {
+    if (handle.source instanceof VfsMmioSource) {
+        return { ...pickDefined(handle, MMIO_HANDLE_FIELDS), file: handle.source.captureFile() };
+    }
+    if (handle.source !== null || handle.memoryBase === undefined) throw new Error('winmm: MMIO handle has an unsupported source');
+    return { ...pickDefined(handle, MMIO_HANDLE_FIELDS), file: null };
+}
+
+function restoreMmio(saved: SavedMmioHandle): MMIOHandle {
+    const { file, ...state } = saved;
+    if (!file) return { ...state, source: null };
+    const { size, ...entry } = file;
+    const vfs = System.getInstance().fileSystem;
+    const handle = vfs.rehydrateSavestateHandle({ ...entry, kind: 'file', position: 0 });
+    return { ...state, source: new VfsMmioSource(handle, size, vfs) };
+}
+
 type TimerCallbackMode = "function" | "event_set" | "event_pulse";
 
 export interface WinMMTimer {
@@ -419,6 +451,7 @@ export interface WinMMState {
     periodRefCounts: Array<[number, number]>;
     nextWaveOutId: number;
     nextMMIOHandle: number;
+    mmio: Array<[number, SavedMmioHandle]>;
     nextPlaySoundId: number;
     timerThreadId: number;
     timerThreadHandle: number;
@@ -428,10 +461,11 @@ export interface WinMMState {
     playSound: PlaySoundState | null;
     queued: QueuedCallbackState[];
     midiOut: MidiOutState | null;
+    mci: MciState | null;
 }
 
 export const WINMM_FIELDS = {
-    name: 'transient', exports: 'host', timers: 'save', timersByWheel: 'derive', nextTimerId: 'save', mmioHandles: 'transient',
+    name: 'transient', exports: 'host', timers: 'save', timersByWheel: 'derive', nextTimerId: 'save', mmioHandles: 'save',
     dbgLastMmioInfo: 'transient', dbgMmioInfoCount: 'transient', nextMMIOHandle: 'save', mci: 'transient', midiOut: 'save', periodRefCounts: 'save',
     waveOutDevices: 'save', nextWaveOutId: 'save', playSoundId: 'save', nextPlaySoundId: 'save', playSoundSab: 'host',
     timerThreadId: 'save', timerThreadHandle: 'save', timerWakeEvent: 'save', pendingTimerCallbacks: 'save',
@@ -532,19 +566,26 @@ export interface PlaySoundState {
     pcm: Uint8Array;
 }
 
-type StoredWinMMState = Omit<WinMMState, 'waveOut' | 'playSound'> & {
+type StoredWinMMState = Omit<WinMMState, 'waveOut' | 'playSound' | 'mci'> & {
     waveOut: Array<Omit<WaveOutState, 'tail'> & { tail: string }>;
     playSound: (Omit<PlaySoundState, 'pcm'> & { pcm: string }) | null;
+    mci: MciState<string> | null;
 };
 
 export const WINMM_SCHEMA = {
     module: WINMM_FIELDS,
     periodRow: ['periodMs', 'refCount'],
     state: stateKeys<WinMMState>({
-        timers: true, nextTimerId: true, periodRefCounts: true, nextWaveOutId: true, nextMMIOHandle: true,
+        timers: true, nextTimerId: true, periodRefCounts: true, nextWaveOutId: true, nextMMIOHandle: true, mmio: true,
         nextPlaySoundId: true, timerThreadId: true, timerThreadHandle: true, timerWakeEvent: true, joystick: true,
-        waveOut: true, playSound: true, queued: true, midiOut: true,
+        waveOut: true, playSound: true, queued: true, midiOut: true, mci: true,
     }),
+    mmio: MMIO_HANDLE_FIELDS,
+    mmioFile: stateKeys<SavedMmioFile>({ path: true, source: true, access: true, size: true }),
+    mci: stateKeys<MciState>({ nextDeviceId: true, aliases: true, devices: true }),
+    mciRow: stateKeys<MciState['devices'][number]>({ device: true, sequencer: true, videoFile: true }),
+    mciDevice: [...MCI_SAVED_DEVICE_KEYS].sort(),
+    mciSequencer: stateKeys<SavedSequencer>({ positionMs: true, playing: true, toMs: true, notifyHwnd: true }),
     joystick: stateKeys<JoystickState>({ thresholds: true, captures: true }),
     joyCapture: stateKeys<JoyCapture>({ hwnd: true, changedOnly: true, timerId: true, x: true, y: true, z: true, buttons: true, primed: true }),
     timer: WINMM_TIMER_FIELDS,
@@ -554,10 +595,14 @@ export const WINMM_SCHEMA = {
     }),
     waveFormat: stateKeys<WaveFormat>({ channels: true, sampleRate: true, avgBytesPerSec: true, blockAlign: true, bitsPerSample: true }),
     queued: stateKeys<QueuedCallbackState>({ callback: true, timerId: true, dwUser: true, args: true, timer: true, expired: true }),
-    blobs: ['waveOut.tail', 'playSound.pcm'],
+    blobs: ['waveOut.tail', 'playSound.pcm', 'mci.devices.videoFile'],
     midiOut: MIDI_OUT_FIELDS,
     midiOutState: stateKeys<MidiOutState>({ nextHandle: true, handles: true, output: true }),
-    midiHandle: MIDI_HANDLE_FIELDS,
+    midiHandle: { ...MIDI_HANDLE_FIELDS, stream: 'save' },
+    midiStream: stateKeys<MidiStreamState>({
+        tempo: true, timeDiv: true, playing: true, queue: true, offset: true,
+        positionMs: true, eventMs: true, ticks: true, starved: true,
+    }),
     midiOutput: MIDI_OUTPUT_FIELDS,
     midiOutputState: stateKeys<MidiOutputData>({ buffer: true, sink: true, pumpTimer: true, pumpAgeMs: true, router: true }),
     midiRouter: stateKeys<MidiRouterData>({ channels: true, queue: true, volume: true, bank: true, synth: true }),
@@ -601,20 +646,24 @@ export class WinMM implements IModule {
     private midiOut: WinmmMidiOut | null = null;
     private periodRefCounts: Map<number, number> = new Map();
 
-    captureSavestate(): WinMMState {
-        if (this.mmioHandles.size > 0) throw new Error('winmm: open MMIO handles are not part of a v1 savestate');
-        if ((this.mci?.openDeviceCount() ?? 0) > 0) throw new Error('winmm: open MCI devices are not part of a v1 savestate');
+    savestateCallbackBlocker(): string | null {
         const queued = this.pendingTimerCallbacks.slice(this.pendingTimerHead);
-        const inCallback = this.dispatchingPosted ? [...queued, this.dispatchingPosted] : queued;
-        if (inCallback.some(cb => cb.midi === true)) {
-            throw new Error('winmm: a MIDI output callback (MOM_OPEN, MOM_CLOSE or MOM_DONE) is queued or running; try saving again');
+        if (this.dispatchingPosted?.midi === true || queued.some(cb => cb.midi === true)) {
+            return 'winmm: a MIDI output callback (MOM_OPEN, MOM_CLOSE or MOM_DONE) is queued or running; try saving again';
         }
         if (queued.some(cb => cb.onReturn) || this.dispatchingPosted) {
-            throw new Error('winmm: a posted callback with a completion is queued or running; try saving again');
+            return 'winmm: a posted callback with a completion is queued or running; try saving again';
         }
         if (this.dispatchingTimerCallback && this.hasActiveTimerCallbackInFlight()) {
-            throw new Error('winmm: a multimedia timer callback is running; try saving again');
+            return 'winmm: a multimedia timer callback is running; try saving again';
         }
+        return null;
+    }
+
+    captureSavestate(): WinMMState {
+        const blocker = this.savestateCallbackBlocker();
+        if (blocker) throw new Error(blocker);
+        const queued = this.pendingTimerCallbacks.slice(this.pendingTimerHead);
         for (const [wheelId, t] of this.timersByWheel) {
             if (t.wheelId !== wheelId || this.timers.get(t.wTimerID) !== t) throw new Error(`winmm: timer ${t.wTimerID} is not indexed by its wheel id`);
         }
@@ -624,6 +673,7 @@ export class WinMM implements IModule {
             periodRefCounts: [...this.periodRefCounts],
             nextWaveOutId: this.nextWaveOutId,
             nextMMIOHandle: this.nextMMIOHandle,
+            mmio: [...this.mmioHandles].map(([id, handle]) => [id, captureMmio(handle)]),
             nextPlaySoundId: this.nextPlaySoundId,
             timerThreadId: this.timerThreadId,
             timerThreadHandle: this.timerThreadHandle,
@@ -641,6 +691,7 @@ export class WinMM implements IModule {
                 };
             }),
             midiOut: this.midiOut?.captureState() ?? null,
+            mci: this.mci && this.mci.openDeviceCount() > 0 ? this.mci.captureState() : null,
         };
     }
 
@@ -754,6 +805,7 @@ export class WinMM implements IModule {
         this.publishTimerResolution();
         this.nextWaveOutId = s.nextWaveOutId;
         this.nextMMIOHandle = s.nextMMIOHandle;
+        this.mmioHandles = new Map(s.mmio.map(([id, handle]) => [id, restoreMmio(handle)]));
         this.nextPlaySoundId = s.nextPlaySoundId;
         this.timerThreadId = s.timerThreadId;
         this.timerThreadHandle = s.timerThreadHandle;
@@ -788,7 +840,13 @@ export class WinMM implements IModule {
         System.getInstance().scheduler?.notifyWinmmTimerThread(this.timerThreadId, this.timerWakeEvent);
         if (s.queued.length > 0 && this.timerWakeEvent) System.getInstance().scheduler?.setEvent(this.timerWakeEvent);
         if (s.midiOut && s.midiOut.handles.length > 0 && !this.midiOut) throw new Error('winmm: MIDI output handles cannot be restored before the module is initialized');
-        return this.midiOut?.restoreState(s.midiOut ?? { nextHandle: MIDI_FIRST_HANDLE, handles: [], output: null });
+        const restoreMidiOut = () => this.midiOut?.restoreState(s.midiOut ?? { nextHandle: MIDI_FIRST_HANDLE, handles: [], output: null });
+        if (s.mci) {
+            if (!this.mci) throw new Error('winmm: MCI devices cannot be restored before the module is initialized');
+            const pending = this.mci.restoreState(s.mci);
+            if (pending) return pending.then(restoreMidiOut);
+        }
+        return restoreMidiOut();
     }
 
     private publishTimerResolution(): void {
@@ -829,12 +887,22 @@ export class WinMM implements IModule {
         selfRearmInFlightSkips: 0, selfRearmRecreated: 0, selfRearmDuplicateCreates: 0,
         callbackQueued: 0, wakeCoalesced: 0, wakeSkippedRunnableThread: 0, maxPendingCallbacks: 0,
         drainBatches: 0, drainCallbacks: 0, multiCallbackDrains: 0, maxDrainBatch: 0,
+        coalescedPeriods: 0,
     };
     private timerCallbackDrainCount = 0;
 
     private armTimerWheel(timer: WinMMTimer, delayMs: number, periodic: boolean, now: number): void {
         this.timersByWheel.delete(timer.wheelId);
-        timer.wheelId = System.getInstance().scheduler.timerWheel.add(delayMs, periodic, TimerKind.WINMM_TIMER, 0, now);
+        const flags = globalThis as { __winmmPrecisePeriodicTimers?: boolean; __winmmTimerCoalesce?: boolean };
+        const resolution = TimeService.getInstance().timerResolutionMs;
+        // Only explicitly requested high-resolution periodic callbacks use the shorter floor.
+        // Require queue coalescing to avoid replaying an unbounded burst after a slow frame.
+        const precise = timer.isPeriodic && timer.mode === "function"
+            && flags.__winmmPrecisePeriodicTimers === true && flags.__winmmTimerCoalesce !== false
+            && resolution <= delayMs;
+        timer.wheelId = System.getInstance().scheduler.timerWheel.add(
+            delayMs, periodic, TimerKind.WINMM_TIMER, 0, now, 0, precise ? resolution : undefined,
+        );
         this.timersByWheel.set(timer.wheelId, timer);
     }
 
@@ -947,6 +1015,13 @@ export class WinMM implements IModule {
      */
     hasPendingCallbacks(): boolean {
         return this.pendingTimerHead < this.pendingTimerCallbacks.length;
+    }
+
+    private hasQueuedCallbackFor(timer: WinMMTimer): boolean {
+        for (let i = this.pendingTimerHead; i < this.pendingTimerCallbacks.length; i++) {
+            if (this.pendingTimerCallbacks[i].sourceTimer === timer) return true;
+        }
+        return false;
     }
 
     private enqueueTimerCallback(cb: PendingTimerCallback): void {
@@ -1408,6 +1483,11 @@ export class WinMM implements IModule {
 
         if (timer.mode === 'function') {
             this.dbgTimerStats.fireFunc++;
+            if (timer.isPeriodic && (globalThis as { __winmmTimerCoalesce?: boolean }).__winmmTimerCoalesce !== false
+                && this.hasQueuedCallbackFor(timer)) {
+                this.dbgTimerStats.coalescedPeriods++;
+                return;
+            }
             // Queue for dedicated timer thread
             this.enqueueTimerCallback({
                 callbackAddr: timer.callbackOrEvent,
@@ -1674,7 +1754,13 @@ export class WinMM implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'winmm', version: 6, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            id: 'winmm', version: 10, order: 63, covers: ['winmm'], schema: WINMM_SCHEMA as unknown as SaveValue,
+            migrations: {
+                6: (v) => ({ ...(v as object), mci: null }) as SaveValue,
+                7: { schemaHash: 'eda6898cf0df14ee', migrate: v => v },
+                8: { schemaHash: '44f0b7c342c756dd', migrate: v => ({ ...(v as object), mmio: [] }) },
+                9: { schemaHash: '71c3b014c7120592', migrate: v => v },
+            },
             capture: (ctx) => {
                 let state: WinMMState;
                 try {
@@ -1686,6 +1772,11 @@ export class WinMM implements IModule {
                     ...state,
                     waveOut: state.waveOut.map(d => ({ ...d, tail: d.tail.length > 0 ? ctx.blob(d.tail) : '' })),
                     playSound: state.playSound && { ...state.playSound, pcm: ctx.blob(state.playSound.pcm) },
+                    mci: state.mci && {
+                        ...state.mci,
+                        devices: state.mci.devices.map(({ videoFile, ...row }) =>
+                            videoFile ? { ...row, videoFile: ctx.blob(videoFile.slice()) } : row),
+                    },
                 };
                 return stored as unknown as SaveValue;
             },
@@ -1695,6 +1786,11 @@ export class WinMM implements IModule {
                     ...stored,
                     waveOut: stored.waveOut.map(d => ({ ...d, tail: d.tail ? ctx.blob(d.tail) : EMPTY_BYTES })),
                     playSound: stored.playSound && { ...stored.playSound, pcm: ctx.blob(stored.playSound.pcm) },
+                    mci: stored.mci && {
+                        ...stored.mci,
+                        devices: stored.mci.devices.map(({ videoFile, ...row }) =>
+                            videoFile ? { ...row, videoFile: ctx.blob(videoFile) } : row),
+                    },
                 });
             },
         });
@@ -2340,21 +2436,24 @@ export class WinMM implements IModule {
 
         // ==================== MMIO Functions ====================
 
-        this.exports["mmioOpenA"] = (ctx, mem, args) => {
+        const mmioOpen = (wide: boolean): ThunkImplementation => (_ctx, mem, args) => {
             const szFilename = args[0];
             const lpmmioinfo = args[1];
             const dwOpenFlags = args[2];
+            const api = wide ? "mmioOpenW" : "mmioOpenA";
 
             let filename = "";
-            if (szFilename) {
+            if (wide && szFilename) {
+                filename = Marshaler.readWideString(mem.subarray(0, szFilename + 520), szFilename);
+            } else if (szFilename) {
                 for (let i = 0; i < 260; i++) {
                     const ch = mem[szFilename + i];
-                    if (ch === 0) break;
+                    if (!ch) break;
                     filename += String.fromCharCode(ch);
                 }
             }
 
-            Logger.verbose(LogCategory.SYSTEM, `mmioOpenA: file="${filename}", flags=0x${dwOpenFlags.toString(16)}`);
+            Logger.verbose(LogCategory.SYSTEM, `${api}: file="${filename}", flags=0x${dwOpenFlags.toString(16)}`);
 
             // MEMORY file: MMIOINFO describes a block of the CALLER's memory that is to be read
             // as if it were a file. Engines that load a container themselves and then want mmio's
@@ -2393,7 +2492,7 @@ export class WinMM implements IModule {
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_WERRORRET, 0);
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_HMMIO, handle);
                 Logger.verbose(LogCategory.SYSTEM,
-                    `mmioOpenA: MEMORY file at 0x${pchBuffer.toString(16)} size=${cchBuffer} -> handle ${handle}`);
+                    `${api}: MEMORY file at 0x${pchBuffer.toString(16)} size=${cchBuffer} -> handle ${handle}`);
                 return handle;
             }
 
@@ -2413,7 +2512,7 @@ export class WinMM implements IModule {
                 }
             } catch (e) {
                 failure = MMIOERR_CANNOTREAD;
-                Logger.warn(LogCategory.SYSTEM, `mmioOpenA: failed to read "${filename}": ${e}`);
+                Logger.warn(LogCategory.SYSTEM, `${api}: failed to read "${filename}": ${e}`);
             }
 
             // A file we cannot read is an OPEN FAILURE (Wine mmioDosIOProc MMIOM_OPEN →
@@ -2426,7 +2525,7 @@ export class WinMM implements IModule {
             if (!source) {
                 if (lpmmioinfo) Mem.writeUint32(lpmmioinfo + MMIOINFO_WERRORRET, failure);
                 Logger.verbose(LogCategory.SYSTEM,
-                    `mmioOpenA: "${filename}" not opened (err=${failure}${(dwOpenFlags & MMIO_CREATE) ? ", MMIO_CREATE unsupported" : ""})`);
+                    `${api}: "${filename}" not opened (err=${failure}${(dwOpenFlags & MMIO_CREATE) ? ", MMIO_CREATE unsupported" : ""})`);
                 return 0;
             }
 
@@ -2436,9 +2535,11 @@ export class WinMM implements IModule {
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_WERRORRET, 0);
                 Mem.writeUint32(lpmmioinfo + MMIOINFO_HMMIO, handle);
             }
-            Logger.verbose(LogCategory.SYSTEM, `mmioOpenA: opened "${filename}" as handle ${handle}, size=${source.size}`);
+            Logger.verbose(LogCategory.SYSTEM, `${api}: opened "${filename}" as handle ${handle}, size=${source.size}`);
             return handle;
         };
+        this.exports["mmioOpenA"] = mmioOpen(false);
+        this.exports["mmioOpenW"] = mmioOpen(true);
 
         this.exports["mmioClose"] = (ctx, mem, args) => {
             const hmmio = args[0];

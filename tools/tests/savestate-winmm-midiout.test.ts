@@ -431,6 +431,37 @@ describe("winmm MIDI output savestate", () => {
         for (const field of ["position", "age", "key"]) check(`voice ${field}`, () => { voice[field]! += 1; }, () => { voice[field]! -= 1; });
     });
 
+    test("a MIDI stream restores the queue and resumes at the next event", () => {
+        const midi = new WinmmMidiOut({ callFunction: () => undefined });
+        const device = PHMO + 4;
+        view.setUint32(device, 0xffffffff, true);
+        expect(midi.openStream(PHMO, device, 1, CALLBACK, INSTANCE, CALLBACK_FUNCTION)).toBe(0);
+        const handle = view.getUint32(PHMO, true);
+        const header = 0x11700, data = 0x11800;
+        view.setUint32(header, data, true);
+        view.setUint32(header + 4, 24, true);
+        view.setUint32(header + 8, 24, true);
+        view.setUint32(header + 16, 2, true);
+        view.setUint32(data + 8, msg(0x90, 60, 90), true);
+        view.setUint32(data + 12, 480, true);
+        view.setUint32(data + 20, msg(0x80, 60), true);
+        expect(midi.streamOut(handle, header, 36)).toBe(0);
+        expect(midi.streamRestart(handle)).toBe(0);
+        pump(200);
+
+        const state = midi.captureState();
+        expect(state.handles[0]?.stream).toMatchObject({ queue: [header], offset: 12, positionMs: 200 });
+        const fresh = reload(state);
+        expect(fresh.done).toBeUndefined();
+        pump(290);
+        expect(fresh.calls).toEqual([]);
+        expect(view.getUint32(header + 16, true) & 4).toBe(4);
+        pump(10);
+        expect(fresh.calls).toEqual([[CALLBACK, handle, 0x3c9, INSTANCE, header, 0]]);
+        expect(view.getUint32(header + 16, true) & 5).toBe(1);
+        expect(fresh.midi.captureState().handles[0]?.stream?.ticks).toBe(480);
+    });
+
     test("a sequencer playing through the synthesizer refuses by name", () => {
         const r = rig();
         const off = r.output.addTicker(() => undefined);
@@ -513,10 +544,12 @@ describe("winmm participant with MIDI output", () => {
         expect(w.captureSavestate().queued).toEqual([{ callback: 1, timerId: 0, dwUser: 0, args: [7, MOM_DONE, 0, 0, 0], timer: null, expired: null }]);
     });
 
-    test("an open MCI device still refuses", () => {
+    test("open MCI devices are saved through the MCI subsystem, and its refusal reaches the caller", () => {
         const w = module();
-        w.mci = { openDeviceCount: () => 1 };
-        expect(() => w.captureSavestate()).toThrow("winmm: open MCI devices are not part of a v1 savestate");
+        w.mci = { openDeviceCount: () => 1, captureState: () => ({ nextDeviceId: 2, aliases: [], devices: [] }) };
+        expect(w.captureSavestate().mci).toEqual({ nextDeviceId: 2, aliases: [], devices: [] });
+        w.mci = { openDeviceCount: () => 1, captureState: () => { throw new Error("winmm: MCI video device 1 is open; video playback is not part of a savestate"); } };
+        expect(() => w.captureSavestate()).toThrow("video playback is not part of a savestate");
     });
 
     test("an open MIDI handle and a queued waveOut completion are saved together and both come back through the participant", async () => {
@@ -549,12 +582,17 @@ describe("winmm participant with MIDI output", () => {
         }
     });
 
-    test("version 6 with a pinned schema", () => {
+    test("version 10 with a pinned schema and migrations from versions 6 through 9", () => {
         const w = new WinMM();
         const off = w.registerSavestate();
         try {
-            expect(savestateParticipants.all().find(x => x.id === "winmm")!.version).toBe(6);
-            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("a0ad9024170c4f7c");
+            expect(savestateParticipants.all().find(x => x.id === "winmm")!.version).toBe(10);
+            expect(savestateParticipants.canMigrate("winmm", 6, 10)).toBe(true);
+            expect(savestateParticipants.canMigrate("winmm", 7, 10, "eda6898cf0df14ee")).toBe(true);
+            expect(savestateParticipants.migrate("winmm", 6, { timers: [] } as never)).toEqual({ timers: [], mci: null, mmio: [] } as never);
+            expect(savestateParticipants.canMigrate("winmm", 8, 10, "44f0b7c342c756dd")).toBe(true);
+            expect(savestateParticipants.canMigrate("winmm", 9, 10, "71c3b014c7120592")).toBe(true);
+            expect(schemaHash(WINMM_SCHEMA as unknown as SaveValue)).toBe("7d2fb78fe0e4f443");
         } finally {
             off();
         }

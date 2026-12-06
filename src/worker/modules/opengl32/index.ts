@@ -1,3 +1,4 @@
+import { registerFastPathGLFunctions } from "./fast-draw";
 import { IModule } from "../../core/module";
 import { Process } from "../../core/process";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
@@ -12,7 +13,7 @@ import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
 import { createWglExports, createWglState, resetWglState, type WglState } from "./wgl";
-import { createListExports } from "./lists";
+import { createListExports, snapshotCallLists } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
@@ -21,9 +22,10 @@ import { resetImmediateMaterials } from "./lighting";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateOpenGLTexGen, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
+import { GLRingRun } from "./ring-run";
 
 /**
  * A display list owns vector attribute values from the compilation call, not
@@ -72,7 +74,8 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 4, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 5, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            migrations: { 4: { schemaHash: 'ca0bccc7148e42a1', migrate: migrateOpenGLTexGen } },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
@@ -110,11 +113,8 @@ export class OpenGL32 implements IModule {
         const listControl = new Set<string>([
             "glNewList",
             "glEndList",
-            "glCallList",
-            "glCallLists",
             "glDeleteLists",
             "glGenLists",
-            "glListBase",
             "glIsList",
             // Client selection/feedback state is executed even during GL_COMPILE.
             "glSelectBuffer",
@@ -122,15 +122,18 @@ export class OpenGL32 implements IModule {
             "glRenderMode",
         ]);
 
+        const raw: Record<string, ThunkImplementation> = { ...this.exports };
         for (const [name, impl] of Object.entries(this.exports)) {
+            if (listControl.has(name)) continue;
             this.exports[name] = (sysCtx, mem, args) => {
                 const ctx = this.context;
-                if (!ctx || ctx.replayingList || listControl.has(name)) {
+                if (!ctx || ctx.replayingList) {
                     return impl(sysCtx, mem, args);
                 }
 
                 if (ctx.compilingList !== null) {
-                    const snapshot = snapshotAttributeVector(name, args, ctx);
+                    const snapshot = name === "glCallLists" ? snapshotCallLists(ctx, args)
+                        : snapshotAttributeVector(name, args, ctx);
                     ctx.compilingCommands.push(snapshot ?? { fn: name, args: [...args] });
 
                     // GL_COMPILE: record only, no execution side effects.
@@ -146,11 +149,13 @@ export class OpenGL32 implements IModule {
         // Register Tier-0 write-buffer stubs for high-frequency immediate-mode functions.
         // Stubs may not exist yet (PE loading is deferred); registerWriteBufferGLFunctions
         // uses the pending-registration mechanism and will be applied at applyPendingRegistrations().
-        registerWriteBufferGLFunctions(process.dispatcher, this.context);
+        const runner = (globalThis as { __noGlRingRun?: boolean }).__noGlRingRun ? undefined : new GLRingRun(this.context);
+        registerWriteBufferGLFunctions(process.dispatcher, this.context, runner);
 
         // State / bind / array-pointer entrypoints drain through the table above, so this
         // must run AFTER the display-list wrapper has replaced every entry.
-        registerWriteBufferGLStateFunctions(process.dispatcher, this.exports);
+        registerWriteBufferGLStateFunctions(process.dispatcher, this.exports, raw, this.context, runner);
+        registerFastPathGLFunctions(process.dispatcher, this.exports);
     }
 
     setBackend(backend: WebGPUBackend): void {

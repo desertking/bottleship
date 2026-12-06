@@ -41,8 +41,6 @@ let exports: ReturnType<typeof createWindowExports>;
 let foreground = 0;
 let savedWindows: Array<[number, WindowInfo]> = [];
 let savedDdrawContext: unknown;
-let savedDisplayMode: System['emulatedDisplayMode'];
-let savedWholeDesktop: boolean;
 
 function makeWindow(
     handle: number, style: number, x: number, y: number, w: number, h: number, extra: Partial<WindowInfo> = {},
@@ -61,8 +59,6 @@ const call = (name: string, args: number[]): unknown =>
 beforeEach(() => {
     // Windows and the DirectDraw context are process-wide; the rule reads both, so this file
     // starts from none of either and puts back what it found.
-    savedDisplayMode = System.getInstance().emulatedDisplayMode;
-    savedWholeDesktop = EmulatorConfig.getInstance().showWholeDesktop;
     savedWindows = [...windows.entries()];
     windows.clear();
     savedDdrawContext = (System.getInstance() as unknown as { ddrawContext: unknown }).ddrawContext;
@@ -103,8 +99,7 @@ afterEach(() => {
     system.setHostResizeCallback(() => {});
     system.setHostViewSelector(null);
     system.requestHostResize(0, 0);
-    system.emulatedDisplayMode = savedDisplayMode;
-    EmulatorConfig.getInstance().showWholeDesktop = savedWholeDesktop;
+    EmulatorConfig.getInstance().showWholeDesktop = false;
     Object.assign(system.windowManager as unknown as Record<string, unknown>, saved);
     system.process = savedProcess as never;
     Mem.bind(savedMemGetter as () => Uint8Array);

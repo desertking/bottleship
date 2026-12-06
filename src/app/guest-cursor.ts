@@ -1,24 +1,3 @@
-/**
- * The guest's pointer, drawn by the host.
- *
- * Pointer Lock is a HOST transport decision and must not be observable by the guest —
- * yet it hides the OS pointer, so a CSS `cursor:` shape stops existing the moment we
- * lock. There is therefore exactly ONE renderer: the canvas carries `cursor: none`
- * unconditionally and we blit the guest's shape at the virtual cursor. Nothing in the
- * drawing path branches on lock state, so the invariant holds by construction.
- *
- * Inputs, each either pushed in or read every frame:
- *   shape         push — setShape(), from the worker's cursor_image
- *   visible       push — setVisible(), from cursor_visibility
- *   pointerInside push — setPointerInside(), from canvas hover / pointer lock
- *   geometry      pull — getGeometry(); the host caches those rects and re-measures on
- *                        resize / fullscreen / visualViewport / guest resolution change,
- *                        so no frame here performs a layout read
- *   position      pull — getPosition(), the SAB word the guest itself reads. The worker
- *                        writes it directly (SetCursorPos, warp bursts) with no host-side
- *                        event to subscribe to, which is why the loop polls at all.
- */
-
 /** Canvas geometry and the guest screen it maps onto, all in client coordinates. */
 export interface CursorGeometry {
   left: number;
@@ -52,7 +31,6 @@ export function cursorPlacement(
   };
 }
 
-/** Harness-visible: "is the pointer the user sees where the guest thinks it is". */
 export interface GuestCursorStatus {
   drawn: boolean;
   /** Guest-space position the pointer was last drawn at. */
@@ -76,6 +54,8 @@ interface Shape {
   hotspotX: number;
   hotspotY: number;
 }
+
+interface CursorPoint { x: number; y: number }
 
 /**
  * IDC_ARROW. The worker resolves the default cursor to a real rasterized user object,
@@ -161,6 +141,14 @@ export class GuestCursorRenderer {
   private fallbackShape: Shape | null = null;
   private visible = true;
   private inside = false;
+  private locked = false;
+  private hostPointer: {
+    client: CursorPoint;
+    offset: CursorPoint;
+    source: "host" | "input" | "device";
+    publishedInput: CursorPoint | null;
+  } | null = null;
+  private devicePosition: CursorPoint | null = null;
   private raf = 0;
   /** What the backing store currently holds, so a still frame re-rasterizes nothing. */
   private drawn: { shape: Shape; width: number; height: number; dpr: number } | null = null;
@@ -171,7 +159,7 @@ export class GuestCursorRenderer {
 
   constructor(
     private readonly src: {
-      getPosition(): { x: number; y: number } | null;
+      getPosition(): CursorPoint | null;
       getGeometry(): CursorGeometry | null;
     },
   ) {}
@@ -211,7 +199,38 @@ export class GuestCursorRenderer {
   setPointerInside(inside: boolean): void {
     if (this.inside === inside) return;
     this.inside = inside;
+    if (!inside) this.clearHostPosition();
     this.refresh();
+  }
+
+  setPointerLocked(locked: boolean): void {
+    if (this.locked === locked) return;
+    this.locked = locked;
+    this.clearHostPosition();
+  }
+
+  setHostPosition(client: CursorPoint, offset: CursorPoint): void {
+    const previous = this.hostPointer?.client;
+    if (this.locked || (previous?.x === client.x && previous.y === client.y)) return;
+    this.hostPointer = { client, offset, source: "host", publishedInput: this.src.getPosition() };
+  }
+
+  clearHostPosition(): void {
+    this.hostPointer = null;
+  }
+
+  useGuestPosition(): void {
+    if (this.hostPointer) this.hostPointer.source = "input";
+  }
+
+  setDevicePosition(pos: CursorPoint | null): void {
+    this.devicePosition = pos;
+    if (pos && this.hostPointer) this.hostPointer.source = "device";
+  }
+
+  syncInputPublication(): void {
+    if (this.hostPointer?.source === "host") this.hostPointer.publishedInput = this.src.getPosition();
+    this.sync();
   }
 
   /** Re-place the pointer now — for geometry changes, which the loop cannot observe. */
@@ -266,15 +285,12 @@ export class GuestCursorRenderer {
     }
     const shape = this.shape();
     const geo = this.src.getGeometry();
-    const pos = this.src.getPosition();
+    const pos = geo && this.position(geo);
     if (!shape || !geo || !pos) {
       this.hide();
       return;
     }
 
-    // One scale for both: the bitmap and the SAB position are authored in the same guest
-    // screen. Scaling the shape WITH the canvas is the faithful choice — the guest's
-    // screen is our canvas, and a 32px cursor covered 32 of its pixels.
     const { scaleX, scaleY, x, y } = cursorPlacement(geo, pos, shape.hotspotX, shape.hotspotY);
     const width = Math.max(1, Math.round(shape.width * scaleX));
     const height = Math.max(1, Math.round(shape.height * scaleY));
@@ -292,6 +308,22 @@ export class GuestCursorRenderer {
     status.height = height;
     status.scale = scaleX;
     status.shape = shape.source;
+  }
+
+  private position(geo: CursorGeometry): CursorPoint | null {
+    const host = this.hostPointer;
+    const input = this.src.getPosition();
+    if (host?.source === "input") return input;
+    if (host?.source !== "host") return this.devicePosition ?? input;
+    const published = host.publishedInput;
+    if (!this.devicePosition && (input?.x !== published?.x || input?.y !== published?.y)) {
+      this.useGuestPosition();
+      return input;
+    }
+    return {
+      x: geo.spaceLeft + (host.client.x - geo.left) * Math.max(1, geo.spaceWidth) / geo.width + host.offset.x,
+      y: geo.spaceTop + (host.client.y - geo.top) * Math.max(1, geo.spaceHeight) / geo.height + host.offset.y,
+    };
   }
 
   /** Rasterize at device resolution with nearest-neighbour — these are pixel-art shapes. */

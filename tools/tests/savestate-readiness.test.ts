@@ -6,9 +6,10 @@ import { System } from "../../src/worker/core/system";
 import { createMessageExports } from "../../src/worker/modules/user32/message";
 import { resetDialogPumps } from "../../src/worker/modules/user32/modal-dialog-state";
 import { stopChildProcesses } from "../../src/worker/core/child-process";
+import { WinMM } from "../../src/worker/modules/winmm";
 
 const idle: ReadinessProbe = {
-    asyncParks: () => [], pendingAsyncRestores: () => 0, pendingCallbacks: () => 0,
+    asyncParks: () => [], pendingAsyncRestores: () => 0, pendingCallbacks: () => 0, multimediaCallbackBlocker: () => null,
     suspendedFrames: () => [], modalPumpArmed: () => false, pendingModals: () => 0,
     writeBufferPendingBytes: () => 0, sehDispatchInFlight: () => 0, activeLeases: () => 0,
     pendingOverlayWrites: () => 0, liveChildProcesses: () => 0, videoSessions: () => 0,
@@ -17,6 +18,16 @@ const idle: ReadinessProbe = {
 describe("savestate readiness", () => {
     test("an idle session is ready", () => {
         expect(assessReadiness(idle)).toEqual({ ready: true, blockers: [], restartableParks: 0 });
+    });
+
+    test("a locked index buffer delays the safe point until it is unlocked", () => {
+        let locked = true;
+        const probe = { ...idle, graphicsCaptureBlocker: () => locked ? 'd3d9: index buffer 0x1234 is locked' : null };
+        expect(assessReadiness(probe).blockers).toEqual([
+            { kind: 'graphics-capture', detail: 'd3d9: index buffer 0x1234 is locked' },
+        ]);
+        locked = false;
+        expect(assessReadiness(probe).ready).toBe(true);
     });
 
     test("a thread parked in a restartable call does not block; any other park does", () => {
@@ -54,6 +65,29 @@ describe("savestate readiness", () => {
             { kind: 'suspended-frame', detail: 'thread 1 in DialogBoxParamA' },
             { kind: 'modal-pump', detail: 'a host-driven modal pump has its next step armed' },
         ]);
+    });
+
+    test("a pending WinMM completion defers the safe point until it drains", async () => {
+        resetDialogPumps();
+        await stopChildProcesses();
+        const handlers = new Map<string, (args: unknown[]) => unknown>();
+        registerSavestateCommands({ register: (name: string, h: (args: unknown[]) => unknown) => handlers.set(name, h) } as never);
+        const winmm = new WinMM();
+        const queued = (winmm as unknown as { pendingTimerCallbacks: unknown[] }).pendingTimerCallbacks;
+        const system = System.getInstance();
+        const previous = system.process;
+        system.process = { getModule: (name: string) => name === "winmm" ? winmm : undefined } as never;
+        try {
+            const probe = handlers.get("savestateReadiness")!;
+            queued.push({ onReturn: () => undefined });
+            expect(probe([])).toMatchObject({ ready: false, blockers: [
+                { kind: "callback", detail: expect.stringContaining("winmm: a posted callback with a completion") },
+            ] });
+            queued.pop();
+            expect(probe([])).toMatchObject({ ready: true, blockers: [] });
+        } finally {
+            system.process = previous;
+        }
     });
 
     test("the registered verb reads every owner of a session without a process", async () => {
