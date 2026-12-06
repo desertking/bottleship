@@ -1,0 +1,45 @@
+diff --git a/crates/wwt/src/discover.rs b/crates/wwt/src/discover.rs
+index 9489d65..6807eb1 100644
+--- a/crates/wwt/src/discover.rs
++++ b/crates/wwt/src/discover.rs
+@@ -994,7 +994,7 @@ pub fn scan_data_for_code_pointers_in(
+     out
+ }
+ 
+-fn plausible_function_start(src: &dyn CodeSource, va: u64, mode: Mode) -> bool {
++pub(crate) fn plausible_function_start(src: &dyn CodeSource, va: u64, mode: Mode) -> bool {
+     let mut a = va;
+     for _ in 0..4 {
+         let Some(i) = decode_one_in(src, a, mode) else {
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 36f410c..4d1d171 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -282,6 +282,11 @@ fn discover_pe_reporting(
+         }
+     }
+     for (v, kind) in candidates {
++        if kind == SeedKind::Relocation
++            && (looks_like_c_string(img, v) || !crate::discover::plausible_function_start(img, v, pe.mode))
++        {
++            continue;
++        }
+         if !d.insts.contains_key(&v) {
+             d.add_function_seed(v, kind);
+         }
+@@ -1122,3 +1127,15 @@ pub fn build_module(funcs: &[Function], cfg: &Config) -> Vec<u8> {
+     let gen = ModuleGen::new(&cfg.codegen, funcs).without_direct_calls();
+     gen.build(funcs, "{}")
+ }
++
++fn looks_like_c_string(src: &dyn CodeSource, va: u64) -> bool {
++    let mut n = 0;
++    for &b in src.bytes(va).iter().take(256) {
++        match b {
++            0 => return n >= 6,
++            b'\t' | b'\n' | b'\r' | 0x20..=0x7e => n += 1,
++            _ => return false,
++        }
++    }
++    false
++}

@@ -1,0 +1,13 @@
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 2282d9a..bd87b63 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -194,7 +194,7 @@ impl<'a> Lifter<'a> {
+             _ => return false,
+         };
+         let barrier = matches!(op, Op::SmcBarrier(_));
+-        if !barrier && (mem.space != Space::Guest || mem.atomic || self.f.ty(addr) != Ty::I32) {
++        if !barrier && (!matches!(mem.space, Space::Guest | Space::Trusted) || mem.atomic || self.f.ty(addr) != Ty::I32) {
+             return false;
+         }
+         if !self.cfg.x87_cold_sync || !self.cfg.mem_checks || self.cfg.mem64
