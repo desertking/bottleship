@@ -31,3 +31,20 @@ test("the wall clock ticks only while running and honours resets", async () => {
         clock.dispose();
     }
 });
+
+test("a reset right after start is answered", async () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    for (let round = 0; round < 20; round++) {
+        const clock = new WwtWallClock(memory, 64);
+        await clock.init();
+        try {
+            clock.reset(7000 + round);
+            let armed: number | undefined;
+            for (let i = 0; i < 200 && (armed = clock.arm(1)) === undefined; i++) await sleep(1);
+            expect(armed).toBeDefined();
+            expect(clock.now()).toBeGreaterThanOrEqual(7000 + round);
+        } finally {
+            clock.dispose();
+        }
+    }
+});

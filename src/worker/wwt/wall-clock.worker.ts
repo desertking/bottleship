@@ -16,13 +16,14 @@ let control: Int32Array;
 let resetAt: Float64Array;
 // @transient(ticker epoch replaced on each clock reset)
 let origin = 0;
+// @transient(last reset request this ticker has answered)
+let generation = 0;
 
 function update(): void {
     Atomics.store(cell, 0, Math.min(0xffffffff, Math.max(0, performance.now() - origin)));
 }
 
 function tick(): void {
-    let generation = Atomics.load(control, CLOCK_GENERATION);
     for (;;) {
         const current = Atomics.load(control, CLOCK_GENERATION);
         if (current !== generation) {
@@ -45,6 +46,7 @@ self.onmessage = ({ data }: MessageEvent<ClockSetup>) => {
     cell = new Uint32Array(data.buffer, data.address, 1);
     control = new Int32Array(data.control, 0, 2);
     resetAt = new Float64Array(data.control, 0, 2);
+    generation = Atomics.load(control, CLOCK_GENERATION);
     origin = performance.now();
     update();
     self.postMessage("ready");
