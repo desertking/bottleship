@@ -171,6 +171,7 @@ const WWT_HANDLER_CRT_MALLOC = 87;
 const WWT_HANDLER_CRT_FREE = 88;
 const WWT_HANDLER_TRY_ENTER_CS = 89;
 const WWT_HANDLER_INTERLOCKED_XADD = 90;
+// @transient(constant handler-id set, never mutated)
 const WWT_ONLY_HANDLERS = new Set([WWT_HANDLER_TRY_ENTER_CS, WWT_HANDLER_INTERLOCKED_XADD]);
 const HANDLER_SET_EVENT = 72;
 // Tier 1/3 additions
