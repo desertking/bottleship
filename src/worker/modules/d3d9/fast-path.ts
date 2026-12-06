@@ -27,6 +27,8 @@
  * overflow fallback.
  */
 
+import type { ShadowGetterSpec, ShadowTrampolineSpec } from './capture-trampolines';
+import { bindQueryPollCache } from './query';
 import { Logger, LogCategory } from '../../core/logger';
 import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
 import { isValidAddress } from '../../core/memory/address-guard';
@@ -146,6 +148,26 @@ export function registerD3D9ExInheritedFastPaths(dispatcher: HleDispatcher | nul
 function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inherited: boolean): void {
     const dev = (method: string): string => `${names.device}_${method}`;
     const fac = (method: string): string => `${names.factory}_${method}`;
+    const lazy = dispatcher as unknown as {
+        lazyEpoch?: number;
+        installLazyShadowSetter?: (dll: string, fn: string, spec: ShadowTrampolineSpec) => boolean;
+        registerShadowGetter?: (dll: string, fn: string, setter: string, spec: ShadowGetterSpec) => boolean;
+    };
+    let shadowGetterEpoch = -1;
+    const ensureShadowGetters = (): void => {
+        if (lazy.lazyEpoch === undefined || shadowGetterEpoch === lazy.lazyEpoch) return;
+        shadowGetterEpoch = lazy.lazyEpoch;
+        const g = globalThis as { __noSetterShadow?: boolean; __noShadowGetters?: boolean };
+        if (g.__noSetterShadow || g.__noShadowGetters || !lazy.installLazyShadowSetter || !lazy.registerShadowGetter) return;
+        if (!lazy.installLazyShadowSetter('d3d9', dev('SetTextureStageState'),
+            { argCount: 4, valueArgIndex: 3, slotCount: 256, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] })) return;
+        lazy.registerShadowGetter('d3d9', dev('GetRenderState'), dev('SetRenderState'),
+            { argCount: 3, outArgIndex: 2, keyParts: [{ argIndex: 1, shift: 0, max: 256 }] });
+        lazy.registerShadowGetter('d3d9', dev('GetSamplerState'), dev('SetSamplerState'),
+            { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 4, max: 16 }, { argIndex: 2, shift: 0, max: 16 }] });
+        lazy.registerShadowGetter('d3d9', dev('GetTextureStageState'), dev('SetTextureStageState'),
+            { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] });
+    };
 
     if (!inherited) {
         dispatcher.registerDeferredWriteBufHandler?.('d3d9', 'IDirect3DDevice9_SetStreamSource', 5, setStreamSourceEntry);
@@ -211,7 +233,14 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // IDirect3DQuery9_GetData(this, pData, dwSize, dwGetDataFlags) — 298K calls over one
     // Far Cry level load, almost all of them one turn of the guest's poll loop. The
     // ANSWER is unchanged (query.ts owns it); only the dispatch cost goes away.
+    const pollLazy = dispatcher as unknown as { lazyEpoch?: number; installQueryPoll?: (dll: string, fn: string) => { memory: () => Uint8Array; tableBase: number } | null };
+    let queryPollEpoch = -1;
     baseOnly?.registerFastPath('d3d9', 'IDirect3DQuery9_GetData', (esp: number, view: DataView): number | null => {
+        if (pollLazy.lazyEpoch !== undefined && queryPollEpoch !== pollLazy.lazyEpoch) {
+            queryPollEpoch = pollLazy.lazyEpoch;
+            const bound = (globalThis as { __noQueryPoll?: boolean }).__noQueryPoll ? null : pollLazy.installQueryPoll?.('d3d9', 'IDirect3DQuery9_GetData') ?? null;
+            bindQueryPollCache(bound?.memory ?? null, bound?.tableBase ?? 0);
+        }
         return tryFastGetData(
             view.getUint32(esp + 4, true), view.getUint32(esp + 8, true),
             view.getUint32(esp + 12, true), view.getUint32(esp + 16, true));
@@ -266,6 +295,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }, { trivial: true });
 
     dispatcher.registerFastPath('d3d9', dev('GetRenderState'), (esp: number, view: DataView): number => {
+        ensureShadowGetters();
         const device = devices.lookup(view.getUint32(esp + 4, true));
         const out = view.getUint32(esp + 12, true);
         if (!device || !out) return D3DERR_INVALIDCALL;
@@ -383,6 +413,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }, { trivial: true });
 
     dispatcher.registerFastPath('d3d9', dev('GetSamplerState'), (esp: number, view: DataView): number => {
+        ensureShadowGetters();
         const device = devices.lookup(view.getUint32(esp + 4, true));
         const sampler = view.getUint32(esp + 8, true);
         const out = view.getUint32(esp + 16, true);
@@ -461,6 +492,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // The dispatcher drains queued setters before the getter. Use the normal memory
     // writer so the out parameter still follows guest permissions and write tracking.
     dispatcher.registerFastPath('d3d9', dev('GetTextureStageState'), (esp: number, view: DataView): number => {
+        ensureShadowGetters();
         const device = devices.lookup(view.getUint32(esp + 4, true));
         const stage = view.getUint32(esp + 8, true);
         const out = view.getUint32(esp + 16, true);
@@ -801,28 +833,11 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }
 
     // SetTextureStageState (4 args) — scalar FFP setter, same shape as SetSamplerState.
-    const textureStageHandler = (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
-        const device = devices.lookup(mem32[ptr >> 2]);
-        if (device) device.setTextureStageState(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], mem32[(ptr + 12) >> 2]);
-    };
-    if (regShadowed) {
-        dispatcher.registerShadowedWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
-            textureStageHandler, 0x7,
-            { argCount: 4, valueArgIndex: 3, slotCount: 256, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] });
-    } else {
-        dispatcher.registerWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
-            textureStageHandler, true, 0x7);
-    }
-
-    if (regShadowed && typeof dispatcher.registerShadowGetter === 'function'
-        && !(globalThis as { __noShadowGetters?: boolean }).__noShadowGetters) {
-        dispatcher.registerShadowGetter('d3d9', dev('GetRenderState'), dev('SetRenderState'),
-            { argCount: 3, outArgIndex: 2, keyParts: [{ argIndex: 1, shift: 0, max: 256 }] });
-        dispatcher.registerShadowGetter('d3d9', dev('GetSamplerState'), dev('SetSamplerState'),
-            { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 4, max: 16 }, { argIndex: 2, shift: 0, max: 16 }] });
-        dispatcher.registerShadowGetter('d3d9', dev('GetTextureStageState'), dev('SetTextureStageState'),
-            { argCount: 4, outArgIndex: 3, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] });
-    }
+    dispatcher.registerWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
+        (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+            const device = devices.lookup(mem32[ptr >> 2]);
+            if (device) device.setTextureStageState(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], mem32[(ptr + 12) >> 2]);
+        }, true, 0x7);
 
     // LightEnable (3 args)
     dispatcher.registerWriteBufferFunction('d3d9', dev('LightEnable'), 3,

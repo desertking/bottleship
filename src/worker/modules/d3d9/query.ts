@@ -49,6 +49,7 @@ import { CaptureRefusal } from '../../savestate/object-codecs';
 import { initReturnPtr } from '../../backends/webgpu/shared/dx-com-helpers';
 import { IID_IUNKNOWN, readD3D9GuidKey } from './object-contracts';
 import type { D3D9QueryManager } from './query-manager';
+import { QUERY_POLL_BUDGET, QUERY_POLL_ENTRIES } from './capture-trampolines';
 import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
 import type { SplitQueryChannel } from '../../render/split/remote-state';
 
@@ -194,6 +195,52 @@ function noteRetired(query: QueryRecord): void {
 
 // @participant(d3d9)
 const queries: Map<number, QueryRecord> = new Map();
+
+// @transient(guest poll table bound per lazy install; rebound after every restore)
+let pollCache: { memory: () => Uint8Array; buffer: ArrayBufferLike | null; dv: DataView | null; tableBase: number; domain: unknown; readonly view: DataView } | null = null;
+
+export function bindQueryPollCache(memory: (() => Uint8Array) | null, tableBase: number): void {
+    pollCache = memory ? {
+        memory, buffer: null, dv: null, tableBase, domain: null,
+        get view(): DataView {
+            const m = this.memory();
+            if (this.buffer !== m.buffer || !this.dv) { this.buffer = m.buffer; this.dv = new DataView(m.buffer, m.byteOffset, m.byteLength); }
+            return this.dv;
+        },
+    } : null;
+}
+
+function pollEntry(queryPtr: number): number {
+    return pollCache!.tableBase + 16 + (((queryPtr >>> 4) & (QUERY_POLL_ENTRIES - 1)) << 4);
+}
+
+function forgetQueryPoll(queryPtr: number): void {
+    if (!pollCache) return;
+    const at = pollEntry(queryPtr);
+    if (pollCache.view.getUint32(at, true) === queryPtr >>> 0) pollCache.view.setUint32(at + 8, 0, true);
+}
+
+function publishQueryPollSerial(domain: unknown, serial: number): void {
+    if (pollCache && pollCache.domain === domain) pollCache.view.setUint32(pollCache.tableBase, serial >>> 0, true);
+}
+
+function rememberQueryPoll(queryPtr: number, query: QueryRecord): void {
+    if (!pollCache) return;
+    const domain = hasManagerSubmissionDomain(query.gpuManager) ? query.gpuManager : `device:${query.devicePtr >>> 0}`;
+    if (pollCache.domain === null) {
+        pollCache.domain = domain;
+        if (typeof domain === 'object' && domain) {
+            (domain as { onSubmittedSerial?: (serial: number) => void }).onSubmittedSerial = serial => publishQueryPollSerial(domain, serial);
+        }
+    }
+    if (pollCache.domain !== domain) return;
+    const view = pollCache.view;
+    view.setUint32(pollCache.tableBase, observedSubmissionSerial(query) >>> 0, true);
+    const at = pollEntry(queryPtr);
+    view.setUint32(at, queryPtr >>> 0, true);
+    view.setUint32(at + 4, query.issueSerial >>> 0, true);
+    view.setUint32(at + 8, QUERY_POLL_BUDGET, true);
+}
 /** Adapter-free fallback serials. A live query manager owns the only submission domain for
  * that device; this map is intentionally never consulted once a manager is attached. */
 // @transient(serials of adapter-free queries; only settled queries are saved, so a load restarts them)
@@ -214,6 +261,7 @@ export function notifyDeviceSubmission(devicePtr: number): void {
     }
     if (!hasManagerlessQuery && hasQueryForDevice) return;
     deviceSubmissionSerial.set(key, (deviceSubmissionSerial.get(key) ?? 0) + 1);
+    publishQueryPollSerial(`device:${key >>> 0}`, deviceSubmissionSerial.get(key)!);
 }
 
 /** Reset submission/query state when a D3D9 process is torn down or a device pointer is
@@ -222,6 +270,10 @@ export function resetQueryState(): void {
     for (const query of queries.values()) noteRetired(query);
     queries.clear();
     deviceSubmissionSerial.clear();
+    if (pollCache) {
+        for (let i = 0; i < QUERY_POLL_ENTRIES; i++) pollCache.view.setUint32(pollCache.tableBase + 16 + i * 16 + 8, 0, true);
+        pollCache.domain = null;
+    }
 }
 
 function nowD3dTicks(): bigint {
@@ -393,6 +445,7 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
         // Same counter the thunk's S_FALSE uses: a fast path that skips the ledger makes
         // the poll census disagree with the work it stands for.
         ledger.pending++;
+        if ((flags & D3DGETDATA_FLUSH) === 0) rememberQueryPoll(queryPtr, query);
         return S_FALSE;
     }
     return null;
@@ -600,6 +653,7 @@ function installQuery(
         if (queries.get(queryPtr) !== record) return;
         record.remote?.release(queryPtr, record.remoteToken);
         noteRetired(record);
+        forgetQueryPoll(queryPtr);
         queries.delete(queryPtr);
     });
     return record;
@@ -793,6 +847,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
      * the submission serial carrying that END.
      */
     exports['IDirect3DQuery9_Issue'] = (_ctx, _mem, args) => {
+        forgetQueryPoll(args[0] >>> 0);
         const query = queries.get(args[0] >>> 0);
         if (!query) return D3DERR_INVALIDCALL;
         const flags = args[1] >>> 0;
@@ -950,6 +1005,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 queryDeviceHooks(key)?.flushQueryCommands?.();
             } else if (query.issueSerial > (deviceSubmissionSerial.get(key) ?? 0)) {
                 deviceSubmissionSerial.set(key, query.issueSerial);
+                publishQueryPollSerial(`device:${key}`, query.issueSerial);
             }
         }
         if (query.issueSerial > observedSubmissionSerial(query)) return S_FALSE;

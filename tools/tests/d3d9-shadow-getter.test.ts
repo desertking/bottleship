@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
 import { D3D9StateTracker } from "../../src/worker/backends/webgpu/d3d9/d3d9-state-tracker";
 import { StreamBindingTable } from "../../src/worker/backends/webgpu/shared/vertex-streams";
-import { writeShadowGetterTrampoline } from "../../src/worker/modules/d3d9/capture-trampolines";
+import { writeQueryPollTrampoline, writeShadowGetterTrampoline } from "../../src/worker/modules/d3d9/capture-trampolines";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 
@@ -146,5 +146,104 @@ describe("guest shadow getter trampoline", () => {
         expect(call(device, 3, 7, 0).trapped).toBe(true);
         const trap = call(device, 3, 8, out);
         expect([trap.eax, trap.out]).toEqual([0x1234, 0x11111111]);
+    });
+});
+
+describe("lazy shadow getters keep start images compatible", () => {
+    test("install patches setter and getter stubs at run time and a restore puts the plain stubs back", async () => {
+        const { ThunkDispatcher } = await import("../../src/worker/core/thunking/thunk-dispatcher");
+        const mem = new Uint8Array(0x40000);
+        const names = [
+            ["IDirect3DDevice9_SetRenderState", 3], ["IDirect3DDevice9_SetTextureStageState", 4],
+            ["IDirect3DDevice9_GetRenderState", 3], ["IDirect3DDevice9_GetTextureStageState", 4],
+        ] as const;
+        const stubs = names.map(([functionName, argCount], i) => ({
+            dllName: "d3d9", functionName, functionId: 70 + i, address: 0x1000 + i * 0x10, argCount, stackCleanupBytes: argCount * 4,
+        }));
+        for (const s of stubs) mem.set([0xB8, s.functionId, 0, 0, 0, 0xBA, 0x77, 0xB0, 0, 0, 0xEF, 0xC2, s.argCount * 4, 0], s.address);
+        const generator = {
+            findStubsByName: (dll: string, fn: string) => stubs.filter((s) => s.dllName === dll && s.functionName.toLowerCase() === fn.toLowerCase()),
+            getAllStubs: () => stubs,
+            getStubById: (id: number) => stubs.find((s) => s.functionId === id),
+        };
+        const d = new ThunkDispatcher({ add_listener: () => {} } as any, generator as any) as any;
+        d.cachedMem8 = mem;
+        d.cachedDataView = new DataView(mem.buffer);
+        d.cachedMem32 = new Uint32Array(mem.buffer);
+        d.memLength = mem.length;
+        d.writeBufControlAddr = 0x3000;
+        d.writeBufDataBase = 0x4000;
+        d.writeBufCapacity = 0x8000;
+        for (let i = 0; i < 32; i++) d.writeBufTrampolineAddrs[i] = 0x2000 + i * 0x40;
+        let next = 0x20000;
+        d.thunkMemoryManager = {
+            stubAllocator: { alloc: (size: number) => { const at = next; next += (size + 15) & ~15; return at; } },
+            allocShadowOwnerGlobal: () => { const at = next; next += 16; return at; },
+        };
+        d.getMemory = () => mem;
+        const rel = (i: number) => new DataView(mem.buffer).getInt32(stubs[i].address + 6, true) + stubs[i].address + 10;
+        d.registerShadowedWriteBufferFunction("d3d9", names[0][0], 3, () => {}, 0x3,
+            { argCount: 3, valueArgIndex: 2, slotCount: 256, keyParts: [{ argIndex: 1, shift: 0, max: 256 }] });
+        d.registerWriteBufferFunction("d3d9", names[1][0], 4, () => {}, true, 0x7);
+        const plainTss = rel(1);
+        expect(plainTss).toBe(0x2000 + 3 * 2 * 0x40);
+        const epoch = d.lazyEpoch;
+        const tssSpec = { argCount: 4, valueArgIndex: 3, slotCount: 256, keyParts: [{ argIndex: 1, shift: 5, max: 8 }, { argIndex: 2, shift: 0, max: 32 }] };
+        expect(d.installLazyShadowSetter("d3d9", names[1][0], tssSpec)).toBe(true);
+        expect(rel(1)).not.toBe(plainTss);
+        expect(d.registerShadowGetter("d3d9", names[2][0], names[0][0], { argCount: 3, outArgIndex: 2, keyParts: [{ argIndex: 1, shift: 0, max: 256 }] })).toBe(true);
+        expect(d.registerShadowGetter("d3d9", names[3][0], names[1][0], { argCount: 4, outArgIndex: 3, keyParts: tssSpec.keyParts })).toBe(true);
+        expect([mem[stubs[2].address + 5], mem[stubs[3].address + 5]]).toEqual([0xE9, 0xE9]);
+        d.revertLazyPatches();
+        expect(d.lazyEpoch).toBe(epoch + 1);
+        expect(rel(1)).toBe(plainTss);
+        for (const i of [2, 3]) expect([...mem.subarray(stubs[i].address + 5, stubs[i].address + 10)]).toEqual([0xBA, 0x77, 0xB0, 0, 0]);
+        d.writeShadowSlot("d3d9", names[1][0], 1, 5);
+        expect(d.dumpShadowValues("d3d9", names[1][0])).toBeNull();
+        expect(d.dumpShadowValues("d3d9", names[0][0])).not.toBeNull();
+    });
+});
+
+describe("guest query poll trampoline", () => {
+    test("answers S_FALSE only for a remembered, still unsubmitted query and traps otherwise", async () => {
+        const m = await machine();
+        const cpu = m.newCpu();
+        const mem = new Uint8Array(m.memory.buffer);
+        const view = new DataView(m.memory.buffer);
+        const A = m.abi.cpu;
+        let next = 0x40000;
+        const allocator = { alloc: (size: number) => { const at = next; next += (size + 15) & ~15; return at; } } as any;
+        const h = writeQueryPollTrampoline(allocator, () => mem);
+        const stack = 0x60000, query = 0x7130, data = 0x61000;
+        const entry = h.tableBase + 16 + (((query >>> 4) & 255) << 4);
+        const arm = (issue: number, budget: number) => {
+            view.setUint32(entry, query, true);
+            view.setUint32(entry + 4, issue, true);
+            view.setUint32(entry + 8, budget, true);
+        };
+        const call = (q: number, pData: number, size: number, flags: number) => {
+            view.setUint32(stack, m.stopAddress, true);
+            [q, pData, size, flags].forEach((v, i) => view.setUint32(stack + 4 + i * 4, v, true));
+            view.setUint32(cpu + A.GPR, 0x1234, true);
+            view.setUint32(cpu + A.GPR + 16, stack, true);
+            view.setUint32(cpu + A.PREEMPT_AT, 0x70000000, true);
+            let trapped = false;
+            m.onFault = () => { trapped = true; return m.stopAddress; };
+            m.run(cpu, h.trampAddr);
+            return { trapped, eax: view.getUint32(cpu + A.GPR, true), esp: view.getUint32(cpu + A.GPR + 16, true) };
+        };
+        view.setUint32(h.tableBase, 4, true);
+        arm(5, 2);
+        expect(call(query, data, 4, 0)).toEqual({ trapped: false, eax: 1, esp: stack + 4 + 16 });
+        expect(call(query, 0, 0, 0).trapped).toBe(false);
+        expect(view.getUint32(entry + 8, true)).toBe(0);
+        expect(call(query, data, 4, 0)).toEqual({ trapped: true, eax: 0x1234, esp: stack });
+        arm(5, 8);
+        expect(call(query, data, 4, 1).trapped).toBe(true);
+        expect(call(query, 0, 4, 0).trapped).toBe(true);
+        expect(call(query + 0x1000, data, 4, 0).trapped).toBe(true);
+        view.setUint32(h.tableBase, 5, true);
+        expect(call(query, data, 4, 0).trapped).toBe(true);
+        expect(view.getUint32(entry + 8, true)).toBe(8);
     });
 });

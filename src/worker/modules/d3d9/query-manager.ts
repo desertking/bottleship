@@ -271,6 +271,8 @@ export class D3D9QueryManager {
     private readonly spareBuffers = new Map<string, GPUBuffer[]>();
     private disposed = false;
     private submittedSerial = 0;
+    // @transient(poll-table publisher, rebound by the lazy GetData install)
+    onSubmittedSerial?: (serial: number) => void;
     private reservedSerial = 0;
     private deviceLost = false;
     private deviceLossReason = 'device-lost';
@@ -346,6 +348,7 @@ export class D3D9QueryManager {
         this.reservedSerial = Math.max(this.reservedSerial, serial);
         if (serial <= this.submittedSerial) return;
         this.submittedSerial = serial;
+        this.onSubmittedSerial?.(serial);
         // WebGPU query begin/end are render-pass scoped. If a helper or an otherwise
         // query-free frame submits while an occlusion query is open, the pair cannot be
         // continued in the next command buffer. Mark it for a fresh begin at END instead

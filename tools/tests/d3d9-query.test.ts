@@ -11,6 +11,7 @@ import {
     resetQueryState,
     restoreQuery,
     tryFastGetData,
+    bindQueryPollCache,
 } from "../../src/worker/modules/d3d9/query";
 import { devices, resetD3D9SharedState } from "../../src/worker/modules/d3d9/shared-state";
 import { d3d9PerfAdd, getD3D9PerfSnapshot, resetD3D9Perf } from "../../src/worker/modules/d3d9/d3d9-perf";
@@ -551,6 +552,27 @@ describe("GetData fast path defers unless the answer is the free S_FALSE", () =>
         const query = makeIssuedEventQuery();
         expect(tryFastGetData(query, DATA_OUT, 4, 0)).toBe(S_FALSE);
         expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(S_FALSE);
+    });
+
+    test("a remembered poll is mirrored into the guest table and released by the next submission or Issue", () => {
+        const TABLE = 0x9000;
+        bindQueryPollCache(() => memory, TABLE);
+        try {
+            const query = makeIssuedEventQuery();
+            const entry = TABLE + 16 + (((query >>> 4) & 255) << 4);
+            expect(tryFastGetData(query, DATA_OUT, 4, D3DGETDATA_FLUSH)).toBe(null);
+            expect(Mem.readUint32(entry + 8)).toBe(0);
+            expect(tryFastGetData(query, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            const issue = Mem.readUint32(entry + 4)!;
+            expect([Mem.readUint32(entry), Mem.readUint32(entry + 8)]).toEqual([query, 64]);
+            expect(issue).toBeGreaterThan(Mem.readUint32(TABLE)!);
+            notifyDeviceSubmission(DEVICE);
+            expect(Mem.readUint32(TABLE)).toBe(issue);
+            expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_END)).toBe(D3D_OK);
+            expect(Mem.readUint32(entry + 8)).toBe(0);
+        } finally {
+            bindQueryPollCache(null, 0);
+        }
     });
 
     test("defers for an unknown query pointer", () => {

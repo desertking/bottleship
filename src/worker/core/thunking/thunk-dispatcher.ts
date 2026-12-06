@@ -14,6 +14,7 @@ import {
     writeUpDrawCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeShadowGetterTrampoline,
+    writeQueryPollTrampoline,
     writeDecRefStubTrampoline,
 } from '../../modules/d3d9/capture-trampolines';
 import type { ShadowGetterSpec, ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
@@ -598,8 +599,8 @@ export class ThunkDispatcher {
     private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; ownerDisarm?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
-    private pendingShadowGetterRegistrations: Map<string, { dllName: string; functionName: string; setterName: string; spec: ShadowGetterSpec }> = new Map();
-    private shadowGetterHandles = new Map<string, { shadowBase: number; trampAddr: number }>();
+    private lazyPatches = new Map<string, { dllName: string; functionName: string; argCount: number; getter: boolean }>();
+    lazyEpoch = 0;
 
     /** Per-(dll:func) guest refcount stub handles (inc and dec), for status/oracle readout. */
     private incRefStubHandles = new Map<string, {
@@ -1891,6 +1892,7 @@ export class ThunkDispatcher {
     }
 
     restoreState(state: { wbufTail: number; asyncEpoch: number; uef: number; veh: ReturnType<VectoredExceptions['captureState']>; callbacks: ReturnType<CallbackManager['captureState']> }): void {
+        this.revertLazyPatches();
         this.applyPendingRegistrations();
         this.wbufTail = state.wbufTail;
         this.wbufQueueEnd = 0;
@@ -8797,45 +8799,84 @@ export class ThunkDispatcher {
         this.registerConstantReturnStub(pending.dllName, pending.functionName, pending.value, pending.popBytes);
     }
 
-    private applyPendingShadowGetterForStub(stub: ThunkStub): void {
-        const exactKey = `${stub.dllName}:${stub.functionName}`.toLowerCase();
-        const normalizedKey = `${stub.dllName}:${normalizeApiName(stub.functionName)}`.toLowerCase();
-        const pending =
-            this.pendingShadowGetterRegistrations.get(exactKey) ??
-            (normalizedKey !== exactKey ? this.pendingShadowGetterRegistrations.get(normalizedKey) : undefined);
-        if (!pending) return;
-        this.registerShadowGetter(pending.dllName, pending.functionName, pending.setterName, pending.spec);
-    }
-
-    registerShadowGetter(dllName: string, funcName: string, setterName: string, spec: ShadowGetterSpec): void {
-        const key = `${dllName}:${funcName}`.toLowerCase();
-        this.pendingShadowGetterRegistrations.set(key, { dllName, functionName: funcName, setterName, spec });
-        if (!this.thunkMemoryManager || !this.getMemory || this.shadowOwnerGlobal === 0) return;
-        const setter = this.shadowHandle(dllName, setterName);
-        if (!setter) return;
-        let handle = this.shadowGetterHandles.get(key);
-        if (!handle || handle.shadowBase !== setter.shadowBase) {
-            const h = writeShadowGetterTrampoline(this.thunkMemoryManager.stubAllocator, this.getMemory,
-                this.shadowOwnerGlobal, setter.shadowBase, setter.sentinel, spec);
-            try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
-            handle = { shadowBase: setter.shadowBase, trampAddr: h.trampAddr };
-            this.shadowGetterHandles.set(key, handle);
-        }
+    private patchStubJump(dllName: string, funcName: string, argCount: number, target: number | null): void {
         let mem8 = this.cachedMem8;
         if (!mem8 || mem8.byteLength === 0) { this.updateMemoryCache(); mem8 = this.cachedMem8; }
         if (!mem8 || mem8.byteLength === 0) return;
         for (const stub of this.findStubsByName(dllName, funcName)) {
             if (stub.functionId >= MAX_THUNK_ID) continue;
-            if (typeof stub.argCount === 'number' && stub.argCount !== spec.argCount) continue;
+            if (typeof stub.argCount === 'number' && stub.argCount !== argCount) continue;
             const a = stub.address;
-            const rel32 = (handle.trampAddr - (a + 10)) | 0;
-            mem8[a + 5] = 0xE9;
-            mem8[a + 6] = rel32 & 0xFF;
-            mem8[a + 7] = (rel32 >> 8) & 0xFF;
-            mem8[a + 8] = (rel32 >> 16) & 0xFF;
-            mem8[a + 9] = (rel32 >> 24) & 0xFF;
+            if (target === null) {
+                mem8.set([0xBA, 0x77, 0xB0, 0x00, 0x00], a + 5);
+            } else {
+                const rel32 = (target - (a + 10)) | 0;
+                mem8[a + 5] = 0xE9;
+                mem8[a + 6] = rel32 & 0xFF;
+                mem8[a + 7] = (rel32 >> 8) & 0xFF;
+                mem8[a + 8] = (rel32 >> 16) & 0xFF;
+                mem8[a + 9] = (rel32 >> 24) & 0xFF;
+            }
             invalidateGuestCode(a, 16);
         }
+    }
+
+    installLazyShadowSetter(dllName: string, funcName: string, spec: ShadowTrampolineSpec): boolean {
+        const key = `${dllName}:${funcName}`.toLowerCase();
+        if (this.lazyPatches.has(key)) return true;
+        if (!this.thunkMemoryManager || !this.getMemory || this.writeBufControlAddr === 0 || this.shadowOwnerGlobal === 0) return false;
+        if (!this.pendingWriteBufRegistrations.has(key)) return false;
+        const h = writeShadowTrampoline(
+            this.thunkMemoryManager.stubAllocator,
+            this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity,
+            this.shadowOwnerGlobal, spec);
+        try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+        this.patchStubJump(dllName, funcName, spec.argCount, h.trampAddr);
+        this.shadowHandleCache.clear();
+        this.shadowHandles.set(key, {
+            trampAddr: h.trampAddr, shadowBase: h.shadowBase, slotCount: h.slotCount,
+            sentinel: h.sentinel, skipCounterAddr: h.skipCounterAddr,
+        });
+        this.lazyPatches.set(key, { dllName, functionName: funcName, argCount: spec.argCount, getter: false });
+        return true;
+    }
+
+    registerShadowGetter(dllName: string, funcName: string, setterName: string, spec: ShadowGetterSpec): boolean {
+        const key = `${dllName}:${funcName}`.toLowerCase();
+        if (this.lazyPatches.has(key)) return true;
+        if (!this.thunkMemoryManager || !this.getMemory || this.shadowOwnerGlobal === 0) return false;
+        const setter = this.shadowHandle(dllName, setterName);
+        if (!setter) return false;
+        const h = writeShadowGetterTrampoline(this.thunkMemoryManager.stubAllocator, this.getMemory,
+            this.shadowOwnerGlobal, setter.shadowBase, setter.sentinel, spec);
+        try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+        this.patchStubJump(dllName, funcName, spec.argCount, h.trampAddr);
+        this.lazyPatches.set(key, { dllName, functionName: funcName, argCount: spec.argCount, getter: true });
+        return true;
+    }
+
+    installQueryPoll(dllName: string, funcName: string): { memory: () => Uint8Array; tableBase: number } | null {
+        const key = `${dllName}:${funcName}`.toLowerCase();
+        if (!this.thunkMemoryManager || !this.getMemory || this.lazyPatches.has(key)) return null;
+        if (!this.findStubsByName(dllName, funcName).some((s) => s.functionId < MAX_THUNK_ID && s.argCount === 4)) return null;
+        const h = writeQueryPollTrampoline(this.thunkMemoryManager.stubAllocator, this.getMemory);
+        try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+        this.patchStubJump(dllName, funcName, 4, h.trampAddr);
+        this.lazyPatches.set(key, { dllName, functionName: funcName, argCount: 4, getter: true });
+        return { memory: this.getMemory, tableBase: h.tableBase };
+    }
+
+    private revertLazyPatches(): void {
+        for (const [key, patch] of this.lazyPatches) {
+            const pending = this.pendingWriteBufRegistrations.get(key);
+            const plain = patch.getter || !pending ? null
+                : this.writeBufTrampolineAddrs[(patch.argCount - 1) * 2 + (pending.isStdcall ? 0 : 1)] ?? null;
+            this.patchStubJump(patch.dllName, patch.functionName, patch.argCount, plain);
+            if (!patch.getter) this.shadowHandles.delete(key);
+        }
+        this.shadowHandleCache.clear();
+        this.lazyPatches.clear();
+        this.lazyEpoch++;
     }
 
     private applyPendingIncRefStubForStub(stub: ThunkStub): void {
@@ -8957,7 +8998,6 @@ export class ThunkDispatcher {
             this.applyPendingWriteBufferForStub(stub);
             this.applyPendingConstStubForStub(stub);
             this.applyPendingIncRefStubForStub(stub);
-            this.applyPendingShadowGetterForStub(stub);
 
             Logger.info(LogCategory.THUNK,
                 `Late pending registration: ${stub.dllName}:${stub.functionName} id=${functionId}`);
@@ -8976,7 +9016,6 @@ export class ThunkDispatcher {
                     this.applyPendingWriteBufferForStub(stub);
                     this.applyPendingConstStubForStub(stub);
             this.applyPendingIncRefStubForStub(stub);
-                    this.applyPendingShadowGetterForStub(stub);
                     Logger.info(LogCategory.THUNK,
                         `Late pending registration (normalized): ${stub.dllName}:${stub.functionName} id=${functionId}`);
                     return impl;
@@ -9257,13 +9296,6 @@ export class ThunkDispatcher {
 
         this.bindWriteBufferPairRuns();
 
-        for (const [, pending] of this.pendingShadowGetterRegistrations.entries()) {
-            if (this.findStubsByName(pending.dllName, pending.functionName)[0]) {
-                this.registerShadowGetter(pending.dllName, pending.functionName, pending.setterName, pending.spec);
-                applied++;
-            }
-        }
-
         if (applied > 0) {
             Logger.verbose(LogCategory.THUNK, `Applied ${applied} pending registrations`);
         }
@@ -9450,6 +9482,10 @@ export class ThunkDispatcher {
         // Emitted-code handles name addresses in the OLD thunk arena. The pending
         // registrations survive (above) and re-emit against the new one; keeping the handles
         // would point a stub JMP at whatever the new layout put there.
+        for (const [key, patch] of this.lazyPatches) if (!patch.getter) this.shadowHandles.delete(key);
+        this.shadowHandleCache.clear();
+        this.lazyPatches.clear();
+        this.lazyEpoch++;
         this.incRefStubHandles.clear();
         this.refStubPredictSlots.clear();
         this.argCountsTable.fill(-1);

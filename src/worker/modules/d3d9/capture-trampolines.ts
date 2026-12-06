@@ -272,6 +272,66 @@ export function writeShadowGetterTrampoline(
     return { trampAddr: codeRegionBase, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
 
+export const QUERY_POLL_ENTRIES = 256;
+export const QUERY_POLL_BUDGET = 64;
+
+export function writeQueryPollTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+): { trampAddr: number; tableBase: number; codeRegionBase: number; codeRegionEnd: number } {
+    const tableBase = allocator.alloc(16 + QUERY_POLL_ENTRIES * 16, 'THUNK_DATA', 'rw');
+    const CODE_SIZE = 128;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    mem.fill(0, tableBase, tableBase + 16 + QUERY_POLL_ENTRIES * 16);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    const argDisp = (i: number) => 16 + pf + i * 4;
+    const slow: number[] = [];
+    const jSlow = (op: number) => { w8(0x0F); w8(op); slow.push(off); w32(0); };
+
+    if (pf) w8(0x9C);
+    w8(0x52); w8(0x53); w8(0x51);
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(0));
+    w8(0x89); w8(0xDA);
+    w8(0xC1); w8(0xEA); w8(0x04);
+    w8(0x81); w8(0xE2); w32(QUERY_POLL_ENTRIES - 1);
+    w8(0xC1); w8(0xE2); w8(0x04);
+    w8(0x81); w8(0xC2); w32(tableBase + 16);
+    w8(0x3B); w8(0x1A);
+    jSlow(0x85);
+    w8(0x8B); w8(0x4A); w8(0x04);
+    w8(0x3B); w8(0x0D); w32(tableBase);
+    jSlow(0x86);
+    w8(0x83); w8(0x7A); w8(0x08); w8(0x00);
+    jSlow(0x84);
+    w8(0xF6); w8(0x44); w8(0x24); w8(argDisp(3)); w8(0x01);
+    jSlow(0x85);
+    w8(0x83); w8(0x7C); w8(0x24); w8(argDisp(1)); w8(0x00);
+    w8(0x75); const okPatch = off; w8(0);
+    w8(0x83); w8(0x7C); w8(0x24); w8(argDisp(2)); w8(0x00);
+    jSlow(0x85);
+    mem[okPatch] = off - (okPatch + 1);
+    w8(0xFF); w8(0x4A); w8(0x08);
+    w8(0x59); w8(0x5B); w8(0x5A);
+    w8(0xB8); w32(1);
+    if (pf) w8(0x9D);
+    w8(0xC2); w8(16); w8(0);
+
+    const slowAddr = off;
+    w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);
+    w8(0xC2); w8(16); w8(0);
+    for (const p of slow) dv.setInt32(p, slowAddr - (p + 4), true);
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('query poll trampoline overflow');
+    return { trampAddr: codeRegionBase, tableBase, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
+
 /**
  * GENERIC guest-side INC-AND-RETURN trampoline for a COM AddRef whose refcount lives in the
  * object itself (`this[fieldOffset]`), the layout real COM uses. The whole method becomes

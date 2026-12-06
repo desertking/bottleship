@@ -167,8 +167,8 @@ describe('the Ex setter shadows stay in lock-step with the base ones', () => {
         try {
             const { ex } = await passes();
             const shadowed = ex.filter((c) => c.method === 'registerShadowedWriteBufferFunction').map((c) => c.name);
-            expect(shadowed.length).toBe(6);
-            expect(shadowed.sort()).toEqual(Object.values(D3D9EX_SHADOWED_SETTERS).sort());
+            expect(shadowed.length).toBe(5);
+            expect(shadowed.sort()).toEqual(Object.values(D3D9EX_SHADOWED_SETTERS).filter((n) => n !== 'IDirect3DDevice9Ex_SetTextureStageState').sort());
             for (const [base, exFn] of Object.entries(D3D9EX_SHADOWED_SETTERS)) expect(exName(base)).toBe(exFn);
         } finally {
             delete (globalThis as { __d3d9PtrShadow?: boolean }).__d3d9PtrShadow;
