@@ -10,6 +10,9 @@ export class WwtWallClock {
     private resetting = false;
     private running = false;
     private readonly cell: Uint32Array;
+    private readonly controlBuffer = new SharedArrayBuffer(16);
+    private readonly control = new Int32Array(this.controlBuffer, 0, 2);
+    private readonly resetAt = new Float64Array(this.controlBuffer, 0, 2);
 
     constructor(memory: WebAssembly.Memory, readonly address: number) {
         this.cell = new Uint32Array(memory.buffer, address, 1);
@@ -32,7 +35,7 @@ export class WwtWallClock {
                     this.error = new Error(event.message || "WWT clock worker failed");
                     reject(this.error);
                 };
-                worker.postMessage({ buffer: this.cell.buffer, address: this.address });
+                worker.postMessage({ buffer: this.cell.buffer, address: this.address, control: this.controlBuffer });
             });
         } catch (error) {
             this.dispose();
@@ -43,7 +46,8 @@ export class WwtWallClock {
     setRunning(running: boolean): void {
         if (this.running === running) return;
         this.running = running;
-        this.worker?.postMessage(running ? "resume" : "pause");
+        Atomics.store(this.control, 0, running ? 1 : 0);
+        Atomics.notify(this.control, 0);
     }
 
     arm(durationMs: number): number | undefined {
@@ -67,7 +71,10 @@ export class WwtWallClock {
             return;
         }
         this.resetting = true;
-        this.worker.postMessage({ resetAt: offset });
+        this.resetAt[1] = offset;
+        Atomics.add(this.control, 1, 1);
+        Atomics.notify(this.control, 1);
+        Atomics.notify(this.control, 0);
     }
 
     dispose(): void {

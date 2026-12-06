@@ -1,61 +1,53 @@
-import { postHostTask } from "../core/host-task";
-
-interface ClockControl {
+interface ClockSetup {
     buffer: SharedArrayBuffer;
     address: number;
+    control: SharedArrayBuffer;
 }
+
+const CLOCK_RUN = 0;
+const CLOCK_GENERATION = 1;
+const CLOCK_RESET_AT = 1;
 
 // @transient(this dedicated ticker worker owns one CPU clock until disposal)
 let cell: Uint32Array;
-// @transient(ticker epoch replaced on each clock reset command)
+// @transient(control words shared with the CPU that owns the clock)
+let control: Int32Array;
+// @transient(reset target shared with the CPU that owns the clock)
+let resetAt: Float64Array;
+// @transient(ticker epoch replaced on each clock reset)
 let origin = 0;
-// @transient(ticker work is armed only while the guest runs)
-let running = false;
-// @transient(pending host task belongs to this ticker worker)
-let armQueued = false;
-// @transient(browser timer handle is cleared on pause and rebuilt on resume)
-let timer: ReturnType<typeof setTimeout> | undefined;
 
 function update(): void {
     Atomics.store(cell, 0, Math.min(0xffffffff, Math.max(0, performance.now() - origin)));
 }
 
-function scheduleUpdate(): void {
-    if (!running || armQueued || timer !== undefined) return;
-    armQueued = true;
-    // A host task resets the browser's timer nesting level. A repeating 1 ms
-    // interval otherwise becomes a 4 ms clock and can turn a 5 ms slice into 8 ms.
-    postHostTask(() => {
-        armQueued = false;
-        if (!running) return;
-        timer = setTimeout(() => {
-            timer = undefined;
+function tick(): void {
+    let generation = Atomics.load(control, CLOCK_GENERATION);
+    for (;;) {
+        const current = Atomics.load(control, CLOCK_GENERATION);
+        if (current !== generation) {
+            generation = current;
+            origin = performance.now() - resetAt[CLOCK_RESET_AT];
             update();
-            scheduleUpdate();
-        }, 1);
-    });
+            self.postMessage("ready");
+        }
+        if (Atomics.load(control, CLOCK_RUN) === 0) {
+            Atomics.wait(control, CLOCK_RUN, 0);
+            if (Atomics.load(control, CLOCK_RUN) !== 0) update();
+            continue;
+        }
+        update();
+        Atomics.wait(control, CLOCK_GENERATION, generation, 1);
+    }
 }
 
-self.onmessage = ({ data }: MessageEvent<ClockControl | "resume" | "pause" | { resetAt: number }>) => {
-    if (typeof data !== "string" && "buffer" in data) {
-        cell = new Uint32Array(data.buffer, data.address, 1);
-        origin = performance.now();
-        update();
-        self.postMessage("ready");
-        return;
-    }
-    if (typeof data !== "string") {
-        origin = performance.now() - data.resetAt;
-        update();
-        self.postMessage("ready");
-    } else if (data === "resume") {
-        update();
-        running = true;
-        scheduleUpdate();
-    } else {
-        running = false;
-        clearTimeout(timer);
-        timer = undefined;
-    }
+self.onmessage = ({ data }: MessageEvent<ClockSetup>) => {
+    cell = new Uint32Array(data.buffer, data.address, 1);
+    control = new Int32Array(data.control, 0, 2);
+    resetAt = new Float64Array(data.control, 0, 2);
+    origin = performance.now();
+    update();
+    self.postMessage("ready");
+    tick();
 };
 export {};
