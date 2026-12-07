@@ -43,7 +43,8 @@ export async function bindBlitz3d(machine: BottleShipMachine, ranges: readonly R
     const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), { env: { memory: machine.memory } });
     if (!eligible() || await sha256Hex(read()) !== blitz3dSha256) return;
     const run = instance.exports.run as Run;
-    const stats = { active: true, hits: 0, fallbacks: 0, terrainHits: 0, meshHits: 0 };
+    const reason = instance.exports.reason as (() => number) | undefined;
+    const stats = { active: true, hits: 0, fallbacks: 0, terrainHits: 0, meshHits: 0, reasons: {} as Record<number, number> };
     const entries = blitz3dEntries.map(pc => ({
         pc,
         run(cpuPointer: number) {
@@ -55,6 +56,8 @@ export async function bindBlitz3d(machine: BottleShipMachine, ranges: readonly R
                 else stats.meshHits++;
             } else {
                 stats.fallbacks++;
+                const code = reason?.() ?? 0;
+                stats.reasons[code] = (stats.reasons[code] ?? 0) + 1;
             }
             return next;
         },
