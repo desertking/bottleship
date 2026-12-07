@@ -244,7 +244,8 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         mem: Uint8Array,
         isIndexed = false,
         lpIndices = 0,
-        iCount = 0
+        iCount = 0,
+        vertexContentKey?: string
     ): void => {
         // Fast exit checks
         if (!context.executor || !lpVertices) return;
@@ -660,7 +661,11 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 stageTexturesScratch,
                 texMatrices,
                 0,
-                lighting ?? undefined
+                lighting ?? undefined,
+                undefined,
+                false,
+                null,
+                geometry ? undefined : vertexContentKey
             );
         } else if (drawLocally) {
             context.executor.drawPrimitive(

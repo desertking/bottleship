@@ -36,6 +36,33 @@ export const ffpRetainedIndexStats = {
     declCopyBytesSaved: 0,
 };
 
+/** Serials of D3D7 vertex buffers whose memory changed without a Lock: never keyed again. */
+export const unlockedWriteVertexBuffers = new Set<number>();
+
+export const d3d7RetainedVertexStats = {
+    ...newVertexReuseStats(),
+    verified: 0,
+    mismatches: 0,
+};
+
+export function d3d7VertexRetentionEnabled(): boolean {
+    return (globalThis as { __d3d7RetainedVertices?: boolean }).__d3d7RetainedVertices !== false;
+}
+
+export function hashGuestRange(memory: Uint8Array, address: number, size: number): number {
+    let h = 0x811c9dc5 | 0;
+    const offset = memory.byteOffset + address;
+    if ((offset & 3) === 0) {
+        const words = size >>> 2;
+        const view = new Int32Array(memory.buffer, offset, words);
+        for (let i = 0; i < words; i++) h = Math.imul(h ^ view[i], 16777619);
+        for (let i = words << 2; i < size; i++) h = Math.imul(h ^ memory[address + i], 16777619);
+        return h;
+    }
+    for (let i = 0; i < size; i++) h = Math.imul(h ^ memory[address + i], 16777619);
+    return h;
+}
+
 function rememberBounded<T>(entries: Map<RetainedGeometryKey, T>, key: RetainedGeometryKey, entry: T): void {
     entries.delete(key);
     entries.set(key, entry);

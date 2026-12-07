@@ -171,7 +171,8 @@ export interface DrawHandler {
         mem: Uint8Array,
         isIndexed?: boolean,
         lpIndices?: number,
-        iCount?: number
+        iCount?: number,
+        vertexContentKey?: string
     ) => void;
 }
 

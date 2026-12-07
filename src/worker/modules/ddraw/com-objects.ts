@@ -1,3 +1,4 @@
+import { unlockedWriteVertexBuffers } from "../../backends/webgpu/ddraw/retained-geometry";
 import { Logger, LogCategory } from "../../core/logger";
 import { BaseComObject, type ComBaseState } from "../../core/com/base-com-object";
 import type { FieldPolicy } from "../../savestate/participant";
@@ -3062,7 +3063,12 @@ export class DirectDrawGammaControlObject extends BaseComObject {
  * IDirect3DVertexBuffer COM object implementation (DX6).
  * Manages a guest-memory vertex data buffer.
  */
+let vertexBufferSerial = 0;
+
 export class Direct3DVertexBufferObject extends BaseComObject {
+    readonly retainSerial = ++vertexBufferSerial;
+    private contentGeneration = 0;
+    private retainKey: string | undefined;
     private dataPtr: number = 0;
     private fvf: number = 0;
     private numVertices: number = 0;
@@ -3077,6 +3083,7 @@ export class Direct3DVertexBufferObject extends BaseComObject {
     }
 
     setBufferInfo(dataPtr: number, fvf: number, numVertices: number, caps: number, vertexSize: number): void {
+        this.noteContentWrite();
         this.dataPtr = dataPtr;
         this.fvf = fvf;
         this.numVertices = numVertices;
@@ -3087,7 +3094,21 @@ export class Direct3DVertexBufferObject extends BaseComObject {
     setInterfaceVersion(v: 3 | 7): void { this.interfaceVersion = v; }
     getInterfaceVersion(): 3 | 7 { return this.interfaceVersion; }
 
-    beginLock(): void { this.locked = true; }
+    beginLock(): void {
+        this.locked = true;
+        this.noteContentWrite();
+    }
+
+    noteContentWrite(): void {
+        this.contentGeneration++;
+        this.retainKey = undefined;
+    }
+
+    /** Identity of the current vertex contents: changes with every Lock, ProcessVertices or re-describe. */
+    contentKey(): string | undefined {
+        if (this.locked || unlockedWriteVertexBuffers.has(this.retainSerial)) return undefined;
+        return this.retainKey ??= `d7v${this.retainSerial}.${this.contentGeneration}`;
+    }
     /** Returns false for an Unlock with no matching Lock (real ddraw still reports D3D_OK). */
     endLock(): boolean {
         const wasLocked = this.locked;

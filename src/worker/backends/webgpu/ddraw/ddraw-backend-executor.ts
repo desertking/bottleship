@@ -180,6 +180,7 @@ import { RetainedIndexRanges, RetainedVertexConversions,
 import { directVertexBytes, ffpDirectVertexStats, type DirectVertexLayout, type DirectVertexStreams } from "./direct-vertex-input";
 import type { VertexBlendInput } from "./compute/vertex-converter";
 import { endVertexPrepass, finishDrawCommands, prepassEnabledForDraw, vertexPrepassEncoder } from "./compute/vertex-prepass";
+import { d3d7RetainedVertexStats, d3d7VertexRetentionEnabled, hashGuestRange, unlockedWriteVertexBuffers } from "./retained-geometry";
 import { TextureConverter, applyTextureConverterDebugPaintCPU } from "../shared/texture-converter";
 import { FFPLightingState } from "../../../modules/ddraw/d3d/ffp-lighting";
 import { createDefaultMaterial } from "../../../modules/ddraw/d3d/types";
@@ -662,6 +663,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.deviceLost = true;
         this.retainedVertexConversions?.reset(false);
         this.retainedDirectStreams?.reset(false);
+        this.retainedD3D7Conversions?.reset(false);
+        this.d3d7RetainedHashes?.clear();
         this.retainedIndexRanges?.reset();
         this.currentEncoder = null;
         this.textureCopiesInEncoder = 0;
@@ -936,6 +939,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         this.retainedVertexConversions.reset(true);
         this.retainedDirectStreams.reset(true);
+        this.retainedD3D7Conversions.reset(true);
+        this.d3d7RetainedHashes.clear();
         this.retainedIndexRanges.reset();
         this.vertexConverter.destroy();
         this.textureConverter.destroy();
@@ -3287,7 +3292,11 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // Passing vertex bytes for GPU-path draws causes false overflow detection:
         // the ring buffer would flush and stall even though no ring-buffer space is needed.
         const directBytes = directStreams ? directVertexBytes(directStreams.layout, effectiveVCount) : 0;
-        const ringVertexBytes = directStreams ? directBytes : effectiveVCount >= gpuVertexThreshold ? 0 : effectiveVertexBytes;
+        const d3d7Retained = retainedVertexKey !== undefined && !directStreams && !rhwPosition &&
+            gpuVertexThreshold !== Number.MAX_SAFE_INTEGER && retainedVertexKey.startsWith("d7v") &&
+            d3d7VertexRetentionEnabled();
+        const gpuConvert = effectiveVCount >= gpuVertexThreshold || d3d7Retained;
+        const ringVertexBytes = directStreams ? directBytes : gpuConvert ? 0 : effectiveVertexBytes;
         const storageBytes = megaBatchEnabled ? DEFAULT_STORAGE_BUFFER_CONFIG.slotSize : 0;
         this.ringBufferManager.ensureSpaceForDraw(ringVertexBytes, finalIndexSize, requiredUniformBytes, () => {
             this.renderStats.midFrameFlush++;
@@ -3385,12 +3394,18 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         (buffer, offset) => this.queue.writeBuffer(buffer, offset, memory.buffer, memory.byteOffset + address, size));
                 }
             }
-        } else if (effectiveVCount >= gpuVertexThreshold) {
-            const retainedRange = retainedVertexKey === undefined ? undefined
+        } else if (gpuConvert) {
+            let retainedRange = retainedVertexKey === undefined ? undefined
                 : `${retainedVertexKey}:${sourceVerticesAddr}:${effectiveVCount}:${vertexType}:${stride}` +
                   (rhwPosition ? `:${safeViewport.x}:${safeViewport.y}:${safeViewport.width}:${safeViewport.height}` : "");
+            const retained = d3d7Retained ? this.retainedD3D7Conversions : this.retainedVertexConversions;
             if (retainedRange !== undefined) {
-                gpuConversionResult = this.retainedVertexConversions.find(retainedRange, this.encoderEpoch, vertexRange);
+                gpuConversionResult = retained.find(retainedRange, this.encoderEpoch, vertexRange);
+                if (gpuConversionResult && d3d7Retained &&
+                    !this.verifyD3D7Retained(retainedRange, retainedVertexKey!, memory, sourceVerticesAddr, vertexRange)) {
+                    gpuConversionResult = null;
+                    retainedRange = undefined;
+                }
             }
             if (!gpuConversionResult) {
                 if (rhwPosition) this.rhwGpuConversions++;
@@ -3410,7 +3425,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 );
                 if (retainedRange !== undefined && gpuConversionResult) {
                     const converted = gpuConversionResult;
-                    this.retainedVertexConversions.remember(retainedRange, this.encoderEpoch, converted,
+                    retained.remember(retainedRange, this.encoderEpoch, converted,
                         this.device, this.currentEncoder!, (buffer, offset) => {
                             endVertexPrepass(conversionEncoder);
                             conversionEncoder.copyBufferToBuffer(converted.buffer, converted.offset, buffer, offset, converted.size);
@@ -3934,6 +3949,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     // Queue submission or permanent abandonment releases this encoder only.
                     this.retainedVertexConversions?.retire(submittedEncoder, submitted);
                     this.retainedDirectStreams?.retire(submittedEncoder, submitted);
+                    this.retainedD3D7Conversions?.retire(submittedEncoder, submitted);
                     this.clearPipeline.destroyPendingAfterSubmit(submittedEncoder);
                 }
                 frameProfiler.endTimer("gpu", submitStart);
@@ -3963,6 +3979,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     discardPendingDraws(encoder: GPUCommandEncoder): void {
         this.retainedVertexConversions?.retire(encoder, false);
         this.retainedDirectStreams?.retire(encoder, false);
+        this.retainedD3D7Conversions?.retire(encoder, false);
         this.clearPipeline.destroyPendingAfterSubmit(encoder);
     }
 
@@ -3973,6 +3990,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     postSubmitCleanup(submittedEncoder: GPUCommandEncoder): void {
         this.retainedVertexConversions?.retire(submittedEncoder, true);
         this.retainedDirectStreams?.retire(submittedEncoder, true);
+        this.retainedD3D7Conversions?.retire(submittedEncoder, true);
         this.clearPipeline.destroyPendingAfterSubmit(submittedEncoder);
         this.depthManager.flushGarbage();
         this.msaaColorManager.flushGarbage();
@@ -4329,6 +4347,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private textureCopiesInEncoder = 0;
     private readonly retainedVertexConversions = new RetainedVertexConversions();
     private readonly retainedDirectStreams = new RetainedVertexConversions(ffpDirectVertexStats, "persistent");
+    private readonly retainedD3D7Conversions = new RetainedVertexConversions(d3d7RetainedVertexStats, "persistent");
+    private readonly d3d7RetainedHashes = new Map<string, number>();
+    private d3d7VerifyTick = 0;
     private readonly retainedIndexRanges = new RetainedIndexRanges();
 
     /** The encoder epoch in which recorded (unsubmitted) work last read or wrote a texture.
@@ -6081,6 +6102,29 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             pass.setStencilReference(stencilReference);
             this.appliedStencilReference = stencilReference;
         }
+    }
+
+    /**
+     * A retained D3D7 conversion is keyed on the vertex buffer's Lock generation. Writing a
+     * vertex buffer outside Lock/Unlock is undefined in D3D7, but a sampled hash of the source
+     * keeps such a title correct: its buffer is never keyed again.
+     */
+    private verifyD3D7Retained(range: string, key: string, memory: Uint8Array, address: number, size: number): boolean {
+        const known = this.d3d7RetainedHashes.get(range);
+        if (known === undefined) {
+            if (this.d3d7RetainedHashes.size >= 4096) this.d3d7RetainedHashes.clear();
+            this.d3d7RetainedHashes.set(range, hashGuestRange(memory, address, size));
+            return true;
+        }
+        if ((++this.d3d7VerifyTick & 31) !== 0) return true;
+        d3d7RetainedVertexStats.verified++;
+        if (hashGuestRange(memory, address, size) === known) return true;
+        d3d7RetainedVertexStats.mismatches++;
+        this.d3d7RetainedHashes.delete(range);
+        const serial = parseInt(key.slice(3), 10);
+        if (serial > 0) unlockedWriteVertexBuffers.add(serial);
+        Logger.warn(LogCategory.DDRAW, `D3D7 vertex buffer #${serial} changed without Lock; retention off for it`);
+        return false;
     }
 
     private readonly bindDynOffsets: number[] = [0, 0];

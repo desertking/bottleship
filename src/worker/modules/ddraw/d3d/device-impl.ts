@@ -1245,7 +1245,7 @@ export const createDeviceExports = (
             return D3DERR_INVALIDCALL;
         }
         const dataAddr = obj.getDataPtr() + startVertex * obj.getVertexSize();
-        drawHandler.handleDrawPrimitive(args[0], primType, obj.getFVF(), dataAddr, numVertices, mem, true, lpIndices, indexCount);
+        drawHandler.handleDrawPrimitive(args[0], primType, obj.getFVF(), dataAddr, numVertices, mem, true, lpIndices, indexCount, obj.contentKey());
         return D3D_OK;
     };
 
@@ -1881,7 +1881,7 @@ export const createDeviceExports = (
             return D3DERR_INVALIDCALL;
         }
         const dataAddr = obj.getDataPtr();
-        drawHandler.handleDrawPrimitive(args[0], primType, obj.getFVF(), dataAddr, obj.getNumVertices(), mem, true, lpIndices, indexCount);
+        drawHandler.handleDrawPrimitive(args[0], primType, obj.getFVF(), dataAddr, obj.getNumVertices(), mem, true, lpIndices, indexCount, obj.contentKey());
         return D3D_OK;
     };
 

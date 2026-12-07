@@ -749,6 +749,7 @@ export const createD3DInterfaceExports = (context: DDrawContext): D3DExports => 
             return D3DERR_INVALIDCALL;
         }
 
+        dstObj.noteContentWrite();
         return processVertices(mem, {
             vertexOp: args[1] >>> 0,
             destIndex: args[2] >>> 0,
