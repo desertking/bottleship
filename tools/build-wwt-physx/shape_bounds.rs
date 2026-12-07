@@ -15,6 +15,17 @@ fn normal_or_zero(x: f32) -> bool {
     x.is_normal() || x == 0.0
 }
 
+#[inline(always)]
+fn all_normal_or_zero(values: &[f32]) -> bool {
+    let mut bad = 0u32;
+    for value in values {
+        let bits = value.to_bits();
+        let exponent = (bits >> 23) & 0xff;
+        bad |= ((exponent == 0xff) | ((exponent == 0) & (bits & 0x7fff_ffff != 0))) as u32;
+    }
+    bad == 0
+}
+
 pub(super) fn pop_shadow(cpu: u32, slot: u32, value: f32) {
     let bit = 1u8 << slot;
     unsafe {
@@ -117,8 +128,8 @@ pub(super) fn shape_bounds_for_pair(cpu: u32, limit: u32, map: u32, sites: u32, 
             (half.map(|x| -x), half)
         }
     };
-    if !a.into_iter().chain(b).chain(shape_lo).chain(shape_hi)
-        .chain([r_first, r_second]).all(normal_or_zero)
+    if !all_normal_or_zero(&a) || !all_normal_or_zero(&b) || !all_normal_or_zero(&shape_lo)
+        || !all_normal_or_zero(&shape_hi) || !all_normal_or_zero(&[r_first, r_second])
     {
         return 0;
     }
@@ -176,8 +187,9 @@ pub(super) fn shape_bounds_for_pair(cpu: u32, limit: u32, map: u32, sites: u32, 
         3 => {
             store(sp - 48, saved_ebp);
             store(sp - 44, 0xaa4fda);
-            for (index, value) in shape_lo.into_iter().chain(shape_hi).enumerate() {
-                store(sp - 40 + index as u32 * 4, value.to_bits());
+            for index in 0..3 {
+                store(sp - 40 + index as u32 * 4, shape_lo[index].to_bits());
+                store(sp - 28 + index as u32 * 4, shape_hi[index].to_bits());
             }
             store(sp - 16, radius.to_bits());
             store(sp - 12, (-radius).to_bits());

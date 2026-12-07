@@ -31,8 +31,14 @@ fn put_vec(address: u32, v: Vec3) {
     }
 }
 
-fn ordinary(value: f32) -> bool {
-    value == 0.0 || (value.is_normal() && value.abs() <= 1e15)
+#[inline(always)]
+fn all_ordinary(values: &[f32]) -> bool {
+    let mut bad = 0u32;
+    for value in values {
+        let magnitude = value.to_bits() & 0x7fff_ffff;
+        bad |= ((magnitude != 0) & ((magnitude < 0x0080_0000) | (magnitude > 1e15f32.to_bits()))) as u32;
+    }
+    bad == 0
 }
 
 #[unsafe(no_mangle)]
@@ -59,14 +65,8 @@ pub extern "C" fn shape_transform(cpu: u32, limit: u32, store_map: u32, site_tab
     let point_b = load::<Vec3>(query + 0xc);
     let point_c = load::<Vec3>(query + 0x24);
     let direction = load::<Vec3>(query + 0x30);
-    if first
-        .into_iter()
-        .chain(second)
-        .chain(point_a)
-        .chain(point_b)
-        .chain(point_c)
-        .chain(direction)
-        .any(|x| !ordinary(x))
+    if !all_ordinary(&first) || !all_ordinary(&second) || !all_ordinary(&point_a)
+        || !all_ordinary(&point_b) || !all_ordinary(&point_c) || !all_ordinary(&direction)
     {
         return 0;
     }

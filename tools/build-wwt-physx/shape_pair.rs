@@ -17,6 +17,17 @@ fn normal_or_zero(value: f32) -> bool {
     value.is_normal() || value == 0.0
 }
 
+#[inline(always)]
+fn all_normal_or_zero(values: &[f32]) -> bool {
+    let mut bad = 0u32;
+    for value in values {
+        let bits = value.to_bits();
+        let exponent = (bits >> 23) & 0xff;
+        bad |= ((exponent == 0xff) | ((exponent == 0) & (bits & 0x7fff_ffff != 0))) as u32;
+    }
+    bad == 0
+}
+
 fn prepare(cpu: u32, limit: u32, map: u32, clear_extended: bool, mode: u32) -> Option<(u32, u32)> {
     let entry_sp: u32 = load(cpu + 16);
     if limit < 0xc00000
@@ -85,7 +96,7 @@ fn prepare(cpu: u32, limit: u32, map: u32, clear_extended: bool, mode: u32) -> O
         return None;
     }
     let question: [u32; 18] = load(query);
-    if !pose.into_iter().chain(second_pose).all(normal_or_zero)
+    if !all_normal_or_zero(&pose) || !all_normal_or_zero(&second_pose)
         || ![question[6], question[7], question[15]]
             .map(f32::from_bits)
             .into_iter()
