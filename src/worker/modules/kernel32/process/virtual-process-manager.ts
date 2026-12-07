@@ -376,7 +376,16 @@ export class VirtualProcessManager {
             return this.createProcessAliasHandle(process);
         }
 
-        const process = this.processesByPid.get(pid >>> 0);
+        let process = this.processesByPid.get(pid >>> 0);
+        const parentPid = getProcessIdentity().parentPid >>> 0;
+        if (!process && parentPid && (pid >>> 0) === parentPid) {
+            process = {
+                handle: 0, pid: parentPid, parentPid: 0, imageName: '', commandLine: '', currentDirectory: 'C:\\',
+                terminated: false, exitCode: STILL_ACTIVE, primaryThreadHandle: 0, primaryThreadId: 0,
+                isCurrentProcess: false, foreign: { ownerPid: parentPid },
+            };
+            this.processesByPid.set(parentPid, process);
+        }
         if (!process) return 0;
         return this.createProcessAliasHandle(process);
     }

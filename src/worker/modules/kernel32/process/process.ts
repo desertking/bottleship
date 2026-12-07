@@ -30,7 +30,7 @@ import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
 import { startProcessRuntime } from './runtime-child';
-import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
+import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess, watchProcessExit } from '../inherited-handles';
 import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
@@ -2549,6 +2549,7 @@ export const exports: Record<string, ThunkImplementation> = {
         Logger.verbose(LogCategory.KERNEL32,
             `OpenProcess(access=0x${dwDesiredAccess.toString(16)}, inherit=${bInheritHandle}, pid=${dwProcessId})`);
         const handle = manager.openProcessById(dwProcessId >>> 0);
+        if (handle !== 0 && manager.foreignProcessOf(handle)) watchProcessExit(dwProcessId >>> 0);
         if (handle !== 0) {
             if (bInheritHandle) System.getInstance().resourceProvider.setHandleFlags(handle >>> 0, 1, 1);
             Logger.log(

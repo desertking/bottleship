@@ -97,7 +97,7 @@ import { memoryWatch } from "./core/memory/memory-watch";
 import { memWriteTrap } from "./core/memory/mem-write-trap";
 import { Kernel32 } from "./modules/kernel32";
 import { adoptNamedObjects, namedObjects, type NamedObjectSpec } from "./modules/kernel32/named-objects";
-import { adoptInheritedHandles } from "./modules/kernel32/inherited-handles";
+import { adoptInheritedHandles, startNamedObjectSharing } from "./modules/kernel32/inherited-handles";
 import { User32 } from "./modules/user32";
 import { GDI32 } from "./modules/gdi32";
 import { installWindowsFonts } from "./modules/gdi32/installed-fonts";
@@ -4122,6 +4122,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           mutex: () => system.scheduler.createMutex(false),
           semaphore: (initialCount, maximumCount) => system.scheduler.createSemaphore(initialCount, maximumCount),
         });
+        startNamedObjectSharing();
         system.fileSystem = createChildVfsClient(boot.io,
           request => self.postMessage({ type: 'child_io', request }), boot.currentDirectory,
           (path, direction) => direction === 'toParent'

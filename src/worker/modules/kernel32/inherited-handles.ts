@@ -34,6 +34,7 @@ const STILL_ACTIVE = 259;
 import type { SharedEventChange, SharedEventIdentity } from '../../core/scheduler/sync-objects';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { Mem } from '../../core/memory/mem-accessor';
+import { namedObjects } from './named-objects';
 
 /**
  * SECURITY_ATTRIBUTES.bInheritHandle, as the HANDLE_FLAG_INHERIT bit for a new handle.
@@ -55,7 +56,12 @@ export function applyInheritFlag(handle: number, lpAttributes: number): void {
 
 const TOPIC = 'kernel32.inherited-handles';
 
+interface NamedEventEntry { name: string; ownerPid: number; id: number; manualReset: boolean; signaled: boolean; }
+
 type Message =
+    | { op: 'hello' }
+    | { op: 'name'; entry: NamedEventEntry }
+    | { op: 'names'; entries: NamedEventEntry[] }
     | { op: 'subscribe'; id: number }
     | { op: 'change'; id: number; change: SharedEventChange }
     | { op: 'state'; ownerPid: number; id: number; signaled: boolean }
@@ -77,6 +83,85 @@ let service: { ipc: ProcessIpc; generation: number } | null = null;
 const reportedUncarried = new Set<string>();
 
 const proxyKey = (ownerPid: number, id: number): string => `${ownerPid}:${id}`;
+
+const NAMED_ID = 0x40000000;
+// @transient(cross-worker relay state: a savestate does not cover child processes)
+const remoteNames = new Map<string, NamedEventEntry>();
+// @transient(cross-worker relay state: a savestate does not cover child processes)
+const namePeers = new Set<number>();
+
+function isChildProcess(ipc: ProcessIpc): boolean { return ipc.pid !== ipc.rootPid; }
+
+function ownNamedEntries(): NamedEventEntry[] {
+    const syncObjects = System.getInstance().scheduler.syncObjects;
+    const out: NamedEventEntry[] = [];
+    for (const saved of namedObjects.captureState()) {
+        if (saved.kind !== 'event') continue;
+        const event = System.getInstance().resourceProvider.getKernelObject(saved.handle) as KernelEventObject | null;
+        if (!event || event.kind !== 'event') continue;
+        const share = syncObjects.shareOf(event);
+        if (share && share.ownerPid !== currentProcessId) {
+            out.push({ name: saved.name, ownerPid: share.ownerPid, id: share.id, manualReset: event.manualReset, signaled: event.signaled });
+        } else {
+            out.push({ name: saved.name, ownerPid: currentProcessId, id: share?.id ?? (NAMED_ID | saved.handle), manualReset: event.manualReset, signaled: event.signaled });
+        }
+    }
+    return out;
+}
+
+function proxyNamedEvent(handle: number, entry: NamedEventEntry): void {
+    const ipc = getProcessIpc();
+    const syncObjects = System.getInstance().scheduler.syncObjects;
+    const event = syncObjects.shareEvent(handle);
+    if (!event || syncObjects.shareOf(event)) return;
+    syncObjects.markShared(event, { ownerPid: entry.ownerPid, id: entry.id });
+    proxies.set(proxyKey(entry.ownerPid, entry.id), event);
+    if (event.signaled !== entry.signaled) applyState(event, entry.signaled, 'state');
+    ipc.post(entry.ownerPid, TOPIC, { op: 'subscribe', id: entry.id } satisfies Message);
+}
+
+function learnName(entry: NamedEventEntry): void {
+    if (entry.ownerPid === currentProcessId) return;
+    const local = namedObjects.peek('event', entry.name);
+    if (local !== undefined) proxyNamedEvent(local, entry);
+    else remoteNames.set(entry.name, entry);
+}
+
+/** Learn of `pid`'s end through process IPC, so a handle to it signals when it exits. */
+export function watchProcessExit(pid: number): void {
+    const ipc = ensureService();
+    if (ipc?.hasExited(pid)) getVirtualProcessManager().foreignProcessExited(pid, undefined);
+}
+
+/** Begin sharing named events with the other processes of this session (no-op for a lone process). */
+export function startNamedObjectSharing(): void {
+    const ipc = ensureService();
+    if (ipc && isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'hello' } satisfies Message);
+}
+
+/** A named event this process just created, made known to the other processes. */
+export function announceNamedEvent(name: string, handle: number, manualReset: boolean, signaled: boolean): void {
+    const ipc = getProcessIpc();
+    if (!isChildProcess(ipc) && namePeers.size === 0) return;
+    if (!ensureService()) return;
+    remoteNames.delete(name);
+    const entry: NamedEventEntry = { name, ownerPid: currentProcessId, id: NAMED_ID | handle, manualReset, signaled };
+    if (isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'name', entry } satisfies Message);
+    else for (const pid of namePeers) if (!ipc.post(pid, TOPIC, { op: 'name', entry } satisfies Message)) namePeers.delete(pid);
+}
+
+/** Open a named event another process owns, as a local handle that follows the owner's state. */
+export function openRemoteNamedEvent(name: string, create: (manualReset: boolean, signaled: boolean) => number): number | undefined {
+    const entry = remoteNames.get(name);
+    if (!entry) return undefined;
+    if (getProcessIpc().hasExited(entry.ownerPid)) { remoteNames.delete(name); return undefined; }
+    const handle = create(entry.manualReset, entry.signaled);
+    if (!handle) return undefined;
+    remoteNames.delete(name);
+    namedObjects.register('event', name, handle, { manualReset: entry.manualReset, initialState: entry.signaled });
+    proxyNamedEvent(handle, entry);
+    return handle;
+}
 
 /** Apply a state another process decided, without relaying it back out. */
 function applyState(event: KernelEventObject, signaled: boolean, change: SharedEventChange | 'state'): void {
@@ -117,7 +202,31 @@ function onLocalChange(_event: KernelEventObject, share: SharedEventIdentity, ch
 function serve(payload: unknown, source: number): unknown {
     const message = payload as Message;
     switch (message?.op) {
+        case 'hello': {
+            namePeers.add(source);
+            const entries = [...ownNamedEntries(), ...[...remoteNames.values()].filter(entry => entry.ownerPid !== source)];
+            getProcessIpc().post(source, TOPIC, { op: 'names', entries } satisfies Message);
+            return true;
+        }
+        case 'name': {
+            learnName(message.entry);
+            const ipc = getProcessIpc();
+            if (!isChildProcess(ipc)) for (const pid of namePeers) if (pid !== source) ipc.post(pid, TOPIC, message);
+            return true;
+        }
+        case 'names': {
+            for (const entry of message.entries) learnName(entry);
+            return true;
+        }
         case 'subscribe': {
+            if (!owned.has(message.id) && (message.id & NAMED_ID)) {
+                const syncObjects = System.getInstance().scheduler.syncObjects;
+                const event = syncObjects.shareEvent(message.id & ~NAMED_ID);
+                if (event && !syncObjects.shareOf(event)) {
+                    syncObjects.markShared(event, { ownerPid: currentProcessId, id: message.id });
+                    owned.set(message.id, { event, subscribers: new Set() });
+                }
+            }
             const entry = owned.get(message.id);
             if (!entry) return false;
             entry.subscribers.add(source);
@@ -158,6 +267,8 @@ function ensureService(): ProcessIpc | null {
         ipc.onProcessExit((pid, exitCode) => {
             getVirtualProcessManager().foreignProcessExited(pid, exitCode);
             for (const entry of owned.values()) entry.subscribers.delete(pid);
+            namePeers.delete(pid);
+            for (const [name, entry] of remoteNames) if (entry.ownerPid === pid) remoteNames.delete(name);
         });
     }
     service = { ipc, generation: ipc.guestGeneration };
@@ -223,7 +334,7 @@ export function collectInheritedHandles(childPid: number, exclude: readonly numb
                 `(only process, thread and event handles cross workers); the child will see ERROR_INVALID_HANDLE for it`);
         }
     }
-    if (specs.length) ensureService();
+    ensureService();
     return specs;
 }
 

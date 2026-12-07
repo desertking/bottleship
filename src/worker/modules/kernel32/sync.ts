@@ -28,7 +28,7 @@ import {
     tryAcquireSrwShared,
 } from './srw-lock';
 import { namedObjects } from './named-objects';
-import { applyInheritFlag } from './inherited-handles';
+import { announceNamedEvent, applyInheritFlag, openRemoteNamedEvent } from './inherited-handles';
 import { getWsaNativeSocketTable } from '../wsa-stub-shared';
 import type { WsaSocketTable } from '../wsa-network';
 
@@ -899,7 +899,7 @@ const syncModule = (() => {
         const returnAddr = view.getUint32(ctx.esp >>> 0, true) >>> 0;
 
         if (name) {
-            const existing = namedObjects.acquire('event', name);
+            const existing = namedObjects.acquire('event', name) ?? openRemoteNamedEvent(name, (manual, signaled) => sched.createEvent(manual, signaled));
             if (existing !== undefined) {
                 sched.setLastError(183); // ERROR_ALREADY_EXISTS
                 Logger.log(
@@ -914,6 +914,7 @@ const syncModule = (() => {
         applyInheritFlag(handle, args[0] >>> 0);
         if (name) {
             namedObjects.register('event', name, handle, { manualReset: bManualReset, initialState: bInitialState });
+            announceNamedEvent(name, handle, bManualReset, bInitialState);
         }
         // A NEW named object sets last-error to ERROR_SUCCESS; apps single-instance-guard
         // on GetLastError()==ERROR_ALREADY_EXISTS, so a stale prior error must not leak.
@@ -935,7 +936,7 @@ const syncModule = (() => {
         const returnAddr = view.getUint32(ctx.esp >>> 0, true) >>> 0;
 
         if (name) {
-            const existing = namedObjects.acquire('event', name);
+            const existing = namedObjects.acquire('event', name) ?? openRemoteNamedEvent(name, (manual, signaled) => sched.createEvent(manual, signaled));
             if (existing !== undefined) {
                 sched.setLastError(183); // ERROR_ALREADY_EXISTS
                 Logger.log(
@@ -950,6 +951,7 @@ const syncModule = (() => {
         applyInheritFlag(handle, args[0] >>> 0);
         if (name) {
             namedObjects.register('event', name, handle, { manualReset: bManualReset, initialState: bInitialState });
+            announceNamedEvent(name, handle, bManualReset, bInitialState);
         }
         sched.setLastError(0); // ERROR_SUCCESS — newly created (see CreateEventA)
         Logger.log(
@@ -1192,7 +1194,8 @@ const syncModule = (() => {
             System.getInstance().scheduler.setLastError(2); // ERROR_FILE_NOT_FOUND
             return 0;
         }
-        const handle = namedObjects.acquire('event', name);
+        const handle = namedObjects.acquire('event', name)
+            ?? openRemoteNamedEvent(name, (manual, signaled) => System.getInstance().scheduler.createEvent(manual, signaled));
         if (handle === undefined) {
             System.getInstance().scheduler.setLastError(2);
             return 0;
@@ -1207,7 +1210,8 @@ const syncModule = (() => {
             System.getInstance().scheduler.setLastError(2);
             return 0;
         }
-        const handle = namedObjects.acquire('event', name);
+        const handle = namedObjects.acquire('event', name)
+            ?? openRemoteNamedEvent(name, (manual, signaled) => System.getInstance().scheduler.createEvent(manual, signaled));
         if (handle === undefined) {
             System.getInstance().scheduler.setLastError(2);
             return 0;
