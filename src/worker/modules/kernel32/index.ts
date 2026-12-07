@@ -30,6 +30,7 @@ import { exports as util } from './util';
 import { exports as vista_runtime, resetVistaRuntimeState } from './vista-runtime';
 import { exports as vista_system, resetVistaSystemState } from './process/vista-system';
 import { resetActCtxState } from './process/actctx';
+import { installDebugApi, resetDebugState } from './debug-api';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { resetInheritedHandleState } from './inherited-handles';
 import { resetAllSrwLocks } from './srw-lock';
@@ -86,6 +87,7 @@ export class Kernel32 implements IModule {
         Object.assign(this.exports, vista_runtime);
         // Vista+ thread / process / system queries
         Object.assign(this.exports, vista_system);
+        installDebugApi(this.exports);
     }
 
     reset(): void {
@@ -102,6 +104,7 @@ export class Kernel32 implements IModule {
         resetActCtxState();
         getVirtualProcessManager().reset();
         resetInheritedHandleState();
+        resetDebugState();
         resetAllSrwLocks();
         resetVistaRuntimeState();
         resetVistaSystemState();

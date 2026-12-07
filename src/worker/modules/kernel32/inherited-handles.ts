@@ -35,6 +35,7 @@ import type { SharedEventChange, SharedEventIdentity } from '../../core/schedule
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 import { namedObjects } from './named-objects';
+import { startDebugService } from './debug-api';
 
 /**
  * SECURITY_ATTRIBUTES.bInheritHandle, as the HANDLE_FLAG_INHERIT bit for a new handle.
@@ -136,6 +137,7 @@ export function watchProcessExit(pid: number): void {
 
 /** Begin sharing named events with the other processes of this session (no-op for a lone process). */
 export function startNamedObjectSharing(): void {
+    startDebugService();
     const ipc = ensureService();
     const sent = !!ipc && isChildProcess(ipc) && ipc.post(ipc.rootPid, TOPIC, { op: 'hello' } satisfies Message);
     Logger.log(LogCategory.KERNEL32, `Named objects: sharing ${ipc ? 'ready' : 'unavailable'}${sent ? `, hello sent to ${ipc!.rootPid}` : ''}`);
