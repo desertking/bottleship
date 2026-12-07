@@ -148,10 +148,12 @@ export function restoreBoundHleModules(names: readonly string[]): void {
 }
 
 /** Has this process loaded the module, or does it only have an image? See loadedNames. */
+const ALWAYS_MAPPED = new Set(["ntdll", "kernel32"]);
+
 export function isHleModuleLoaded(dllName: string): boolean {
     const raw = normalizeDllBaseName(dllName);
     const key = slotByName.has(raw) ? raw : canonicalHleModuleName(dllName);
-    return loadedNames.has(key) || retainedNames.has(key);
+    return loadedNames.has(key) || retainedNames.has(key) || (ALWAYS_MAPPED.has(key) && slotByName.has(key));
 }
 
 /** Reverse of hleImageBase, for logging and handle->name resolution. */
