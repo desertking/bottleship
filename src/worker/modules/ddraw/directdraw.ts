@@ -938,9 +938,6 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                     lastUploadVersion: -1,
                     surfaceEverWritten: false,
                     mipMapCount: Math.max(1, requestedMipLevels - level),
-                    // The root owns the list. Sharing it would put each level inside
-                    // its own descendants and recurse during a savestate capture.
-                    mipSublevels: undefined,
                     gpuTexture: undefined,
                     gpuTextureView: undefined,
                     gpuTextureFormat: undefined,
