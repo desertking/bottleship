@@ -3226,6 +3226,16 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     if (rawIdx < minRawIdx) minRawIdx = rawIdx;
                     if (rawIdx > maxRawIdx) maxRawIdx = rawIdx;
                 }
+            } else if ((baseOff & 1) === 0) {
+                const u16 = new Uint16Array(memory.buffer, baseOff, iCount);
+                let lo = 0xffff, hi = 0;
+                for (let i = 0; i < iCount; i++) {
+                    const rawIdx = u16[i];
+                    if (rawIdx < lo) lo = rawIdx;
+                    if (rawIdx > hi) hi = rawIdx;
+                }
+                minRawIdx = lo;
+                maxRawIdx = hi;
             } else {
                 const dv = new DataView(memory.buffer, baseOff, iCount * 2);
                 for (let i = 0; i < iCount; i++) {
@@ -6042,6 +6052,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
     }
 
+    private readonly bindDynOffsets: number[] = [0, 0];
+
     private setupPipelineAndBindings(pr: PrepareDrawResult): void {
         const pipeline = pr.pipeline;
         this.applyDrawPassState(pipeline, pr.stencilRef);
@@ -6089,17 +6101,19 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             // OPTIMIZATION: Skip redundant setBindGroup calls if bindGroup and offsets haven't changed.
             if (bindGroup !== this.lastBindGroup || pr.uniformOffset !== this.lastUniformOffset || pr.lightsOffset !== this.lastLightsOffset) {
                 // Two dynamic offsets in binding order: slot uniform (0), then light set (5).
-                this.currentRenderPass!.setBindGroup(0, bindGroup, [pr.uniformOffset, pr.lightsOffset]);
+                const offsets = this.bindDynOffsets;
+                offsets[0] = pr.uniformOffset;
+                offsets[1] = pr.lightsOffset;
+                this.currentRenderPass!.setBindGroup(0, bindGroup, offsets);
                 this.lastBindGroup = bindGroup;
                 this.lastUniformOffset = pr.uniformOffset;
                 this.lastLightsOffset = pr.lightsOffset;
 
-                // Update frame snapshot counter
-                const system = System.getInstance();
-                const ddraw = system.process?.getModule("ddraw") as any;
-                if (ddraw?.incrementFrameCounter) {
-                    ddraw.incrementFrameCounter("textureBinds");
+                if (!this.cachedDDrawModuleResolved) {
+                    this.cachedDDrawModuleResolved = true;
+                    this.cachedDDrawModule = System.getInstance().process?.getModule("ddraw");
                 }
+                this.cachedDDrawModule?.incrementFrameCounter?.("textureBinds");
             }
         }
     }

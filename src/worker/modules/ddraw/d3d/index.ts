@@ -362,6 +362,48 @@ export function registerFastPathD3DFunctions(dispatcher: HleDispatcher, context:
         return D3D_OK;
     });
 
+    const vbAt = (lpVB: number): Direct3DVertexBufferObject | null => {
+        const obj = resourceProvider.getComObjectByAddress(lpVB);
+        return obj instanceof Direct3DVertexBufferObject ? obj : null;
+    };
+    dispatcher.registerFastPath('ddraw', 'IDirect3DDevice7_DrawPrimitiveVB', (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        if (!sharedDrawHandler) return null;
+        const vb = vbAt(view.getUint32(esp + 12, true));
+        if (!vb) return null;
+        const dataAddr = vb.getDataPtr() + view.getUint32(esp + 16, true) * vb.getVertexSize();
+        sharedDrawHandler.handleDrawPrimitive(view.getUint32(esp + 4, true), view.getUint32(esp + 8, true),
+            vb.getFVF(), dataAddr, view.getUint32(esp + 20, true), mem);
+        return D3D_OK;
+    });
+    dispatcher.registerFastPath('ddraw', 'IDirect3DDevice7_DrawIndexedPrimitiveVB', (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        if (!sharedDrawHandler) return null;
+        const vb = vbAt(view.getUint32(esp + 12, true));
+        if (!vb) return null;
+        const dataAddr = vb.getDataPtr() + view.getUint32(esp + 16, true) * vb.getVertexSize();
+        sharedDrawHandler.handleDrawPrimitive(view.getUint32(esp + 4, true), view.getUint32(esp + 8, true),
+            vb.getFVF(), dataAddr, view.getUint32(esp + 20, true), mem, true,
+            view.getUint32(esp + 24, true), view.getUint32(esp + 28, true));
+        return D3D_OK;
+    });
+    dispatcher.registerFastPath('ddraw', 'IDirect3DDevice3_DrawPrimitiveVB', (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        if (!sharedDrawHandler) return null;
+        const vb = vbAt(view.getUint32(esp + 12, true));
+        if (!vb) return null;
+        const dataAddr = vb.getDataPtr() + view.getUint32(esp + 16, true) * vb.getVertexSize();
+        sharedDrawHandler.handleDrawPrimitive(view.getUint32(esp + 4, true), view.getUint32(esp + 8, true),
+            vb.getFVF(), dataAddr, view.getUint32(esp + 20, true), mem);
+        return D3D_OK;
+    });
+    dispatcher.registerFastPath('ddraw', 'IDirect3DDevice3_DrawIndexedPrimitiveVB', (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        if (!sharedDrawHandler) return null;
+        const vb = vbAt(view.getUint32(esp + 12, true));
+        if (!vb) return null;
+        sharedDrawHandler.handleDrawPrimitive(view.getUint32(esp + 4, true), view.getUint32(esp + 8, true),
+            vb.getFVF(), vb.getDataPtr(), vb.getNumVertices(), mem, true,
+            view.getUint32(esp + 16, true), view.getUint32(esp + 20, true));
+        return D3D_OK;
+    });
+
     // ============================================================================
     // IDirect3DDevice3_SetTexture - 36K calls, 198ms total
     // Note: This is a simplified fast path that only updates the device state.
