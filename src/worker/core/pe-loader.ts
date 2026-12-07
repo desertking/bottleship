@@ -1816,6 +1816,7 @@ export class PELoader {
                 // Binding a DLL's imports is the process LOADING it — the line between the modules
                 // it really has and the rest of the eagerly materialized image arena.
                 markHleModuleLoaded(dllName);
+                if (dllNameRaw.toLowerCase().replace(/\.dll$/, '') !== dllName.toLowerCase()) markHleModuleLoaded(dllNameRaw);
                 const stubDll = this.thunkGenerator.generateStubDll(dllName, stubInfos);
 
                 // One-time inline x86 stub generation for kernel32!HeapAlloc/HeapFree.
