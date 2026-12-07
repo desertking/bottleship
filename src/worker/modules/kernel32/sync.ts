@@ -28,7 +28,7 @@ import {
     tryAcquireSrwShared,
 } from './srw-lock';
 import { namedObjects } from './named-objects';
-import { announceNamedEvent, applyInheritFlag, openRemoteNamedEvent } from './inherited-handles';
+import { announceNamedEvent, announceNamedMutex, applyInheritFlag, openRemoteNamedEvent, openRemoteNamedMutex } from './inherited-handles';
 import { getWsaNativeSocketTable } from '../wsa-stub-shared';
 import type { WsaSocketTable } from '../wsa-network';
 
@@ -1226,7 +1226,7 @@ const syncModule = (() => {
         const sched = System.getInstance().scheduler;
 
         if (name) {
-            const existing = namedObjects.acquire('mutex', name);
+            const existing = namedObjects.acquire('mutex', name) ?? openRemoteNamedMutex(name, () => sched.createMutex(false));
             if (existing !== undefined) {
                 sched.setLastError(183); // ERROR_ALREADY_EXISTS
                 return existing;
@@ -1237,6 +1237,7 @@ const syncModule = (() => {
         applyInheritFlag(handle, args[0] >>> 0);
         if (name) {
             namedObjects.register('mutex', name, handle);
+            announceNamedMutex(name);
         }
         sched.setLastError(0); // ERROR_SUCCESS — newly created (see CreateEventA)
         return handle;
@@ -1249,7 +1250,7 @@ const syncModule = (() => {
         const sched = System.getInstance().scheduler;
 
         if (name) {
-            const existing = namedObjects.acquire('mutex', name);
+            const existing = namedObjects.acquire('mutex', name) ?? openRemoteNamedMutex(name, () => sched.createMutex(false));
             if (existing !== undefined) {
                 sched.setLastError(183); // ERROR_ALREADY_EXISTS
                 return existing;
@@ -1260,6 +1261,7 @@ const syncModule = (() => {
         applyInheritFlag(handle, args[0] >>> 0);
         if (name) {
             namedObjects.register('mutex', name, handle);
+            announceNamedMutex(name);
         }
         sched.setLastError(0); // ERROR_SUCCESS — newly created (see CreateEventA)
         return handle;
@@ -1272,7 +1274,8 @@ const syncModule = (() => {
             System.getInstance().scheduler.setLastError(2);
             return 0;
         }
-        const handle = namedObjects.acquire('mutex', name);
+        const handle = namedObjects.acquire('mutex', name)
+            ?? openRemoteNamedMutex(name, () => System.getInstance().scheduler.createMutex(false));
         if (handle === undefined) {
             System.getInstance().scheduler.setLastError(2);
             return 0;
@@ -1287,7 +1290,8 @@ const syncModule = (() => {
             System.getInstance().scheduler.setLastError(2);
             return 0;
         }
-        const handle = namedObjects.acquire('mutex', name);
+        const handle = namedObjects.acquire('mutex', name)
+            ?? openRemoteNamedMutex(name, () => System.getInstance().scheduler.createMutex(false));
         if (handle === undefined) {
             System.getInstance().scheduler.setLastError(2);
             return 0;
