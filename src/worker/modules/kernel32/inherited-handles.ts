@@ -122,7 +122,7 @@ function proxyNamedEvent(handle: number, entry: NamedEventEntry): void {
 
 function learnName(entry: NamedEventEntry): void {
     if (entry.ownerPid === currentProcessId) return;
-    Logger.log(LogCategory.KERNEL32, `Named objects: event "${entry.name}" is owned by process ${entry.ownerPid}`);
+    Logger.verbose(LogCategory.KERNEL32, `Named objects: event "${entry.name}" is owned by process ${entry.ownerPid}`);
     const local = namedObjects.peek('event', entry.name);
     if (local !== undefined) proxyNamedEvent(local, entry);
     else remoteNames.set(entry.name, entry);
@@ -148,7 +148,7 @@ export function announceNamedEvent(name: string, handle: number, manualReset: bo
     if (!ensureService()) return;
     remoteNames.delete(name);
     const entry: NamedEventEntry = { name, ownerPid: currentProcessId, id: NAMED_ID | handle, manualReset, signaled };
-    Logger.log(LogCategory.KERNEL32, `Named objects: announce event "${name}" to ${isChildProcess(ipc) ? `root ${ipc.rootPid}` : `${namePeers.size} peer(s)`}`);
+    Logger.verbose(LogCategory.KERNEL32, `Named objects: announce event "${name}" to ${isChildProcess(ipc) ? `root ${ipc.rootPid}` : `${namePeers.size} peer(s)`}`);
     if (isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'name', entry } satisfies Message);
     else for (const pid of namePeers) if (!ipc.post(pid, TOPIC, { op: 'name', entry } satisfies Message)) namePeers.delete(pid);
 }

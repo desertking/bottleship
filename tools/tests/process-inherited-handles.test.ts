@@ -184,6 +184,43 @@ describe('inherited handles across a real child process', () => {
         system.resourceProvider.unregisterKernelObject(mainThread);
     }, 20_000);
 
+    test('named events are one object in parent and child, and the child can open its parent', async () => {
+        const monitor = await createProcess(false, 0, 2200);
+        child = new Worker(new URL('./fixtures/inherited-handles-child.ts', import.meta.url).href, { type: 'module' });
+        const boot = monitor.worker.boot!;
+        await ask({ type: 'boot', identity: boot.processIdentity, port: boot.ipcPort, specs: [] }, [boot.ipcPort!]);
+        await ask({ type: 'startNamed' });
+        const created = await ask({ type: 'createNamed', name: 'ALT_TEST' });
+        expect(created.handle).not.toBe(0);
+        expect(created.lastError).toBe(0);
+        let alt = 0;
+        for (let i = 0; i < 500 && !alt; i++) {
+            const handle = value(syncApi.CreateEventA!(ctx, memory, [0, 1, 0, text('ALT_TEST')]));
+            if (system.scheduler.getLastError() === 183) alt = handle;
+            else { system.resourceProvider.unregisterKernelObject(handle); await Bun.sleep(2); }
+        }
+        expect(alt).not.toBe(0);
+        const released = ask({ type: 'wait', handle: created.handle, timeout: 5000 });
+        expect(value(syncApi.SetEvent!(ctx, memory, [alt]))).toBe(1);
+        expect((await released).result).toBe(WAIT_OBJECT_0);
+
+        const blt = value(syncApi.CreateEventA!(ctx, memory, [0, 1, 0, text('BLT_TEST')]));
+        let opened = 0;
+        for (let i = 0; i < 500 && !opened; i++) {
+            opened = (await ask({ type: 'openNamed', name: 'BLT_TEST' })).handle;
+            if (!opened) await Bun.sleep(2);
+        }
+        expect(opened).not.toBe(0);
+        expect((await ask({ type: 'set', handle: opened })).result).toBe(1);
+        let seen = false;
+        for (let i = 0; i < 500 && !seen; i++) { seen = system.scheduler.tryConsumeWait(blt, 1) === true; if (!seen) await Bun.sleep(2); }
+        expect(seen).toBe(true);
+
+        const parent = (await ask({ type: 'openProcess', pid: currentProcessId })).handle;
+        expect(parent).not.toBe(0);
+        expect((await ask({ type: 'wait', handle: parent, timeout: 20 })).result).toBe(WAIT_TIMEOUT);
+    }, 20_000);
+
     test('without HANDLE_FLAG_INHERIT nothing is inherited, and SetHandleInformation adds it', async () => {
         const event = value(syncApi.CreateEventA!(ctx, memory, [0, 1, 0, 0]));
         expect((await createProcess(true, 0, 2048)).worker.boot!.inheritedHandles ?? []).toEqual([]);
