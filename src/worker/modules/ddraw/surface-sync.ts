@@ -576,6 +576,11 @@ const NO_LEASE = -1;
  * Handles CPU↔GPU sync decisions and operations. Every byte it reads or lands goes
  * through `bytes` (guest memory unless a render twin supplies its own arena).
  */
+const SYNC_NO_SURFACE: SyncDecision = Object.freeze({ needed: false, reason: "no surfacePtr" });
+const SYNC_NO_TEXTURE: SyncDecision = Object.freeze({ needed: false, reason: "no gpuTexture" });
+const SYNC_BITMAP_ON_GPU: SyncDecision = Object.freeze({ needed: false, reason: "BitmapTexture already on GPU" });
+const SYNC_UP_TO_DATE: SyncDecision = Object.freeze({ needed: false, reason: "GPU texture up-to-date" });
+
 export class SurfaceSyncManager {
     constructor(readonly bytes: GuestBytes = guestMemoryBytes) {}
 
@@ -588,12 +593,12 @@ export class SurfaceSyncManager {
     needsGPUSync(state: DirectDrawSurfaceState, _forceInitialSync = false): SyncDecision {
         // No surface pointer - nothing to sync
         if (!state.surfacePtr || state.surfacePtr <= 0) {
-            return { needed: false, reason: "no surfacePtr" };
+            return SYNC_NO_SURFACE;
         }
 
         // No GPU texture - can't sync
         if (!state.gpuTexture) {
-            return { needed: false, reason: "no gpuTexture" };
+            return SYNC_NO_TEXTURE;
         }
 
         // BitmapTextureSurface path: Check gpuNeedsUpload flag
@@ -602,7 +607,7 @@ export class SurfaceSyncManager {
             if (state.gpuNeedsUpload || !state.gpuTextureView) {
                 return { needed: true, reason: `BitmapTexture needs upload (flag=${state.gpuNeedsUpload} view=${!!state.gpuTextureView})` };
             }
-            return { needed: false, reason: "BitmapTexture already on GPU" };
+            return SYNC_BITMAP_ON_GPU;
         }
 
         // Lazy GPU texture was created but never populated from guest CPU memory.
@@ -628,7 +633,7 @@ export class SurfaceSyncManager {
             return { needed: true, reason: `gpuDirty=true (CPU version ${state.version}, uploaded ${state.lastUploadVersion})` };
         }
 
-        return { needed: false, reason: "GPU texture up-to-date" };
+        return SYNC_UP_TO_DATE;
     }
 
     /**

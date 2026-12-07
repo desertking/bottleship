@@ -287,7 +287,7 @@ describe("ordinary multi-texture bind groups", () => {
             currentRenderPass: {
                 setPipeline(pipeline: GPURenderPipeline) { pipelines.push(pipeline); },
                 setStencilReference(reference: number) { stencilReferences.push(reference); },
-                setBindGroup(_binding: number, group: GPUBindGroup, offsets: number[]) { bound.push({ group, offsets }); },
+                setBindGroup(_binding: number, group: GPUBindGroup, offsets: number[]) { bound.push({ group, offsets: [...offsets] }); },
             },
             lastPipeline: null,
             lastBindGroup: null,

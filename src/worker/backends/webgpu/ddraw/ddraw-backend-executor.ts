@@ -187,6 +187,7 @@ import { createDefaultMaterial } from "../../../modules/ddraw/d3d/types";
 
 const UNIFORM_SLOT_SIZE = DEFAULT_UNIFORM_BUFFER_CONFIG.slotSize;
 const NO_STORAGE_SLOT = { index: 0 } as const;
+const BIND_DYN_OFFSETS: number[] = [0, 0];
 
 import { sanitizeViewportInto, type SanitizedViewport } from "./types";
 import { dwordToFloat } from './dword-float';
@@ -3507,7 +3508,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // Per-stage batch-compatibility keys (texture versions + sampler keys).
         // 'submit' here also covers index marshal/upload (indexed-only) + the batch decision.
         const _tSubmit = drawCostProfiler.now();
-        this.computeStageBatchKeys(prepareResult, texture, stageTextures ?? null);
+        if (megaBatchEnabled) this.computeStageBatchKeys(prepareResult, texture, stageTextures ?? null);
 
         // Prepare index data
         // Handle indexed TRIANGLEFAN - expand indices to triangle-list
@@ -6127,7 +6128,6 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         return false;
     }
 
-    private readonly bindDynOffsets: number[] = [0, 0];
     private stickyVertexBuffer: GPUBuffer | null = null;
     private stickyIndexBuffer: GPUBuffer | null = null;
     private stickyIndexFormat: GPUIndexFormat = "uint16";
@@ -6179,7 +6179,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             // OPTIMIZATION: Skip redundant setBindGroup calls if bindGroup and offsets haven't changed.
             if (bindGroup !== this.lastBindGroup || pr.uniformOffset !== this.lastUniformOffset || pr.lightsOffset !== this.lastLightsOffset) {
                 // Two dynamic offsets in binding order: slot uniform (0), then light set (5).
-                const offsets = this.bindDynOffsets;
+                const offsets = BIND_DYN_OFFSETS;
                 offsets[0] = pr.uniformOffset;
                 offsets[1] = pr.lightsOffset;
                 this.currentRenderPass!.setBindGroup(0, bindGroup, offsets);
