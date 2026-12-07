@@ -288,6 +288,12 @@ function gpuAuthoredBltEnabled(state: DirectDrawSurfaceState): boolean {
         (globalThis as { __ddrawGpuAuthoredBltOff?: boolean }).__ddrawGpuAuthoredBltOff !== true;
 }
 
+/** Windowed titles present by blitting the whole back buffer into the window's client
+ *  rectangle of the primary; that copy stays on the GPU like the full-screen one. */
+function windowedGpuPresentEnabled(): boolean {
+    return (globalThis as { __ddrawWindowedGpuPresentOff?: boolean }).__ddrawWindowedGpuPresentOff !== true;
+}
+
 function canUseGpuFastPath(
     srcState: DirectDrawSurfaceState,
     dstState: DirectDrawSurfaceState,
@@ -1113,13 +1119,20 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             srcTexture && dstTexture && srcTexture !== dstTexture &&
             (srcTexture.format === "rgba8unorm" || srcTexture.format === "bgra8unorm") &&
             srcTexture.format === dstTexture.format &&
-            !isStretch && srcState.width === dstState.width && srcState.height === dstState.height &&
-            rectCoversSurface(effSrcRect, srcState) && rectCoversSurface(effDstRect, dstState) &&
+            !isStretch && rectCoversSurface(effSrcRect, srcState) &&
+            (rectCoversSurface(effDstRect, dstState)
+                ? srcState.width === dstState.width && srcState.height === dstState.height
+                : windowedGpuPresentEnabled()) &&
             !(globalThis as { __ddrawPrimaryGpuBltOff?: boolean }).__ddrawPrimaryGpuBltOff) {
             const format = detectPixelFormat(dstState.format);
             if ((format === PixelFormat.XRGB8888 || format === PixelFormat.ARGB8888) &&
                 detectPixelFormat(srcState.format) === format && gpuHoldsLatest(srcState) &&
                 context.backend!.getDevice()) {
+                // A windowed present writes the client rectangle only: the rest of the
+                // primary's texture must already hold what its guest memory holds.
+                if (!rectCoversSurface(effDstRect, dstState) && surfaceSyncManager.needsGPUSync(dstState).needed) {
+                    context.executor.syncSurfaceFromMemory(dstState);
+                }
                 doGpuBlit();
                 dstState.dirtyRegion = undefined;
                 dstState.surfaceEverWritten = true;

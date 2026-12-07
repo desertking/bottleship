@@ -1,9 +1,10 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
+import { framePacer } from "../../src/worker/core/frame-pacer";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { DirectDrawSurfaceObject, gpuHoldsLatest, type RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
 import {
-    DDBLT_COLORFILL, DDBLT_KEYSRC, DDBLTFX_OFFSETS, DDSCAPS_3DDEVICE, DDSCAPS_BACKBUFFER, DDSCL_NORMAL,
+    DDBLT_COLORFILL, DDBLT_KEYSRC, DDBLTFX_OFFSETS, DDSCAPS_3DDEVICE, DDSCAPS_BACKBUFFER, DDSCAPS_PRIMARYSURFACE, DDSCL_NORMAL,
 } from "../../src/worker/modules/ddraw/constants";
 import { createSurfaceBltFlipExports } from "../../src/worker/modules/ddraw/surface-blt-flip";
 import { setAuthorityCpu, setAuthorityGpu } from "../../src/worker/modules/ddraw/surface-sync";
@@ -116,5 +117,59 @@ test("the switch sends GPU-drawn back buffers back to the readback path", async 
     } finally {
         delete flags.__ddrawGpuAuthoredBltOff;
         runSurfaceTeardownHooks(back);
+    }
+});
+
+test("a windowed present copies the back buffer into the primary's client rectangle on the GPU", async () => {
+    const mem = new Uint8Array(0x10000);
+    Mem.bind(() => mem);
+    const back = surface(0x4000, DDSCAPS_BACKBUFFER | DDSCAPS_3DDEVICE);
+    const primary = surface(0x8000, DDSCAPS_PRIMARYSURFACE);
+    primary.width = 16;
+    primary.height = 16;
+    primary.pitch = 64;
+    primary.spriteBatchEligible = true;
+    back.gpuTexture = { format: "bgra8unorm" } as GPUTexture;
+    primary.gpuTexture = { format: "bgra8unorm" } as GPUTexture;
+    const objects = new Map([[0x6000, back], [0x9000, primary]].map(([address, state]) => {
+        const object = Object.create(DirectDrawSurfaceObject.prototype);
+        object.getState = () => state;
+        return [address, object] as const;
+    }));
+    const executor = {
+        copySurfaceBlt: mock(() => {}),
+        blitWithShaderCopy: mock(() => {}),
+        syncSurfaceToMemory: mock(async () => {}),
+        syncSurfaceToMemoryFromScratch: () => false,
+        syncSurfaceFromMemory: mock(() => {}),
+    };
+    const present = mock(async () => {});
+    const context = {
+        backend: { getDevice: () => ({}), getQueue: () => ({}) },
+        resourceProvider: { getComObjectByAddress: (address: number) => objects.get(address) },
+        process: { getCurrentMemory: () => mem },
+        surfaces: { primary: 0x9000 },
+        presenter: { present },
+        cooperative: { flags: DDSCL_NORMAL },
+        gdiSurfaceVisible: false,
+        executor,
+    } as unknown as DDrawContext;
+    const blt = createSurfaceBltFlipExports(context).IDirectDrawSurface7_Blt!;
+    const frame = spyOn(framePacer, "waitForFrameSlot").mockResolvedValue(undefined);
+    try {
+        setAuthorityGpu(primary);
+        setAuthorityGpu(back);
+        const rect = 0x7000;
+        new Int32Array(mem.buffer, rect, 4).set([2, 3, 10, 11]);
+        expect(await blt({ esp: 0 } as never, mem, [0x9000, rect, 0x6000, 0, 0, 0])).toBe(0);
+        expect(executor.copySurfaceBlt).toHaveBeenCalledTimes(1);
+        expect(executor.syncSurfaceToMemory).not.toHaveBeenCalled();
+        expect(gpuHoldsLatest(back)).toBe(true);
+        expect(gpuHoldsLatest(primary)).toBe(true);
+        expect(present).toHaveBeenCalledTimes(1);
+    } finally {
+        frame.mockRestore();
+        runSurfaceTeardownHooks(back);
+        runSurfaceTeardownHooks(primary);
     }
 });
