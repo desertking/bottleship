@@ -48,3 +48,22 @@ test("a reset right after start is answered", async () => {
         }
     }
 });
+
+test("a running clock advances in steps of a few milliseconds", async () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const clock = new WwtWallClock(memory, 64);
+    await clock.init();
+    try {
+        clock.setRunning(true);
+        await sleep(20);
+        const seen = new Set<number>();
+        const end = performance.now() + 120;
+        while (performance.now() < end) {
+            seen.add(clock.now());
+            await sleep(0);
+        }
+        expect(seen.size).toBeGreaterThanOrEqual(20);
+    } finally {
+        clock.dispose();
+    }
+});

@@ -7,6 +7,7 @@ interface ClockSetup {
 const CLOCK_RUN = 0;
 const CLOCK_GENERATION = 1;
 const CLOCK_RESET_AT = 1;
+const TICK_MS = 1;
 
 // @transient(this dedicated ticker worker owns one CPU clock until disposal)
 let cell: Uint32Array;
@@ -24,22 +25,15 @@ function update(): void {
 }
 
 function tick(): void {
-    for (;;) {
-        const current = Atomics.load(control, CLOCK_GENERATION);
-        if (current !== generation) {
-            generation = current;
-            origin = performance.now() - resetAt[CLOCK_RESET_AT];
-            update();
-            self.postMessage("ready");
-        }
-        if (Atomics.load(control, CLOCK_RUN) === 0) {
-            Atomics.wait(control, CLOCK_RUN, 0);
-            if (Atomics.load(control, CLOCK_RUN) !== 0) update();
-            continue;
-        }
+    const current = Atomics.load(control, CLOCK_GENERATION);
+    if (current !== generation) {
+        generation = current;
+        origin = performance.now() - resetAt[CLOCK_RESET_AT];
         update();
-        Atomics.wait(control, CLOCK_GENERATION, generation, 1);
+        self.postMessage("ready");
+        return;
     }
+    if (Atomics.load(control, CLOCK_RUN) !== 0) update();
 }
 
 self.onmessage = ({ data }: MessageEvent<ClockSetup>) => {
@@ -50,6 +44,6 @@ self.onmessage = ({ data }: MessageEvent<ClockSetup>) => {
     origin = performance.now();
     update();
     self.postMessage("ready");
-    tick();
+    setInterval(tick, TICK_MS);
 };
 export {};
