@@ -42,5 +42,6 @@ export const ntdllModule: ModuleDescriptor = {
     makeFunc("ZwQueryInformationThread", 5),
     makeFunc("NtQueryInformationProcess", 5),
     makeFunc("ZwQueryInformationProcess", 5),
+    makeFunc("ZwQuerySystemInformation", 4, { onUnimplemented: "ntstatus" }),
   ],
 };

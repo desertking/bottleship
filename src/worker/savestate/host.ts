@@ -164,7 +164,7 @@ export async function noteBootIdentity(input: {
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
         !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports,
         ...urlmonExports, ...transposeExports, ...startupExports, ...shaderSemanticsExports]);
-    const processInformationExports = new Set(['ntdll:ntqueryinformationprocess', 'ntdll:zwqueryinformationprocess']);
+    const processInformationExports = new Set(['ntdll:ntqueryinformationprocess', 'ntdll:zwqueryinformationprocess', 'ntdll:zwquerysysteminformation']);
     {
         const kept: Array<[number, string]> = [];
         const priorMprImports = new Map<number, readonly string[]>();
