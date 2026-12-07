@@ -2401,7 +2401,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         srcRect: { left: number; top: number; right: number; bottom: number },
         dstRect: { left: number; top: number; right: number; bottom: number }
     ): void {
-        const memory = this.bytes.view();
+        const memory = this.bytes?.view();
         const hasBacking = (surface: DirectDrawSurfaceState): boolean =>
             surface.surfaceType === "render_surface" ||
             (!!memory && surface.surfacePtr > 0 &&
