@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { dispatchVertexConversion, endVertexPrepass, finishDrawCommands, prepassEnabledForDraw, vertexPrepassEncoder }
     from "../../src/worker/backends/webgpu/ddraw/compute/vertex-prepass";
 
-test("the default applies only to D3D8-origin draws and preserves explicit switches", () => {
+test("the default applies to D3D7 and D3D8 draws and preserves explicit switches", () => {
     const options = globalThis as { __ffpVertexPrepass?: boolean };
     const previous = options.__ffpVertexPrepass;
     try {
         delete options.__ffpVertexPrepass;
         expect(prepassEnabledForDraw(true)).toBe(true);
-        expect(prepassEnabledForDraw(false)).toBe(false);
+        expect(prepassEnabledForDraw(false)).toBe(true);
         options.__ffpVertexPrepass = false;
         expect(prepassEnabledForDraw(true)).toBe(false);
         options.__ffpVertexPrepass = true;

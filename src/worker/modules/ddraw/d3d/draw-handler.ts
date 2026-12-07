@@ -713,7 +713,14 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
             cachedDDrawModuleResolved = true;
             cachedDDrawModule = System.getInstance().process?.getModule("ddraw") as any;
         }
-        if (cachedDDrawModule?.updateFrameSnapshotOnDraw) {
+        if (cachedDDrawModule?.noteDraw) {
+            cachedDDrawModule.noteDraw(texHandle, rtAddr, count, vtype, computeFvfStride(vtype),
+                TOPOLOGY_MAP[type] || "unknown",
+                renderStates[D3DRENDERSTATE_ALPHABLENDENABLE] !== 0,
+                renderStates[D3DRENDERSTATE_ALPHATESTENABLE] !== 0,
+                renderStates[D3DRENDERSTATE_ZENABLE] !== 0,
+                renderStates[D3DRENDERSTATE_ZWRITEENABLE] !== 0);
+        } else if (cachedDDrawModule?.updateFrameSnapshotOnDraw) {
             cachedDDrawModule.updateFrameSnapshotOnDraw({
                 textureHandle: texHandle,
                 surfaceAddr: rtAddr,

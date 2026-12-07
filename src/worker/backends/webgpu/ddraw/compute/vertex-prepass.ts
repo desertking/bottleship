@@ -7,9 +7,9 @@ const owners = new WeakMap<GPUCommandEncoder, Batch>();
 /** @transient(compute passes are owned by live conversion encoder identities) */
 const converters = new WeakMap<GPUCommandEncoder, Batch>();
 
-export function prepassEnabledForDraw(fromD3D8: boolean): boolean {
+export function prepassEnabledForDraw(_fromD3D8: boolean): boolean {
     const override = (globalThis as { __ffpVertexPrepass?: boolean }).__ffpVertexPrepass;
-    return typeof override === "boolean" ? override : fromD3D8;
+    return typeof override === "boolean" ? override : true;
 }
 
 export function vertexPrepassEncoder(device: GPUDevice, render: GPUCommandEncoder): GPUCommandEncoder {

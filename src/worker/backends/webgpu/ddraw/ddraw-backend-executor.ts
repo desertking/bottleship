@@ -185,6 +185,7 @@ import { FFPLightingState } from "../../../modules/ddraw/d3d/ffp-lighting";
 import { createDefaultMaterial } from "../../../modules/ddraw/d3d/types";
 
 const UNIFORM_SLOT_SIZE = DEFAULT_UNIFORM_BUFFER_CONFIG.slotSize;
+const NO_STORAGE_SLOT = { index: 0 } as const;
 
 import { sanitizeViewportInto, type SanitizedViewport } from "./types";
 import { dwordToFloat } from './dword-float';
@@ -2748,6 +2749,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             lighting,
             undefined,
             fromD3D8,
+            !megaBatchEnabled,
         );
         maybeClampContainedUv(this, prepareResult, memory, verticesAddr, count, stride, vertexType);
         drawCostProfiler.add(DC.prepare, _tPrep);
@@ -3311,6 +3313,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             lighting,
             directStreams?.layout,
             fromD3D8,
+            !megaBatchEnabled,
         );
         if (!directStreams) maybeClampContainedUv(this, prepareResult, memory, sourceVerticesAddr, effectiveVCount, stride, vertexType);
         drawCostProfiler.add(DC.prepare, _tPrep);
@@ -4852,6 +4855,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         lighting?: FFPLightingState,
         directVertex?: DirectVertexLayout,
         fromD3D8 = false,
+        skipStorageSlot = false,
     ): PrepareDrawResult {
         this.ensureSurfaceGPUResources(target);
 
@@ -5449,7 +5453,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         );
 
         // MegaBatch: Also allocate in storage buffer for batching without uniformOffset constraint
-        const drawUniformsAlloc = this.ringBufferManager.allocateDrawUniforms(
+        const drawUniformsAlloc = skipStorageSlot ? NO_STORAGE_SLOT : this.ringBufferManager.allocateDrawUniforms(
             safeViewport.width,
             safeViewport.height,
             safeViewport.minZ,

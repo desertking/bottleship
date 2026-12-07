@@ -180,6 +180,7 @@ export class DDraw implements IModule {
     private primaryScanout = new PrimaryScanoutTracker();
     
     // Frame snapshot tracking for debug panel
+    private lastDrawSlot: NonNullable<FrameDebugSnapshot['lastDraw']> | null = null;
     private frameSnapshot: FrameDebugSnapshot = {
         frameId: 0,
         drawCalls: 0,
@@ -958,7 +959,8 @@ export class DDraw implements IModule {
      * Get frame debug snapshot (lastDraw/lastPresent) for debug panel
      */
     getFrameSnapshot(): FrameDebugSnapshot {
-        return { ...this.frameSnapshot };
+        const lastDraw = this.frameSnapshot.lastDraw;
+        return { ...this.frameSnapshot, lastDraw: lastDraw && { ...lastDraw } };
     }
 
     /**
@@ -1011,6 +1013,28 @@ export class DDraw implements IModule {
             ...params,
             timestamp: performance.now(),
         };
+    }
+
+    noteDraw(textureHandle: number, surfaceAddr: number, numVerts: number, fvf: number, stride: number,
+        topology: string, alphaBlend: boolean, alphaTest: boolean, zEnable: boolean, zWrite: boolean): void {
+        this.frameSnapshot.drawCalls++;
+        this.frameSnapshot.frameId = ++this.frameIdCounter;
+        let d = this.lastDrawSlot;
+        if (!d) {
+            d = this.lastDrawSlot = { api: "ddraw", timestamp: 0 };
+        }
+        d.textureHandle = textureHandle;
+        d.surfaceAddr = surfaceAddr;
+        d.numVerts = numVerts;
+        d.fvf = fvf;
+        d.stride = stride;
+        d.topology = topology;
+        d.alphaBlend = alphaBlend;
+        d.alphaTest = alphaTest;
+        d.zEnable = zEnable;
+        d.zWrite = zWrite;
+        d.timestamp = performance.now();
+        this.frameSnapshot.lastDraw = d;
     }
 
     /**
