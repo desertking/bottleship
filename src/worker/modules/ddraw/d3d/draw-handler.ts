@@ -196,6 +196,7 @@ function getOrCreateRegistrySurfaceState(entry: TextureHandleEntry): DirectDrawS
 
 export const createDrawHandler = (context: DDrawContext, textureManager: TextureManager): DrawHandler => {
     const resourceProvider = context.resourceProvider;
+    const comAt = (resourceProvider.getComObjectByAddressFast ?? resourceProvider.getComObjectByAddress).bind(resourceProvider);
     const viewportScratch: MutableViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
     // Reuse the list across draws. D3D7 matrices are stored on the device.
     const texMatricesScratch: (Float32Array | null)[] = new Array(MAX_FFP_TEX_MATRICES).fill(null);
@@ -205,20 +206,20 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
     const resolveTextureObject = (texHandle: number, preferAddressLookup: boolean): DirectDrawSurfaceObject | null => {
         if (!texHandle) return null;
         if (preferAddressLookup) {
-            const byAddr = resourceProvider.getComObjectByAddressFast(texHandle) as DirectDrawSurfaceObject | null;
+            const byAddr = comAt(texHandle) as DirectDrawSurfaceObject | null;
             if (byAddr) return byAddr;
         }
         const byHandle = resourceProvider.getComObject(texHandle) as DirectDrawSurfaceObject | null;
         if (byHandle) return byHandle;
         const addr = resourceProvider.getAddressForHandle(texHandle);
         if (!addr) return null;
-        return resourceProvider.getComObjectByAddressFast(addr) as DirectDrawSurfaceObject | null;
+        return comAt(addr) as DirectDrawSurfaceObject | null;
     };
 
     const lookupRegistryTextureEntry = (texId: number): ReturnType<typeof context.textureHandles.get> => {
         const entry = context.textureHandles.get(texId);
         if (!entry) return undefined;
-        const live = resourceProvider.getComObjectByAddressFast(texId) as DirectDrawSurfaceObject | null;
+        const live = comAt(texId) as DirectDrawSurfaceObject | null;
         if (live instanceof DirectDrawSurfaceObject) {
             const liveState = live.getState();
             if (entry.restoredSurface && entry.restoredSurface !== liveState) {
@@ -253,13 +254,13 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         // handler before the executor draw call. Zero overhead unless drawCostEnable().
         const _tResolve = drawCostProfiler.now();
 
-        const devObj = resourceProvider.getComObjectByAddressFast(devicePtr) as (Direct3DDevice3Object | Direct3DDevice7Object) | null;
+        const devObj = comAt(devicePtr) as (Direct3DDevice3Object | Direct3DDevice7Object) | null;
 
         // Resolve Render Target
         const rtAddr = (devObj ? devObj.getRenderTarget() : 0) || context.surfaces.backBuffer || context.surfaces.primary;
         if (!rtAddr) return;
 
-        const rtObj = resourceProvider.getComObjectByAddressFast(rtAddr) as DirectDrawSurfaceObject | null;
+        const rtObj = comAt(rtAddr) as DirectDrawSurfaceObject | null;
         if (!rtObj) return;
         const rtState = rtObj.getState();
 
@@ -290,7 +291,7 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
             if (viewportScratch.width === rtState.width && viewportScratch.height === rtState.height) {
                 const vpAddr = devObj.getCurrentViewport();
                 if (vpAddr) {
-                    const vpObj = resourceProvider.getComObjectByAddressFast(vpAddr) as Direct3DViewport3Object | null;
+                    const vpObj = comAt(vpAddr) as Direct3DViewport3Object | null;
                     if (vpObj) {
                         const vp = vpObj.getViewport();
                         if (vp.width > 0 && vp.height > 0) {
