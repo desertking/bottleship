@@ -164,6 +164,23 @@ export async function noteBootIdentity(input: {
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
         !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports,
         ...urlmonExports, ...transposeExports, ...startupExports, ...shaderSemanticsExports]);
+    const processInformationExports = new Set(['ntdll:ntqueryinformationprocess', 'ntdll:zwqueryinformationprocess']);
+    {
+        const kept: Array<[number, string]> = [];
+        const priorMprImports = new Map<number, readonly string[]>();
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            if (processInformationExports.has(name.toLowerCase())) { removed++; continue; }
+            kept.push([id - removed, name]);
+            const imports = legacyMprImports?.get(id);
+            if (imports) priorMprImports.set(id - removed, imports);
+        }
+        if (removed) {
+            thunks = kept;
+            if (legacyMprImports) legacyMprImports = priorMprImports;
+            await addLegacyLayout({ thunks, modules });
+        }
+    }
     const previousD3dxThunks = withoutExports(thunks, beforeClrHost);
     if (previousD3dxThunks.some(([, name]) => exportKey(name).startsWith('d3dx9:') &&
         beforeCompatibilityExports.includes(exportKey(name)))) {

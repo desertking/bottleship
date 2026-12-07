@@ -1,5 +1,6 @@
 import { exports as exceptionExports } from "./kernel32/exception";
 import { queryThreadBasicInformation } from "./ntdll/thread-information";
+import { queryProcessInformation } from "./ntdll/process-information";
 import { currentProcessId } from '../core/process-identity';
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
@@ -23,6 +24,8 @@ export class Ntdll implements IModule {
         this.exports["RtlRemoveVectoredExceptionHandler"] = exceptionExports["RemoveVectoredExceptionHandler"];
         this.exports["NtQueryInformationThread"] = queryThreadBasicInformation;
         this.exports["ZwQueryInformationThread"] = queryThreadBasicInformation;
+        this.exports["NtQueryInformationProcess"] = queryProcessInformation;
+        this.exports["ZwQueryInformationProcess"] = queryProcessInformation;
 
         // Critical section stubs - single-threaded for now
         // NTSTATUS RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION)
