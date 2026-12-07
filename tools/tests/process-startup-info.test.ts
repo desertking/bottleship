@@ -96,7 +96,7 @@ describe('STARTUPINFO across a process start', () => {
         savedVfs = system.fileSystem; savedProcess = system.process;
         savedExecutablePath = system.executablePath;
         memory.fill(0); workers.length = 0; nextAlloc = 8000;
-        resetProcessStartupInfo();
+        adoptProcessStartupInfo(undefined);
         for (const key of ['Worker', 'self']) hostGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
         const RealWorker = globalThis.Worker;
         class WorkerBoundary extends FakeWorker {
@@ -130,7 +130,7 @@ describe('STARTUPINFO across a process start', () => {
             if (descriptor) Object.defineProperty(Mem, key, descriptor);
             else Reflect.deleteProperty(Mem, key);
         }
-        resetProcessStartupInfo();
+        adoptProcessStartupInfo(undefined);
     });
 
     test('the child reads back the window state its parent passed', async () => {
@@ -163,7 +163,7 @@ describe('STARTUPINFO across a process start', () => {
     });
 
     test('a process booted directly still gets the zeroed structure', () => {
-        resetProcessStartupInfo();
+        adoptProcessStartupInfo(undefined);
         expect(processApi.GetStartupInfoW!(undefined as never, memory, [CHILD_INFO]).value).toBe(0);
         // cb is filled in, as it is for an Explorer launch; nothing else is.
         expect(Mem.readUint32(CHILD_INFO + STARTUPINFO_OFFSETS.cb)).toBe(STARTUPINFO_SIZE);
@@ -260,7 +260,7 @@ describe('the launcher state a ShowWindow spends', () => {
         wm.postMessage = () => {};
         wm.setWindowZOrder = () => {};
         wm.getActiveHwnd = () => HWND;
-        resetProcessStartupInfo();
+        adoptProcessStartupInfo(undefined);
     });
 
     afterEach(() => {
@@ -272,7 +272,7 @@ describe('the launcher state a ShowWindow spends', () => {
         }
         windows.delete(HWND);
         windows.delete(CHILD_HWND);
-        resetProcessStartupInfo();
+        adoptProcessStartupInfo(undefined);
     });
 
     test('the first SW_SHOWDEFAULT on the main window resolves to the launcher state', () => {
@@ -283,6 +283,15 @@ describe('the launcher state a ShowWindow spends', () => {
         expect(styleOf(HWND) & WS_VISIBLE).toBe(WS_VISIBLE);
         expect(styleOf(HWND) & WS_MINIMIZE).toBe(WS_MINIMIZE);
         expect(hasPendingStartupShowWindow()).toBe(false);
+    });
+
+    test('the session reset that follows a child boot keeps the launcher state', () => {
+        adoptMinimized();
+        resetProcessStartupInfo();
+        expect(hasPendingStartupShowWindow()).toBe(true);
+        place(HWND, WS_OVERLAPPEDWINDOW);
+        showWindow(HWND, SW_SHOWDEFAULT);
+        expect(styleOf(HWND) & WS_MINIMIZE).toBe(WS_MINIMIZE);
     });
 
     test('a later ShowWindow is an ordinary one, not a second resolution', () => {
@@ -343,7 +352,7 @@ describe('the launcher state a ShowWindow spends', () => {
     });
 
     test('a process booted directly is untouched by the rule', () => {
-        resetProcessStartupInfo();
+        adoptProcessStartupInfo(undefined);
         place(HWND, WS_OVERLAPPEDWINDOW);
         showWindow(HWND, SW_SHOWDEFAULT);
 

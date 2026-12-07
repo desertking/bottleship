@@ -65,9 +65,16 @@ interface StartupState {
  * to the reset walk, so a game switch clears them and no call site has to remember to.
  */
 const state: StartupState = { adopted: null, showWindowPending: false, strings: null };
+// @transient(set once per worker by the child boot message, which outlives the session reset that follows it)
+let bootStartupInfo: ProcessStartupInfo | null = null;
 
 /** Take the parent's copy as this process's own. Called once, from the boot message. */
 export function adoptProcessStartupInfo(info: ProcessStartupInfo | undefined): void {
+    bootStartupInfo = info ? { ...info } : null;
+    applyStartupInfo(bootStartupInfo);
+}
+
+function applyStartupInfo(info: ProcessStartupInfo | null): void {
     state.adopted = info ? { ...info } : null;
     state.showWindowPending = !!info && (info.dwFlags & STARTF_USESHOWWINDOW) !== 0;
     state.strings = null;
@@ -114,9 +121,7 @@ export function cachedStartupStrings(
 }
 
 export function resetProcessStartupInfo(): void {
-    state.adopted = null;
-    state.showWindowPending = false;
-    state.strings = null;
+    applyStartupInfo(bootStartupInfo);
 }
 
 export interface StartupSessionState {
