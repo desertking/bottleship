@@ -47,6 +47,16 @@ function currentDirectory(): string {
     return /^[A-Za-z]:$/.test(trimmed) ? trimmed + "\\" : trimmed;
 }
 
+function readWidePath(ptr: number): string {
+    let out = "";
+    for (let i = 0; i < 512; i++) {
+        const unit = Mem.readUint16(ptr + i * 2) ?? 0;
+        if (!unit) break;
+        out += String.fromCharCode(unit);
+    }
+    return out;
+}
+
 export function registerCrtPathExports(exports: Record<string, ThunkImplementation>, host: CrtPathHost): CrtPathFns {
 
     function getcwd(buffer: number, maxLen: number): number {
@@ -258,8 +268,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     // this on their own save/temp files — e.g. Max Payne's R_File::save() del()s the
     // existing slot, then checks GetFileAttributesA and REFUSES to write while the
     // old file is still there ("Unable to write save game" with an always-EACCES stub).
-    async function unlinkImpl(pathPtr: number): Promise<number> {
-        const path = pathPtr ? host.readCString(pathPtr, 512) : "";
+    async function unlinkImpl(pathPtr: number, wide = false): Promise<number> {
+        const path = pathPtr ? (wide ? readWidePath(pathPtr) : host.readCString(pathPtr, 512)) : "";
         if (!path) {
             host.setErrno(22); // EINVAL
             return -1;
@@ -374,6 +384,7 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     exports["_mkdir"] = (ctx, mem, args) => mkdir(args[0] ?? 0);
     exports["_rmdir"] = (ctx, mem, args) => rmdirImpl(args[0] ?? 0);
     exports["_unlink"] = (ctx, mem, args) => unlinkImpl(args[0] ?? 0);
+    exports["_wunlink"] = (ctx, mem, args) => unlinkImpl(args[0] ?? 0, true);
     exports["_splitpath"] = (ctx, mem, args) => splitpath(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0, args[4] ?? 0);
 
     exports["_getcwd"] = (ctx, mem, args) => getcwd(args[0] ?? 0, args[1] ?? 0);

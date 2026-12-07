@@ -141,6 +141,21 @@ export function createCoreExports(ctx: MSSContext): Record<string, ThunkImplemen
         return 0;
     };
 
+    exports["_AIL_lock_mutex@0"] = () => 0;
+    exports["_AIL_unlock_mutex@0"] = () => 0;
+    exports["_AIL_quick_load_and_play@12"] = () => 0;
+    const eosCallbacks = new Map<number, number>();
+    exports["_AIL_register_3D_EOS_callback@8"] = (ctxThunk, mem, args) => {
+        const previous = eosCallbacks.get(args[0] >>> 0) ?? 0;
+        eosCallbacks.set(args[0] >>> 0, args[1] >>> 0);
+        return previous;
+    };
+    exports["_AIL_set_3D_rolloff_factor@8"] = () => 0;
+    exports["_AIL_set_3D_user_data@12"] = () => 0;
+    exports["_AIL_set_digital_master_room_type@8"] = () => 0;
+    exports["_AIL_set_sample_reverb_levels@12"] = () => 0;
+    exports["_AIL_set_stream_reverb_levels@12"] = () => 0;
+
     exports["_AIL_get_preference@4"] = (ctxThunk, mem, args) => {
         const idx = args[0] >>> 0;
         Logger.verbose(LogCategory.SYSTEM, `MSS32: _AIL_get_preference@4 called: number=${idx}`);

@@ -165,7 +165,12 @@ export async function noteBootIdentity(input: {
         !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports,
         ...urlmonExports, ...transposeExports, ...startupExports, ...shaderSemanticsExports]);
     const protectionCompatibilityExports = new Set(['ntqueryinformationprocess', 'zwqueryinformationprocess', 'zwquerysysteminformation',
-        '_resetstkoflw', '_ail_get_directsound_info@12']);
+        '_resetstkoflw', '_ail_get_directsound_info@12', '??0exception@@qae@xz', '?what@exception@@ubepbdxz',
+        '?_set_se_translator@@yap6axipau_exception_pointers@@@zp6axi0@z@z', '_crt_rtc_init', '__security_error_handler',
+        '_copysign', '_wunlink', 'iswascii', 'fwprintf', 'swscanf', 'wcstok',
+        '_ail_lock_mutex@0', '_ail_unlock_mutex@0', '_ail_quick_load_and_play@12', '_ail_register_3d_eos_callback@8',
+        '_ail_set_3d_rolloff_factor@8', '_ail_set_3d_user_data@12', '_ail_set_digital_master_room_type@8',
+        '_ail_set_sample_reverb_levels@12', '_ail_set_stream_reverb_levels@12', '_ail_stream_loop_count@4']);
     {
         const kept: Array<[number, string]> = [];
         const priorMprImports = new Map<number, readonly string[]>();

@@ -863,6 +863,7 @@ export class Msvcrt implements IModule {
         exports["isxdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0080);
         exports["isleadbyte"] = () => 0;
         exports["iswalpha"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002);
+        exports["iswascii"] = (ctx, mem, args) => (((args[0] ?? 0) & 0xffff) < 0x80 ? 1 : 0);
         exports["iswdigit"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0004);
         exports["iswalnum"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004);
         exports["iswpunct"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0010);
@@ -919,6 +920,9 @@ export class Msvcrt implements IModule {
         exports["_snwprintf"] = (ctx, mem, args) =>
             this.vsnwprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
         exports["swprintf"] = (ctx, mem, args) => this.swprintf(args);
+        exports["fwprintf"] = (ctx, mem, args) => this.fwprintf(args);
+        exports["swscanf"] = (ctx, mem, args) => this.swscanf(args);
+        exports["__security_error_handler"] = () => this.terminateProcess(3, "msvcrt: __security_error_handler");
 
         exports["_onexit"]             = (ctx, mem, args) => this.registerExitHandler(args[0] ?? 0);
         // atexit is _onexit with the C return convention (0 = registered).
@@ -4200,6 +4204,26 @@ export class Msvcrt implements IModule {
 
     private fprintf(args: number[]): number {
         return this.fprintfCore(args[0] ?? 0, args[1] ?? 0, new ArrayVaListReader(args, 2));
+    }
+
+    private fwprintf(args: number[]): number {
+        const filePtr = args[0] ?? 0, fmtPtr = args[1] ?? 0;
+        const stream = this.fileStreams.get(filePtr);
+        if (!stream || !fmtPtr) return -1;
+        const text = this.formatWide(this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS), new ArrayVaListReader(args, 2));
+        this.flushGetcBuffer(filePtr, stream.handle);
+        const written = System.getInstance().fileSystem.writeSync(stream.handle, encodeAnsi(text));
+        if (written < 0) { stream.err = true; return -1; }
+        return text.length;
+    }
+
+    private swscanf(args: number[]): number {
+        const inputPtr = args[0] ?? 0, fmtPtr = args[1] ?? 0;
+        if (!inputPtr || !fmtPtr) return 0;
+        const input = this.readWString(inputPtr, Msvcrt.MAX_WIDE_SCAN_CHARS);
+        const format = this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS);
+        const { assigned, eof } = scanfCore(input, format, args, 2, false);
+        return eof && assigned === 0 ? -1 : assigned;
     }
 
     private fprintfCore(filePtr: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {

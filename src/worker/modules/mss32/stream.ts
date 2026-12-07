@@ -471,6 +471,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
     };
 
     // _AIL_set_stream_loop_count@8
+    exports["_AIL_stream_loop_count@4"] = (ctxThunk, mem, args) => ctx.streams.get(args[0])?.loopCount ?? 0;
+
     exports["_AIL_set_stream_loop_count@8"] = (ctxThunk, mem, args) => {
         const streamHandle = args[0];
         const loopCount = args[1];

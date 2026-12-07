@@ -297,6 +297,22 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
     exports["??0exception@@QAE@ABQBD@Z"] = exceptionCtorFromCStr;
     exports["??0exception@@QAE@ABV0@@Z"] = exceptionCopyCtor;
     exports["??1exception@@UAE@XZ"] = () => 0;
+    exports["??0exception@@QAE@XZ"] = () => {
+        const thisPtr = getCPU(host.process.v86)?.reg32?.[1] ?? 0;
+        if (thisPtr) Mem.writeUint32(thisPtr + 4, 0);
+        return thisPtr >>> 0;
+    };
+    exports["?what@exception@@UBEPBDXZ"] = () => {
+        const thisPtr = getCPU(host.process.v86)?.reg32?.[1] ?? 0;
+        return thisPtr ? (Mem.readUint32(thisPtr + 4) ?? 0) : 0;
+    };
+    let seTranslator = 0;
+    exports["?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z"] = (_ctx, _mem, args) => {
+        const previous = seTranslator;
+        seTranslator = (args[0] ?? 0) >>> 0;
+        return previous;
+    };
+    exports["_CRT_RTC_INIT"] = () => 0;
     exports["?what@exception@std@@UBEPBDXZ"] = () => {
         const cpu = getCPU(host.process.v86);
         const thisPtr = cpu?.reg32?.[1] ?? 0;
