@@ -75,6 +75,9 @@ interface ShaderBinding {
     /** Constants that COULD have been bound, for the shortfall warning. */
     bindable?: number;
     pairStamps?: Array<{ value: Uint8Array; stamp: EffectWriteStamp }>;
+    packOut?: Array<Float32Array | Int32Array | undefined>;
+    censusRows?: Array<ZeroUploadRow | undefined>;
+    censusGeneration?: number;
 }
 
 export interface EffectApplyDeps {
@@ -480,7 +483,11 @@ function shaderFor(
  * the first is the app's own state, the second is our bug.
  */
 /** @transient(diagnostics only) */
-const zeroUploadCensus = new Map<string, { name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }>();
+const zeroUploadCensus = new Map<string, ZeroUploadRow>();
+/** @transient(diagnostics only) */
+let zeroUploadGeneration = 0;
+
+interface ZeroUploadRow { name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }
 
 export function effectZeroConstantCensus(): Array<{ name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }> {
     return [...zeroUploadCensus.values()].sort((a, b) => b.zero - a.zero);
@@ -488,6 +495,7 @@ export function effectZeroConstantCensus(): Array<{ name: string; stage: string;
 
 export function resetEffectZeroConstantCensus(): void {
     zeroUploadCensus.clear();
+    zeroUploadGeneration++;
 }
 
 function noteConstantUpload(
@@ -496,15 +504,26 @@ function noteConstantUpload(
     register: number,
     values: ArrayLike<number>,
     param: EffectParameter,
+    binding: ShaderBinding,
+    pair: number,
 ): void {
     if (zeroUploadCensus.size >= 512) return;
-    const key = `${stage}:${name}:${register}`;
-    let row = zeroUploadCensus.get(key);
+    if (binding.censusGeneration !== zeroUploadGeneration) {
+        binding.censusRows = [];
+        binding.censusGeneration = zeroUploadGeneration;
+    }
+    let row = binding.censusRows![pair];
+    if (!row) {
+        const key = `${stage}:${name}:${register}`;
+        row = zeroUploadCensus.get(key);
+        if (row) binding.censusRows![pair] = row;
+    }
     if (!row) {
         // paramFlags carries D3DX_PARAMETER_SHARED: a shared parameter that reads zero is
         // the effect-pool question, a private one is the app's own state.
         row = { name, stage, register, zero: 0, nonZero: 0, paramZero: 0, paramFlags: param.flags ?? 0, sameObjectWritten: 0 };
-        zeroUploadCensus.set(key, row);
+        zeroUploadCensus.set(`${stage}:${name}:${register}`, row);
+        binding.censusRows![pair] = row;
     }
     let allZero = true;
     for (let i = 0; i < values.length; i++) {
@@ -553,6 +572,7 @@ function uploadShaderConstants(
     }
     const device = deps.device;
     const pairStamps = binding.pairStamps ?? (binding.pairStamps = []);
+    const packOut = binding.packOut ?? (binding.packOut = []);
     for (let i = 0; i < pairs.length; i++) {
         const { constant, param } = pairs[i]!;
         if (since !== APPLY_ALL) {
@@ -563,13 +583,14 @@ function uploadShaderConstants(
             }
             if (seen.stamp.at <= since) continue;
         }
-        const upload = packParameter(param, constant);
+        const upload = packParameter(param, constant, packOut, i);
         if (!upload) {
             warnOnce(`pack:${constant.name}`, `cannot pack parameter "${param.name}" for constant "${constant.name}"`);
             continue;
         }
         if (upload.floats) {
-            noteConstantUpload(vertex ? "vs" : "ps", constant.name, upload.registerIndex, upload.floats, param);
+            noteConstantUpload(vertex ? "vs" : "ps", constant.name, upload.registerIndex, upload.floats, param, binding, i);
+            if (device.shaderConstantFHolds?.(vertex, upload.registerIndex, upload.floats) === true) continue;
             if (vertex) device.setVertexShaderConstantFFromArray(upload.registerIndex, upload.floats, deps.mem);
             else device.setPixelShaderConstantFFromArray(upload.registerIndex, upload.floats, deps.mem);
         } else if (upload.ints) {

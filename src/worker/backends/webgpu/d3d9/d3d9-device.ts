@@ -3448,6 +3448,28 @@ export class D3D9Device {
         return out;
     }
 
+    shaderConstantFHolds(vertex: boolean, startRegister: number, data: Float32Array): boolean {
+        if (this.recordingStateBlock || (globalThis as { __d3d9ConstantSkipOff?: boolean }).__d3d9ConstantSkipOff === true) return false;
+        const base = startRegister * 4;
+        const n = data.length;
+        if (base < 0 || n <= 0) return false;
+        const dataBits = new Uint32Array(data.buffer, data.byteOffset, n);
+        if (vertex) {
+            if (base + n > this.vsConstantBits.length || base + n > this.swvpVsConstantBits.length) return false;
+            const hw = this.vsConstantBits;
+            const sw = this.swvpVsConstantBits;
+            for (let i = 0; i < n; i++) {
+                const bits = dataBits[i]!;
+                if (hw[base + i] !== bits || sw[base + i] !== bits) return false;
+            }
+            return true;
+        }
+        if (base + n > PS_FLOAT_REGISTER_COUNT * 4) return false;
+        const ps = this.psConstantBits;
+        for (let i = 0; i < n; i++) if (ps[base + i] !== dataBits[i]) return false;
+        return true;
+    }
+
     setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "vertexShaderConstantF", start: startRegister, data: new Float32Array(data) });

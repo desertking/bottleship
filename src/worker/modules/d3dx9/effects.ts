@@ -719,16 +719,35 @@ export function createEffectExports(
         return scratch.getFloat32(0, true);
     };
 
+    /** @transient(synchronous scratch storage) */
+    let valueScratch = new ArrayBuffer(256);
+    /** @transient(synchronous scratch storage) */
+    let pointerScratch = new ArrayBuffer(64);
+    /** @transient(synchronous scratch storage) */
+    let pointerMatrixScratch = new ArrayBuffer(1024);
+    const scratchOf = (current: ArrayBuffer, bytes: number): ArrayBuffer => {
+        if (current.byteLength >= bytes) return current;
+        let size = current.byteLength;
+        while (size < bytes) size *= 2;
+        return new ArrayBuffer(size);
+    };
+
     const readFloats = (ptr: number, count: number): Float32Array | null => {
         if (!ptr || count <= 0) return null;
         const bytes = Mem.readBytes(ptr, count * 4);
-        return bytes ? new Float32Array(bytes.slice().buffer) : null;
+        if (!bytes) return null;
+        valueScratch = scratchOf(valueScratch, count * 4);
+        new Uint8Array(valueScratch, 0, count * 4).set(bytes);
+        return new Float32Array(valueScratch, 0, count);
     };
 
     const readInts = (ptr: number, count: number): Int32Array | null => {
         if (!ptr || count <= 0) return null;
         const bytes = Mem.readBytes(ptr, count * 4);
-        return bytes ? new Int32Array(bytes.slice().buffer) : null;
+        if (!bytes) return null;
+        valueScratch = scratchOf(valueScratch, count * 4);
+        new Uint8Array(valueScratch, 0, count * 4).set(bytes);
+        return new Int32Array(valueScratch, 0, count);
     };
 
     /** D3DXMATRIX is 16 floats; an array of them is contiguous. */
@@ -736,14 +755,20 @@ export function createEffectExports(
 
     /** SetMatrixPointerArray hands us an array of POINTERS, each to one matrix. */
     const readMatrixPointers = (ptr: number, count: number): Float32Array | null => {
-        const pointers = readInts(ptr, count);
-        if (!pointers) return null;
-        const out = new Float32Array(count * 16);
+        if (!ptr || count <= 0) return null;
+        const list = Mem.readBytes(ptr, count * 4);
+        if (!list) return null;
+        pointerScratch = scratchOf(pointerScratch, count * 4);
+        new Uint8Array(pointerScratch, 0, count * 4).set(list);
+        const pointers = new Uint32Array(pointerScratch, 0, count);
+        pointerMatrixScratch = scratchOf(pointerMatrixScratch, count * 64);
+        const outBytes = new Uint8Array(pointerMatrixScratch, 0, count * 64);
         for (let i = 0; i < count; i++) {
-            const one = readFloats(pointers[i]! >>> 0, 16);
-            if (one) out.set(one, i * 16);
+            const one = pointers[i] ? Mem.readBytes(pointers[i]!, 64) : null;
+            if (one) outBytes.set(one, i * 64);
+            else outBytes.fill(0, i * 64, i * 64 + 64);
         }
-        return out;
+        return new Float32Array(pointerMatrixScratch, 0, count * 16);
     };
 
     /**

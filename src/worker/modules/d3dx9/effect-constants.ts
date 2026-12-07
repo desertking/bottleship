@@ -262,7 +262,12 @@ function packFloatRegisters(param: EffectParameter, ct: CtabType, out: Float32Ar
  * feed them — a sampler, an object, a type or element count the two do not agree on, or a
  * value blob too short for the shape it claims.
  */
-export function packParameter(param: EffectParameter, constant: CtabConstant): ConstantUpload | null {
+export function packParameter(
+    param: EffectParameter,
+    constant: CtabConstant,
+    reuse?: Array<Float32Array | Int32Array | undefined>,
+    slot = 0,
+): ConstantUpload | null {
     const set = constant.registerSet;
     if (set !== RegisterSet.Float4 && set !== RegisterSet.Int4 && set !== RegisterSet.Bool) return null;
     if (constant.registerCount <= 0) return null;
@@ -273,7 +278,15 @@ export function packParameter(param: EffectParameter, constant: CtabConstant): C
 
     const components = set === RegisterSet.Bool ? 1 : 4;
     const total = footprint * components;
-    const out = set === RegisterSet.Float4 ? new Float32Array(total) : new Int32Array(total);
+    let out: Float32Array | Int32Array;
+    const kept = set === RegisterSet.Float4 ? reuse?.[slot] : undefined;
+    if (kept && kept.length === total) {
+        out = kept;
+        out.fill(0);
+    } else if (set === RegisterSet.Float4) {
+        out = new Float32Array(total);
+        if (reuse) reuse[slot] = out;
+    } else out = new Int32Array(total);
     if (set === RegisterSet.Int4) {
         // An integer register feeds rep/loop as (count, initial, STEP, unused); d3dx leaves the
         // step at 1 in components a constant does not supply, and a step of 0 never terminates.
