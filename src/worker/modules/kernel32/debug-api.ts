@@ -8,6 +8,7 @@ import { invalidateGuestCode } from '../../core/memory/guest-code';
 import { setWaitCompletionHandler } from '../../core/scheduler/wait-completion';
 import { WaitCompletionKind, type CpuContext } from '../../core/scheduler/types';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
+import { hleImageBase } from '../../core/hle-module-images';
 
 const TOPIC = 'kernel32.debug';
 const INFINITE = 0xFFFFFFFF;
@@ -50,10 +51,14 @@ const debuggees = new Map<number, { process: number; threads: Map<number, number
 const foreignThreads = new Map<number, { pid: number; tid: number }>();
 // @transient(cross-process debug session)
 let serviceGeneration = -1;
+// @transient(cross-process debug session; a savestate does not cover child processes)
+let attachBreakContext: CpuContext | null = null;
+
+function attachBreakAddress(): number { return ((hleImageBase('ntdll') ?? 0x7c900000) + 0x1000) >>> 0; }
 
 export function resetDebugState(): void {
     debuggerPid = 0; parked.clear(); rethrowOnce.clear(); events.length = 0; eventWaiters.length = 0;
-    debuggees.clear(); foreignThreads.clear(); serviceGeneration = -1;
+    debuggees.clear(); foreignThreads.clear(); serviceGeneration = -1; attachBreakContext = null;
 }
 
 /** Whether a debugger in another process is attached to this one. Read only on exception paths. */
@@ -232,7 +237,9 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
         const breakHandle = foreignThreadHandle(pid, ATTACH_BREAK_TID);
         queueEvent({ code: CREATE_THREAD_DEBUG_EVENT, pid, tid: ATTACH_BREAK_TID, local: true, words: [breakHandle, 0, 0] });
         queueEvent({ code: EXCEPTION_DEBUG_EVENT, pid, tid: ATTACH_BREAK_TID, local: true,
-            words: [EXCEPTION_BREAKPOINT, 0, 0, 0, 0, ...new Array(15).fill(0), 1] });
+            words: [EXCEPTION_BREAKPOINT, 0, 0, attachBreakAddress(), 0, ...new Array(15).fill(0), 1] });
+        attachBreakContext = { eax: 0, ecx: 0, edx: 0, ebx: 0, esp: 0x00affff0, ebp: 0x00affff8, esi: 0, edi: 0,
+            eip: (attachBreakAddress() + 1) >>> 0, eflags: 0x246 };
         queueEvent({ code: EXIT_THREAD_DEBUG_EVENT, pid, tid: ATTACH_BREAK_TID, local: true, words: [0] });
         Logger.log(LogCategory.KERNEL32, `DebugActiveProcess(${pid}) -> attached, ${info.threads.length} thread(s), ${info.modules.length} module(s)`);
         return 1;
@@ -288,7 +295,8 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
     const remoteGetThreadContext = async (target: { pid: number; tid: number }, args: number[]): Promise<number> => {
         const out = args[1] >>> 0;
         const flags = Mem.readUint32(out) ?? 0;
-        const remote = await request(target.pid, { op: 'getContext', tid: target.tid }) as CpuContext | null;
+        const remote = target.tid === ATTACH_BREAK_TID ? attachBreakContext
+            : await request(target.pid, { op: 'getContext', tid: target.tid }) as CpuContext | null;
         Logger.verbose(LogCategory.KERNEL32, `GetThreadContext(remote T${target.tid}) eip=0x${(remote?.eip ?? 0).toString(16)}`);
         if (!remote) { System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE); return 0; }
         const put = (offset: number, value: number) => Mem.writeUint32(out + offset, value >>> 0);
@@ -318,6 +326,10 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
         }
         if ((flags & CONTEXT_CONTROL) === CONTEXT_CONTROL) {
             Object.assign(partial, { ebp: get(180), eip: get(184), eflags: get(192), esp: get(196) });
+        }
+        if (target.tid === ATTACH_BREAK_TID) {
+            if (attachBreakContext) Object.assign(attachBreakContext, partial);
+            return 1;
         }
         const ok = await request(target.pid, { op: 'setContext', tid: target.tid, ctx: partial, flags });
         Logger.verbose(LogCategory.KERNEL32, `SetThreadContext(remote T${target.tid}) eip=0x${(partial.eip ?? 0).toString(16)} ok=${!!ok}`);
