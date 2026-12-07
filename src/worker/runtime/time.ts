@@ -221,14 +221,20 @@ export class TimeService {
 
     private boundaryDepth = 0;
     private boundaryNowMs: number | undefined;
+    private boundaryHostMs: number | undefined;
     private boundaryOffsetMs = 0;
 
     openBoundaryClock(): void {
-        if (this.boundaryDepth++ === 0) this.boundaryNowMs = undefined;
+        if (this.boundaryDepth++ === 0) this.boundaryNowMs = this.boundaryHostMs = undefined;
     }
 
     closeBoundaryClock(): void {
-        if (--this.boundaryDepth === 0) this.boundaryNowMs = undefined;
+        if (--this.boundaryDepth === 0) this.boundaryNowMs = this.boundaryHostMs = undefined;
+    }
+
+    boundaryHostNow(): number {
+        if (this.boundaryDepth > 0) return this.boundaryHostMs ??= performance.now();
+        return performance.now();
     }
 
     nowMs(): number {
@@ -314,7 +320,9 @@ export class TimeService {
     }
 
     wallMs(): number {
-        return performance.now() + this.wallOffsetMs;
+        const host = performance.now();
+        if (this.boundaryDepth > 0) this.boundaryHostMs ??= host;
+        return host + this.wallOffsetMs;
     }
 
     captureClock(): ClockState {

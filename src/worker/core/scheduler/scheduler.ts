@@ -1143,7 +1143,7 @@ export class Scheduler {
     private quantumExpired(thread: Thread, cpu: V86Cpu): boolean {
         const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number }).wallClockQuantumMs;
         const scale = this.quantumScale();
-        if (wallQuantum !== undefined) return performance.now() - thread.lastSwitchTime >= wallQuantum * scale;
+        if (wallQuantum !== undefined) return this.timeService.boundaryHostNow() - thread.lastSwitchTime >= wallQuantum * scale;
         const quantumInsns = (this.config.minQuantumMs * scale * TARGET_INSN_PER_MS) >>> 0;
         if (quantumInsns === 0) return true; // degenerate config → always eligible (matches old <=0 ms)
         const delta = this.insnsSinceSwitch(thread, cpu);
