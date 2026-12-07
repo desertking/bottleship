@@ -117,6 +117,9 @@ export class BottleShipMachine implements WwtMachine {
 
     setOpcodeAabb(binding: OpcodeAabbBinding): void {
         if (this.disposed || this.opcodeAabb?.stats.active) return;
+        if ((binding as { splitEntries?: boolean }).splitEntries) {
+            for (const entry of binding.entries) this.invalidateTranslationPages(entry.pc >>> 12, (entry.pc >>> 12) + 1);
+        }
         this.opcodeAabb = binding;
         // The bulk-write guard must see the binding's source pages even
         // before any translated routine starts on them.
@@ -1101,6 +1104,12 @@ export class BottleShipMachine implements WwtMachine {
         if (this.physx?.stats.active) {
             for (const split of this.physx.splits) {
                 if (address < split) codeEnd = Math.min(codeEnd, split);
+            }
+        }
+        const native = this.opcodeAabb;
+        if (native?.stats.active && (native as { splitEntries?: boolean }).splitEntries) {
+            for (const entry of native.entries) {
+                if (address < entry.pc) codeEnd = Math.min(codeEnd, entry.pc);
             }
         }
         let end = Math.min(address + this.regionWindow, codeEnd, this.guestLimit);

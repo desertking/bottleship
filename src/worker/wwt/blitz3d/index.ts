@@ -62,5 +62,5 @@ export async function bindBlitz3d(machine: BottleShipMachine, ranges: readonly R
             return next;
         },
     }));
-    return { pc: blitz3dEntries[0], pages, stats, entries };
+    return { pc: blitz3dEntries[0], pages, stats, entries, splitEntries: true };
 }
