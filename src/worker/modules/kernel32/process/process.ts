@@ -30,7 +30,7 @@ import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
 import { startProcessRuntime } from './runtime-child';
-import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess, watchProcessExit } from '../inherited-handles';
+import { applyInheritFlag, collectInheritedHandles, startNamedObjectSharing, terminateForeignProcess, watchProcessExit } from '../inherited-handles';
 import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
@@ -960,6 +960,7 @@ const finishVirtualProcess = (
         applicationName, commandLine, currentDirectory, creationFlags: dwCreationFlags,
         runtimeBacked: !!childRequest, imagePath: childRequest?.imagePath,
     });
+    if (childRequest && childBackend === 'worker') startNamedObjectSharing();
     if (inheritance) {
         // The child's table is filled from the parent's BEFORE its own process/thread
         // handles exist, so those two are never among what it inherits.
