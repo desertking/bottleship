@@ -3,6 +3,8 @@ export const WWT_WALL_QUANTUM_MS = 20;
 // The upstream i386 preemption check compares unsigned millisecond values.
 // Rotate the epoch between guest slices, while no translated code is active.
 const EPOCH_END = 0xffff0000;
+const CLOCK_RUN = 0;
+const CLOCK_GENERATION = 1;
 
 export class WwtWallClock {
     private worker?: Worker;
@@ -10,6 +12,7 @@ export class WwtWallClock {
     private resetting = false;
     private running = false;
     private readonly cell: Uint32Array;
+    private readonly control = new Int32Array(new SharedArrayBuffer(8));
 
     constructor(memory: WebAssembly.Memory, readonly address: number) {
         this.cell = new Uint32Array(memory.buffer, address, 1);
@@ -32,7 +35,7 @@ export class WwtWallClock {
                     this.error = new Error(event.message || "WWT clock worker failed");
                     reject(this.error);
                 };
-                worker.postMessage({ buffer: this.cell.buffer, address: this.address });
+                worker.postMessage({ buffer: this.cell.buffer, address: this.address, control: this.control.buffer });
             });
         } catch (error) {
             this.dispose();
@@ -43,7 +46,8 @@ export class WwtWallClock {
     setRunning(running: boolean): void {
         if (this.running === running) return;
         this.running = running;
-        this.worker?.postMessage(running ? "resume" : "pause");
+        Atomics.store(this.control, CLOCK_RUN, running ? 1 : 0);
+        Atomics.notify(this.control, CLOCK_RUN);
     }
 
     arm(durationMs: number): number | undefined {
@@ -66,7 +70,9 @@ export class WwtWallClock {
             return;
         }
         this.resetting = true;
-        this.worker.postMessage("reset");
+        Atomics.add(this.control, CLOCK_GENERATION, 1);
+        Atomics.notify(this.control, CLOCK_GENERATION);
+        Atomics.notify(this.control, CLOCK_RUN);
     }
 
     dispose(): void {
