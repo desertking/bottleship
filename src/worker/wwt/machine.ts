@@ -413,14 +413,19 @@ export class BottleShipMachine implements WwtMachine {
     private invalidateOpcodeAabb(first: number, end: number): void {
         const binding = this.opcodeAabb;
         if (!binding?.stats.active) return;
-        for (const page of binding.pages) {
-            if (page >= first && page < end) {
-                binding.stats.active = false;
-                if (this.compiler.codePageBits) {
-                    for (const watched of binding.pages) this.clearUnusedCodePage(watched);
-                }
-                return;
+        const pages = binding.pages;
+        let hit = false;
+        if (end - first <= pages.size) {
+            for (let page = first; page < end && !hit; page++) hit = pages.has(page);
+        } else {
+            for (const page of pages) {
+                if (page >= first && page < end) { hit = true; break; }
             }
+        }
+        if (!hit) return;
+        binding.stats.active = false;
+        if (this.compiler.codePageBits) {
+            for (const watched of pages) this.clearUnusedCodePage(watched);
         }
     }
 
