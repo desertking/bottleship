@@ -3072,6 +3072,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 this.setupPipelineAndBindings(prepareResult);
 
                 // Pass size to setVertexBuffer to prevent reading beyond vertex data in ring buffer
+                this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                 this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
                 this.currentRenderPass!.draw(useNativeTopology ? count : drawCount);
                 if (this.opLogArmed > 0) this.opLog(`DRAW-IMM v=${useNativeTopology ? count : drawCount} lit=${(renderStates[D3DRENDERSTATE_LIGHTING] | 0) !== 0} z=${renderStates[D3DRENDERSTATE_ZENABLE] | 0} zw=${renderStates[D3DRENDERSTATE_ZWRITEENABLE] | 0} vp=${viewport.x||0},${viewport.y||0},${viewport.width},${viewport.height},${viewport.minZ??0},${viewport.maxZ??1}`);
@@ -3778,12 +3779,32 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     }
                     ffpDirectVertexStats.draws++;
                     ffpDirectVertexStats.streamBytes += directBytes;
+                    this.stickyVertexBuffer = null;
+                    this.stickyIndexBuffer = null;
+                    this.currentRenderPass!.setIndexBuffer(iBuffer, indexFormat, iOffset);
+                    this.currentRenderPass!.drawIndexed(finalIndexCount);
                 } else {
-                    this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
+                    const indexBytes = indexFormat === "uint32" ? 4 : 2;
+                    if ((vOffset % OUTPUT_VERTEX_BYTES) === 0 && (iOffset % indexBytes) === 0) {
+                        const pass = this.currentRenderPass!;
+                        if (this.stickyVertexBuffer !== vBuffer) {
+                            pass.setVertexBuffer(0, vBuffer);
+                            this.stickyVertexBuffer = vBuffer;
+                        }
+                        if (this.stickyIndexBuffer !== iBuffer || this.stickyIndexFormat !== indexFormat) {
+                            pass.setIndexBuffer(iBuffer, indexFormat);
+                            this.stickyIndexBuffer = iBuffer;
+                            this.stickyIndexFormat = indexFormat;
+                        }
+                        pass.drawIndexed(finalIndexCount, 1, iOffset / indexBytes, vOffset / OUTPUT_VERTEX_BYTES, 0);
+                    } else {
+                        this.stickyVertexBuffer = null;
+                        this.stickyIndexBuffer = null;
+                        this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
+                        this.currentRenderPass!.setIndexBuffer(iBuffer, indexFormat, iOffset);
+                        this.currentRenderPass!.drawIndexed(finalIndexCount);
+                    }
                 }
-                this.currentRenderPass!.setIndexBuffer(iBuffer, indexFormat, iOffset);
-                // Use finalIndexCount (expanded for triangle fan) instead of original iCount
-                this.currentRenderPass!.drawIndexed(finalIndexCount);
                 if (this.opLogArmed > 0) this.opLog(`DRAW-IMM-IDX i=${finalIndexCount} v=${effectiveVCount} lit=${(renderStates[D3DRENDERSTATE_LIGHTING] | 0) !== 0} z=${renderStates[D3DRENDERSTATE_ZENABLE] | 0} zw=${renderStates[D3DRENDERSTATE_ZWRITEENABLE] | 0} vp=${viewport.x||0},${viewport.y||0},${viewport.width},${viewport.height},${viewport.minZ??0},${viewport.maxZ??1}`);
                 setAuthorityGpu(target, true);
 
@@ -4844,6 +4865,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.flushBatch();
         this.ensureRenderPass(target, viewport);
         this.setupPipelineAndBindings(prepareResult);
+        this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
         this.currentRenderPass!.setVertexBuffer(0, alloc.buffer, alloc.offset, expSize);
         this.currentRenderPass!.draw(outCount);
         if (this.opLogArmed > 0) this.opLog(`PSPRITE v=${outCount} pts=${count} sprite=${spriteEnable ? 1 : 0} scale=${scaleEnable ? 1 : 0}`);
@@ -5623,6 +5645,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     storeOp: "store",
                 };
 
+            this.stickyVertexBuffer = null;
+            this.stickyIndexBuffer = null;
             this.currentRenderPass = this.currentEncoder.beginRenderPass({
                 colorAttachments: [colorAttachment],
                 depthStencilAttachment,
@@ -5851,7 +5875,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     const bytesPerIndex = batch.indexFormat === "uint32" ? 4 : 2;
                     const indexSize = draw.indexBufferSize ?? (draw.indexCount * bytesPerIndex);
 
+                    this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                     this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset, vertexSize);
+                    this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                     this.currentRenderPass!.setIndexBuffer(batch.indexBuffer, batch.indexFormat!, indexOffset, indexSize);
                     // firstInstance = drawIndex: shader indexes draws[] via @builtin(instance_index)
                     this.currentRenderPass!.drawIndexed(
@@ -5887,6 +5913,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     if (rangeStart < 0) oneRange = false;
                 }
                 if (oneRange) {
+                    this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                     this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, rangeStart, rangeEnd - rangeStart);
                     this.renderStats.vertexRangeBinds++;
                 }
@@ -5900,6 +5927,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         firstVertex = (vertexOffset - rangeStart) / stride;
                     } else {
                         const vertexSize = draw.vertexBufferSize ?? (draw.vertexCount * stride);
+                        this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                         this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset, vertexSize);
                     }
                     // firstInstance = drawIndex: shader indexes draws[] via @builtin(instance_index)
@@ -5918,10 +5946,12 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             // Legacy mode: use uniform buffer with dynamic offset, try to merge draws
             this.applyDrawPassState(batch.pipeline, batch.stencilRef);
             this.currentRenderPass!.setBindGroup(0, batch.bindGroup, [batch.uniformOffset, batch.lightsOffset]);
+            this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
             this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, 0);
 
             if (batch.indexBuffer) {
                 // Indexed draws - try to merge consecutive index ranges
+                this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                 this.currentRenderPass!.setIndexBuffer(batch.indexBuffer, batch.indexFormat!);
 
                 let i = 0;
@@ -5996,6 +6026,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
                     // Draw merged range
                     const vertexOffset = (startDraw.firstVertex ?? 0) * batch.vertexSize;
+                    this.stickyVertexBuffer = null; this.stickyIndexBuffer = null;
                     this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset);
                     this.currentRenderPass!.draw(mergedVertexCount);
                     actualDrawCalls++;
@@ -6053,6 +6084,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     }
 
     private readonly bindDynOffsets: number[] = [0, 0];
+    private stickyVertexBuffer: GPUBuffer | null = null;
+    private stickyIndexBuffer: GPUBuffer | null = null;
+    private stickyIndexFormat: GPUIndexFormat = "uint16";
 
     private setupPipelineAndBindings(pr: PrepareDrawResult): void {
         const pipeline = pr.pipeline;
