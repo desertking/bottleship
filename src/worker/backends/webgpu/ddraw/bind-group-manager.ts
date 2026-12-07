@@ -102,7 +102,7 @@ interface MultiTextureBindGroup {
     group: GPUBindGroup;
 }
 
-const MULTI_TEXTURE_CACHE_SIZE = 512;
+const MULTI_TEXTURE_CACHE_SIZE = 4096;
 export const ffpMultiBindGroupStats = { created: 0, reused: 0 };
 
 /** Cached MegaBatch bind groups before the whole cache is dropped and rebuilt on demand. */

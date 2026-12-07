@@ -252,7 +252,7 @@ describe("ordinary multi-texture bind groups", () => {
         expect(made).toHaveLength(7);
     });
 
-    test("the default cache evicts when more than 512 distinct groups are requested", () => {
+    test("the default cache evicts when more than 4096 distinct groups are requested", () => {
         const globalFlag = globalThis as { __ffpMultiBindCache?: boolean };
         delete globalFlag.__ffpMultiBindCache;
         const { device, made } = fakeDevice();
@@ -261,13 +261,13 @@ describe("ordinary multi-texture bind groups", () => {
         const uniform = buffer("uniform"), lights = buffer("lights"), clip = buffer("clip");
         const a = view("a");
         const modes = [sampler(), sampler()];
-        const secondStages = Array.from({ length: 513 }, (_, index) => view(String(index)));
+        const secondStages = Array.from({ length: 4097 }, (_, index) => view(String(index)));
         const draw = (second: GPUTextureView) => manager.getOrCreateBindGroup(pipeline, uniform, 3, [a, second], modes, DUMMY, lights, clip);
         expect(draw(secondStages[0]!)).toBe(draw(secondStages[0]!));
         for (const next of secondStages.slice(1)) draw(next);
-        expect(made).toHaveLength(513);
+        expect(made).toHaveLength(4097);
         for (const next of secondStages) draw(next);
-        expect(made.length).toBeGreaterThan(513);
+        expect(made.length).toBeGreaterThan(4097);
         globalFlag.__ffpMultiBindCache = true;
     });
 

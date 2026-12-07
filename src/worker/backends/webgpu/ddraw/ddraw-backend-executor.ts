@@ -425,7 +425,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             const known = this.readableExtent.get(address);
             if (known !== undefined && size >= 0 && size <= known) return true;
             if (!isValidAddress(memory, address, size)) return false;
-            if (this.readableExtent.size >= 512) this.readableExtent.clear();
+            if (this.readableExtent.size >= 8192) this.readableExtent.clear();
             this.readableExtent.set(address, Math.max(known ?? 0, size));
             return true;
         }
