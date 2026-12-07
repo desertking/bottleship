@@ -280,6 +280,14 @@ function resolveSurfaceTextureFormat(
  * ONLY use GPU for pure 3D render-to-texture scenarios.
  * Default to CPU path for all other cases (reliable, predictable).
  */
+/** A CPU-mode surface whose newest pixels sit on the GPU (D3D drew into it) takes fills and
+ *  blits on the GPU too, instead of a readback, a CPU write and a full re-upload per frame. */
+function gpuAuthoredBltEnabled(state: DirectDrawSurfaceState): boolean {
+    return (state.caps & DDSCAPS_PRIMARYSURFACE) === 0 &&
+        (state.caps & (DDSCAPS_3DDEVICE | DDSCAPS_BACKBUFFER)) !== 0 &&
+        (globalThis as { __ddrawGpuAuthoredBltOff?: boolean }).__ddrawGpuAuthoredBltOff !== true;
+}
+
 function canUseGpuFastPath(
     srcState: DirectDrawSurfaceState,
     dstState: DirectDrawSurfaceState,
@@ -780,7 +788,8 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             }
 
             // GPU_ONLY surfaces: use GPU-only clear (never Lock/Unlocked)
-            const isGpuOnly = isRenderSurface(dstState) && dstState.mode === "GPU_ONLY";
+            const isGpuOnly = isRenderSurface(dstState) && (dstState.mode === "GPU_ONLY" ||
+                (gpuHoldsLatest(dstState) && !surfaceHasActiveWriteLease(dstState) && gpuAuthoredBltEnabled(dstState)));
             if (isGpuOnly && dstState.gpuTexture && context.executor) {
                 let argbColor = 0xff000000;
                 const fmt = dstState.format;
@@ -954,7 +963,9 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // Use destination's format for copy compatibility (copyTextureToTexture requires same format).
         // CPU-to-CPU Blt has no consumer of the promoted texture, even when the
         // CPU destination has a GPU texture for scanout.
-        const gpuDestination = isRenderSurface(dstState) && dstState.mode === "GPU_ONLY";
+        const gpuAuthoredDst = isRenderSurface(dstState) && dstState.mode !== "GPU_ONLY" && !!dstState.gpuTexture &&
+            gpuHoldsLatest(dstState) && !surfaceHasActiveWriteLease(dstState) && gpuAuthoredBltEnabled(dstState);
+        const gpuDestination = isRenderSurface(dstState) && (dstState.mode === "GPU_ONLY" || gpuAuthoredDst);
         if (context.backend && context.executor && (gpuDestination || (isStretch && !useColorKey)) &&
             rop3 === undefined && dstState.gpuTexture && !srcState.gpuTexture && w > 0 && h > 0) {
             profiler.start("Blt:lazyPromotion");
@@ -1191,7 +1202,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             (dstState as { surfaceEverWritten?: boolean }).surfaceEverWritten = true;
             profiler.end("Blt:gpuStretch");
         } else if (hasBackend && noRop && context.executor && srcState.gpuTexture &&
-                   isRenderSurface(dstState) && dstState.mode === "GPU_ONLY" && dstState.gpuTexture) {
+                   isRenderSurface(dstState) && (dstState.mode === "GPU_ONLY" || gpuAuthoredDst) && dstState.gpuTexture) {
             // Mixed-mode GPU path: source is CPU-mode (or bitmap) with a GPU texture,
             // destination is GPU_ONLY (D3D render target). CPU blit would write to memory
             // but the GPU texture (which is what gets rendered) would never receive the data.
