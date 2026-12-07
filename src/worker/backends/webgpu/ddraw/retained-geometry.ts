@@ -36,6 +36,7 @@ export const ffpRetainedIndexStats = {
     declCopyBytesSaved: 0,
 };
 
+// @transient(serials of buffers seen written outside Lock; serials are never reused)
 export const unlockedWriteVertexBuffers = new Set<number>();
 
 export const d3d7RetainedVertexStats = {

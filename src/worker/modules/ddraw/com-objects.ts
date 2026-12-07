@@ -3063,6 +3063,7 @@ export class DirectDrawGammaControlObject extends BaseComObject {
  * IDirect3DVertexBuffer COM object implementation (DX6).
  * Manages a guest-memory vertex data buffer.
  */
+// @transient(identity counter for retained vertex conversions; restored buffers take fresh serials)
 let vertexBufferSerial = 0;
 
 export class Direct3DVertexBufferObject extends BaseComObject {
