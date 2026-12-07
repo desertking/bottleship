@@ -666,6 +666,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.retainedDirectStreams?.reset(false);
         this.retainedD3D7Conversions?.reset(false);
         this.d3d7RetainedHashes?.clear();
+        this.d3d7RangeKeys?.clear();
         this.retainedIndexRanges?.reset();
         this.currentEncoder = null;
         this.textureCopiesInEncoder = 0;
@@ -942,6 +943,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.retainedDirectStreams.reset(true);
         this.retainedD3D7Conversions.reset(true);
         this.d3d7RetainedHashes.clear();
+        this.d3d7RangeKeys.clear();
         this.retainedIndexRanges.reset();
         this.vertexConverter.destroy();
         this.textureConverter.destroy();
@@ -3397,6 +3399,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             }
         } else if (gpuConvert) {
             let retainedRange = retainedVertexKey === undefined ? undefined
+                : d3d7Retained ? this.d3d7RangeKey(retainedVertexKey, sourceVerticesAddr, effectiveVCount, vertexType, stride)
                 : `${retainedVertexKey}:${sourceVerticesAddr}:${effectiveVCount}:${vertexType}:${stride}` +
                   (rhwPosition ? `:${safeViewport.x}:${safeViewport.y}:${safeViewport.width}:${safeViewport.height}` : "");
             const retained = d3d7Retained ? this.retainedD3D7Conversions : this.retainedVertexConversions;
@@ -6103,6 +6106,17 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             pass.setStencilReference(stencilReference);
             this.appliedStencilReference = stencilReference;
         }
+    }
+
+    private readonly d3d7RangeKeys = new Map<string, { address: number; count: number; fvf: number; stride: number; range: string }>();
+
+    private d3d7RangeKey(key: string, address: number, count: number, fvf: number, stride: number): string {
+        const memo = this.d3d7RangeKeys.get(key);
+        if (memo && memo.address === address && memo.count === count && memo.fvf === fvf && memo.stride === stride) return memo.range;
+        const range = `${key}:${address}:${count}:${fvf}:${stride}`;
+        if (this.d3d7RangeKeys.size >= 4096) this.d3d7RangeKeys.clear();
+        this.d3d7RangeKeys.set(key, { address, count, fvf, stride, range });
+        return range;
     }
 
     private verifyD3D7Retained(range: string, key: string, memory: Uint8Array, address: number, size: number): boolean {
