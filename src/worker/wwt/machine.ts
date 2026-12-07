@@ -861,11 +861,11 @@ export class BottleShipMachine implements WwtMachine {
     private isReturnSite(ret: number): boolean {
         const b = this.guestBytes;
         if (ret < this.abi.null_limit + 6 || ret >= this.guestLimit) return false;
-        if (this.canExecute && (!this.canExecute(ret) || !this.canExecute(ret - 1))) return false;
-        return b[ret - 5] === 0xe8 ||
+        const call = b[ret - 5] === 0xe8 ||
             (b[ret - 6] === 0xff && (b[ret - 5] === 0x15 || ((b[ret - 5] & 0xf8) === 0x90 && b[ret - 5] !== 0x94))) ||
             (b[ret - 2] === 0xff && ((b[ret - 1] & 0xf8) === 0xd0 || ((b[ret - 1] & 0xf8) === 0x10 && b[ret - 1] !== 0x14 && b[ret - 1] !== 0x15))) ||
             (b[ret - 3] === 0xff && (b[ret - 2] & 0xf8) === 0x50 && b[ret - 2] !== 0x54);
+        return call && (!this.canExecute || (this.canExecute(ret) && this.canExecute(ret - 1)));
     }
 
     private prefetchReturns(cpu: number): void {
@@ -880,7 +880,7 @@ export class BottleShipMachine implements WwtMachine {
         for (let i = 0; i < RETURN_SCAN_WORDS && submitted < MAX_RETURN_PREFETCH; i++) {
             const ret = view.getUint32(esp + i * 4, true);
             if (!pool.hasIdleWorker) break;
-            if (this.returnPrefetched.has(ret) || !this.isReturnSite(ret) || this.lookup(ret)) continue;
+            if (this.returnPrefetched.has(ret) || this.lookup(ret) || !this.isReturnSite(ret)) continue;
             const codeEnd = this.codeEnd?.(ret) ?? this.guestLimit;
             if (codeEnd >= this.guestLimit || this.isWritableCodePage(ret >>> 12)) continue;
             const end = Math.min(ret + this.regionWindow, codeEnd);
