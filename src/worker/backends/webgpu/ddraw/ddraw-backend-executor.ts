@@ -4338,6 +4338,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private readonly cpuContentHashes = new Map<number, number>();
     /** Frame in which each surfacePtr was last hashed, so the scan runs once per frame. */
     private readonly cpuHashFrame = new Map<number, number>();
+    private readonly cpuHashInterval = new Map<number, number>();
     /** Monotonic frame counter for the hash memo; bumped at each frame boundary. */
     private frameSerial = 0;
 
@@ -4514,6 +4515,13 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      *  while staying far denser than any real texel update: a lightmap block rewrite touches
      *  hundreds of contiguous bytes, so it cannot slip between samples. */
     private static readonly CONTENT_HASH_SAMPLES = 1024;
+    private static readonly CPU_HASH_MAX_INTERVAL = 4;
+
+    private cpuHashDue(ptr: number): boolean {
+        const last = this.cpuHashFrame.get(ptr);
+        return last === undefined || (last !== this.frameSerial &&
+            (this.frameSerial - last >= (this.cpuHashInterval.get(ptr) ?? 1) || this.frameSerial < last));
+    }
 
     /** FNV-1a over a bounded, evenly spaced sample of the surface's guest bytes. Returns 0 when
      *  the memory is not addressable (the caller then leaves the freshness flags alone). */
@@ -4573,15 +4581,20 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         if (!this.debugFlags.disableCpuTextureHash &&
             isRenderSurface(tex) && tex.everLocked && (tex.caps & DDSCAPS_TEXTURE) !== 0 &&
             !tex.gpuDirty && tex.lastUploadVersion === tex.version &&
-            this.cpuHashFrame.get(tex.surfacePtr >>> 0) !== this.frameSerial) {
-            this.cpuHashFrame.set(tex.surfacePtr >>> 0, this.frameSerial);
+            this.cpuHashDue(tex.surfacePtr >>> 0)) {
+            const ptr = tex.surfacePtr >>> 0;
+            this.cpuHashFrame.set(ptr, this.frameSerial);
             const _tHash = drawCostProfiler.now();
             const h = this.hashSurfaceBytes(tex);
             drawCostProfiler.add(DC.p_hash, _tHash);
-            if (h !== 0 && this.cpuContentHashes.get(tex.surfacePtr >>> 0) !== h) {
-                this.cpuContentHashes.set(tex.surfacePtr >>> 0, h);
+            const interval = this.cpuHashInterval.get(ptr) ?? 1;
+            if (h !== 0 && this.cpuContentHashes.get(ptr) !== h) {
+                this.cpuContentHashes.set(ptr, h);
+                this.cpuHashInterval.set(ptr, 1);
                 this.renderStats.texHashDirty++;
                 tex.gpuDirty = true;
+            } else if (interval < DDrawWebGPUExecutor.CPU_HASH_MAX_INTERVAL) {
+                this.cpuHashInterval.set(ptr, interval * 2);
             }
         }
         // Force resync: mark texture dirty to force re-upload from guest memory (diagnostic)
