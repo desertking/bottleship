@@ -252,6 +252,7 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
             return 0;
         }
         if (out) writeEvent(out, next);
+        Logger.verbose(LogCategory.KERNEL32, `WaitForDebugEvent -> code ${next.code} pid ${next.pid} tid ${next.tid} ${next.code === EXCEPTION_DEBUG_EVENT ? `0x${(next.words[0]! >>> 0).toString(16)} at 0x${(next.words[3]! >>> 0).toString(16)}` : ''}`);
         return 1;
     };
 
@@ -261,6 +262,7 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
             System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
             return 0;
         }
+        Logger.verbose(LogCategory.KERNEL32, `ContinueDebugEvent(${pid}, ${tid}, 0x${status.toString(16)})`);
         if (tid === ATTACH_BREAK_TID) return 1;
         await request(pid, { op: 'continue', tid, status });
         return 1;
@@ -287,6 +289,7 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
         const out = args[1] >>> 0;
         const flags = Mem.readUint32(out) ?? 0;
         const remote = await request(target.pid, { op: 'getContext', tid: target.tid }) as CpuContext | null;
+        Logger.verbose(LogCategory.KERNEL32, `GetThreadContext(remote T${target.tid}) eip=0x${(remote?.eip ?? 0).toString(16)}`);
         if (!remote) { System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE); return 0; }
         const put = (offset: number, value: number) => Mem.writeUint32(out + offset, value >>> 0);
         if ((flags & CONTEXT_INTEGER) === CONTEXT_INTEGER) {
@@ -317,6 +320,7 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
             Object.assign(partial, { ebp: get(180), eip: get(184), eflags: get(192), esp: get(196) });
         }
         const ok = await request(target.pid, { op: 'setContext', tid: target.tid, ctx: partial, flags });
+        Logger.verbose(LogCategory.KERNEL32, `SetThreadContext(remote T${target.tid}) eip=0x${(partial.eip ?? 0).toString(16)} ok=${!!ok}`);
         if (!ok) System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
         return ok ? 1 : 0;
     };
