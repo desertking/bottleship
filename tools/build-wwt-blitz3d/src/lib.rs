@@ -237,6 +237,12 @@ impl S {
         let magnitude = bits & (i64::MAX as u64);
         const MIN_NORMAL: u64 = 1 << 52;
         const INFINITY: u64 = 0x7ff0_0000_0000_0000;
+        if self.pc24 {
+            const F32_LOW: u64 = 0x3810_0000_0000_0000;
+            const F32_HIGH: u64 = 0x47ef_ffff_f000_0000;
+            self.bad |= (magnitude.wrapping_sub(F32_LOW) >= F32_HIGH - F32_LOW) & (magnitude != 0);
+            return (v as f32) as f64;
+        }
         let x = bits << 1;
         self.bad |= (x.wrapping_sub(MIN_NORMAL << 1) >= ((INFINITY - MIN_NORMAL) << 1)) & (x != 0);
         v
@@ -294,24 +300,28 @@ fn plain_ram(map: u32, address: u32, size: u32) -> bool {
 }
 
 static mut TOTAL: u32 = 0;
+static mut REASON: u32 = 0;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn reason() -> u32 { unsafe { REASON } }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn last_steps() -> u32 { unsafe { TOTAL } }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn run(cpu: u32, limit: u32, map: u32, entry: u32, debugger: u32) -> u32 {
-    if limit < 0x20000 { return 0; }
+    if limit < 0x20000 { unsafe { REASON = 2; } return 0; }
     let esp = mread::<u32>(cpu + GPR + 16);
-    if esp < NULL_LIMIT + STACK_BELOW || esp > limit - 0x100 || esp & 3 != 0 { return 0; }
-    if mread::<u32>(cpu + EFLAGS_SYS) & 0x100 != 0 || mread::<u32>(cpu + DF) != 0 { return 0; }
+    if esp < NULL_LIMIT + STACK_BELOW || esp > limit - 0x100 || esp & 3 != 0 { unsafe { REASON = 3; } return 0; }
+    if mread::<u32>(cpu + EFLAGS_SYS) & 0x100 != 0 || mread::<u32>(cpu + DF) != 0 { unsafe { REASON = 4; } return 0; }
     let cw = mread::<u16>(cpu + FPU_CW) as u32;
-    if cw & 0x0c00 != 0 || cw & 0x3f != 0x3f || cw & 0x0300 == 0 { return 0; }
-    if mread::<u8>(cpu + FPU_TAG) != 0 { return 0; }
+    if cw & 0x0c00 != 0 || cw & 0x3f != 0x3f || cw & 0x0300 == 0x0100 { unsafe { REASON = 0x10000 | cw; } return 0; }
+    if mread::<u8>(cpu + FPU_TAG) != 0 { unsafe { REASON = 6; } return 0; }
     let top = mread::<u32>(cpu + FPU_TOP);
-    if top > 7 { return 0; }
-    if debugger != 0 && (!(debugger >= NULL_LIMIT && debugger <= limit - 4) || mread::<u32>(debugger) != 0) { return 0; }
+    if top > 7 { unsafe { REASON = 7; } return 0; }
+    if debugger != 0 && (!(debugger >= NULL_LIMIT && debugger <= limit - 4) || mread::<u32>(debugger) != 0) { unsafe { REASON = 1; } return 0; }
     let lo = esp - STACK_BELOW;
-    if !plain_ram(map, lo, STACK_BELOW + ARGSAVE) || esp > limit - ARGSAVE { return 0; }
+    if !plain_ram(map, lo, STACK_BELOW + ARGSAVE) || esp > limit - ARGSAVE { unsafe { REASON = 8; } return 0; }
     let mut slot = core::mem::MaybeUninit::<S>::uninit();
     let c = unsafe { &mut *slot.as_mut_ptr() };
     let mm = unsafe { &mut *core::ptr::addr_of_mut!(UNDO_LOG).cast::<M>() };
@@ -319,7 +329,7 @@ pub extern "C" fn run(cpu: u32, limit: u32, map: u32, entry: u32, debugger: u32)
     unsafe { core::ptr::copy_nonoverlapping(esp as usize as *const u8, mm.save.as_mut_ptr(), ARGSAVE as usize); }
     c.r = [0; 8]; c.x = [0.0; 16]; c.wm = 0; c.top = top; c.cc = 0;
     c.sw_rest = mread::<u16>(cpu + FPU_SW) & !0x4700 & !0x3800;
-    c.cc_set = false; c.pc24 = false; c.bad = false; c.fk = 0; c.fr = 0; c.fa = 0; c.fb = 0; c.width = 4;
+    c.cc_set = false; c.pc24 = cw & 0x0300 == 0; c.bad = false; c.fk = 0; c.fr = 0; c.fa = 0; c.fb = 0; c.width = 4;
     c.steps = 0; c.last_ret = 0; c.lo = lo; c.e = esp; c.lim4 = limit - NULL_LIMIT - 4; c.m = mm as *mut M;
     for i in 0..8 { c.r[i] = mread::<u32>(cpu + GPR + 4 * i as u32); }
     match entry {
@@ -329,6 +339,7 @@ pub extern "C" fn run(cpu: u32, limit: u32, map: u32, entry: u32, debugger: u32)
     }
     unsafe { TOTAL = TOTAL.wrapping_add(c.steps); }
     if c.bad || c.last_ret == 0 || c.r[4] < esp {
+        unsafe { REASON = 100 + c.bad as u32 * 10 + (c.last_ret == 0) as u32; }
         undo(mm);
         unsafe { core::ptr::copy_nonoverlapping(mm.save.as_ptr(), esp as usize as *mut u8, ARGSAVE as usize); }
         return 0;

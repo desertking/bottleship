@@ -114,7 +114,7 @@ test.skipIf(!existsSync(EXE) || !existsSync(KERNEL))("Blitz3D TerrainRep::collid
             data: Buffer.from(memory.slice(0x10111000, 0x10180000)).toString("base64"),
         });
         const cases: [number, number, number][] = [];
-        for (let i = 0; i < 160; i++) cases.push([3 + (i % 5), [0x037f, 0x027f, 0x007f][i % 3], i]);
+        for (let i = 0; i < 160; i++) cases.push([3 + (i % 5), [0x037f, 0x027f, 0x007f, 0x003f][i % 4], i]);
         let hits = 0, steps = 0, edgeCases = 0, hitCases = 0;
         const diffs: string[] = [];
         for (const [k, cw, i] of cases) {
@@ -134,7 +134,7 @@ test.skipIf(!existsSync(EXE) || !existsSync(KERNEL))("Blitz3D TerrainRep::collid
                 for (const key of ["registers", "lazy", "x87", "status", "coll", "data"] as const) {
                     if (JSON.stringify(after[key]) !== JSON.stringify(before[key])) diffs.push(`Fall ${i}: Rückfall verändert ${key}`);
                 }
-                if (cw !== 0x007f) diffs.push(`Fall ${i}: Rückfall`);
+                diffs.push(`Fall ${i}: Rückfall`);
                 continue;
             }
             hits++;
@@ -146,7 +146,7 @@ test.skipIf(!existsSync(EXE) || !existsSync(KERNEL))("Blitz3D TerrainRep::collid
         }
         console.log("Kantentests", edgeCases, "Kollisionen", hitCases, "Treffer", hits, "von", cases.length, "Unterschiede", diffs.length, diffs.slice(0, 30));
         if (process.env.BLITZ3D_BENCH) {
-            const sel = cases.filter(([, cw]) => cw !== 0x007f).slice(0, Number(process.env.BLITZ3D_SEL ?? 80));
+            const sel = cases.slice(0, Number(process.env.BLITZ3D_SEL ?? 80));
             let tg = 0, tk = 0, tr = 0;
             const N = Number(process.env.BLITZ3D_N ?? 40);
             for (const [k, cw, i] of sel) {
@@ -165,7 +165,7 @@ test.skipIf(!existsSync(EXE) || !existsSync(KERNEL))("Blitz3D TerrainRep::collid
             console.log(`je Aufruf: Gast ${((tg - tr) / calls * 1000).toFixed(2)} µs, nativ ${((tk - tr) / calls * 1000).toFixed(2)} µs, Faktor ${((tg - tr) / (tk - tr)).toFixed(2)}`);
         }
         expect(diffs.filter(d => !d.endsWith("Rückfall"))).toEqual([]);
-        expect(hits).toBeGreaterThan(cases.filter(([, cw]) => cw !== 0x007f).length * 0.9);
+        expect(hits).toBeGreaterThan(cases.length * 0.9);
     } finally {
         machine.dispose();
     }
