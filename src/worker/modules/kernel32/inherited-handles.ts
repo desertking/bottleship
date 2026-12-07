@@ -122,6 +122,7 @@ function proxyNamedEvent(handle: number, entry: NamedEventEntry): void {
 
 function learnName(entry: NamedEventEntry): void {
     if (entry.ownerPid === currentProcessId) return;
+    Logger.log(LogCategory.KERNEL32, `Named objects: event "${entry.name}" is owned by process ${entry.ownerPid}`);
     const local = namedObjects.peek('event', entry.name);
     if (local !== undefined) proxyNamedEvent(local, entry);
     else remoteNames.set(entry.name, entry);
@@ -136,7 +137,8 @@ export function watchProcessExit(pid: number): void {
 /** Begin sharing named events with the other processes of this session (no-op for a lone process). */
 export function startNamedObjectSharing(): void {
     const ipc = ensureService();
-    if (ipc && isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'hello' } satisfies Message);
+    const sent = !!ipc && isChildProcess(ipc) && ipc.post(ipc.rootPid, TOPIC, { op: 'hello' } satisfies Message);
+    Logger.log(LogCategory.KERNEL32, `Named objects: sharing ${ipc ? 'ready' : 'unavailable'}${sent ? `, hello sent to ${ipc!.rootPid}` : ''}`);
 }
 
 /** A named event this process just created, made known to the other processes. */
@@ -146,6 +148,7 @@ export function announceNamedEvent(name: string, handle: number, manualReset: bo
     if (!ensureService()) return;
     remoteNames.delete(name);
     const entry: NamedEventEntry = { name, ownerPid: currentProcessId, id: NAMED_ID | handle, manualReset, signaled };
+    Logger.log(LogCategory.KERNEL32, `Named objects: announce event "${name}" to ${isChildProcess(ipc) ? `root ${ipc.rootPid}` : `${namePeers.size} peer(s)`}`);
     if (isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'name', entry } satisfies Message);
     else for (const pid of namePeers) if (!ipc.post(pid, TOPIC, { op: 'name', entry } satisfies Message)) namePeers.delete(pid);
 }
@@ -204,6 +207,7 @@ function serve(payload: unknown, source: number): unknown {
     switch (message?.op) {
         case 'hello': {
             namePeers.add(source);
+            Logger.log(LogCategory.KERNEL32, `Named objects: process ${source} joined`);
             const entries = [...ownNamedEntries(), ...[...remoteNames.values()].filter(entry => entry.ownerPid !== source)];
             getProcessIpc().post(source, TOPIC, { op: 'names', entries } satisfies Message);
             return true;
