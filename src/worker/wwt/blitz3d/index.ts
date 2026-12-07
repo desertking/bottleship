@@ -1,5 +1,5 @@
 import kernelUrl from "./kernel.wasm?url";
-import { blitz3dDebugger, blitz3dEntries, blitz3dRanges, blitz3dSha256 } from "./signature";
+import { blitz3dEntries, blitz3dRanges, blitz3dSha256 } from "./signature";
 import type { BottleShipMachine } from "../machine";
 
 type Range = { start: number; end: number };
@@ -49,7 +49,7 @@ export async function bindBlitz3d(machine: BottleShipMachine, ranges: readonly R
         pc,
         run(cpuPointer: number) {
             if (!stats.active || machine.hasGuestMmio) return 0;
-            const next = run(cpuPointer, machine.guestLimit, machine.storeMap, pc, blitz3dDebugger) >>> 0;
+            const next = run(cpuPointer, machine.guestLimit, machine.storeMap, pc, 0) >>> 0;
             if (next) {
                 stats.hits++;
                 if (pc === 0x1008d1b0) stats.terrainHits++;

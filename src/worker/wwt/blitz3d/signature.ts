@@ -23,4 +23,3 @@ export const blitz3dRanges: readonly (readonly [number, number])[] = [
 ];
 export const blitz3dSha256 = "dd51721bc67cfb190a5a0fa30a0562e71e27fc85827a44620c7a5f8bc094c6b5";
 export const blitz3dEntries = [0x1008d1b0, 0x1007fc50] as const;
-export const blitz3dDebugger = 0x10131280;
