@@ -411,9 +411,28 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     /** A vertex/index range a draw reads is there: the guest region map when the bytes are guest
      *  memory (unchanged for DirectDraw), the view's bounds over an arena that has none. */
     private rangeReadable(memory: Uint8Array, address: number, size: number, owned = false): boolean {
-        if (this.bytes.isGuestMemory && !owned) return isValidAddress(memory, address, size);
+        if (this.bytes.isGuestMemory && !owned) {
+            const space = System.getInstance().process?.addressSpace;
+            if (!space) return isValidAddress(memory, address, size);
+            const generation = space.regionGeneration;
+            if (space !== this.readableSpace || generation !== this.readableGeneration) {
+                this.readableSpace = space;
+                this.readableGeneration = generation;
+                this.readableExtent.clear();
+            }
+            const known = this.readableExtent.get(address);
+            if (known !== undefined && size >= 0 && size <= known) return true;
+            if (!isValidAddress(memory, address, size)) return false;
+            if (this.readableExtent.size >= 512) this.readableExtent.clear();
+            this.readableExtent.set(address, Math.max(known ?? 0, size));
+            return true;
+        }
         return address >= 0 && size >= 0 && address + size <= memory.length;
     }
+
+    private readableSpace: unknown = null;
+    private readableGeneration = -1;
+    private readonly readableExtent = new Map<number, number>();
 
     setGuestRequestedMsaa(count: number): void {
         this.guestRequestedMsaa = normalizePortableWebGpuSampleCount(count);

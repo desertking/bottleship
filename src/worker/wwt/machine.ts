@@ -156,6 +156,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly lookupEpoch?: WebAssembly.Global<"i32">;
     private readonly unitIndirectTarget?: WebAssembly.Global<"i32">;
     private readonly jumpAliases = new Map<number, number>();
+    private readonly jumpAliasPages = new Map<number, number>();
     private readonly indexedJumpAliases = (globalThis as { __wwtIndexedJumpAliases?: boolean }).__wwtIndexedJumpAliases !== false;
     private readonly wideDemandSuperblocks =
         (globalThis as { __wwtWideDemandSuperblocks?: boolean }).__wwtWideDemandSuperblocks === true;
@@ -755,13 +756,18 @@ export class BottleShipMachine implements WwtMachine {
         if (slot <= 1 || this.jumpAliases.has(target)) return 0;
         this.installEntry(address, slot);
         this.jumpAliases.set(address, slot);
+        this.jumpAliasPages.set(address >>> 12, (this.jumpAliasPages.get(address >>> 12) ?? 0) + 1);
         this.markCodePage(address >>> 12);
         this.translationStats.jumpAliases++;
         return slot;
     }
 
     private removeJumpAlias(pc: number, slot: number): void {
-        this.jumpAliases.delete(pc);
+        if (this.jumpAliases.delete(pc)) {
+            const left = (this.jumpAliasPages.get(pc >>> 12) ?? 1) - 1;
+            if (left > 0) this.jumpAliasPages.set(pc >>> 12, left);
+            else this.jumpAliasPages.delete(pc >>> 12);
+        }
         this.traps?.remove(pc);
         const page = pc >>> 12;
         const l2 = this.l1At(page);
@@ -776,6 +782,11 @@ export class BottleShipMachine implements WwtMachine {
         if (!this.jumpAliases.size) return false;
         // A store may start up to four bytes after the first byte of a JMP.
         const first = Math.max(0, start - 4);
+        let touched = false;
+        for (let page = first >>> 12; page <= (end - 1) >>> 12; page++) {
+            if (this.jumpAliasPages.has(page)) { touched = true; break; }
+        }
+        if (!touched) return false;
         if (!this.indexedJumpAliases || end - first >= this.jumpAliases.size) {
             return this.removeJumpAliases(pc => pc < end && pc + 5 > start);
         }
