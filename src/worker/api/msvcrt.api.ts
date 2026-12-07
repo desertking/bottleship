@@ -515,6 +515,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_expand", 2),
         makeFunc("__expand", 2),
         makeFunc("_heapmin", 0),
+        makeFunc("_resetstkoflw", 0),
         makeFunc("__heapmin", 0),
         makeFunc("_heapadd", 2),
         makeFunc("__heapadd", 2),

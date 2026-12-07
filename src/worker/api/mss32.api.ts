@@ -212,6 +212,7 @@ export const mss32Module: ModuleDescriptor = {
         makeFunc("_AIL_3D_orientation@28", 7),
         makeFunc("_AIL_3D_sample_distances@12", 3),
         makeFunc("_AIL_set_3D_sample_volume@8", 2),
+        makeFunc("_AIL_get_DirectSound_info@12", 3, { returnType: "void" }),
         makeFunc("_AIL_set_3D_sample_distances@12", 3),
         makeFunc("_AIL_set_3D_sample_cone@16", 4),
         makeFunc("_AIL_set_3D_sample_effects_level@8", 2),

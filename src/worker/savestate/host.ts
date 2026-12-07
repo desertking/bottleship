@@ -164,13 +164,14 @@ export async function noteBootIdentity(input: {
     const beforeClrHost = new Set([...beforeCompatibilityExports.filter(name =>
         !name.startsWith('d3dx9:') && name !== 'user32:oemtocharbuffa'), ...fontAndMmioExports, ...swabExports,
         ...urlmonExports, ...transposeExports, ...startupExports, ...shaderSemanticsExports]);
-    const processInformationExports = new Set(['ntdll:ntqueryinformationprocess', 'ntdll:zwqueryinformationprocess', 'ntdll:zwquerysysteminformation']);
+    const protectionCompatibilityExports = new Set(['ntqueryinformationprocess', 'zwqueryinformationprocess', 'zwquerysysteminformation',
+        '_resetstkoflw', '_ail_get_directsound_info@12']);
     {
         const kept: Array<[number, string]> = [];
         const priorMprImports = new Map<number, readonly string[]>();
         let removed = 0;
         for (const [id, name] of thunks) {
-            if (processInformationExports.has(name.toLowerCase())) { removed++; continue; }
+            if (protectionCompatibilityExports.has(name.toLowerCase().split(':', 2)[1] ?? '')) { removed++; continue; }
             kept.push([id - removed, name]);
             const imports = legacyMprImports?.get(id);
             if (imports) priorMprImports.set(id - removed, imports);

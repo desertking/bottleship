@@ -874,6 +874,7 @@ export class Msvcrt implements IModule {
         exports["_expand"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
         exports["__expand"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
         exports["_heapmin"] = () => 0;
+        exports["_resetstkoflw"] = () => 1;
         exports["__heapmin"] = () => 0;
         exports["_heapadd"] = () => -1;
         exports["__heapadd"] = () => -1;

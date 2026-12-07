@@ -134,6 +134,13 @@ export function createCoreExports(ctx: MSSContext): Record<string, ThunkImplemen
     };
 
     // _AIL_get_preference@4
+    exports["_AIL_get_DirectSound_info@12"] = (ctxThunk, mem, args) => {
+        for (const out of [args[1] >>> 0, args[2] >>> 0]) {
+            if (out && MemoryGuard.isValidRange(mem, out, 4)) new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(out, 0, true);
+        }
+        return 0;
+    };
+
     exports["_AIL_get_preference@4"] = (ctxThunk, mem, args) => {
         const idx = args[0] >>> 0;
         Logger.verbose(LogCategory.SYSTEM, `MSS32: _AIL_get_preference@4 called: number=${idx}`);
