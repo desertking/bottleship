@@ -11,6 +11,7 @@ import { WwtDemandReuse } from "./demand-reuse";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 import { WwtSharedEflags } from "./shared-eflags";
+import { createSmcFaultFilter, type SmcFaultFilter } from "./smc-filter";
 
 const PAGE = 4096;
 const PAGE_COUNT = 1 << 20;
@@ -112,6 +113,7 @@ export class BottleShipMachine implements WwtMachine {
     private entryTrampoline?: WebAssembly.Module;
     private physx?: PhysxBinding;
     private opcodeAabb?: OpcodeAabbBinding;
+    private smcFilter?: SmcFaultFilter | null;
 
     get opcodeAabbStats() { return this.opcodeAabb?.stats; }
 
@@ -1620,7 +1622,7 @@ export class BottleShipMachine implements WwtMachine {
             guest_offset: this.guestOffset,
             ...(this.lookupEpoch && { lookup_epoch: this.lookupEpoch }),
             ...(this.unitIndirectTarget && { unit_indirect_target: this.unitIndirectTarget }),
-            fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu >>> 0, code, pc, info),
+            fault: this.faultImport(),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu >>> 0, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
             ...this.stagedHelpers,
@@ -1655,6 +1657,16 @@ export class BottleShipMachine implements WwtMachine {
             }
         }
         return {instance, entries: map[0]};
+    }
+
+    private faultImport(): (cpu: number, code: number, pc: number, info: number) => number {
+        if (this.smcFilter) return this.smcFilter.fault;
+        const fallback = (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu >>> 0, code, pc, info);
+        if (this.smcFilter === null) return fallback;
+        const smc = this.abi.fault.SMC_CHECK;
+        this.smcFilter = smc === undefined || this.compiler.codePageBits || (globalThis as { __wwtSmcFilterOff?: boolean }).__wwtSmcFilterOff === true
+            ? null : createSmcFaultFilter(this.memory, this.storeMap, smc, STORE_MAP_CODE, fallback) ?? null;
+        return this.smcFilter?.fault ?? fallback;
     }
 
     private readDemandSource(module: WebAssembly.Module, entries: Uint32Array, name: string): DemandTranslation["source"] {
