@@ -1,4 +1,5 @@
 import { bindOpcodeAabb } from "./opcode-aabb";
+import { bindBlitz3d } from "./blitz3d";
 import { bindPhysx, type PhysxMode, type PhysxModule } from "./physx";
 import { BottleShipMachine } from "./machine";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
@@ -791,7 +792,10 @@ export class WwtCpu {
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         if (opcodeAabbMachine) {
             try {
-                const binding = await bindOpcodeAabb(opcodeAabbMachine, ranges);
+                const binding = await bindOpcodeAabb(opcodeAabbMachine, ranges)
+                    ?? ((globalThis as { __wwtBlitz3d?: boolean }).__wwtBlitz3d !== false
+                        ? await bindBlitz3d(opcodeAabbMachine, ranges) as unknown as Awaited<ReturnType<typeof bindOpcodeAabb>>
+                        : undefined);
                 if (binding && this.peAotGeneration === generation) opcodeAabbMachine.setOpcodeAabb(binding);
             } catch (error) {
                 console.warn(`[WWT OPCODE] ${String(error)}`);
