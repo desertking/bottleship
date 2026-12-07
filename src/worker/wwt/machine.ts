@@ -25,6 +25,7 @@ const FOREGROUND_DEMAND_WINDOW = 1024;
 const RETURN_SCAN_WORDS = 64;
 const MAX_RETURN_PREFETCH = 2;
 const MAX_RETURN_MEMORY = 1 << 14;
+const IDLE_RETURN_SCAN_MS = 50;
 const MAX_DEMAND_SUPERBLOCK_PAGES = 8;
 const FUNCTION_REGION_PAGES = 8;
 const MAX_FUNCTION_ATTEMPTS_PER_SECOND = 128;
@@ -859,6 +860,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private readonly returnPrefetched = new Set<number>();
+    private idleReturnScanUntil = 0;
 
     private isReturnSite(ret: number): boolean {
         const b = this.guestBytes;
@@ -874,6 +876,8 @@ export class BottleShipMachine implements WwtMachine {
         const pool = this.demandCompiler;
         if (!pool?.available || !this.wallClock || this.guestMmio || this.guestOffset || this.warmRecorder ||
             this.physx?.stats.active) return;
+        const now = performance.now();
+        if (now < this.idleReturnScanUntil) return;
         const esp = this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2];
         if (esp < this.abi.null_limit || esp > this.guestLimit - RETURN_SCAN_WORDS * 4 || esp & 3) return;
         if (this.returnPrefetched.size > MAX_RETURN_MEMORY) this.returnPrefetched.clear();
@@ -900,6 +904,7 @@ export class BottleShipMachine implements WwtMachine {
                 result => this.installBackgroundDemand(ret, snapshot, result));
             submitted++;
         }
+        if (!submitted && pool.hasIdleWorker) this.idleReturnScanUntil = now + IDLE_RETURN_SCAN_MS;
     }
 
     enableDemandPool(): void {
