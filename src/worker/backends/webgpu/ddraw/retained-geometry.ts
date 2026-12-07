@@ -36,7 +36,6 @@ export const ffpRetainedIndexStats = {
     declCopyBytesSaved: 0,
 };
 
-/** Serials of D3D7 vertex buffers whose memory changed without a Lock: never keyed again. */
 export const unlockedWriteVertexBuffers = new Set<number>();
 
 export const d3d7RetainedVertexStats = {

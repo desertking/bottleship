@@ -6105,11 +6105,6 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
     }
 
-    /**
-     * A retained D3D7 conversion is keyed on the vertex buffer's Lock generation. Writing a
-     * vertex buffer outside Lock/Unlock is undefined in D3D7, but a sampled hash of the source
-     * keeps such a title correct: its buffer is never keyed again.
-     */
     private verifyD3D7Retained(range: string, key: string, memory: Uint8Array, address: number, size: number): boolean {
         const known = this.d3d7RetainedHashes.get(range);
         if (known === undefined) {

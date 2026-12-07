@@ -3104,7 +3104,6 @@ export class Direct3DVertexBufferObject extends BaseComObject {
         this.retainKey = undefined;
     }
 
-    /** Identity of the current vertex contents: changes with every Lock, ProcessVertices or re-describe. */
     contentKey(): string | undefined {
         if (this.locked || unlockedWriteVertexBuffers.has(this.retainSerial)) return undefined;
         return this.retainKey ??= `d7v${this.retainSerial}.${this.contentGeneration}`;

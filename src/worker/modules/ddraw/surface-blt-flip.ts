@@ -280,16 +280,12 @@ function resolveSurfaceTextureFormat(
  * ONLY use GPU for pure 3D render-to-texture scenarios.
  * Default to CPU path for all other cases (reliable, predictable).
  */
-/** A CPU-mode surface whose newest pixels sit on the GPU (D3D drew into it) takes fills and
- *  blits on the GPU too, instead of a readback, a CPU write and a full re-upload per frame. */
 function gpuAuthoredBltEnabled(state: DirectDrawSurfaceState): boolean {
     return (state.caps & DDSCAPS_PRIMARYSURFACE) === 0 &&
         (state.caps & (DDSCAPS_3DDEVICE | DDSCAPS_BACKBUFFER)) !== 0 &&
         (globalThis as { __ddrawGpuAuthoredBltOff?: boolean }).__ddrawGpuAuthoredBltOff !== true;
 }
 
-/** Windowed titles present by blitting the whole back buffer into the window's client
- *  rectangle of the primary; that copy stays on the GPU like the full-screen one. */
 function windowedGpuPresentEnabled(): boolean {
     return (globalThis as { __ddrawWindowedGpuPresentOff?: boolean }).__ddrawWindowedGpuPresentOff !== true;
 }
@@ -1128,8 +1124,6 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
             if ((format === PixelFormat.XRGB8888 || format === PixelFormat.ARGB8888) &&
                 detectPixelFormat(srcState.format) === format && gpuHoldsLatest(srcState) &&
                 context.backend!.getDevice()) {
-                // A windowed present writes the client rectangle only: the rest of the
-                // primary's texture must already hold what its guest memory holds.
                 if (!rectCoversSurface(effDstRect, dstState) && surfaceSyncManager.needsGPUSync(dstState).needed) {
                     context.executor.syncSurfaceFromMemory(dstState);
                 }
