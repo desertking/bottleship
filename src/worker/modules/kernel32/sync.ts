@@ -28,6 +28,7 @@ import {
     tryAcquireSrwShared,
 } from './srw-lock';
 import { namedObjects } from './named-objects';
+import { registerDebugApiExports } from './debug-api';
 import { announceNamedEvent, applyInheritFlag, openRemoteNamedEvent } from './inherited-handles';
 import { getWsaNativeSocketTable } from '../wsa-stub-shared';
 import type { WsaSocketTable } from '../wsa-network';
@@ -755,6 +756,8 @@ const syncModule = (() => {
         releaseCriticalSection(lpCriticalSection, ownerThread);
         return { value: 0, stackCleanup: 4 };
     };
+
+    registerDebugApiExports(exports);
 
     exports['IsDebuggerPresent'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.KERNEL32, `IsDebuggerPresent() -> 0`);
