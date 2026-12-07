@@ -1033,7 +1033,7 @@ export class DDraw implements IModule {
         d.alphaTest = alphaTest;
         d.zEnable = zEnable;
         d.zWrite = zWrite;
-        d.timestamp = performance.now();
+        if ((this.frameIdCounter & 31) === 0 || !d.timestamp) d.timestamp = performance.now();
         this.frameSnapshot.lastDraw = d;
     }
 
