@@ -9,6 +9,7 @@ interface Image {
 }
 
 const MAX_BLOCKS = 192;
+const FLAG_SIMD_CVTT = 1 << 5;
 const MAX_KNOWN = 8;
 const MEMORY_SIZES = [64, 128, 256, 512, 768, 1024, 1536, 2048];
 
@@ -30,6 +31,7 @@ export class WwtHotBlocks {
     }
 
     note(address: number, length: number, flags: number, opt: number, known: readonly number[]): void {
+        flags = (flags & ~FLAG_SIMD_CVTT) >>> 0;
         const ramMiB = flags >>> 16;
         if (opt !== 0 || flags & 0xfbef || !MEMORY_SIZES.includes(ramMiB) || known.length > MAX_KNOWN) return;
         for (const { digest, base, end } of this.images.values()) {
