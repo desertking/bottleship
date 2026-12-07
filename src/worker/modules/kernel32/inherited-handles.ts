@@ -241,7 +241,7 @@ function serve(payload: unknown, source: number): unknown {
             const entry = owned.get(message.id);
             if (!entry) return false;
             applyState(entry.event, message.change === 'set', message.change);
-            broadcast(message.id, entry, source);
+            broadcast(message.id, entry);
             return true;
         }
         case 'state': {
