@@ -148,6 +148,7 @@ export function restoreBoundHleModules(names: readonly string[]): void {
 }
 
 /** Has this process loaded the module, or does it only have an image? See loadedNames. */
+// @transient(constant table)
 const ALWAYS_MAPPED = new Set(["ntdll", "kernel32"]);
 
 export function isHleModuleLoaded(dllName: string): boolean {
