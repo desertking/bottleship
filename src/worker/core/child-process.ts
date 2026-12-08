@@ -83,6 +83,11 @@ export type InheritedHandleSpec = {
     id: number;
     manualReset: boolean;
     signaled: boolean;
+} | {
+    kind: 'section';
+    size: number;
+    protect: number;
+    bytes: Uint8Array;
 });
 
 export interface ChildProcessRequest {

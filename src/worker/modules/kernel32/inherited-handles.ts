@@ -36,6 +36,7 @@ import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 import { namedObjects } from './named-objects';
 import { startDebugService } from './debug-api';
+import { adoptInheritedSection, describeInheritableSection } from './file-io';
 
 /**
  * SECURITY_ATTRIBUTES.bInheritHandle, as the HANDLE_FLAG_INHERIT bit for a new handle.
@@ -61,6 +62,7 @@ interface NamedEventEntry { name: string; ownerPid: number; id: number; manualRe
 
 type Message =
     | { op: 'hello' }
+    | { op: 'threadMessage'; msg: number; wParam: number; lParam: number }
     | { op: 'name'; entry: NamedEventEntry }
     | { op: 'names'; entries: NamedEventEntry[] }
     | { op: 'subscribe'; id: number }
@@ -143,6 +145,13 @@ function learnName(entry: NamedEventEntry): void {
 export function watchProcessExit(pid: number): void {
     const ipc = ensureService();
     if (ipc?.hasExited(pid)) getVirtualProcessManager().foreignProcessExited(pid, undefined);
+}
+
+/** PostThreadMessage to the primary thread of a child process another worker runs. */
+export function postThreadMessageToChild(threadId: number, msg: number, wParam: number, lParam: number): boolean {
+    const pid = getVirtualProcessManager().workerChildOfThread(threadId);
+    if (pid === null || !ensureService()) return false;
+    return getProcessIpc().post(pid, TOPIC, { op: 'threadMessage', msg, wParam, lParam } satisfies Message);
 }
 
 /** Begin sharing named events with the other processes of this session (no-op for a lone process). */
@@ -244,6 +253,14 @@ function onLocalChange(_event: KernelEventObject, share: SharedEventIdentity, ch
 function serve(payload: unknown, source: number): unknown {
     const message = payload as Message;
     switch (message?.op) {
+        case 'threadMessage': {
+            const system = System.getInstance();
+            const main = system.scheduler.debugThreadIds().find(tid => system.scheduler.isMainThread(tid));
+            if (main === undefined) return false;
+            system.windowManager.postMessage(0, message.msg >>> 0, message.wParam >>> 0, message.lParam >>> 0, 0, 0, main, undefined, 0, false);
+            system.scheduler.wakeMessageWaiters(main);
+            return true;
+        }
         case 'hello': {
             namePeers.add(source);
             Logger.log(LogCategory.KERNEL32, `Named objects: process ${source} joined`);
@@ -370,6 +387,13 @@ export function collectInheritedHandles(childPid: number, exclude: readonly numb
                 manualReset: event.manualReset, signaled: event.signaled });
             continue;
         }
+        if (object?.kind === 'file_mapping') {
+            const section = describeInheritableSection(handle);
+            if (section) {
+                specs.push({ handle, access, kind: 'section', ...section });
+                continue;
+            }
+        }
         const kind = object?.kind ?? 'unknown';
         if (!reportedUncarried.has(kind)) {
             reportedUncarried.add(kind);
@@ -407,6 +431,8 @@ export function adoptInheritedHandles(specs: readonly InheritedHandleSpec[]): nu
                 proxies.set(key, event);
                 ipc?.post(spec.ownerPid, TOPIC, { op: 'subscribe', id: spec.id } satisfies Message);
             }
+        } else if (spec.kind === 'section') {
+            ok = adoptInheritedSection(spec.handle, spec.size, spec.protect, spec.bytes, attributes);
         } else {
             ok = manager.adoptForeign(spec.handle, spec, spec.access);
             if (ok) system.resourceProvider.setHandleAttributes(spec.handle, attributes);
@@ -418,7 +444,7 @@ export function adoptInheritedHandles(specs: readonly InheritedHandleSpec[]): nu
         else Logger.warn(LogCategory.KERNEL32, `Inherited ${spec.kind} handle 0x${spec.handle.toString(16)} could not be installed (value in use)`);
     }
     Logger.log(LogCategory.KERNEL32, `Adopted ${adopted}/${specs.length} inherited handles: ` +
-        specs.map(s => `0x${s.handle.toString(16)}=${s.kind}${s.kind === 'event' ? '' : `(pid ${s.pid})`}`).join(', '));
+        specs.map(s => `0x${s.handle.toString(16)}=${s.kind}${s.kind === 'process' || s.kind === 'thread' ? `(pid ${s.pid})` : ''}`).join(', '));
     return adopted;
 }
 

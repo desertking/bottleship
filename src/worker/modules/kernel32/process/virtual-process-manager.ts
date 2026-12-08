@@ -390,6 +390,14 @@ export class VirtualProcessManager {
         return this.createProcessAliasHandle(process);
     }
 
+    /** The child process running the thread with this id in another worker, or null. */
+    workerChildOfThread(threadId: number): number | null {
+        const thread = this.threadsByTid.get(threadId >>> 0);
+        if (!thread || thread.terminated) return null;
+        const process = this.processesByPid.get(thread.processPid);
+        return process && !process.isCurrentProcess && !process.terminated && process.runtime ? process.pid : null;
+    }
+
     openThreadById(threadId: number): number {
         this.pruneStaleHandles();
         const thread = this.threadsByTid.get(threadId >>> 0);

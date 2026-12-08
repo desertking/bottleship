@@ -4305,6 +4305,8 @@ export class Scheduler {
         return thread.id;
     }
 
+    isKnownThreadId(tid: number): boolean { return this.threads.has(tid >>> 0); }
+
     debugThreadIds(): number[] {
         return [...this.threads.values()].filter(t => t.state !== ThreadState.TERMINATED).map(t => t.id);
     }
