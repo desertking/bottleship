@@ -29,7 +29,9 @@ const _cvtU32 = new Uint32Array(_cvtBuf);
  * Get CPU from v86 instance
  */
 function getCPU(v86: any): any {
-    return v86?.wasm_memory ? v86 : (v86?.cpu ?? v86?.v86?.cpu ?? null);
+    const cpu = v86?.wasm_memory ? v86 : (v86?.cpu ?? v86?.v86?.cpu ?? null);
+    cpu?.materializeFpu?.();
+    return cpu;
 }
 
 // The x87/SSE state lives at fixed offsets in WASM linear memory, and save/restore runs on

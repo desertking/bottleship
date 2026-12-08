@@ -184,6 +184,8 @@ export class WwtCpu {
     is_jumping = false;
     private readonly data: DataView;
     private readonly hostState: DataView;
+    private fpuLazyCpu = 0;
+    private readonly eagerFpuSync = (globalThis as { __wwtEagerFpuSync?: boolean }).__wwtEagerFpuSync === true;
     private guestStateCpu = -1;
     private guestStateView?: DataView;
     private readonly guestData: DataView;
@@ -452,6 +454,7 @@ export class WwtCpu {
     /** Captured between worker turns, after WWT has published its architectural registers. */
     saveRegisters(override: import("../savestate/participant").CpuOverride | null) {
         if (this.running) throw new Error("WWT register capture inside an active CPU slice");
+        this.materializeFpu();
         const registers = this.bytes.slice(this.cpuStateBase, this.cpuStateBase + REGISTER_BYTES);
         if (override) {
             const copy = cpuViewsForBuffer(registers.buffer);
@@ -491,6 +494,7 @@ export class WwtCpu {
     restoreRegisters(snapshot: unknown): void {
         if (this.running) throw new Error("WWT register restore inside an active CPU slice");
         const { registers, tsc } = this.validateRegisterSnapshot(snapshot);
+        this.fpuLazyCpu = 0;
         this.bytes.set(registers, this.cpuStateBase);
         this.peAotGeneration++;
         this.invalidatePaging();
@@ -557,6 +561,7 @@ export class WwtCpu {
     }
 
     fpu_get_sti_f64(index: number): number {
+        this.materializeFpu();
         return this.readFpuSlot((this.fpu_stack_ptr[0] + index) & 7);
     }
 
@@ -922,6 +927,12 @@ export class WwtCpu {
         this.setCpuWord(cpu, A.FR, flags & ARITHMETIC_FLAGS);
         this.setCpuWord(cpu, A.DF, (flags & EFLAGS_DIRECTION) >>> 10);
         this.setCpuWord(cpu, A.EFLAGS_SYS, flags & SYSTEM_FLAGS);
+        if (this.fpuLazyCpu === cpu) return;
+        this.materializeFpu();
+        this.applyHostFpu(cpu, A, g, h);
+    }
+
+    private applyHostFpu(cpu: number, A: BottleShipMachine["abi"]["cpu"], g: DataView, h: DataView): void {
         this.setCpuWord(cpu, A.FPU_TOP, this.fpu_stack_ptr[0] & 7);
         g.setUint16(A.FPU_CW, this.fpu_control_word[0], true);
         g.setUint16(A.FPU_SW, this.fpu_status_word[0] & ~0x3800, true);
@@ -969,7 +980,7 @@ export class WwtCpu {
         this.bytes.set(this.independentMmxRegisters, cpu + A.MMX);
     }
 
-    publishGuestState(cpu: number, eip: number): void {
+    publishGuestState(cpu: number, eip: number, lazyFpu = false): void {
         const A = this.machine.abi.cpu;
         const g = this.guestState(cpu);
         const h = this.hostState;
@@ -982,6 +993,23 @@ export class WwtCpu {
         this.segment_offsets[4] = this.cpuWord(cpu, A.FS_BASE);
         this.segment_offsets[5] = this.cpuWord(cpu, A.GS_BASE);
         for (let segment = 0; segment < 6; segment++) this.sreg[segment] = g.getUint16(A.SEG_SEL + 2 * segment, true);
+        if (lazyFpu) {
+            if (this.fpuLazyCpu !== cpu) this.materializeFpu();
+            this.fpuLazyCpu = cpu;
+            return;
+        }
+        this.fpuLazyCpu = 0;
+        this.publishGuestFpu(cpu, A, g, h);
+    }
+
+    materializeFpu(): void {
+        const cpu = this.fpuLazyCpu;
+        if (!cpu) return;
+        this.fpuLazyCpu = 0;
+        this.publishGuestFpu(cpu, this.machine.abi.cpu, this.guestState(cpu), this.hostState);
+    }
+
+    private publishGuestFpu(cpu: number, A: BottleShipMachine["abi"]["cpu"], g: DataView, h: DataView): void {
         this.fpu_stack_ptr[0] = this.cpuWord(cpu, A.FPU_TOP) & 7;
         this.fpu_control_word[0] = g.getUint16(A.FPU_CW, true);
         this.fpu_status_word[0] = g.getUint16(A.FPU_SW, true);
@@ -1169,7 +1197,7 @@ export class WwtCpu {
             this.previous_ip[0] = eip;
             return this.machine.yieldAddress;
         }
-        this.publishGuestState(cpu, eip);
+        this.publishGuestState(cpu, eip, code === F.PRIVILEGED_INSTRUCTION && !this.eagerFpuSync);
         this.previous_ip[0] = eip;
 
         const id = this.reg32[0];

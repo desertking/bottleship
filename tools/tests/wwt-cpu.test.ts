@@ -207,6 +207,7 @@ test("WWT savestate restores executable RAM, live x87 and integer state, and res
     core.main_loop();
     expect(received).toEqual([41, 44]);
     expect(view.getBigInt64(data + 16, true)).toBe(exact);
+    core.materializeFpu();
     expect(core.fpu_stack_empty[0]).toBe(0xff);
     const compiledBeforeRestore = core.getTranslationStats().compiled;
     const incompatible = { ...checked.state, sections: new Map(checked.state.sections) };

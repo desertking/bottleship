@@ -117,6 +117,7 @@ const SAVED = (Object.keys(CPU_FIELDS) as (keyof V86RegisterFile)[])
     .filter((k): k is SavedName => CPU_FIELDS[k] === 'save');
 
 export function captureCpu(cpu: V86Cpu, override: CpuOverride | null = null): SaveValue {
+    (cpu as { materializeFpu?: () => void }).materializeFpu?.();
     cpu.store_current_tsc();
     const regs: Record<string, SaveValue> = {};
     for (const name of SAVED) regs[name] = (cpu[name] as Reg).slice();
