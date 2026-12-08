@@ -15,6 +15,7 @@ import { Logger, LogCategory } from '../logger';
 // constants module while COM memory is initializing.
 import { checkComGuard, comVtableLabel, comVtableOwner, freeComObject } from '../com/com-memory';
 import { System } from '../system';
+import { toPlainGuestMemory } from '../memory/guest-memory';
 
 export enum ResourceType {
     COM_OBJECT = 'com_object',
@@ -221,7 +222,7 @@ export class SystemResourceProvider {
 
         // Check guard bytes if memory is available
         const system = System.getInstance();
-        const mem8 = system.process?.getCurrentMemory();
+        const mem8 = toPlainGuestMemory(system.process?.getCurrentMemory());
         if (mem8 && !checkComGuard(mem8, address)) {
             Logger.error(LogCategory.RESOURCE, `COM object at 0x${address.toString(16)} has corrupted guard bytes! Memory corruption detected.`);
             // Don't return null yet, let it continue but log the error

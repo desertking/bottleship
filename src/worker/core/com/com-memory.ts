@@ -390,8 +390,10 @@ export const verifyComVtableSlot = (mem8: Uint8Array, stubAddr: number): boolean
     return mem8[stubAddr] === COM_STUB_PROLOGUE;
 };
 
+const guardWord = (mem8: Uint8Array, at: number): number =>
+    (mem8[at] | (mem8[at + 1] << 8) | (mem8[at + 2] << 16) | (mem8[at + 3] << 24)) >>> 0;
+
 export const checkComGuard = (mem8: Uint8Array, objAddr: number): boolean => {
-    const view = new DataView(mem8.buffer, mem8.byteOffset, mem8.byteLength);
     const addr = objAddr - COM_GUARD_SIZE;
     const totalSize = COM_GUARD_SIZE + COM_OBJECT_SIZE + COM_GUARD_SIZE;
 
@@ -400,9 +402,10 @@ export const checkComGuard = (mem8: Uint8Array, objAddr: number): boolean => {
         return false;
     }
 
+    const expected = COM_GUARD_VALUE >>> 0;
     for (let i = 0; i < COM_GUARD_SIZE; i += 4) {
-        if (view.getUint32(addr + i, true) !== COM_GUARD_VALUE) return false;
-        if (view.getUint32(addr + totalSize - COM_GUARD_SIZE + i, true) !== COM_GUARD_VALUE) return false;
+        if (guardWord(mem8, addr + i) !== expected) return false;
+        if (guardWord(mem8, addr + totalSize - COM_GUARD_SIZE + i) !== expected) return false;
     }
     return true;
 };
