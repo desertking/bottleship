@@ -39,3 +39,29 @@ test("surface backing can use upper RAM while retaining its own lifetime", () =>
     expect(memory.allocSurface(0x1000)).toBe(spilled);
     expect(ram[spilled]).toBe(0);
 });
+
+test("surface backing falls back to the process heap when no upper RAM exists", () => {
+    const ram = new Uint8Array(0x400000);
+    const space = new AddressSpace(() => ram);
+    const heapBase = 0x100000;
+    const surfaceBase = 0x300000;
+    const surfaceSize = 0x10000;
+    space.registerRegion({ base: heapBase, size: 0x100000, kind: "HEAP", perms: "rw", owner: "Layout" });
+    space.registerRegion({ base: surfaceBase, size: surfaceSize, kind: "SURFACE", perms: "rw", owner: "Layout" });
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+
+    expect(memory.allocSurface(surfaceSize)).toBe(surfaceBase);
+    const heapBlock = memory.alloc(0x2000);
+    const spilled = memory.allocSurface(0x20);
+    expect(spilled).toBeGreaterThanOrEqual(heapBase);
+    expect(spilled + 0x1000).toBeLessThanOrEqual(heapBase + 0x100000);
+    expect(space.getRegion(spilled)?.kind).toBe("SURFACE");
+    expect(memory.snapshotHeapAllocations()).toEqual([{ addr: heapBlock, size: 0x2000 }]);
+    ram[spilled] = 77;
+
+    memory.free(spilled);
+    expect(space.getRegion(spilled)?.kind).toBe("HEAP");
+    memory.free(heapBlock);
+    expect(memory.snapshotHeapAllocations()).toEqual([]);
+});
