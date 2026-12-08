@@ -133,6 +133,31 @@ export interface MSSContext {
     distanceFactor3D: number;
 }
 
+export function defaultMssPreferences(): number[] {
+    const p = new Array(49).fill(0);
+    p[0] = 0;     // DIG_RESAMPLING_TOLERANCE (default 0)
+    p[1] = 16;    // DIG_MIXER_CHANNELS (max simultaneous samples; MSS32 default=16)
+    p[2] = 500;   // DIG_LATENCY
+    p[3] = 120;   // DIG_MIXER_GRANULARITY
+    p[4] = 8;     // DIG_USE_WAVEOUT
+    p[5] = 127;   // DIG_DS_MIX_CHANNELS
+    p[6] = 1;     // DIG_DS_USE_PRIMARY
+    p[8] = 2;     // DIG_DS_DSBCAPS_CTRL
+    p[10] = 1536; // DIG_DS_SECONDARY_SIZE
+    p[11] = 49152;// DIG_OUTPUT_BUFFER_SIZE
+    p[12] = 5;    // DIG_DS_CREATION_HANDLER
+    p[31] = 1;    // DIG_ENABLE_RESAMPLE_FILTER
+    p[34] = 8;
+    p[35] = 96;
+    p[39] = 0x8000;
+    p[41] = 250;
+    p[42] = 8;
+    p[43] = 1;
+    p[44] = 1;
+    p[45] = 100;
+    return p;
+}
+
 export function createMSSContext(process: Process): MSSContext {
     return {
         process,
@@ -179,22 +204,7 @@ export function createMSSContext(process: Process): MSSContext {
         listenerSab: null,
         speakerType3D: 0,
         roomType3D: 0,
-        preferences: (() => {
-            const p = new Array(32).fill(0);
-            p[0] = 0;     // DIG_RESAMPLING_TOLERANCE (default 0)
-            p[1] = 16;    // DIG_MIXER_CHANNELS (max simultaneous samples; MSS32 default=16)
-            p[2] = 500;   // DIG_LATENCY
-            p[3] = 120;   // DIG_MIXER_GRANULARITY
-            p[4] = 8;     // DIG_USE_WAVEOUT
-            p[5] = 127;   // DIG_DS_MIX_CHANNELS
-            p[6] = 1;     // DIG_DS_USE_PRIMARY
-            p[8] = 2;     // DIG_DS_DSBCAPS_CTRL
-            p[10] = 1536; // DIG_DS_SECONDARY_SIZE
-            p[11] = 49152;// DIG_OUTPUT_BUFFER_SIZE
-            p[12] = 5;    // DIG_DS_CREATION_HANDLER
-            p[31] = 1;    // DIG_ENABLE_RESAMPLE_FILTER
-            return p;
-        })(),
+        preferences: defaultMssPreferences(),
         midiDriverHandle: 0,
         midiMasterVolume: 127,
         updateInterval: null,

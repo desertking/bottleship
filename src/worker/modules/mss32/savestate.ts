@@ -7,6 +7,7 @@ import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
 import type { MSSContext, MSSQuickAudio } from "./context";
+import { defaultMssPreferences } from "./context";
 import type { MSSListener3D, MSSSample, MSSSequence, MSSStream, MSSStreamSource, MSSTimer, MSSWaveOut, RedbookHandle } from "./types";
 import { convertToFloat, decodeStreamFile, parseWav, DIG_F_ADPCM_MASK } from "./audio-decode";
 import { decodeRawSampleImage } from "./raw-sample-cache";
@@ -379,7 +380,7 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
     Object.assign(ctx, s.scalars);
     ctx.startupTime = s.startupAgeMs < 0 ? 0 : performance.now() - s.startupAgeMs;
     ctx.updateInterval = s.heartbeat;
-    ctx.preferences = [...s.preferences];
+    ctx.preferences = [...s.preferences, ...defaultMssPreferences().slice(s.preferences.length)];
     ctx.provider3DNamePtrs = [...s.provider3DNamePtrs];
     ctx.listener3D = s.listener3D ? { ...s.listener3D } : null;
     ctx.listenerSab = null;
