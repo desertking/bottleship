@@ -4180,6 +4180,7 @@ export class ThunkDispatcher {
      *     cross-thread waiter resumes via this same path once the scheduler switches to it.
      */
     tryApplyPendingAsyncRestoreAtSafePoint(cpu: any, source: string = "onPollAsyncRestores"): boolean {
+        if (this.pendingAsyncRestores.length === 0 && this._callbackManager?.hasDeferredWork?.() === false) return false;
         // A suspended-frame completion deferred to its owner thread resumes at the SAME
         // safe point as a cross-thread async thunk: the owner is current and parked, its
         // registers are live and about to be overwritten wholesale. Drained first (and

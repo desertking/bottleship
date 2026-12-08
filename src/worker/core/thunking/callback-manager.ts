@@ -895,6 +895,10 @@ export class CallbackManager {
     }
 
     /** True when `threadId` has a terminal frame completion waiting for it to become current. */
+    hasDeferredWork(): boolean {
+        return this.deferredCompletions.size > 0 || this.deferredDispatches.size > 0;
+    }
+
     hasDeferredCompletionForThread(threadId: number): boolean {
         return this.deferredCompletions.has(threadId >>> 0);
     }
