@@ -201,3 +201,21 @@ describe("formatCLazy — narrow-mode %s / %ls / %S rule", () => {
         expect(formatCLazy("%hs", new ArrayVaListReader([1], 0), readNarrow, opts)).toBe("NARROW");
     });
 });
+
+describe("formatCLazy — %ls in the narrow family reads guest UTF-16", () => {
+    test("a narrow printf without a wide reader still formats a wide string argument", async () => {
+        const { Mem } = await import("../../src/worker/core/memory/mem-accessor");
+        const memory = new Uint8Array(1024);
+        const text = "Bitte CD 1 einlegen.";
+        for (let i = 0; i < text.length; i++) new DataView(memory.buffer).setUint16(256 + i * 2, text.charCodeAt(i), true);
+        const previous = Object.getOwnPropertyDescriptor(Mem, "memoryGetter");
+        Mem.bind(() => memory);
+        try {
+            const narrow = (addr: number) => String.fromCharCode(memory[addr]!);
+            expect(formatCLazy("%ls", new ArrayVaListReader([256], 0), narrow)).toBe(text);
+            expect(formatCLazy("[%ws|%s]", new ArrayVaListReader([256, 256], 0), narrow)).toBe(`[${text}|B]`);
+        } finally {
+            if (previous) Object.defineProperty(Mem, "memoryGetter", previous);
+        }
+    });
+});
