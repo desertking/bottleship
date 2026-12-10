@@ -19,13 +19,13 @@ import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_OPERATION, GL_FILL, GL_POLYGON_OFFSET_FILL,
-    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
+    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_NORMAL_MAP, GL_REFLECTION_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
 } from "./constants";
 import { selectDraw } from "./selection";
 import { Logger, LogCategory } from "../../core/logger";
 import { guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
-import { applyLightingFlat, immediateMaterialIndex, queueGpuLighting, resetImmediateMaterials } from "./lighting";
+import { applyLightingFlat, immediateMaterialIndex, queueGpuLighting, resetImmediateMaterials, prepareNormalMatrix } from "./lighting";
 import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
 import {
     GLRingRun, GL_RUN_BEGIN, GL_RUN_VERTEX3, GL_RUN_VERTEX2, GL_RUN_TEXCOORD2, GL_RUN_NORMAL3,
@@ -72,7 +72,7 @@ function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: numb
     buf[b+11] = ctx.currentTexCoord[0][0]; buf[b+12] = ctx.currentTexCoord[0][1];
     buf[b+13] = ctx.currentTexCoord[1][0]; buf[b+14] = ctx.currentTexCoord[1][1];
     buf[b+15] = immediateMaterialIndex(ctx); buf[b+16] = buf[b+17] = 0;
-    captureCubeDirection(ctx, ctx.immediateFlatCount);
+    if (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube) captureCubeDirection(ctx, ctx.immediateFlatCount);
     ctx.immediateFlatCount++;
 }
 
@@ -221,7 +221,18 @@ function computeTexGenCoordFlat(
     ex: number, ey: number, ez: number,              // eye-space pos
     enx: number, eny: number, enz: number,           // eye-space normal
 ): number {
+    if (mode === GL_SPHERE_MAP || mode === GL_REFLECTION_MAP) {
+        const length = Math.hypot(enx, eny, enz);
+        if (length) { enx /= length; eny /= length; enz /= length; }
+    }
     switch (mode) {
+        case GL_NORMAL_MAP: return coordIndex === 0 ? enx : coordIndex === 1 ? eny : enz;
+        case GL_REFLECTION_MAP: {
+            const length = Math.hypot(ex, ey, ez);
+            const ux = length ? ex / length : 0, uy = length ? ey / length : 0, uz = length ? ez / length : 0;
+            const dot2 = 2 * (ux * enx + uy * eny + uz * enz);
+            return coordIndex === 0 ? ux - dot2 * enx : coordIndex === 1 ? uy - dot2 * eny : uz - dot2 * enz;
+        }
         case GL_OBJECT_LINEAR:
             return objPlane[0]*ox + objPlane[1]*oy + objPlane[2]*oz + objPlane[3]*ow;
         case GL_EYE_LINEAR:
@@ -243,10 +254,15 @@ function computeTexGenCoordFlat(
     }
 }
 
-export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number): void {
+/** @transient(normal transform scratch, rebuilt before each TexGen draw) */
+const texGenNormalMatrix = new Float64Array(9);
+
+export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, cubeDirections?: Float32Array | null): void {
     if (!hasTexGen(ctx)) return;
 
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
+    prepareNormalMatrix(mv, texGenNormalMatrix);
+    const nm = texGenNormalMatrix;
 
     for (let i = 0; i < count; i++) {
         const b = offset + i * VERT_FLOATS;
@@ -259,20 +275,24 @@ export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: n
         const ez = mv[2]*ox + mv[6]*oy + mv[10]*oz + mv[14]*ow;
 
         // Eye-space normal
-        let enx = mv[0]*onx + mv[4]*ony + mv[8]*onz;
-        let eny = mv[1]*onx + mv[5]*ony + mv[9]*onz;
-        let enz = mv[2]*onx + mv[6]*ony + mv[10]*onz;
-        const nlen = Math.sqrt(enx*enx + eny*eny + enz*enz);
-        if (nlen > 1e-8) { enx /= nlen; eny /= nlen; enz /= nlen; }
+        let enx = nm[0]*onx + nm[3]*ony + nm[6]*onz;
+        let eny = nm[1]*onx + nm[4]*ony + nm[7]*onz;
+        let enz = nm[2]*onx + nm[5]*ony + nm[8]*onz;
+        if (ctx.enableFlags.has(0x0BA1) || ctx.enableFlags.has(0x803A)) {
+            const nlen = Math.hypot(enx, eny, enz);
+            if (nlen) { enx /= nlen; eny /= nlen; enz /= nlen; }
+        }
 
         for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
             const { texGenMask, texGen } = ctx.textureUnits[unit];
-            for (let coord = 0; coord < 2; coord++) {
+            for (let coord = 0; coord < (ctx.textureUnits[unit].enabledCube && cubeDirections ? 3 : 2); coord++) {
                 if ((texGenMask & (1 << coord)) === 0) continue;
                 const { mode, objectPlane, eyePlane } = texGen[coord];
-                buf[b + 11 + 2 * unit + coord] = computeTexGenCoordFlat(
+                const value = computeTexGenCoordFlat(
                     mode, objectPlane, eyePlane, coord, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz,
                 );
+                if (coord === 2) cubeDirections![b / VERT_FLOATS * 2 + unit] = value;
+                else buf[b + 11 + 2 * unit + coord] = value;
             }
         }
     }
@@ -480,7 +500,7 @@ export function emitDrawCommandFlat(
     const expected = assembledVertCount(mode, srcCount);
     if (expected === 0) return;
 
-    if (transformSource && !preTransformed && !ctx.enableFlags.has(GL_LIGHTING)) {
+    if (transformSource && !preTransformed && !ctx.enableFlags.has(GL_LIGHTING) && !hasTexGen(ctx)) {
         applyTexGenFlat(ctx, src, 0, srcCount);
         transformFlatVerts(ctx, src, 0, srcCount);
         preTransformed = true;
@@ -515,9 +535,9 @@ export function emitArenaDraw(
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
-    if (!preTransformed) applyTexGenFlat(ctx, arena.data, base, count);
+    if (!preTransformed) applyTexGenFlat(ctx, arena.data, base, count, arena.cubeDirections);
     const gpuLighting = !preTransformed && ctx.renderMode === GL_RENDER &&
-        !ctx.textureUnits.some(unit => unit.enabledCube) && queueGpuLighting(ctx, arena.data, base, count, mode);
+        !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube && queueGpuLighting(ctx, arena.data, base, count, mode);
     if (!gpuLighting) {
         applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
         if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);

@@ -201,7 +201,7 @@ export class GLRingRun implements WriteBufRunConsumer {
         buf[b + 11] = t0[0]!; buf[b + 12] = t0[1]!;
         buf[b + 13] = t1[0]!; buf[b + 14] = t1[1]!;
         buf[b + 15] = immediateMaterialIndex(ctx); buf[b + 16] = buf[b + 17] = 0;
-        captureCubeDirection(ctx, ctx.immediateFlatCount);
+        if (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube) captureCubeDirection(ctx, ctx.immediateFlatCount);
         ctx.immediateFlatCount++;
     }
 }

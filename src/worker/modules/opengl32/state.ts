@@ -1295,6 +1295,9 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     mode !== GL_NORMAL_MAP && mode !== GL_REFLECTION_MAP) {
                     ctx.error = GL_INVALID_ENUM; return 0;
                 }
+                if ((args[0] >>> 0) === 0x2003 && (mode === GL_NORMAL_MAP || mode === GL_REFLECTION_MAP)) {
+                    ctx.error = GL_INVALID_ENUM; return 0;
+                }
                 tg.mode = mode;
             } else { ctx.error = GL_INVALID_ENUM; }
             return 0;
