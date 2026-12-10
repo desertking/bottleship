@@ -1,3 +1,5 @@
+import { uploadCubeTexture, type CubeTextureResource } from "./opengl-cube-texture";
+import { cubeShaderCode } from "./opengl-cube-shader";
 /**
  * OpenGL Backend Executor
  *
@@ -104,6 +106,7 @@ import { statsOverlay } from "../../../core/stats-overlay";
 type OpenGLTopology = "triangle-list" | "line-list" | "line-strip" | "point-list";
 
 interface CachedTexture {
+    cube?: CubeTextureResource;
     id: number;
     texture: GPUTexture;
     view: GPUTextureView;
@@ -225,6 +228,9 @@ export class OpenGLBackendExecutor {
     private targetFormat: GPUTextureFormat | null = null;
     private colorSeed: { rgba: Uint8Array; width: number; height: number } | null = null;
 
+    private readonly cubePipelines = new Map<number, { bind: GPUBindGroupLayout; pipeline: GPUPipelineLayout; shader: GPUShaderModule }>();
+    private cubeVertexBuffer: GPUBuffer | null = null;
+    private cubeVertexBufferSize = 0;
     private shaderModule: GPUShaderModule | null = null;
     private bindGroupLayout: GPUBindGroupLayout | null = null;
     private pipelineLayout: GPUPipelineLayout | null = null;
@@ -302,6 +308,7 @@ export class OpenGLBackendExecutor {
                 this.depthTexture = null;
                 this.depthView = null;
                 this.targetFormat = null;
+                this.cubePipelines.clear(); this.cubeVertexBuffer = null; this.cubeVertexBufferSize = 0;
                 this.shaderModule = null;
                 this.bindGroupLayout = null;
                 this.pipelineLayout = null;
@@ -439,6 +446,14 @@ export class OpenGLBackendExecutor {
         if (input.commands.lightingUsed > 0) this.uploadLighting(device, queue, input.commands);
         if (input.commands.listInstanceCount > 0) this.uploadListInstances(device, queue, input.commands);
         this.ensureVertexBufferCapacity(device, this.estimateVertexBytes(input.commands));
+        if (input.cubeDirections?.length) {
+            if (!this.cubeVertexBuffer || this.cubeVertexBufferSize < input.cubeDirections.byteLength) {
+                this.cubeVertexBuffer?.destroy();
+                this.cubeVertexBufferSize = this.nextPow2(input.cubeDirections.byteLength);
+                this.cubeVertexBuffer = device.createBuffer({ size: this.cubeVertexBufferSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+            }
+            queue.writeBuffer(this.cubeVertexBuffer, 0, input.cubeDirections.buffer, input.cubeDirections.byteOffset, input.cubeDirections.byteLength);
+        }
         this.ensureQuadIndexCapacity(device, queue, this.maxIndexedQuads(input.commands));
 
         if (!this.offscreenView || !this.depthView || !this.uniformBuffer || !this.vertexBuffer) {
@@ -555,6 +570,12 @@ export class OpenGLBackendExecutor {
 
                     const tex0 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID0]);
                     const tex1 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID1]);
+                    const cubeMask = (tex0?.cube ? 1 : 0) | (tex1?.cube ? 2 : 0);
+                    // Initial vertical slice: explicitly supplied directions and filled
+                    // triangle geometry. Other cube input paths remain unadvertised.
+                    if (cubeMask && (!input.cubeDirections || !this.cubeVertexBuffer || gpuLighting || list
+                        || !this.isTriangleLikeMode(I[i + CI_MODE]) || I[i + CI_POLYGON_MODE] !== GL_FILL
+                        || (I[i + CI_VERT_OFFSET] / VERT_FLOATS + vertexCount) * 2 > input.cubeDirections.length)) break;
                     const useTex0 = !!tex0;
                     const useTex1 = !!tex1;
 
@@ -587,6 +608,7 @@ export class OpenGLBackendExecutor {
                     const pw = this.pipelineWords;
                     pw[0] = flags & (DF_BLEND | DF_DEPTH_TEST | DF_DEPTH_MASK | DF_COLOR_MASK_R | DF_COLOR_MASK_G
                         | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_GPU_LIGHTING | DF_LIST_MESH);
+                    pw[0] += cubeMask * 1048576;
                     pw[1] = I[i + CI_BLEND_SRC]; pw[2] = I[i + CI_BLEND_DST]; pw[3] = I[i + CI_DEPTH_FUNC];
                     pw[4] = cullEnabled ? 1 : 0; pw[5] = cullFace; pw[6] = I[i + CI_FRONT_FACE];
                     pw[7] = I[i + CI_STENCIL_FUNC]; pw[8] = I[i + CI_STENCIL_MASK]; pw[9] = I[i + CI_STENCIL_WRITE_MASK];
@@ -600,6 +622,7 @@ export class OpenGLBackendExecutor {
                     }
                     const pipeline = reuse ? this.lastPipeline! : this.getOrCreatePipeline(device, {
                         gpuLighting,
+                        cubeMask,
                         listMesh: !!list,
                         topology,
                         blendEnabled: (flags & DF_BLEND) !== 0,
@@ -630,7 +653,7 @@ export class OpenGLBackendExecutor {
                         this.lastPipelineTopology = topology;
                         this.lastPipelineWords.set(pw);
                     }
-                    const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
+                    const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1, cubeMask);
                     const pass = beginDrawPass();
                     if (!this.applyScissor(pass, I, i, flags, guestW, guestH, scale, renderW, renderH)) break;
 
@@ -673,14 +696,15 @@ export class OpenGLBackendExecutor {
                         pass.setVertexBuffer(1, this.listInstanceBuffer!);
                         pass.draw(vertexCount, list.instances, 0, list.firstInstance);
                     } else {
-                        if (!wholeVertexBuffer) {
+                        if (cubeMask) pass.setVertexBuffer(1, this.cubeVertexBuffer!, I[i + CI_VERT_OFFSET] / VERT_FLOATS * 8, vertexCount * 8);
+                        if (!wholeVertexBuffer || cubeMask) {
                             pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared!.byteLength);
                             passVertexBound = null;
                         } else if (passVertexBound !== this.vertexBuffer) {
                             pass.setVertexBuffer(0, this.vertexBuffer!);
                             passVertexBound = this.vertexBuffer;
                         }
-                        const firstVertex = wholeVertexBuffer ? vertexOffset / stride : 0;
+                        const firstVertex = wholeVertexBuffer && !cubeMask ? vertexOffset / stride : 0;
                         if ((flags & DF_QUADS_INDEXED) !== 0) {
                             const quads = vertexCount >> 2;
                             if (quads === 0 || quads > this.quadIndexCapacity) break;
@@ -847,6 +871,7 @@ export class OpenGLBackendExecutor {
 
     destroy(): void {
         releaseReadbackStaging(this);
+        this.cubePipelines.clear(); this.cubeVertexBuffer?.destroy(); this.cubeVertexBuffer = null; this.cubeVertexBufferSize = 0;
         for (const tex of this.textureCache.values()) {
             tex.texture.destroy();
         }
@@ -1414,6 +1439,15 @@ export class OpenGLBackendExecutor {
     private resolveTexture(device: GPUDevice, queue: GPUQueue, textures: Map<number, GLTextureObject>, texId: number): CachedTexture | null {
         if (!texId) return null;
         const src = textures.get(texId);
+        if (src?.target === 0x8513) {
+            const previous = this.textureCache.get(texId);
+            const cube = uploadCubeTexture(device, queue, src, previous?.cube);
+            if (!cube) return null;
+            if (previous?.view !== cube.view) this.bindGroupCache.clear();
+            const cached: CachedTexture = { ...src, cube, texture: cube.texture, view: cube.view, version: src.gpuVersion };
+            this.textureCache.set(texId, cached);
+            return cached;
+        }
         if (!src || !src.data || src.width <= 0 || src.height <= 0) return null;
 
         const expectedBytes = src.width * src.height * 4;
@@ -1556,10 +1590,11 @@ export class OpenGLBackendExecutor {
         view0: GPUTextureView,
         sampler1: GPUSampler,
         view1: GPUTextureView,
+        cubeMask = 0,
     ): GPUBindGroup {
-        const layout = this.bindGroupLayout!;
+        const layout = cubeMask ? this.cubePipeline(device, cubeMask).bind : this.bindGroupLayout!;
         const uniformBuffer = this.uniformBuffer!;
-        const key = `${this.getWeakId(this.samplerIds, sampler0)}|${this.getWeakId(this.textureViewIds, view0)}|${this.getWeakId(this.samplerIds, sampler1)}|${this.getWeakId(this.textureViewIds, view1)}`;
+        const key = `${cubeMask}|${this.getWeakId(this.samplerIds, sampler0)}|${this.getWeakId(this.textureViewIds, view0)}|${this.getWeakId(this.samplerIds, sampler1)}|${this.getWeakId(this.textureViewIds, view1)}`;
         const cached = this.bindGroupCache.get(key);
         if (cached) return cached;
 
@@ -1579,6 +1614,22 @@ export class OpenGLBackendExecutor {
             this.bindGroupCache.set(key, bindGroup);
         }
         return bindGroup;
+    }
+
+    private cubePipeline(device: GPUDevice, mask: number) {
+        const cached = this.cubePipelines.get(mask);
+        if (cached) return cached;
+        const bind = device.createBindGroupLayout({ entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: UNIFORM_BLOCK_SIZE } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: mask & 1 ? "cube" : "2d" } },
+            { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+            { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: mask & 2 ? "cube" : "2d" } },
+        ] });
+        const value = { bind, pipeline: device.createPipelineLayout({ bindGroupLayouts: [bind] }),
+            shader: device.createShaderModule({ code: cubeShaderCode(this.buildShaderCode(), mask) }) };
+        this.cubePipelines.set(mask, value);
+        return value;
     }
 
     private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig): GPURenderPipeline {
@@ -1623,12 +1674,17 @@ export class OpenGLBackendExecutor {
             passOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZPass) : "keep",
         };
 
+        const variant = cfg.cubeMask ? this.cubePipeline(device, cfg.cubeMask) : null;
+        const module = variant?.shader ?? this.shaderModule!;
+        const buffers = cfg.cubeMask ? [this.vertexLayout, {
+            arrayStride: 8, attributes: [{ shaderLocation: 6, offset: 0, format: "float32x2" as const }],
+        }] : null;
         const pipeline = device.createRenderPipeline({
-            layout: cfg.gpuLighting ? this.lightingPipelineLayout! : this.pipelineLayout!,
+            layout: variant?.pipeline ?? (cfg.gpuLighting ? this.lightingPipelineLayout! : this.pipelineLayout!),
             vertex: {
-                module: this.shaderModule!,
+                module,
                 entryPoint: cfg.listMesh ? "vs_list" : cfg.gpuLighting ? "vs_lit" : "vs_main",
-                buffers: cfg.listMesh ? listVertexLayout : cfg.gpuLighting ? [{
+                buffers: buffers ?? (cfg.listMesh ? listVertexLayout : cfg.gpuLighting ? [{
                     arrayStride: ARENA_BYTE_STRIDE,
                     attributes: [
                         { shaderLocation: 0, offset: 0, format: "float32x4" },
@@ -1638,10 +1694,10 @@ export class OpenGLBackendExecutor {
                         { shaderLocation: 4, offset: 32, format: "float32x3" },
                         { shaderLocation: 5, offset: VERT_LIGHT_MATERIAL * 4, format: "float32x3" },
                     ],
-                }] : [this.vertexLayout],
+                }] : [this.vertexLayout]),
             },
             fragment: {
-                module: this.shaderModule!,
+                module,
                 entryPoint: "fs_main",
                 targets: [{
                     format: this.targetFormat ?? "bgra8unorm",

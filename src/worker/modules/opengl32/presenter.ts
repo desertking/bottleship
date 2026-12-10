@@ -29,6 +29,7 @@ export class OpenGLPresenter implements RenderActive {
         const submitted = executor.executeFrame({
             commands: ctx.commands,
             vertArena: ctx.vertArena.data,
+            cubeDirections: ctx.vertArena.cubeDirections,
             usedVertices: ctx.vertArena.used,
             textures: ctx.textures,
         }, undefined, false);
@@ -86,6 +87,7 @@ export class OpenGLPresenter implements RenderActive {
                 const submitted = ctx.executor.executeFrame({
                     commands: ctx.commands,
                     vertArena: ctx.vertArena.data,
+                    cubeDirections: ctx.vertArena.cubeDirections,
                     usedVertices: ctx.vertArena.used,
                     textures: ctx.textures,
                 }, work);

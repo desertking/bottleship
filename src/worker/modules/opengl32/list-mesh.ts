@@ -88,7 +88,7 @@ export function compileListMesh(ctx: OpenGLContext, list: GLDisplayList, budget:
 export function drawListMesh(ctx: OpenGLContext, mesh: ListMesh): boolean {
     if (ctx.immediateMode || ctx.polygonModeFront !== GL_FILL ||
         ctx.clientActiveTextureUnit !== 0 || ctx.cva.active || ctx.colorArray.enabled || ctx.texCoordArrays[1].enabled ||
-        hasTexGen(ctx) ||
+        hasTexGen(ctx) || ctx.textureUnits.some(unit => unit.enabledCube) ||
         !ctx.executor?.supportsGpuLighting()) return false;
 
     const state = queueListLighting(ctx);
