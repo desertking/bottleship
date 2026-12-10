@@ -1,7 +1,7 @@
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
-import { CMD_I32, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
+import { CMD_I32, VERT_FLOATS, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
 import { repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply } from "./render-packets";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { acquireSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
@@ -85,7 +85,9 @@ export class OpenGLRemoteExecutor {
         const i32 = commands.i32.slice(0, commands.count * CMD_I32);
         const f32 = commands.f32.slice(0, commands.count * CMD_F32);
         const vertices = vertArena.slice(0, input.usedVertices);
+        const cubeDirections = input.cubeDirections?.slice(0, vertices.length / VERT_FLOATS * 2);
         const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
+        if (cubeDirections) transfer.push(cubeDirections.buffer);
         const changed: GLTextureObject[] = [], removed: number[] = [];
         for (const id of this.textures.keys()) {
             if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
@@ -109,7 +111,7 @@ export class OpenGLRemoteExecutor {
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, changed, removed, resetTextures }, transfer).then(raw => {
+            count: commands.count, i32, f32, vertices, cubeDirections, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);

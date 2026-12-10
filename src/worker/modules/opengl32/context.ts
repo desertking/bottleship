@@ -139,6 +139,8 @@ export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
 export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;
+export const DF_CUBE0 = 1 << 15;
+export const DF_CUBE1 = 1 << 16;
 export const MAX_LIST_MESH_BYTES = 4 * 1024 * 1024;
 
 export const VERT_LIGHT_MATERIAL = VERT_SECONDARY_COLOR;
@@ -298,6 +300,8 @@ export class GLCommandStream {
 /** Growable per-frame vertex store. Draw commands hold (offset, count) into it. */
 export class GLVertexArena {
     data: Float32Array;
+    /** Optional two R coordinates per vertex; absent in the existing 2D format. */
+    cubeDirections: Float32Array | null = null;
     /** Write cursor, in floats. */
     used = 0;
 
@@ -319,6 +323,7 @@ export class GLVertexArena {
 
     reset(): void {
         this.used = 0;
+        this.cubeDirections = null;
     }
 
     restore(data: Float32Array): void {
@@ -365,6 +370,7 @@ export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 
 export interface GLTextureUnit {
     enabled2d: boolean;
+    enabledCube?: boolean;
     texGenMask: number;
     texGen: GLTexGenState[];
     boundTexture1d?: number;
@@ -403,7 +409,7 @@ export function boundTextureStorageId(unit: GLTextureUnit, target = 0x0DE1): num
 
 export function createTextureUnit(): GLTextureUnit {
     return {
-        enabled2d: false,
+        enabled2d: false, enabledCube: false,
         texGenMask: 0,
         texGen: [
             createTexGenState([1, 0, 0, 0]),
@@ -774,6 +780,7 @@ export interface OpenGLContext {
     // Immediate mode
     immediateMode: boolean;
     immediateFlatBuf: Float32Array;
+    immediateCubeDirections: Float32Array | null;
     immediateFlatCount: number;
     immediatePrimMode: number;
     drawMergeHint: number;
@@ -1066,6 +1073,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         immediateMode: false,
         immediateFlatBuf: new Float32Array(65536 * VERT_FLOATS),
+        immediateCubeDirections: null,
         immediateFlatCount: 0,
         immediatePrimMode: 0,
         drawMergeHint: -2,

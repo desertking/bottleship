@@ -115,6 +115,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     proxyTextureInternalFormat: "save",
     immediateMode: "save",
     immediateFlatBuf: "save",
+    immediateCubeDirections: "save",
     immediateFlatCount: "save",
     immediatePrimMode: "save",
     drawMergeHint: "transient",
@@ -180,7 +181,7 @@ export const GL_TEXTURE_FIELDS = {
 
 export const GL_TEXTURE_UNIT_FIELDS = {
     boundTexture1d: "save", boundTexture3d: "save", boundTextureCube: "save",
-    enabled2d: "save",
+    enabled2d: "save", enabledCube: "save",
     texGenMask: "save",
     texGen: "save",
     boundTexture: "save",
@@ -437,7 +438,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     lights: listOf(record(GL_LIGHT_FIELDS)),
     textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)),
         boundTexture1d: value => (value as number) ?? 0, boundTexture3d: value => (value as number) ?? 0,
-        boundTextureCube: value => (value as number) ?? 0,
+        boundTextureCube: value => (value as number) ?? 0, enabledCube: value => !!value,
     })),
     vertexArray: record(GL_ARRAY_POINTER_FIELDS),
     normalArray: record(GL_ARRAY_POINTER_FIELDS),
@@ -477,7 +478,8 @@ function encodeStream(ctx: OpenGLContext, io: Io): SaveValue {
 
 function encodeArena(ctx: OpenGLContext, io: Io): SaveValue {
     const used = ctx.vertArena.used;
-    return { used, data: used > 0 ? io.blob(ownedBytes(ctx.vertArena.data.subarray(0, used))) : null };
+    return { used, data: used > 0 ? io.blob(ownedBytes(ctx.vertArena.data.subarray(0, used))) : null,
+        ...(used > 0 && ctx.vertArena.cubeDirections ? { cubeDirections: io.blob(ownedBytes(ctx.vertArena.cubeDirections.subarray(0, used / VERT_FLOATS * 2))) } : {}) };
 }
 
 function encodeImmediate(ctx: OpenGLContext, io: Io): SaveValue {
@@ -495,6 +497,7 @@ export function captureOpenGL(ctx: OpenGLContext, wgl: WglState, io: Io): OpenGL
         if (key === "commands") context[key] = encodeStream(ctx, io);
         else if (key === "vertArena") context[key] = encodeArena(ctx, io);
         else if (key === "immediateFlatBuf") context[key] = encodeImmediate(ctx, io);
+        else if (key === "immediateCubeDirections") context[key] = ctx.immediateFlatCount && value ? io.blob(ownedBytes((value as Float32Array).subarray(0, ctx.immediateFlatCount * 2))) : null;
         else if (CONTEXT_ENCODERS[key]) context[key] = CONTEXT_ENCODERS[key]!(value, where, io, ctx);
         else context[key] = encodeTop(value, where);
     }
@@ -623,8 +626,10 @@ export function restoreOpenGL(
     for (const key of Object.keys(OPENGL_CONTEXT_FIELDS) as (keyof typeof OPENGL_CONTEXT_FIELDS)[]) {
         if (OPENGL_CONTEXT_FIELDS[key] !== "save") continue;
         const saved = state.context[key];
+        if (saved === undefined && key === "immediateCubeDirections") { ctx.immediateCubeDirections = null; continue; }
         if (saved === undefined) throw new Error(`opengl32: the saved state has no ${key}`);
         switch (key) {
+            case "immediateCubeDirections": ctx.immediateCubeDirections = saved ? new Float32Array(blob(saved as string).slice().buffer) : null; break;
             case "textures": target[key] = restoreMap(saved, v => restoreTexture(v, blob)); break;
             case "displayLists": target[key] = restoreMap(saved, restoreDisplayList); break;
             case "cva": ctx.cva = restoreCva(saved); break;
@@ -662,6 +667,7 @@ export function restoreOpenGL(
                 const s = saved as Record<string, SaveValue>;
                 const used = s.used as number;
                 if (used > 0) ctx.vertArena.restore(new Float32Array(copyBytes(blob, s.data as string, used * 4, "vertex arena").buffer));
+                ctx.vertArena.cubeDirections = s.cubeDirections ? new Float32Array(copyBytes(blob, s.cubeDirections as string, used / VERT_FLOATS * 8, "cube directions").buffer) : null;
                 break;
             }
             case "immediateFlatBuf": {

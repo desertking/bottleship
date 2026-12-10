@@ -471,6 +471,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return 0;
             }
             ctx.enableFlags.add(cap);
+            if (cap === 0x8513) ctx.textureUnits[ctx.activeTextureUnit].enabledCube = true;
             if (cap === GL_COLOR_MATERIAL) applyColorMaterial(ctx);
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = true;
@@ -490,6 +491,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return 0;
             }
             ctx.enableFlags.delete(cap);
+            if (cap === 0x8513) ctx.textureUnits[ctx.activeTextureUnit].enabledCube = false;
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = false;
             }
