@@ -7,6 +7,7 @@
 
 import type { HarnessService } from "../service";
 import { HarnessError, HarnessErrorCode } from "../rpc";
+import { ioTraceRing } from "../../core/debug/io-trace-ring";
 import { Logger, LogCategory, LogLevel } from "../../core/logger";
 import { TimeService } from "../../runtime/time";
 import { logHub } from "../log-hub";
@@ -37,6 +38,25 @@ function toCategoryEnums(names?: string[]): LogCategory[] | undefined {
 const categoryName = (c: LogCategory): string => (LogCategory as any)[c] ?? String(c);
 
 export function registerLogCommands(svc: HarnessService): void {
+    /** Local diagnostic metadata only; never records file contents. Off by default. */
+    svc.register("fileIoTrace", (args) => {
+        const op = String(args[0] ?? "snapshot");
+        if (op === "start") {
+            const requested = typeof args[1] === "number" ? args[1] : 1024;
+            if (!Number.isFinite(requested)) {
+                throw new HarnessError("fileIoTrace: finite capacity required", HarnessErrorCode.BAD_ARGS);
+            }
+            const capacity = Math.max(1, Math.min(20000, Math.trunc(requested)));
+            ioTraceRing.enable(capacity);
+            return { enabled: true, capacity };
+        }
+        if (op !== "snapshot" && op !== "stop") {
+            throw new HarnessError(`fileIoTrace: unknown op '${op}'`, HarnessErrorCode.BAD_ARGS);
+        }
+        const entries = ioTraceRing.snapshot();
+        if (op === "stop") ioTraceRing.disable();
+        return { enabled: ioTraceRing.isEnabled(), entries };
+    });
     // Host wall time between guest-emitted markers. Polling/file I/O outside the
     // two markers cannot inflate this interval. The tap is diagnostics only.
     let phaseTap: ((e: { message: string }) => void) | undefined;
