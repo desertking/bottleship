@@ -104,3 +104,10 @@ describe("bootloader DllMain table", () => {
         expect(() => createBootloader(0x401000, 0x4108cc8, dlls(200))).toThrow();
     });
 });
+
+test("the #DB gate delivers a recoverable single-step marker", () => {
+    const { code, idtAddress } = createBootloader(0x401000, 0x4108cc8);
+    const view = new DataView(code.buffer), gate = idtAddress - LOAD + 8;
+    const handler = (view.getUint16(gate, true) | view.getUint16(gate + 6, true) << 16) - LOAD;
+    expect([...code.subarray(handler, handler + 9)]).toEqual([0x6a, 0x00, 0x50, 0x52, 0xb8, 0x01, 0x01, 0xad, 0xde]);
+});

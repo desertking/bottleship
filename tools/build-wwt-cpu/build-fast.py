@@ -111,6 +111,7 @@ def main():
                 "abi11-unit-nested-inline.patch", "abi11-unit-selective.patch", "abi11-unit-cache-sites.patch", "abi11-unit-early-filter.patch", "abi11-unit-regular-resume.patch",
                 "abi11-unit-fp-bundle.patch", "abi11-unit-state-stack-cost.patch", "abi11-analysis-work.patch", "abi11-store-map-groups.patch", "abi11-x87-t12h.patch", "abi11-translator-speed.patch", "abi11-x87-trusted-guard.patch", "abi11-pe-reloc-seed-filter.patch",
             )]
+        patches = patches + [ROOT / "abi11-trap-flag.patch"]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
         if args.late_bound_pe:

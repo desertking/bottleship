@@ -95,6 +95,7 @@ interface TranslatorExports {
     wwt_x87_eval?(op: number, cw: number, aLo: bigint, aHi: number, bLo: bigint, bHi: number): bigint;
     wwt_x87_result?(): number;
     wwt_abi(): number;
+    wwt_translate_step?(code: number, length: number, base: bigint, flags: number): number;
     wwt_function_regions_version?(): number;
     wwt_indirect_cache?(): void;
     wwt_code_page_bits?(): void;
@@ -119,6 +120,7 @@ export class WwtCompiler {
     readonly supportsFunctionRegions: boolean;
     get supportsIndirectCache(): boolean { return typeof this.wasm.wwt_indirect_cache === "function"; }
     readonly cacheId: string;
+    get supportsSingleStep(): boolean { return typeof this.wasm.wwt_translate_step === "function"; }
     private wasm: TranslatorExports;
     private heapMark = Infinity;
     private x87Functions?: WebAssembly.Table;
@@ -208,6 +210,25 @@ export class WwtCompiler {
 
     kernel(): Uint8Array<ArrayBuffer> {
         return this.take(this.wasm.wwt_kernel());
+    }
+
+    translateStep(memory: Uint8Array, address: number, guestLimit: number, guestMmio = false,
+        relocatedRam = false): Uint8Array<ArrayBuffer> {
+        const ex = this.wasm;
+        if (!ex.wwt_translate_step) throw new Error("WWT provider does not implement Trap Flag execution");
+        const code = ex.wwt_alloc(memory.length) >>> 0;
+        try {
+            new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
+            // A single instruction returns before another guest instruction can
+            // observe its stores; retain checked accesses, without SMC deopt.
+            const flags = (this.flags(guestLimit, guestMmio) & ~(FLAG_MEM_TRAPS | FLAG_SMC_DEOPT))
+                | (relocatedRam ? FLAG_GUEST_OFFSET : 0);
+            const output = this.invokeTranslation(() => ex.wwt_translate_step!(code, memory.length, BigInt(address), flags));
+            if (!output.length) throw new Error(`WWT single-step translation failed at 0x${address.toString(16)}`);
+            return output;
+        } finally {
+            if (ex === this.wasm) ex.wwt_free(code, memory.length);
+        }
     }
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number,

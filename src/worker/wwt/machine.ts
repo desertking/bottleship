@@ -240,6 +240,11 @@ export class BottleShipMachine implements WwtMachine {
     codeEnd?: (address: number) => number;
     canExecute?: (address: number) => boolean;
     onFault?: WwtMachine["onFault"];
+    // TF modules never enter the ordinary address lookup table. Reusing one
+    // private table slot bounds table growth even when code is self-modifying.
+    private stepSlot?: number;
+    private stepFaultGeneration = 0;
+    private readonly stepCache = new Map<string, { run: WasmFn; suppress: boolean }>();
     onPreempt?: WwtMachine["onPreempt"];
     onMmio?: WwtMachine["onMmio"];
     onMiss = (cpu: number, address: number): number => this.translateAt(cpu, address >>> 0);
@@ -306,6 +311,7 @@ export class BottleShipMachine implements WwtMachine {
             memory: this.memory, table: this.table, lookup_l1: this.lookupL1,
             thunk_base: 0, thunk_size: 0, miss: (cpu: number, address: number) => this.onMiss(cpu >>> 0, address),
             host_call: () => { throw new Error("WWT host call outside BottleShip thunk dispatch"); },
+            single_step: (cpu: number, address: number) => this.singleStep(cpu >>> 0, address >>> 0),
         }});
         this.table.set(0, kernel.exports.miss_entry as WasmFn);
         this.table.set(1, kernel.exports.resume as WasmFn);
@@ -1560,7 +1566,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number, functionRegion = false,
-        replaceEntry?: number): WwtModule & { entries: number } {
+        replaceEntry?: number, singleStep = false): WwtModule & { entries: number } {
         if (this.guestOffset && !WebAssembly.Module.imports(module).some(entry =>
             entry.module === "env" && entry.name === "guest_offset" && entry.kind === "global")) {
             throw new Error(`WWT module ${name} does not support relocated guest RAM`);
@@ -1611,14 +1617,16 @@ export class BottleShipMachine implements WwtMachine {
             }
             sourcePages = pages;
         }
-        const demandSource = !fullImage && this.abi.fault.SMC_CHECK !== undefined
+        const demandSource = !singleStep && !fullImage && this.abi.fault.SMC_CHECK !== undefined
             ? this.readDemandSource(module, map.subarray(1), name) : undefined;
         const functionUnits = functionRegion ? this.functionUnits : undefined;
         if (functionRegion && (!functionUnits || map[0] !== 1 || !demandSource?.size ||
             !WebAssembly.Module.exports(module).some(entry => entry.name === "function_unit" && entry.kind === "function"))) {
             throw new Error(`Invalid WWT function unit in ${name}`);
         }
-        const base = this.wallClock || this.guestOffset ? this.reserveTableSlots(map[0]) : this.table.grow(map[0]);
+        const base = singleStep ? (this.stepSlot ??= this.wallClock || this.guestOffset
+            ? this.reserveTableSlots(1) : this.table.grow(1))
+            : this.wallClock || this.guestOffset ? this.reserveTableSlots(map[0]) : this.table.grow(map[0]);
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
             ...(functionUnits && { function_units: functionUnits }),
@@ -1627,7 +1635,10 @@ export class BottleShipMachine implements WwtMachine {
             guest_offset: this.guestOffset,
             ...(this.lookupEpoch && { lookup_epoch: this.lookupEpoch }),
             ...(this.unitIndirectTarget && { unit_indirect_target: this.unitIndirectTarget }),
-            fault: this.faultImport(),
+            fault: singleStep ? (cpu: number, code: number, pc: number, info: number) => {
+                if ((code >>> 0) !== this.abi.fault.SMC_CHECK) this.stepFaultGeneration++;
+                return this.resumeFault(cpu >>> 0, code, pc, info);
+            } : this.faultImport(),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu >>> 0, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
             ...this.stagedHelpers,
@@ -1640,7 +1651,7 @@ export class BottleShipMachine implements WwtMachine {
         this.evalFlags ??= instance.exports.eflags as WasmFn;
         const traps = this.abi.traps_section && WebAssembly.Module.customSections(module, this.abi.traps_section)[0];
         if (traps) this.traps?.register(map.subarray(1), traps);
-        for (let i = 1; i < map.length; i++) {
+        for (let i = 1; !singleStep && i < map.length; i++) {
             if (!keepExisting || map[i] === replaceEntry || !this.lookup(map[i])) this.installEntry(map[i], base + i - 1);
         }
         if (demandSource?.size && map[0]) {
@@ -1662,6 +1673,32 @@ export class BottleShipMachine implements WwtMachine {
             }
         }
         return {instance, entries: map[0]};
+    }
+
+    private singleStep(cpu: number, address: number): number {
+        if (this.canExecute && !this.canExecute(address)) {
+            return this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION, address, address);
+        }
+        const bytes = this.guestBytes.subarray(address, Math.min(address + 15,
+            this.codeEnd?.(address) ?? this.guestLimit, this.guestLimit));
+        const key = `${address}:${Array.from(bytes).join(",")}:${this.guestMmio}`;
+        let step = this.stepCache.get(key);
+        if (!step) {
+            const wasm = this.compiler.translateStep(bytes, address, this.guestLimit, this.guestMmio, !!this.guestOffset);
+            const module = new WebAssembly.Module(wasm);
+            this.installCompiledModule(module, "single-step", undefined, undefined,
+                false, undefined, false, undefined, true);
+            const [info] = WebAssembly.Module.customSections(module, "wwt.step");
+            step = { run: this.table.get(this.stepSlot!) as WasmFn, suppress: !!info && !!new Uint8Array(info)[0] };
+            if (this.stepCache.size >= 256) this.stepCache.delete(this.stepCache.keys().next().value!);
+            this.stepCache.set(key, step);
+        }
+        const faults = this.stepFaultGeneration;
+        const next = step.run(cpu) >>> 0;
+        // A faulting instruction did not retire, so its original exception wins.
+        if (faults !== this.stepFaultGeneration || next === this.yieldAddress || next === this.stopAddress || step.suppress) return next;
+        this.words[(cpu + this.abi.cpu.EIP) >>> 2] = next;
+        return this.resumeFault(cpu, this.abi.fault.SINGLE_STEP, next, 0);
     }
 
     private faultImport(): (cpu: number, code: number, pc: number, info: number) => number {

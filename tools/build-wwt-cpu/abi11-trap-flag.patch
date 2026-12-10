@@ -1,0 +1,193 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 51bf415..a895049 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -262,3 +262,18 @@ pub extern "C" fn wwt_x87_eval(op: u32, cw: u32, a_lo: u64, a_hi: u32, b_lo: u64
+ pub extern "C" fn wwt_x87_result() -> u32 {
+     unsafe { x87_result() }
+ }
++
++/// Compile a single x86 instruction for TF execution. It never follows a
++/// CALL/JMP into another instruction; faults retain their normal priority.
++/// # Safety
++/// `code` must contain `code_len` readable bytes (at most 15 are decoded).
++#[no_mangle]
++pub unsafe extern "C" fn wwt_translate_step(
++    code: *const u8, code_len: usize, base: u64, flags: u32,
++) -> *mut u8 {
++    let bytes = std::slice::from_raw_parts(code, code_len.min(15));
++    let mut cfg = apply_flags(wwt::Config::fast(), flags & !FLAG_MEM_TRAPS);
++    cfg.codegen.guest_limit = guest_limit(flags);
++    cfg.lift.single_step = true;
++    result(wwt::translate::translate_step(bytes, base, &cfg))
++}
+diff --git a/crates/wwt/src/kernel.rs b/crates/wwt/src/kernel.rs
+index 65511f1..c90e0e5 100644
+--- a/crates/wwt/src/kernel.rs
++++ b/crates/wwt/src/kernel.rs
+@@ -133,6 +133,7 @@ pub fn kernel_wat_for(mem64: bool) -> String {
+   (import "env" "lookup_l1" (global $l1 i32))
+   (import "env" "thunk_base" (global $tb i32))
+   (import "env" "thunk_size" (global $ts i32))
++  (import "env" "single_step" (func $single_step (param i32 i32) (result i32)))
+   ;; Runs a host (JavaScript) implementation of a Windows API function.
+   (import "env" "host_call" (func $host_call (param i32 i32) (result i32)))
+   ;; Translates code at an address with no translation; returns its table
+@@ -171,11 +172,14 @@ pub fn kernel_wat_for(mem64: bool) -> String {
+         (then (return (local.get $eip))))
+       (i32.store offset={eip} (local.get $cpu) (local.get $eip))
+       (local.set $eip
+-        (call_indirect (type $fn) (local.get $cpu) (call $lookup (local.get $eip))))
++        (if (result i32) (i32.and (i32.load offset={eflags_sys} (local.get $cpu)) (i32.const 256))
++          (then (call $single_step (local.get $cpu) (local.get $eip)))
++          (else (call_indirect (type $fn) (local.get $cpu) (call $lookup (local.get $eip))))))
+       (br $next))
+     unreachable)
+ )"#,
+         eip = cpu::EIP,
++        eflags_sys = cpu::EFLAGS_SYS,
+         stop = addr::STOP as i32,
+         yield_ = addr::YIELD as i32,
+     )
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index f0392ca..1674aa0 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -77,6 +77,8 @@ fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
+ 
+ #[derive(Debug, Clone)]
+ pub struct LiftConfig {
++    /// Execute only one architectural instruction (one REP iteration).
++    pub single_step: bool,
+     /// Emit null-region/guest-limit checks on accesses the translator cannot
+     /// prove valid.
+     pub mem_checks: bool,
+@@ -110,6 +112,7 @@ pub struct LiftConfig {
+ impl Default for LiftConfig {
+     fn default() -> Self {
+         LiftConfig {
++            single_step: false,
+             mem_checks: true,
+             smc_checks: true,
+             smc_deopt: false,
+@@ -1199,6 +1202,12 @@ impl<'a> Lifter<'a> {
+     /// A block that continues at `addr`: the function's own block when the
+     /// address belongs to it, otherwise a block that leaves the function.
+     fn target_block(&mut self, addr: u64) -> BlockId {
++        if self.cfg.single_step {
++            let b = self.f.new_block(addr);
++            let target = self.ac(addr);
++            self.f.blocks[b as usize].term = Term::Ret(target);
++            return b;
++        }
+         if let Some(b) = self.block_for(addr) {
+             return b;
+         }
+@@ -1325,6 +1334,11 @@ impl<'a> Lifter<'a> {
+             if !self.lift_inst(i) {
+                 return;
+             }
++            if self.cfg.single_step {
++                let next = self.ac(self.next);
++                self.terminate(Term::Ret(next));
++                return;
++            }
+             if self.smc_deopt() {
+                 let writes = |inst: &Inst| match inst.op {
+                     Op::Store { mem, .. } | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
+@@ -1587,6 +1601,11 @@ impl<'a> Lifter<'a> {
+                 } else {
+                     self.set_full_eflags(v);
+                 }
++                // POPF samples TF before the instruction. A newly set TF takes
++                // effect on the following instruction, through the dispatcher.
++                let next = self.ac(self.next);
++                self.terminate(Term::Ret(next));
++                return false;
+             }
+             M::Lahf => {
+                 let e = self.eflags();
+@@ -3495,7 +3514,7 @@ impl<'a> Lifter<'a> {
+         } else {
+             self.is_zero(ECX)
+         };
+-        if !is_cmp
++        if !self.cfg.single_step && !is_cmp
+             && !a32
+             && matches!(
+                 m,
+@@ -3590,6 +3609,17 @@ impl<'a> Lifter<'a> {
+             self.aopi(BinOp::I32Sub, ECX, 1)
+         };
+         self.set_gpr(ECX, n);
++        if self.cfg.single_step {
++            let nz = self.aopi(BinOp::I32Ne, n, 0);
++            let again = if is_cmp {
++                let zc = self.cond(if repne { Cc::NE } else { Cc::E });
++                self.bin(BinOp::I32And, nz, zc)
++            } else { nz };
++            let repeat = self.target_block(self.eip);
++            self.terminate(Term::Branch { cond: again, t: repeat, f: done });
++            self.switch_to(done);
++            return true;
++        }
+         if is_cmp {
+             // Continue while ecx != 0 and ZF matches the prefix.
+             let nz = self.aopi(BinOp::I32Ne, n, 0);
+@@ -3742,6 +3772,10 @@ impl<'a> Lifter<'a> {
+                         (self.read_reg(r), self.loaded_from[idx])
+                     }
+                 };
++                if self.cfg.single_step {
++                    self.terminate(Term::Ret(target));
++                    return false;
++                }
+                 match (self.disc.jump_tables.get(&self.eip), from_addr) {
+                     (Some(jt), Some(addr)) => {
+                         let jt = jt.clone();
+@@ -3793,6 +3827,11 @@ impl<'a> Lifter<'a> {
+                     self.terminate(Term::Jump(b));
+                     return false;
+                 }
++                if self.cfg.single_step {
++                    let target = self.ac(t);
++                    self.terminate(Term::Ret(target));
++                    return false;
++                }
+                 let cont = self.target_block(ret);
+                 self.terminate(Term::Call {
+                     target: CallTarget::Direct(t),
+@@ -3809,6 +3848,10 @@ impl<'a> Lifter<'a> {
+                 if self.smc_deopt() {
+                     self.effect(Op::SmcBarrier(target));
+                 }
++                if self.cfg.single_step {
++                    self.terminate(Term::Ret(target));
++                    return false;
++                }
+                 let cont = self.target_block(ret);
+                 self.terminate(Term::Call {
+                     target: CallTarget::Indirect(target),
+diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
+index 4d1d171..140e85d 100644
+--- a/crates/wwt/src/translate.rs
++++ b/crates/wwt/src/translate.rs
+@@ -1139,3 +1139,18 @@ fn looks_like_c_string(src: &dyn CodeSource, va: u64) -> bool {
+     }
+     false
+ }
++
++/// Translate exactly one architectural instruction for the TF slow path.
++pub fn translate_step(code: &[u8], base: u64, cfg: &Config) -> Vec<u8> {
++    let mut decoder = iced_x86::Decoder::with_ip(32, code, base, iced_x86::DecoderOptions::NONE);
++    let instruction = decoder.decode();
++    let len = instruction.len();
++    if len == 0 { return vec![]; }
++    let (function, _) = translate_snippet(&code[..len], base, cfg);
++    let mut wasm = build_module(&[function], cfg);
++    // MOV/POP SS suppress the debug trap until the following instruction.
++    let suppress = matches!(instruction.mnemonic(), iced_x86::Mnemonic::Mov | iced_x86::Mnemonic::Pop)
++        && instruction.op0_register() == iced_x86::Register::SS;
++    wasm.extend_from_slice(&[0, 10, 8, b'w', b'w', b't', b'.', b's', b't', b'e', b'p', suppress as u8]);
++    wasm
++}

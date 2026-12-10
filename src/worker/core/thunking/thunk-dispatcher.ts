@@ -354,15 +354,16 @@ const SPIN_LOOP_ADDR_DEFAULT = 0x01F80000;
 
 /** NT status each recoverable CPU vector is delivered to the guest's SEH as. */
 const EXCEPTION_CODE_FOR_VECTOR: Record<number, number> = {
+    0x01: 0x80000004,   // #DB  → EXCEPTION_SINGLE_STEP
     0x03: 0x80000003,   // #BP  → EXCEPTION_BREAKPOINT
     0x04: 0xC0000095,   // #OF  → EXCEPTION_INT_OVERFLOW
     0x05: 0xC000008C,   // #BR  → EXCEPTION_ARRAY_BOUNDS_EXCEEDED
     0x06: 0xC000001D,   // #UD  → EXCEPTION_ILLEGAL_INSTRUCTION
     0x0D: 0xC0000005,   // #GP  → EXCEPTION_ACCESS_VIOLATION (user-mode #GP)
 };
-const VECTOR_NAME: Record<number, string> = { 0x00: '#DE', 0x03: '#BP', 0x04: '#OF', 0x05: '#BR', 0x06: '#UD', 0x0D: '#GP' };
+const VECTOR_NAME: Record<number, string> = { 0x00: '#DE', 0x01: '#DB', 0x03: '#BP', 0x04: '#OF', 0x05: '#BR', 0x06: '#UD', 0x0D: '#GP' };
 const VECTOR_DESCRIPTION: Record<number, string> = {
-    0x00: 'divide error', 0x03: 'breakpoint', 0x04: 'integer overflow', 0x05: 'bound range exceeded',
+    0x00: 'divide error', 0x01: 'single step', 0x03: 'breakpoint', 0x04: 'integer overflow', 0x05: 'bound range exceeded',
     0x06: 'illegal instruction', 0x0D: 'general protection',
 };
 
@@ -8119,7 +8120,11 @@ export class ThunkDispatcher {
             view.setUint32(ctxBase + i, 0, true);
         }
         view.setUint32(ctxBase + 0, 0x10007, true);           // ContextFlags
-        this._snapshotSehControlContext(cpu, view, ctxBase, view.getUint32(esp + 20, true));
+        const savedFlags = view.getUint32(esp + 20, true);
+        // Windows delivers a single-step event with TF cleared in CONTEXT,
+        // allowing ContinueExecution to run until the handler requests another step.
+        this._snapshotSehControlContext(cpu, view, ctxBase,
+            exceptionCode === 0x80000004 ? savedFlags & ~0x100 : savedFlags);
         view.setUint32(ctxBase + 0x9C, regs[7], true);        // EDI
         view.setUint32(ctxBase + 0xA0, regs[6], true);        // ESI
         view.setUint32(ctxBase + 0xA4, regs[3], true);        // EBX

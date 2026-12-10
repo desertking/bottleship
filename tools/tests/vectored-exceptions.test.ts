@@ -256,3 +256,16 @@ describe('process vectored exception handlers', () => {
         expect(Array.from(f.mem.slice(at + 37, at + 39))).toEqual([0xef, 0xc3]);
     });
 });
+
+it('a hardware single-step exposes the following EIP and cleared TF in its Win32 CONTEXT', () => {
+    const f = fixture(); f.r.add(0, 0x19000);
+    f.v.setUint32(f.esp + 12, 0x14001, true);
+    f.v.setUint32(f.esp + 20, 0x302, true);
+    expect(f.d._setupSehDispatchStub(f.cpu, 0x14001, 0x14001, false,
+        f.esp, 1, 0, f.v, f.teb, 0xffffffff, 0x80000004)).toBe(true);
+    const s = f.context().scratchAddr;
+    expect(f.v.getUint32(s + L.EXCEPTION_RECORD, true)).toBe(0x80000004);
+    expect(f.v.getUint32(s + L.CONTEXT + 0xb8, true)).toBe(0x14001);
+    expect(f.v.getUint32(s + L.CONTEXT + 0xc0, true)).toBe(0x202);
+    expect(f.v.getUint32(s + L.CONTEXT + 0xb0, true)).toBe(1);
+});

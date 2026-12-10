@@ -16,6 +16,7 @@ const PF_HANDLER_START = BOOT_HANDLERS_START + 3 * BOOT_HANDLER_SIZE;
  * own progress markers — so these carry a 0x01xx prefix rather than the bare vector number.
  */
 export const TRAP_MARKER = {
+    db: 0xdead0101,   // vector 1, single-step
     bp: 0xdead0103,   // vector 3, INT 3
     of: 0xdead0104,   // vector 4, INTO
     br: 0xdead0105,   // vector 5, BOUND
@@ -34,6 +35,7 @@ export function restoreBootExceptionHandler(memory: Uint8Array): void {
 
 /** Vector each trap marker came from, for the dispatcher's NT-status mapping. */
 export const TRAP_MARKER_VECTOR: Record<number, number> = {
+    [TRAP_MARKER.db & 0xffff]: 1,
     [TRAP_MARKER.bp & 0xffff]: 3,
     [TRAP_MARKER.of & 0xffff]: 4,
     [TRAP_MARKER.br & 0xffff]: 5,
@@ -239,12 +241,13 @@ export function createBootloader(
     const hBpOff = hDeOff + handlerSize;    // #BP (INT 3) - recoverable
     const hOfOff = hBpOff + handlerSize;    // #OF (INTO)  - recoverable
     const hBrOff = hOfOff + handlerSize;    // #BR (BOUND) - recoverable
+    const hDbOff = hBrOff + handlerSize;    // #DB (single-step) - recoverable
 
     const totalSize = 512 + 32 + IDT_SIZE + 1024;
     const finalBuffer = new Uint8Array(totalSize);
 
     if (code.length > 510) throw new Error(`Bootloader code is ${code.length} bytes; it must end before the boot signature`);
-    const dllTableOff = hBrOff + handlerSize;
+    const dllTableOff = hDbOff + handlerSize;
     const externalDllTable = protectedModeDllTableAddress === undefined ? undefined : new Uint8Array((dllInits.length + 1) * 8);
     if (!externalDllTable && dllTableOff + (dllInits.length + 1) * 8 > totalSize) {
         throw new Error(`Bootloader: ${dllInits.length} DllMain entries overflow the boot image`);
@@ -294,6 +297,7 @@ export function createBootloader(
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.bp, true), hBpOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.of, true), hOfOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.br, true), hBrOff);
+    finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.db, true), hDbOff);
 
     // Create and write IDT
     const idtBytes = createIDTBytes({
@@ -307,6 +311,7 @@ export function createBootloader(
         bp: loadAddress + hBpOff,
         of: loadAddress + hOfOff,
         br: loadAddress + hBrOff,
+        db: loadAddress + hDbOff,
     });
     finalBuffer.set(idtBytes, 512 + 32);
 
@@ -471,6 +476,7 @@ function createIDTBytes(addrs: {
     bp: number;
     of: number;
     br: number;
+    db: number;
 }): Uint8Array {
     const idt = new Uint8Array(256 * 8);
     const view = new DataView(idt.buffer);
@@ -480,6 +486,7 @@ function createIDTBytes(addrs: {
     }
 
     setIDTEntry(view, 0, addrs.de);     // #DE - Division Error (recoverable)
+    setIDTEntry(view, 1, addrs.db);     // #DB - Single step (recoverable)
     setIDTEntry(view, 3, addrs.bp);     // #BP - INT 3 (recoverable)
     setIDTEntry(view, 4, addrs.of);     // #OF - INTO (recoverable)
     setIDTEntry(view, 5, addrs.br);     // #BR - BOUND (recoverable)
