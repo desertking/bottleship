@@ -1,12 +1,12 @@
-import { VERT_FLOATS, type OpenGLContext, type GLVertexArena } from "./context";
+import { VERT_FLOATS, textureStackForUnit, type OpenGLContext, type GLVertexArena } from "./context";
 
 /** Capture only the missing R components; S/T retain the unchanged 18-float layout. */
 export function captureCubeDirection(ctx: OpenGLContext, vertex: number): void {
     if (!ctx.textureUnits.some(unit => unit.enabledCube)) return;
-    setImmediateCubeDirection(ctx, vertex, ctx.currentTexCoord[0][2], ctx.currentTexCoord[1][2]);
+    setImmediateCubeDirection(ctx, vertex, ctx.currentTexCoord[0][2], ctx.currentTexCoord[1][2], ctx.currentTexCoord[0][3], ctx.currentTexCoord[1][3]);
 }
 
-export function setImmediateCubeDirection(ctx: OpenGLContext, vertex: number, r0: number, r1: number): void {
+export function setImmediateCubeDirection(ctx: OpenGLContext, vertex: number, r0: number, r1: number, q0 = 1, q1 = 1): void {
     let data = ctx.immediateCubeDirections;
     const needed = (vertex + 1) * 2;
     if (!data || data.length < needed) {
@@ -16,11 +16,20 @@ export function setImmediateCubeDirection(ctx: OpenGLContext, vertex: number, r0
     }
     data[vertex * 2] = r0;
     data[vertex * 2 + 1] = r1;
+    if (q0 !== 1 || q1 !== 1 || ctx.immediateCubeQ) {
+        let q = ctx.immediateCubeQ;
+        if (!q || q.length < needed) {
+            const next = new Float32Array(Math.max(needed, q ? q.length * 2 : 256)).fill(1);
+            if (q) next.set(q);
+            ctx.immediateCubeQ = q = next;
+        }
+        q[vertex * 2] = q0; q[vertex * 2 + 1] = q1;
+    }
 }
 
 /** Same primitive ordering as assembleFlatVerts; this pass exists only for cubes. */
 export function appendCubeDirections(arena: GLVertexArena, source: Float32Array, count: number,
-    mode: number, floatOffset: number, indexedQuads = false): void {
+    mode: number, floatOffset: number, indexedQuads = false, sourceQ: Float32Array | null = null): void {
     const indices: number[] = [];
     if (indexedQuads) for (let i = 0; i < count; i++) indices.push(i);
     else if (mode === 4) for (let i = 0; i + 2 < count; i += 3) indices.push(i, i + 1, i + 2);
@@ -36,8 +45,41 @@ export function appendCubeDirections(arena: GLVertexArena, source: Float32Array,
         if (data) next.set(data);
         arena.cubeDirections = data = next;
     }
+    let q = arena.cubeQ;
+    if (sourceQ || q) {
+        if (!q || q.length < needed) {
+            const next = new Float32Array(Math.max(needed, q ? q.length * 2 : 256)).fill(1);
+            if (q) next.set(q);
+            arena.cubeQ = q = next;
+        }
+    }
     for (let i = 0; i < indices.length; i++) {
         data[offset + i * 2] = source[indices[i] * 2];
         data[offset + i * 2 + 1] = source[indices[i] * 2 + 1];
+        if (q) {
+            q[offset + i * 2] = sourceQ?.[indices[i] * 2] ?? 1;
+            q[offset + i * 2 + 1] = sourceQ?.[indices[i] * 2 + 1] ?? 1;
+        }
+    }
+}
+
+
+/** Bake the active unit's homogeneous texture transform after TexGen, before the
+ * optional R sideband crosses the renderer boundary. Q need not reach cube sampling:
+ * scaling all three resulting direction components by Q cannot change the face. */
+export function applyCubeTextureMatrices(ctx: OpenGLContext, offset: number, count: number): void {
+    const arena = ctx.vertArena, directions = arena.cubeDirections;
+    if (!directions) return;
+    for (let unit = 0; unit < 2; unit++) {
+        if (!ctx.textureUnits[unit].enabledCube) continue;
+        const stack = textureStackForUnit(ctx, unit), m = stack.stack[stack.top];
+        for (let vertex = 0; vertex < count; vertex++) {
+            const base = offset + vertex * VERT_FLOATS, at = base / VERT_FLOATS * 2 + unit;
+            const st = base + 11 + unit * 2;
+            const s = arena.data[st], t = arena.data[st + 1], r = directions[at], q = arena.cubeQ?.[at] ?? 1;
+            arena.data[st] = m[0] * s + m[4] * t + m[8] * r + m[12] * q;
+            arena.data[st + 1] = m[1] * s + m[5] * t + m[9] * r + m[13] * q;
+            directions[at] = m[2] * s + m[6] * t + m[10] * r + m[14] * q;
+        }
     }
 }

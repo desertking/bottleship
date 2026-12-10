@@ -302,6 +302,7 @@ export class GLVertexArena {
     data: Float32Array;
     /** Optional two R coordinates per vertex; absent in the existing 2D format. */
     cubeDirections: Float32Array | null = null;
+    cubeQ: Float32Array | null = null;
     /** Write cursor, in floats. */
     used = 0;
 
@@ -324,6 +325,7 @@ export class GLVertexArena {
     reset(): void {
         this.used = 0;
         this.cubeDirections = null;
+        this.cubeQ = null;
     }
 
     restore(data: Float32Array): void {
@@ -371,6 +373,8 @@ export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 export interface GLTextureUnit {
     enabled2d: boolean;
     enabledCube?: boolean;
+    /** Unit zero retains the legacy context.textureStack; other units allocate lazily. */
+    textureStack: GLMatrixStack | null;
     texGenMask: number;
     texGen: GLTexGenState[];
     boundTexture1d?: number;
@@ -411,7 +415,7 @@ export function boundTextureStorageId(unit: GLTextureUnit, target = 0x0DE1): num
 
 export function createTextureUnit(): GLTextureUnit {
     return {
-        enabled2d: false, enabledCube: false,
+        enabled2d: false, enabledCube: false, textureStack: null,
         texGenMask: 0,
         texGen: [
             createTexGenState([1, 0, 0, 0]),
@@ -783,6 +787,7 @@ export interface OpenGLContext {
     immediateMode: boolean;
     immediateFlatBuf: Float32Array;
     immediateCubeDirections: Float32Array | null;
+    immediateCubeQ: Float32Array | null;
     immediateFlatCount: number;
     immediatePrimMode: number;
     drawMergeHint: number;
@@ -904,6 +909,11 @@ export interface GLLightState {
     quadraticAttenuation: number;
 }
 
+export function textureStackForUnit(ctx: OpenGLContext, unit = ctx.activeTextureUnit): GLMatrixStack {
+    if (unit === 0) return ctx.textureStack;
+    return ctx.textureUnits[unit].textureStack ??= createMatrixStack(32);
+}
+
 function createMatrixStack(maxDepth: number): GLMatrixStack {
     const initial = new Float32Array(16);
     mat4Identity(initial);
@@ -977,7 +987,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
             switch (this.matrixMode) {
                 case GL_MODELVIEW: return this.modelviewStack;
                 case 0x1701: return this.projectionStack; // GL_PROJECTION
-                case 0x1702: return this.textureStack; // GL_TEXTURE
+                case 0x1702: return textureStackForUnit(this); // GL_TEXTURE
                 default: return this.modelviewStack;
             }
         },
@@ -1076,6 +1086,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         immediateMode: false,
         immediateFlatBuf: new Float32Array(65536 * VERT_FLOATS),
         immediateCubeDirections: null,
+        immediateCubeQ: null,
         immediateFlatCount: 0,
         immediatePrimMode: 0,
         drawMergeHint: -2,

@@ -107,8 +107,8 @@ export function createListPrimitiveCompiler(ctx: OpenGLContext) {
                     hasColor = true;
                     pendingColor = true;
                 } else if (tex) {
-                    const size = tex[1] === "1" && (tex[2] === "f" || tex[2] === "d") ? 2 : Number(tex[1]);
-                    texMasks[unit] |= (1 << size) - 1;
+                    // Every TexCoord form supplies defaults for omitted components.
+                    texMasks[unit] |= 0xf;
                 } else if (multiTex) {
                     const target = (args[0] >>> 0) - GL_TEXTURE0;
                     if (target < 0 || target >= texMasks.length) continue;

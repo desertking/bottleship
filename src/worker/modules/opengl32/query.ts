@@ -1,7 +1,7 @@
 import { cubeImage, isCubeFace, CUBE_TARGET } from "./texture-cube";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
-import { OpenGLContext, boundTextureStorageId } from "./context";
+import { OpenGLContext, boundTextureStorageId, textureStackForUnit } from "./context";
 import {
     GL_NO_ERROR, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_UNITS, GL_MAX_MODELVIEW_STACK_DEPTH,
@@ -165,6 +165,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 break;
             case GL_MAX_TEXTURE_SIZE: case 0x851C: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
             case 0x8514: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTextureCube ?? 0); break;
+            case 0x8513: writeInt(+!!ctx.textureUnits[ctx.activeTextureUnit].enabledCube); break;
             case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
             // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
             // that sizes a stack or a rasteriser tolerance from it gets a value no
@@ -211,7 +212,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_BINDING_2D: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTexture); break;
             case GL_MODELVIEW_STACK_DEPTH: writeInt(ctx.modelviewStack.top + 1); break;
             case GL_PROJECTION_STACK_DEPTH: writeInt(ctx.projectionStack.top + 1); break;
-            case GL_TEXTURE_STACK_DEPTH: writeInt(ctx.textureStack.top + 1); break;
+            case GL_TEXTURE_STACK_DEPTH: writeInt(textureStackForUnit(ctx).top + 1); break;
             case GL_COLOR_WRITEMASK: writeInts([ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0]); break;
             case GL_UNPACK_ALIGNMENT: writeInt(ctx.unpackAlignment); break;
             case GL_PACK_ALIGNMENT: writeInt(ctx.packAlignment); break;
@@ -253,7 +254,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 break;
             case GL_MODELVIEW_MATRIX: writeF32s(ctx.modelviewStack.stack[ctx.modelviewStack.top]); break;
             case GL_PROJECTION_MATRIX: writeF32s(ctx.projectionStack.stack[ctx.projectionStack.top]); break;
-            case GL_TEXTURE_MATRIX: writeF32s(ctx.textureStack.stack[ctx.textureStack.top]); break;
+            case GL_TEXTURE_MATRIX: writeF32s(textureStackForUnit(ctx).stack[textureStackForUnit(ctx).top]); break;
             case GL_DEPTH_RANGE: writeF32s([ctx.depthRangeNear, ctx.depthRangeFar]); break;
             case GL_COLOR_CLEAR_VALUE: writeF32s([ctx.clearR, ctx.clearG, ctx.clearB, ctx.clearA]); break;
             case GL_ALPHA_TEST_REF: writeF32(ctx.alphaRef); break;
@@ -335,8 +336,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glIsEnabled'] = (_ctx, _mem, args): number => {
         const cap = args[0] >>> 0;
-        const enabled = cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q
-            ? isTexGenEnabled(cap) : ctx.enableFlags.has(cap);
+        const enabled = cap === 0x8513 ? !!ctx.textureUnits[ctx.activeTextureUnit].enabledCube
+            : cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q ? isTexGenEnabled(cap) : ctx.enableFlags.has(cap);
         return enabled ? GL_TRUE : GL_FALSE;
     };
 

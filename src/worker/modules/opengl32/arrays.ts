@@ -8,7 +8,7 @@ import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
 import {
-    gatherCubeDirections, guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
+    gatherCubeDirections, gatherCubeQ, guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
     cvaLock, cvaUnlock, VertexSpace, validateClientArrayRange,
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
@@ -96,7 +96,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const base = arenaReserve(ctx, direct);
             const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
             const directions = gatherCubeDirections(ctx, idx, direct, ctx.vertArena.data, base);
-            if (directions) appendCubeDirections(ctx.vertArena, directions, direct, mode, base, true);
+            if (directions) appendCubeDirections(ctx.vertArena, directions, direct, mode, base, true, gatherCubeQ(ctx, idx, direct));
             emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
             return;
         }
@@ -104,7 +104,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const scratch = ensureGatherScratch(count);
         const space = gatherVertices(ctx, idx, count, scratch, 0, !selecting);
         const directions = gatherCubeDirections(ctx, idx, count, scratch, 0);
-        emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP, false, directions);
+        emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP, false, directions, directions ? gatherCubeQ(ctx, idx, count) : null);
     }
 
     exports['glVertexPointer'] = (_c, _m, args): number => {
@@ -180,7 +180,10 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         // The immediate buffer is transformed at glEnd, so object space is mandatory here.
         gatherVertices(ctx, idx, 1, ctx.immediateFlatBuf, base, false);
         const directions = gatherCubeDirections(ctx, idx, 1, ctx.immediateFlatBuf, base);
-        if (directions) setImmediateCubeDirection(ctx, base / VERT_FLOATS, directions[0], directions[1]);
+        if (directions) {
+            const q = gatherCubeQ(ctx, idx, 1);
+            setImmediateCubeDirection(ctx, base / VERT_FLOATS, directions[0], directions[1], q?.[0] ?? 1, q?.[1] ?? 1);
+        }
         ctx.immediateFlatBuf[base+15] = immediateMaterialIndex(ctx);
         return 0;
     };

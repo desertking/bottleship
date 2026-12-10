@@ -22,7 +22,7 @@ import { resetImmediateMaterials } from "./lighting";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateOpenGLTexGen, migrateOpenGLCubeData, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateOpenGLTexGen, migrateOpenGLCubeData, migrateOpenGLCubeMatrix, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 import { GLRingRun } from "./ring-run";
@@ -74,10 +74,11 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 6, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 7, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'ca0bccc7148e42a1', migrate: migrateOpenGLTexGen },
                 5: { schemaHash: 'bb8044ebb5fc4461', migrate: migrateOpenGLCubeData },
+                6: { schemaHash: '0c646ca0c8d420de', migrate: migrateOpenGLCubeMatrix },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
