@@ -1,3 +1,4 @@
+import { snapshotX86DebugContext, restoreX86DebugContext } from "../cpu/x86-debug-context";
 import { ThunkGenerator, ThunkStub } from './thunk-generator';
 import { restartableCheck } from './restartable';
 import { CallbackManager } from './callback-manager';
@@ -6998,6 +6999,7 @@ export class ThunkDispatcher {
      * this OUT never fires � the trampoline is abandoned and game continues.
      */
     private _snapshotSehControlContext(cpu: any, view: DataView, base: number, flags?: number): void {
+        snapshotX86DebugContext(cpu, view, base);
         const control = cpuViews(cpu);
         view.setUint32(base + 0xc0, flags ?? (typeof cpu.get_eflags === 'function'
             ? cpu.get_eflags() : control.flags[0] ?? 0x202), true);
@@ -7129,6 +7131,7 @@ export class ThunkDispatcher {
                 control.flags[0] = flags;
                 control.flagsChanged[0] = 0;
             }
+            restoreX86DebugContext(cpu, view, ctxBase);
             cpu.reg32[7] = view.getUint32(ctxBase + 0x9C, true); // EDI
             cpu.reg32[6] = view.getUint32(ctxBase + 0xA0, true); // ESI
             cpu.reg32[3] = view.getUint32(ctxBase + 0xA4, true); // EBX

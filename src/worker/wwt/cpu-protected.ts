@@ -1,9 +1,11 @@
+import { x86Dr6 } from "../core/cpu/x86-debug-context";
 import type { WwtAbi } from "./cpu-provider";
 
 interface ProtectedCpu {
     mem8: Uint8Array;
     reg32: Int32Array;
     cr: Int32Array;
+    dreg?: Int32Array;
     sreg: Uint16Array;
     segment_offsets: Int32Array;
     segment_limits: Uint32Array;
@@ -338,6 +340,12 @@ export function deliverProtectedFault(cpu: ProtectedCpu, view: DataView, faults:
     const stack = cpu.reg32[4] >>> 0;
     const nextStack = stack - (interrupt.error === undefined ? 12 : 16);
     if (target === 0 || target >= mem.length || nextStack < 0x1000 || stack > mem.length) return false;
+    // SINGLE_STEP covers both TF and ICEBP. Only the producer knows the cause:
+    // machine.singleStep supplies BS even when the retired POPF cleared TF;
+    // ICEBP and other #DB sources must not manufacture a TF cause.
+    if (code === faults.SINGLE_STEP && cpu.dreg) {
+        cpu.dreg[6] = x86Dr6(cpu.dreg[6] | (info & 0xe00f));
+    }
     const oldSelector = cpu.sreg[1];
     if (!updateSegment(cpu, view, 1, selector)) return false;
     view.setUint32(stack - 4, cpu.flags[0], true);

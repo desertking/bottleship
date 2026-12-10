@@ -32,7 +32,7 @@ const u32 = (n: number) => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24 & 2
 
 test("TF traps after one instruction, preserving next EIP and arithmetic flags", async () => {
     const f = await execute([0x40, 0x43, 0xcc]);
-    expect([f.code, f.eip, f.gpr[0], f.gpr[3], f.flags & TF]).toEqual([0x80000004, ENTRY + 1, 1, 0, TF]);
+    expect([f.code, f.eip, f.gpr[0], f.gpr[3], f.flags & TF, f.info]).toEqual([0x80000004, ENTRY + 1, 1, 0, TF, 0x4000]);
 });
 test("without TF both instructions retire before INT3", async () => {
     const f = await execute([0x40, 0x43, 0xcc], undefined, false);
@@ -44,7 +44,7 @@ test("POPF enabling TF traps after the following instruction", async () => {
 });
 test("POPF clearing an already active TF still produces its pending trap", async () => {
     const f = await execute([0x9d, 0x40, 0xcc], v => v.setUint32(STACK, 0x202, true));
-    expect([f.code, f.eip, f.gpr[0], f.flags & TF]).toEqual([0x80000004, ENTRY + 1, 0, 0]);
+    expect([f.code, f.eip, f.gpr[0], f.flags & TF, f.info]).toEqual([0x80000004, ENTRY + 1, 0, 0, 0x4000]);
 });
 test("TF traps at a taken direct branch target before executing it", async () => {
     const f = await execute([0xeb, 0x01, 0x43, 0x40, 0xcc]);
@@ -145,4 +145,9 @@ for (const integer of [false, true]) test(`TF observes the HLE RET before the ca
         core.main_loop();
         expect(captured).toEqual([continuation, 42, 0, STACK + 4]);
     } finally { machine.dispose(); }
+});
+
+test("ICEBP reports a debug trap without inventing a TF single-step cause", async () => {
+    const f = await execute([0xf1, 0xcc], undefined, false);
+    expect([f.code, f.eip, f.info]).toEqual([0x80000004, ENTRY + 1, 0]);
 });
