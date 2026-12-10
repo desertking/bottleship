@@ -29,8 +29,11 @@ describe("saved participant schemas", () => {
     test("every participant has a fixed reference section", () => {
         const ids = [...new Set(PARTICIPANT_IDS)].sort();
         expect(Object.keys(current).sort()).toEqual(ids);
-        expect([...new Set([...baseline.sections.keys(), ...extended.sections.keys()])].sort()).toEqual(ids);
-        expect([...new Set([...Object.keys(baseline.header.key.participants), ...Object.keys(extended.header.key.participants)])].sort()).toEqual(ids);
+        // These reference images predate d3dxof. They must stay loadable without it.
+        const historicalIds = ids.filter(id => id !== 'd3dxof');
+        expect([...new Set([...baseline.sections.keys(), ...extended.sections.keys()])].sort()).toEqual(historicalIds);
+        expect([...new Set([...Object.keys(baseline.header.key.participants), ...Object.keys(extended.header.key.participants)])].sort()).toEqual(historicalIds);
+        expect(registry.all().find(p => p.id === 'd3dxof')!.capture(capture)).toEqual({tables:[],objects:[]});
         expect(legacyCpu).toEqual(legacySchema);
     });
 
