@@ -338,6 +338,11 @@ export class RenderService {
         return this.lastPresenterKind;
     }
 
+    getLastGraphicsPresentMs(): number {
+        const kind = this.lastPresenterKind;
+        return kind && kind !== "gdi" && kind !== "video" ? this.flipLastMs : 0;
+    }
+
     /**
      * Draws in the guest's last present, or null when the active presenter cannot say.
      * Null is "unknown" and must never be read as "few" — a policy that guesses low here

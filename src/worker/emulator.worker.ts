@@ -3026,6 +3026,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         memorySize: ramSize,
         mode: wwtMode,
         warmCompiler: (await peekDeploymentConfig())?.wwtWarmCompiler,
+        lastGraphicsPresentMs: () => System.getInstance().services.render.getLastGraphicsPresentMs(),
         beginPeAot: module => {
           const launchId = peAotLaunchId;
           const attempt = ++peAotAttempt;

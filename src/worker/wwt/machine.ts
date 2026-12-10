@@ -22,6 +22,8 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
 const FOREGROUND_DEMAND_WINDOW = 1024;
+const FRAME_DEMAND_BUDGET_MS = 25;
+const GRAPHICS_PRESENT_MAX_AGE_MS = 1000;
 const RETURN_SCAN_WORDS = 64;
 const MAX_RETURN_PREFETCH = 2;
 const MAX_RETURN_MEMORY = 1 << 14;
@@ -170,6 +172,9 @@ export class BottleShipMachine implements WwtMachine {
         (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
     private readonly splitDemandBudget =
         (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
+    private lastGraphicsPresentMs?: () => number;
+    private budgetFrameMs = 0;
+    private budgetFrameCostMs = 0;
     private aliasDepth = 0;
     private readonly unitAdmission: Uint32Array | undefined;
     private readonly functionUnits: WebAssembly.Table | undefined;
@@ -178,7 +183,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly entriesByPage = new Map<number, Set<number>>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
-        jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0,
+        jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
         functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
@@ -1108,6 +1113,25 @@ export class BottleShipMachine implements WwtMachine {
         }
     }
 
+    setGraphicsPresentClock(lastPresentMs: () => number): void {
+        this.lastGraphicsPresentMs = lastPresentMs;
+    }
+
+    private frameDemandBudgetReached(now: number): boolean {
+        const frameMs = this.lastGraphicsPresentMs?.() ?? 0;
+        if (frameMs === 0 || now - frameMs >= GRAPHICS_PRESENT_MAX_AGE_MS) return false;
+        const stats = this.translationStats;
+        const cost = stats.compilerMs + stats.installMs;
+        if (this.budgetFrameMs !== frameMs) {
+            this.budgetFrameMs = frameMs;
+            this.budgetFrameCostMs = cost;
+            return false;
+        }
+        if (cost - this.budgetFrameCostMs < FRAME_DEMAND_BUDGET_MS) return false;
+        stats.frameBudgetMisses++;
+        return true;
+    }
+
     private translateAt(cpu: number, address: number): number {
         let observedIndirect = false;
         if (this.unitIndirectTarget && this.unitIndirectTarget.value !== 0) {
@@ -1192,10 +1216,14 @@ export class BottleShipMachine implements WwtMachine {
                     this.warmPackage!.stats.errors++;
                 }
             }
+            // After a graphics frame has used its budget, compile the entry it needs
+            // and let the existing split worker build the larger region.
+            const limitRegions = split && (this.splitDemandBudget ||
+                (tryWarm && this.wallClock && !this.warmRecorder && this.frameDemandBudgetReached(start)));
             // An indirect miss already uses the canonical call-site cache.
             // Speculating on its target here adds a second translation even
             // when the target has neither stack slots nor local direct calls.
-            if (tryWarm && !(split && this.splitDemandBudget) &&
+            if (tryWarm && !limitRegions &&
                 this.compiler.supportsFunctionRegions && !observedIndirect) {
                 const region = this.compileFunctionRegion(cpu, address, codeEnd, start, 1);
                 if (region) {
@@ -1205,7 +1233,7 @@ export class BottleShipMachine implements WwtMachine {
             }
             // A bounded split miss uses the short foreground window. Building an
             // optimized call region here would bypass that window and its worker job.
-            if (tryWarm && !(split && this.splitDemandBudget) && this.wallClock &&
+            if (tryWarm && !limitRegions && this.wallClock &&
                 !this.warmRecorder && !this.physx?.stats.active && !this.guestMmio) {
                 const page = address >>> 12;
                 const regionEnd = Math.min(end, (page + 1) * PAGE);

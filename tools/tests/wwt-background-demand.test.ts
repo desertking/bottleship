@@ -2,6 +2,35 @@ import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 
+test("the foreground demand budget applies only to a recent graphics frame", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, 4 << 20);
+    try {
+        let frame = 0;
+        machine.setGraphicsPresentClock(() => frame);
+        const stats = machine.translationStats;
+        stats.compilerMs = 100;
+        expect(machine["frameDemandBudgetReached"](110)).toBe(false);
+
+        frame = 120;
+        expect(machine["frameDemandBudgetReached"](130)).toBe(false);
+        stats.compilerMs += 19;
+        stats.installMs += 5;
+        expect(machine["frameDemandBudgetReached"](154)).toBe(false);
+        stats.installMs++;
+        expect(machine["frameDemandBudgetReached"](155)).toBe(true);
+
+        frame = 200;
+        expect(machine["frameDemandBudgetReached"](210)).toBe(false);
+        stats.compilerMs += 50;
+        expect(machine["frameDemandBudgetReached"](1200)).toBe(false);
+        expect(stats.frameBudgetMisses).toBe(1);
+    } finally {
+        machine.dispose();
+    }
+});
+
 test("a background demand result installs only missing entries and rejects stale guest bytes", async () => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);

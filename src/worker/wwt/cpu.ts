@@ -100,6 +100,7 @@ interface WwtCpuOptions {
     directHypercall?: boolean;
     mode?: WwtMode;
     flatRam?: boolean;
+    lastGraphicsPresentMs?: () => number;
     beginPeAot?: (name: string) => (status: PeAotStatus) => void;
 }
 
@@ -119,6 +120,9 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
     // real RAM limit lets the compiler specialize bounds and lookup-table addresses.
     const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam, options.warmCompiler);
     try {
+        if (machine instanceof BottleShipMachine && options.lastGraphicsPresentMs) {
+            machine.setGraphicsPresentClock(options.lastGraphicsPresentMs);
+        }
         const cpuStateBase = machine.nativeAlloc(PAGE, PAGE);
         const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase);
         const portable = directHypercall ? hypercall.directInteger : undefined;
