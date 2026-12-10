@@ -257,8 +257,41 @@ function computeTexGenCoordFlat(
 /** @transient(normal transform scratch, rebuilt before each TexGen draw) */
 const texGenNormalMatrix = new Float64Array(9);
 
+/** Object-linear coordinates depend only on the unmodified object position.
+ * Check once per draw, then keep eye/normal transforms and mode dispatch out of
+ * the vertex loop. Ignore coordinates whose output stream is unavailable, just
+ * as the general TexGen path does. */
+function applyObjectLinearTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number,
+    cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): boolean {
+    for (let unitIndex = 0; unitIndex < ctx.textureUnits.length; unitIndex++) {
+        const unit = ctx.textureUnits[unitIndex];
+        const mask = unit.texGenMask & (3 | (unit.enabledCube && cubeDirections ? 4 : 0) | (textureQ ? 8 : 0));
+        for (let coord = 0; coord < 4; coord++) {
+            if ((mask & (1 << coord)) && unit.texGen[coord].mode !== GL_OBJECT_LINEAR) return false;
+        }
+    }
+    for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
+        const state = ctx.textureUnits[unit];
+        const mask = state.texGenMask & (3 | (state.enabledCube && cubeDirections ? 4 : 0) | (textureQ ? 8 : 0));
+        for (let coord = 0; coord < 4; coord++) {
+            if (!(mask & (1 << coord))) continue;
+            const plane = state.texGen[coord].objectPlane;
+            const output = coord === 3 ? textureQ! : coord === 2 ? cubeDirections! : buf;
+            const stride = coord < 2 ? VERT_FLOATS : 2;
+            let destination = coord < 2 ? offset + 11 + 2 * unit + coord : offset / VERT_FLOATS * 2 + unit;
+            for (let i = 0; i < count; i++) {
+                const b = offset + i * VERT_FLOATS;
+                output[destination] = plane[0]*buf[b] + plane[1]*buf[b+1] + plane[2]*buf[b+2] + plane[3]*buf[b+3];
+                destination += stride;
+            }
+        }
+    }
+    return true;
+}
+
 export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): void {
     if (!hasTexGen(ctx)) return;
+    if (applyObjectLinearTexGenFlat(ctx, buf, offset, count, cubeDirections, textureQ)) return;
 
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
     prepareNormalMatrix(mv, texGenNormalMatrix);
