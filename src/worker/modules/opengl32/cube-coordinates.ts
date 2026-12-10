@@ -3,6 +3,10 @@ import { VERT_FLOATS, type OpenGLContext, type GLVertexArena } from "./context";
 /** Capture only the missing R components; S/T retain the unchanged 18-float layout. */
 export function captureCubeDirection(ctx: OpenGLContext, vertex: number): void {
     if (!ctx.textureUnits.some(unit => unit.enabledCube)) return;
+    setImmediateCubeDirection(ctx, vertex, ctx.currentTexCoord[0][2], ctx.currentTexCoord[1][2]);
+}
+
+export function setImmediateCubeDirection(ctx: OpenGLContext, vertex: number, r0: number, r1: number): void {
     let data = ctx.immediateCubeDirections;
     const needed = (vertex + 1) * 2;
     if (!data || data.length < needed) {
@@ -10,8 +14,8 @@ export function captureCubeDirection(ctx: OpenGLContext, vertex: number): void {
         if (data) next.set(data);
         ctx.immediateCubeDirections = data = next;
     }
-    data[vertex * 2] = ctx.currentTexCoord[0][2];
-    data[vertex * 2 + 1] = ctx.currentTexCoord[1][2];
+    data[vertex * 2] = r0;
+    data[vertex * 2 + 1] = r1;
 }
 
 /** Same primitive ordering as assembleFlatVerts; this pass exists only for cubes. */

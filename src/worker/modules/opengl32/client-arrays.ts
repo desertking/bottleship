@@ -821,3 +821,29 @@ function gatherUnit(
         fillConst2(dst, dstBase, count, dstSlot, 0, 0);
     }
 }
+
+
+/** Optional third components for cube draws. Existing CVA S/T storage and ordinary
+ * vertex layout are unchanged; the extra input bytes are read only for cube draws. */
+export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number,
+    dst: Float32Array, dstBase: number): Float32Array | null {
+    if (!ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube) return null;
+    const out = new Float32Array(count * 2), views = guestViews(ctx);
+    for (let unit = 0; unit < 2; unit++) {
+        const arr = ctx.texCoordArrays[unit];
+        const current = ctx.currentTexCoord[unit];
+        const enabled = arr.enabled && arr.pointer !== 0;
+        const step = enabled ? arrayStride(arr, arr.size) : 0;
+        const componentBytes = enabled ? elemSize(arr.type) : 0;
+        for (let i = 0; i < count; i++) {
+            out[i * 2 + unit] = enabled ? (arr.size > 2 ? readComp(views, arr.pointer + idx[i] * step + componentBytes * 2, arr.type) : 0) : current[2];
+            // Disabled texture coordinate arrays use the current coordinate. Keep
+            // this correction confined to the new cube path during its introduction.
+            if (!enabled && ctx.textureUnits[unit].enabledCube) {
+                const base = dstBase + i * VERT_FLOATS + 11 + unit * 2;
+                dst[base] = current[0]; dst[base + 1] = current[1];
+            }
+        }
+    }
+    return out;
+}
