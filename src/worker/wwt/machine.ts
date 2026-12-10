@@ -1218,8 +1218,9 @@ export class BottleShipMachine implements WwtMachine {
             }
             // After a graphics frame has used its budget, compile the entry it needs
             // and let the existing split worker build the larger region.
-            const limitRegions = split && (this.splitDemandBudget ||
-                (tryWarm && this.wallClock && !this.warmRecorder && this.frameDemandBudgetReached(start)));
+            const frameLimited = split && !this.splitDemandBudget && tryWarm && this.wallClock !== undefined &&
+                !this.warmRecorder && this.frameDemandBudgetReached(start);
+            const limitRegions = split && (this.splitDemandBudget || frameLimited);
             // An indirect miss already uses the canonical call-site cache.
             // Speculating on its target here adds a second translation even
             // when the target has neither stack slots nor local direct calls.
@@ -1317,8 +1318,11 @@ export class BottleShipMachine implements WwtMachine {
                     }
                 }
             }
+            // The short module on the critical path is temporary. Save the
+            // optimization passes for the existing background replacement.
+            const foregroundOpt = frameLimited ? 0 : this.regionOpt;
             try {
-                ({ wasm, built, module: compiled } = this.compileDemand(input, address, inputEntries, this.regionOpt));
+                ({ wasm, built, module: compiled } = this.compileDemand(input, address, inputEntries, foregroundOpt));
             } catch (error) {
                 if (foreground) {
                     foreground = false;
@@ -1339,8 +1343,8 @@ export class BottleShipMachine implements WwtMachine {
             this.installCompiledModule(compiled, address.toString(16), undefined, undefined,
                 this.wallClock !== undefined || this.guestOffset !== 0, address);
             if (wasm) {
-                this.hotBlocks?.note(address, input.length, flags, this.regionOpt, inputEntries);
-                this.warmRecorder?.demand(address, input, inputEntries, flags, this.regionOpt, built - start, wasm);
+                this.hotBlocks?.note(address, input.length, flags, foregroundOpt, inputEntries);
+                this.warmRecorder?.demand(address, input, inputEntries, flags, foregroundOpt, built - start, wasm);
             } else {
                 this.translationStats.reusedDemandModules++;
             }
