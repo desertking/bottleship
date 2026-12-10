@@ -367,7 +367,8 @@ export class FilterGraphObject extends BaseComObject {
         const song = this.midiSource && parseSmfSong(this.midiSource);
         const wave = song && await renderMidiWave(song);
         if (!wave) throw new Error("quartz: the saved MIDI source could not be rendered");
-        this.audioBytes = wave;
+        this.audioBytes = wave.bytes;
+        this.audioSampleRate = wave.sampleRate;
         if (this.state === FilterState.RUNNING) this.startAudioPlayback();
     }
 
