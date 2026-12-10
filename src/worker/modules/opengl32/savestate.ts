@@ -616,6 +616,21 @@ export function migrateOpenGLTexGen(saved: SaveValue): SaveValue {
     return { ...state, context } as unknown as SaveValue;
 }
 
+/** Version 5 had one texture binding per unit and no cube-coordinate payload.
+ * Preserve every pixel and queued 18-float vertex byte; only add default metadata. */
+export function migrateOpenGLCubeData(saved: SaveValue): SaveValue {
+    const state = saved as unknown as OpenGLSavedState;
+    const context: Record<string, SaveValue> = { ...state.context, immediateCubeDirections: null };
+    context.textureUnits = (state.context.textureUnits as Array<Record<string, SaveValue>>).map(unit => ({
+        ...unit, boundTexture1d: 0, boundTexture3d: 0, boundTextureCube: 0, enabledCube: false,
+    }));
+    context.textures = (state.context.textures as SaveValue[][]).map(([id, value]) => {
+        const texture = value as Record<string, SaveValue>;
+        return [id!, { ...texture, target: texture.target ?? ((texture.width as number) > 0 ? 0x0DE1 : 0), cubeImages: null }];
+    });
+    return { ...state, context } as unknown as SaveValue;
+}
+
 export function restoreOpenGL(
     ctx: OpenGLContext, wgl: WglState, state: OpenGLSavedState, blob: RestoreContext["blob"], debt: OpenGLRestoreDebt,
 ): void {
