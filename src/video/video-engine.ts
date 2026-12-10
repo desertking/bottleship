@@ -262,9 +262,10 @@ export class VideoEngine {
         return this.sessions.size + this.wcSessions.size;
     }
 
-    unsavedSessionCount(): number {
-        let count = this.wcSessions.size;
-        for (const session of this.sessions.values()) if (!session.bink) count++;
+    unsavedSessionCount(restorable?: ReadonlySet<number>): number {
+        let count = 0;
+        for (const handle of this.wcSessions.keys()) if (!restorable?.has(handle)) count++;
+        for (const [handle, session] of this.sessions) if (!session.bink && !restorable?.has(handle)) count++;
         return count;
     }
 

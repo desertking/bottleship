@@ -89,11 +89,15 @@ interface AviSession {
     diagSamples:  number;
     /** When set, engineHandle is borrowed from the parent file session */
     fileHandle?:  number;
+    sourcePath?: string;
 }
+
+type SavedAviStream = Omit<AviSession, "engineHandle">;
 
 interface AviFileState {
     nextAviHandle: number;
     nextAviFileHandle: number;
+    streams: Array<[number, SavedAviStream]>;
 }
 
 export class Avifil32 implements IModule {
@@ -387,18 +391,64 @@ export class Avifil32 implements IModule {
         }
     }
 
+    savedDormantVideoHandles(): Set<number> {
+        const handles = new Set<number>();
+        for (const stream of this.sessions.values()) {
+            if (stream.sourcePath && !stream.frameOpen && stream.decodedFrame === -1) {
+                handles.add(stream.engineHandle);
+            }
+        }
+        return handles;
+    }
+
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'avifil32', version: 1, order: 79, covers: ['avifil32'],
-            schema: stateKeys<AviFileState>({ nextAviHandle: true, nextAviFileHandle: true }),
-            capture: () => {
-                if (this.sessions.size || this.fileSessions.size) {
-                    throw new CaptureRefusal('avifil32: an AVI file or stream is open');
-                }
-                return { nextAviHandle: this.nextAviHandle, nextAviFileHandle: this.nextAviFileHandle };
+            id: 'avifil32', version: 2, order: 79, covers: ['avifil32'],
+            schema: stateKeys<AviFileState>({ nextAviHandle: true, nextAviFileHandle: true, streams: true }),
+            migrations: {
+                1: { schemaHash: '58def293eb4d153b', migrate: saved => ({ ...(saved as object), streams: [] }) },
             },
-            restore: value => {
+            capture: () => {
+                const dormant = this.savedDormantVideoHandles();
+                if (dormant.size !== this.sessions.size || this.fileSessions.size) {
+                    throw new CaptureRefusal('avifil32: an AVI file or decoder is active');
+                }
+                const streams: AviFileState['streams'] = [];
+                for (const [handle, stream] of this.sessions) {
+                    const { engineHandle: _engineHandle, ...saved } = stream;
+                    streams.push([handle, saved]);
+                }
+                return { nextAviHandle: this.nextAviHandle, nextAviFileHandle: this.nextAviFileHandle, streams };
+            },
+            restore: async value => {
                 const state = value as unknown as AviFileState;
+                const opened = new Map<number, AviSession>();
+                try {
+                    for (const [handle, stream] of state.streams) {
+                        if (!stream.sourcePath || stream.frameOpen || stream.decodedFrame !== -1 ||
+                            stream.fileHandle !== undefined || opened.has(handle)) {
+                            throw new Error('avifil32: invalid saved dormant stream');
+                        }
+                        const bytes = await this.readVfsFile(stream.sourcePath);
+                        if (!bytes) throw new Error(`avifil32: could not reopen ${stream.sourcePath}`);
+                        const engineHandle = await videoEngine.open(bytes);
+                        opened.set(handle, { ...stream, engineHandle });
+                        const info = videoEngine.getInfo(engineHandle);
+                        if (!info || info.width !== stream.width || info.height !== stream.height ||
+                            info.frameCount !== stream.frameCount || this.streamTimingFromFps(info.fps).dwRate !== stream.dwRate) {
+                            throw new Error(`avifil32: saved stream no longer matches ${stream.sourcePath}`);
+                        }
+                    }
+                } catch (error) {
+                    for (const stream of opened.values()) videoEngine.close(stream.engineHandle);
+                    throw error;
+                }
+                for (const stream of this.sessions.values()) {
+                    if (stream.fileHandle === undefined) videoEngine.close(stream.engineHandle);
+                }
+                for (const file of this.fileSessions.values()) videoEngine.close(file.engineHandle);
+                this.fileSessions.clear();
+                this.sessions = opened;
                 this.nextAviHandle = state.nextAviHandle;
                 this.nextAviFileHandle = state.nextAviFileHandle;
             },
@@ -516,6 +566,7 @@ export class Avifil32 implements IModule {
                     info.frameCount,
                     info.fps,
                 );
+                session.sourcePath = vfsPath;
                 this.sessions.set(handle, session);
                 this.writeU32(mem, ppavi, handle);
 

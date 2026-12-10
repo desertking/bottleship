@@ -11,6 +11,7 @@ import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
 import { d3d9SavestateBlocker } from "../../modules/d3d9/savestate";
 import { videoEngine } from "../../../video/video-engine";
+import type { Avifil32 } from "../../modules/avifil32";
 import type { WinMM } from "../../modules/winmm";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
 import { deleteSlot, exportStartImageSlot, lastLoad, listSlots, readSavestateChunk, readStartImageFile, requestLoadOnNextBoot, saveToSlot, startImageFileList, startImageStatus } from "../../savestate/host";
@@ -49,6 +50,11 @@ export function registerSavestateCommands(svc: HarnessService): void {
     svc.register("startImageFile", async (args) => toBase64(await readStartImageFile(String(args[0] ?? ""))));
 }
 
+function unsavedVideos(): number {
+    const avi = System.getInstance().process?.getModule?.('avifil32') as Avifil32 | undefined;
+    return videoEngine.unsavedSessionCount(avi?.savedDormantVideoHandles());
+}
+
 function readiness(): Readiness {
     const system = System.getInstance();
     const dispatcher = system.process?.dispatcher;
@@ -67,7 +73,7 @@ function readiness(): Readiness {
         graphicsCaptureBlocker: d3d9SavestateBlocker,
         pendingOverlayWrites: () => system.fileSystem.pendingOverlayWrites(),
         liveChildProcesses: liveChildProcessCount,
-        videoSessions: () => videoEngine.unsavedSessionCount(),
+        videoSessions: unsavedVideos,
     });
 }
 
@@ -88,7 +94,7 @@ function haltIo(): HaltIo {
 function permanentBlockers(): string[] {
     const out: string[] = [];
     if (liveChildProcessCount() > 0) out.push('a child process is running');
-    if (videoEngine.unsavedSessionCount() > 0) out.push('a video is playing');
+    if (unsavedVideos() > 0) out.push('a video is playing');
     return out;
 }
 
