@@ -163,6 +163,8 @@ export const OPENGL_CONTEXT_FIELDS = {
 } as const satisfies Record<keyof OpenGLContext, FieldPolicy>;
 
 export const GL_TEXTURE_FIELDS = {
+    target: "save",
+    cubeImages: "save",
     id: "save",
     width: "save",
     height: "save",
@@ -177,6 +179,7 @@ export const GL_TEXTURE_FIELDS = {
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
 export const GL_TEXTURE_UNIT_FIELDS = {
+    boundTexture1d: "save", boundTexture3d: "save", boundTextureCube: "save",
     enabled2d: "save",
     texGenMask: "save",
     texGen: "save",
@@ -432,13 +435,22 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
     textureStack: record(GL_MATRIX_STACK_FIELDS),
     lights: listOf(record(GL_LIGHT_FIELDS)),
-    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)) })),
+    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)),
+        boundTexture1d: value => (value as number) ?? 0, boundTexture3d: value => (value as number) ?? 0,
+        boundTextureCube: value => (value as number) ?? 0,
+    })),
     vertexArray: record(GL_ARRAY_POINTER_FIELDS),
     normalArray: record(GL_ARRAY_POINTER_FIELDS),
     colorArray: record(GL_ARRAY_POINTER_FIELDS),
     texCoordArrays: listOf(record(GL_ARRAY_POINTER_FIELDS)),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
-    textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels })),
+    textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels, target: value => (value as number) ?? 0, cubeImages: (value, _where, io) => {
+        if (!value) return null;
+        return Object.fromEntries(Object.entries(value).map(([key, image]) => {
+            const face = image as import("./context").GLCubeImage;
+            return [key, { ...face, data: io.blob(face.data.slice()) }];
+        })) as SaveValue;
+    } })),
     displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
 };
 
@@ -534,6 +546,12 @@ function restoreMap(saved: SaveValue, value: (v: SaveValue) => unknown): Map<unk
 function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextureObject {
     const s = saved as Record<string, SaveValue>;
     return {
+        target: (s.target as number) || undefined,
+        cubeImages: s.cubeImages ? Object.fromEntries(Object.entries(s.cubeImages as Record<string, SaveValue>).map(([key, image]) => {
+            const face = image as Record<string, SaveValue>;
+            return [key, { width: face.width as number, height: face.height as number, border: face.border as number,
+                internalFormat: face.internalFormat as number, data: decodePixels(face.data!, blob)! }];
+        })) : undefined,
         id: s.id as number,
         width: s.width as number,
         height: s.height as number,
