@@ -474,3 +474,10 @@ describe('start image packs', () => {
         await expect(stageStartImage((await visitor(bad)).io, key, 'ov')).rejects.toThrow('does not match');
     });
 });
+
+it('retains the boot layout before adding d3dxof', async () => {
+    const input={gameId:'g',manifest:{},entries:[],config:{}};
+    const old=await noteBootIdentity({...input,layout:{thunks:[[10,'kernel32:CloseHandle'],[11,'kernel32:Sleep']],modules:['kernel32']}});
+    const current=await noteBootIdentity({...input,layout:{thunks:[[10,'d3dxof:DirectXFileCreate'],[11,'kernel32:CloseHandle'],[12,'kernel32:Sleep']],modules:['d3dxof','kernel32']}});
+    expect(current.legacyLayouts).toContain(old.bootLayout);
+});

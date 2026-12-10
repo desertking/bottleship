@@ -98,6 +98,22 @@ export async function noteBootIdentity(input: {
         }
     };
     await addLegacyLayout(layout, false);
+    // d3dxof was added after the layouts carried by existing start images.
+    // The snapshots retain their own thunk table; keep the prior identity reachable.
+    {
+        let removed = 0;
+        const previous: Array<[number, string]> = [];
+        for (const [id, name] of thunks) {
+            if (name.toLowerCase() === 'd3dxof:directxfilecreate') removed++;
+            else previous.push([id - removed, name]);
+        }
+        const previousModules = modules.filter(name => name.toLowerCase().replace(/\.dll$/, '') !== 'd3dxof');
+        if (removed || previousModules.length !== modules.length) {
+            thunks = previous;
+            modules = previousModules;
+            await addLegacyLayout({ thunks, modules });
+        }
+    }
     // Existing snapshots carry their own thunk table. Walk backwards through
     // releases that added static exports and retain each intermediate layout.
     let legacyMprImports = input.legacyMprImports;
