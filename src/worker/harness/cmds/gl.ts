@@ -28,7 +28,7 @@ import {
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
     CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK, CI_STENCIL_FAIL,
     CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, CF_ALPHA_REF,
-    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING,
+    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING, DF_ELEMENTS_INDEXED,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
 } from "../../modules/opengl32/context";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
@@ -170,6 +170,9 @@ export function registerGlCommands(svc: HarnessService): void {
             const py = (ny: number) => round(cap.drawableH - (vp[1] + (ny + 1) * 0.5 * vpH));
             commands.push({
                 k, cmd: "DRAW", mode: I[i + CI_MODE], verts: n,
+                ...(cap.indices && cap.indexRanges && (I[i + CI_FLAGS] & DF_ELEMENTS_INDEXED) ? {
+                    elementIndices: Array.from(cap.indices.subarray(cap.indexRanges[k * 2], cap.indexRanges[k * 2] + cap.indexRanges[k * 2 + 1])),
+                } : {}),
                 tex0: I[i + CI_TEX_ID0], tex1: I[i + CI_TEX_ID1],
                 env0: decodeTexEnv(I[i + CI_TEXENV0], I[i + CI_COMBINE0_RGB], I[i + CI_COMBINE0_ALPHA], F, f + CF_ENV_COLOR0),
                 env1: decodeTexEnv(I[i + CI_TEXENV1], I[i + CI_COMBINE1_RGB], I[i + CI_COMBINE1_ALPHA], F, f + CF_ENV_COLOR1),

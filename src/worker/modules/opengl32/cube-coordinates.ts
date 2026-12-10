@@ -39,7 +39,7 @@ export function appendCubeDirections(arena: GLVertexArena, source: Float32Array,
     mode: number, floatOffset: number, indexedQuads = false, sourceQ: Float32Array | null = null): void {
     // Triangle-list vertices already have their final order. Avoid constructing
     // and rereading an identity index array for every cube/projective draw.
-    const indices: number[] | null = mode === 4 && !indexedQuads ? null : [];
+    const indices: number[] | null = mode === 4 ? null : [];
     if (indices) {
         if (indexedQuads) for (let i = 0; i < count; i++) indices.push(i);
         else if (mode === 5) for (let i = 0; i + 2 < count; i++) indices.push(i + (i & 1), i + 1 - (i & 1), i + 2);
@@ -48,7 +48,7 @@ export function appendCubeDirections(arena: GLVertexArena, source: Float32Array,
         else if (mode === 8) for (let i = 0; i + 3 < count; i += 2) indices.push(i, i + 1, i + 2, i + 2, i + 1, i + 3);
         else for (let i = 0; i < count; i++) indices.push(i);
     }
-    const outputCount = indices ? indices.length : Math.max(0, count - count % 3);
+    const outputCount = indices ? indices.length : indexedQuads ? count : Math.max(0, count - count % 3);
     const offset = floatOffset / VERT_FLOATS * 2, needed = offset + outputCount * 2;
     let data = arena.cubeDirections;
     if (!data || data.length < needed) {

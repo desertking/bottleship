@@ -88,6 +88,9 @@ export class OpenGLRemoteExecutor {
         const cubeDirections = input.cubeDirections?.slice(0, vertices.length / VERT_FLOATS * 2);
         const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
         if (cubeDirections) transfer.push(cubeDirections.buffer);
+        const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
+        const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
+        if (indices && indexRanges) transfer.push(indices.buffer, indexRanges.buffer);
         const changed: GLTextureObject[] = [], removed: number[] = [];
         for (const id of this.textures.keys()) {
             if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
@@ -111,7 +114,7 @@ export class OpenGLRemoteExecutor {
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, cubeDirections, changed, removed, resetTextures }, transfer).then(raw => {
+            count: commands.count, i32, f32, vertices, cubeDirections, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);

@@ -471,6 +471,11 @@ function encodeStream(ctx: OpenGLContext, io: Io): SaveValue {
         count,
         i32: count > 0 ? io.blob(ownedBytes(ctx.commands.i32.subarray(0, count * CMD_I32))) : null,
         f32: count > 0 ? io.blob(ownedBytes(ctx.commands.f32.subarray(0, count * CMD_F32))) : null,
+        ...(ctx.commands.indexUsed > 0 ? {
+            indexUsed: ctx.commands.indexUsed,
+            indices: io.blob(ownedBytes(ctx.commands.indices.subarray(0, ctx.commands.indexUsed))),
+            indexRanges: io.blob(ownedBytes(ctx.commands.indexRanges.subarray(0, count * 2))),
+        } : {}),
         ...(lightingUsed > 0 ? {
             lightingUsed,
             lighting: io.blob(ownedBytes(lightingData.subarray(0, lightingUsed))),
@@ -679,6 +684,13 @@ export function restoreOpenGL(
                         floats = new Float32Array(bytes.buffer);
                     }
                     ctx.commands.restore(count, new Int32Array(i32.buffer), floats);
+                    if (s.indexUsed !== undefined) {
+                        const used = s.indexUsed as number;
+                        if (!Number.isSafeInteger(used) || used <= 0 || used > 0x10000000) throw new Error("opengl32: invalid saved index extent");
+                        ctx.commands.restoreIndices(
+                            new Uint32Array(copyBytes(blob, s.indices as string, used * 4, "element indices").buffer),
+                            new Int32Array(copyBytes(blob, s.indexRanges as string, count * 8, "element ranges").buffer));
+                    }
                     if (s.lightingUsed !== undefined) {
                         const used = s.lightingUsed as number;
                         if (!Number.isInteger(used) || used <= 0 || used % 4 || used * 4 > MAX_LIGHTING_BYTES) {
