@@ -61,6 +61,32 @@ test("border addressing, float conversion and subimages use each face's format",
     call("glTexImage2D",0x8516,1,0x1907,1,1,0,0x1908,0x1406,0x1000);
     expect([...ctx.textures.get(7)!.cubeImages!["1:1"].data]).toEqual([255,128,0,255]);
 });
+
+test("S3TC internal formats accept ordinary RGBA texels through the uncompressed fallback", () => {
+    const { mem, call } = fixture();
+    call("glBindTexture", 0x8513, 7);
+    call("glBindTexture", 0xde1, 8);
+    mem.set([11, 22, 33, 44], 0x1000);
+    for (const target of [0x8515, 0x8516, 0xde1]) {
+        for (const [requested, actual, alpha] of [[0x83f0, 0x1907, 255], [0x83f3, 0x1908, 44]]) {
+            call("glTexImage2D", target, 0, requested, 1, 1, 0, 0x1908, 0x1401, 0x1000);
+            expect(call("glGetError")).toBe(0);
+            call("glGetTexImage", target, 0, 0x1908, 0x1401, 0x2000);
+            expect([...mem.subarray(0x2000, 0x2004)]).toEqual([11, 22, 33, alpha]);
+            call("glGetTexLevelParameteriv", target, 0, 0x1003, 0x3000);
+            expect(Mem.readUint32(0x3000)).toBe(actual);
+            call("glGetTexLevelParameteriv", target, 0, 0x805f, 0x3000);
+            expect(Mem.readUint32(0x3000)).toBe(actual === 0x1907 ? 0 : 8);
+            call("glGetTexLevelParameteriv", target, 0, 0x86a1, 0x3000);
+            expect(Mem.readUint32(0x3000)).toBe(0);
+            Mem.writeUint32(0x3000, 123);
+            call("glGetTexLevelParameteriv", target, 0, 0x86a0, 0x3000);
+            expect(call("glGetError")).toBe(0x502);
+            expect(Mem.readUint32(0x3000)).toBe(123);
+        }
+    }
+});
+
 test("cube image texels survive capture without aliasing live state and restore",()=>{
     const {ctx,mem,call,image}=fixture();call("glBindTexture",0x8513,7);mem.fill(77,0x1000,0x1040);image();image(0x8516,1,1);
     const blobs=new Map<string,Uint8Array>();let next=0;
