@@ -1,3 +1,4 @@
+import { X86_DR6_SINGLE_STEP } from "../core/cpu/x86-debug-context";
 import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow } from "./translator";
 import { notePeAotLookup, peAotKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
@@ -1703,7 +1704,7 @@ export class BottleShipMachine implements WwtMachine {
         // A faulting instruction did not retire, so its original exception wins.
         if (faults !== this.stepFaultGeneration || next === this.yieldAddress || next === this.stopAddress || step.suppress) return next;
         this.words[(cpu + this.abi.cpu.EIP) >>> 2] = next;
-        return this.resumeFault(cpu, this.abi.fault.SINGLE_STEP, next, 0);
+        return this.resumeFault(cpu, this.abi.fault.SINGLE_STEP, next, X86_DR6_SINGLE_STEP);
     }
 
     private faultImport(): (cpu: number, code: number, pc: number, info: number) => number {
