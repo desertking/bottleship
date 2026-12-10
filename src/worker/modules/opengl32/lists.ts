@@ -1,3 +1,4 @@
+import { needsTextureSideband } from "./cube-coordinates";
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import type { GLDisplayList, GLListCommand, OpenGLContext } from "./context";
 import {
@@ -72,11 +73,15 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
     let replayDepth = 0;
 
     function compileLocal(list: GLDisplayList): ListItem[] | null {
+        // The established prebake has no homogeneous-coordinate stream. Keep
+        // untextured lists eligible, but replay textured four-component input.
+        if (ctx.textureUnits.some(unit => unit.enabled2d) &&
+            list.commands.some(command => /^(glTexCoord4|glMultiTexCoord4)/.test(command.fn))) return null;
         const cached = localItems.get(list);
         if (cached !== undefined) return cached;
         const items: ListItem[] = [];
         const { commands } = list;
-        if (commands.some(command => command.fn === "glEnable" && command.args[0] === 0x8513)) {
+        if (commands.some(command => (command.fn === "glEnable" && (command.args[0] === 0x8513 || command.args[0] === 0xc63)))) {
             localItems.set(list, null);
             return null;
         }
@@ -168,7 +173,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         replayDepth++;
         try {
             const plan = replayDepth === 1 && !ctx.immediateMode && ctx.renderMode !== 0x1c02
-                && !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube ? resolvePlan(list) : null;
+                && !needsTextureSideband(ctx) ? resolvePlan(list) : null;
             for (const item of plan ?? list.commands) {
                 if ("fn" in item) run(item);
                 else emitListPrimitive(ctx, item, run);

@@ -1,8 +1,15 @@
-import { VERT_FLOATS, textureStackForUnit, type OpenGLContext, type GLVertexArena } from "./context";
+import { VERT_FLOATS, textureStackForUnit, type OpenGLContext, type GLVertexArena, DF_PROJECTIVE0, DF_PROJECTIVE1 } from "./context";
+
+/** The optional stream carries cube R or projective 2D Q, selected per draw. */
+export function needsTextureSideband(ctx: OpenGLContext): boolean {
+    return ctx.textureUnits.some((unit, i) => unit.enabledCube || (unit.enabled2d &&
+        (!!(unit.texGenMask & 8) || ctx.currentTexCoord[i][3] !== 1 ||
+            (ctx.texCoordArrays[i].enabled && ctx.texCoordArrays[i].size === 4))));
+}
 
 /** Capture only the missing R components; S/T retain the unchanged 18-float layout. */
 export function captureCubeDirection(ctx: OpenGLContext, vertex: number): void {
-    if (!ctx.textureUnits.some(unit => unit.enabledCube)) return;
+    if (!needsTextureSideband(ctx)) return;
     setImmediateCubeDirection(ctx, vertex, ctx.currentTexCoord[0][2], ctx.currentTexCoord[1][2], ctx.currentTexCoord[0][3], ctx.currentTexCoord[1][3]);
 }
 
@@ -82,4 +89,46 @@ export function applyCubeTextureMatrices(ctx: OpenGLContext, offset: number, cou
             directions[at] = m[2] * s + m[6] * t + m[10] * r + m[14] * q;
         }
     }
+}
+
+/** TexGen Q must be retained until fragment interpolation, never divided at vertices. */
+export function prepareGeneratedQ(ctx: OpenGLContext, offset: number, count: number): void {
+    if (!ctx.textureUnits.some(unit => (unit.enabled2d || unit.enabledCube) && (unit.texGenMask & 8))) return;
+    const arena = ctx.vertArena, needed = (offset / VERT_FLOATS + count) * 2;
+    if (!arena.cubeQ || arena.cubeQ.length < needed) {
+        const next = new Float32Array(Math.max(needed, arena.cubeQ ? arena.cubeQ.length * 2 : 256)).fill(1);
+        if (arena.cubeQ) next.set(arena.cubeQ);
+        arena.cubeQ = next;
+    }
+    // Arena storage is frame-local, but ranges may follow a previous Q-generating draw.
+    for (let unit = 0; unit < 2; unit++) {
+        if (!(ctx.textureUnits[unit].texGenMask & 8)) continue;
+        for (let i = 0; i < count; i++) arena.cubeQ[(offset / VERT_FLOATS + i) * 2 + unit] = 1;
+    }
+}
+
+export function publishProjectiveQ(ctx: OpenGLContext, offset: number, count: number): number {
+    const arena = ctx.vertArena;
+    if (!arena.cubeQ) return 0;
+    let flags = 0;
+    for (let unit = 0; unit < 2; unit++) {
+        if (!ctx.textureUnits[unit].enabled2d || ctx.textureUnits[unit].enabledCube) continue;
+        let projective = false;
+        for (let i = 0; i < count; i++) {
+            if ((arena.cubeQ[(offset / VERT_FLOATS + i) * 2 + unit] ?? 1) !== 1) { projective = true; break; }
+        }
+        if (!projective) continue;
+        const needed = (offset / VERT_FLOATS + count) * 2;
+        if (!arena.cubeDirections || arena.cubeDirections.length < needed) {
+            const next = new Float32Array(Math.max(needed, arena.cubeDirections ? arena.cubeDirections.length * 2 : 256));
+            if (arena.cubeDirections) next.set(arena.cubeDirections);
+            arena.cubeDirections = next;
+        }
+        for (let i = 0; i < count; i++) {
+            const at = (offset / VERT_FLOATS + i) * 2 + unit;
+            arena.cubeDirections[at] = arena.cubeQ[at] ?? 1;
+        }
+        flags |= unit ? DF_PROJECTIVE1 : DF_PROJECTIVE0;
+    }
+    return flags;
 }

@@ -141,6 +141,8 @@ export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;
 export const DF_CUBE0 = 1 << 15;
 export const DF_CUBE1 = 1 << 16;
+export const DF_PROJECTIVE0 = 1 << 17;
+export const DF_PROJECTIVE1 = 1 << 18;
 export const MAX_LIST_MESH_BYTES = 4 * 1024 * 1024;
 
 export const VERT_LIGHT_MATERIAL = VERT_SECONDARY_COLOR;
@@ -300,7 +302,7 @@ export class GLCommandStream {
 /** Growable per-frame vertex store. Draw commands hold (offset, count) into it. */
 export class GLVertexArena {
     data: Float32Array;
-    /** Optional two R coordinates per vertex; absent in the existing 2D format. */
+    /** Optional cube R / projective 2D Q per unit and vertex, selected by DRAW flags. */
     cubeDirections: Float32Array | null = null;
     cubeQ: Float32Array | null = null;
     /** Write cursor, in floats. */
@@ -396,10 +398,10 @@ export interface GLTextureUnit {
     alphaScale: number;    // GL_ALPHA_SCALE
 }
 
-/** Only S and T are consumed by the two-dimensional texture draw path. */
+/** Generated Q also requires object-space vertices for projective 2D sampling. */
 export function hasTexGen(ctx: OpenGLContext): boolean {
     const a = ctx.textureUnits[0], b = ctx.textureUnits[1];
-    return ((a.texGenMask | b.texGenMask) & 3) !== 0
+    return ((a.texGenMask | b.texGenMask) & 11) !== 0
         || !!(a.enabledCube && (a.texGenMask & 4)) || !!(b.enabledCube && (b.texGenMask & 4));
 }
 

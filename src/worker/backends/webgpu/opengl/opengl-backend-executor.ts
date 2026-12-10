@@ -42,7 +42,7 @@ import {
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES,
+    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
@@ -570,7 +570,8 @@ export class OpenGLBackendExecutor {
 
                     const tex0 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID0]);
                     const tex1 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID1]);
-                    const cubeMask = (tex0?.cube ? 1 : 0) | (tex1?.cube ? 2 : 0);
+                    const cubeMask = (tex0?.cube ? 1 : 0) | (tex1?.cube ? 2 : 0)
+                        | (tex0 && (flags & DF_PROJECTIVE0) ? 4 : 0) | (tex1 && (flags & DF_PROJECTIVE1) ? 8 : 0);
                     // Initial vertical slice: explicitly supplied directions and filled
                     // triangle geometry. Other cube input paths remain unadvertised.
                     if (cubeMask && (!input.cubeDirections || !this.cubeVertexBuffer || gpuLighting || list

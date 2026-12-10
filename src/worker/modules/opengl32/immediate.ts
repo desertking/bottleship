@@ -1,4 +1,4 @@
-import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices } from "./cube-coordinates";
+import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ } from "./cube-coordinates";
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
@@ -12,7 +12,7 @@ import {
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1,
+    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1,
     writeTexEnvSlots, texEnvSlotsEqual, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -72,7 +72,7 @@ function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: numb
     buf[b+11] = ctx.currentTexCoord[0][0]; buf[b+12] = ctx.currentTexCoord[0][1];
     buf[b+13] = ctx.currentTexCoord[1][0]; buf[b+14] = ctx.currentTexCoord[1][1];
     buf[b+15] = immediateMaterialIndex(ctx); buf[b+16] = buf[b+17] = 0;
-    if (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube) captureCubeDirection(ctx, ctx.immediateFlatCount);
+    captureCubeDirection(ctx, ctx.immediateFlatCount);
     ctx.immediateFlatCount++;
 }
 
@@ -257,7 +257,7 @@ function computeTexGenCoordFlat(
 /** @transient(normal transform scratch, rebuilt before each TexGen draw) */
 const texGenNormalMatrix = new Float64Array(9);
 
-export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, cubeDirections?: Float32Array | null): void {
+export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): void {
     if (!hasTexGen(ctx)) return;
 
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
@@ -285,13 +285,16 @@ export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: n
 
         for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
             const { texGenMask, texGen } = ctx.textureUnits[unit];
-            for (let coord = 0; coord < (ctx.textureUnits[unit].enabledCube && cubeDirections ? 3 : 2); coord++) {
+            for (let coord = 0; coord < 4; coord++) {
+                if (coord === 2 && !(ctx.textureUnits[unit].enabledCube && cubeDirections)) continue;
+                if (coord === 3 && !textureQ) continue;
                 if ((texGenMask & (1 << coord)) === 0) continue;
                 const { mode, objectPlane, eyePlane } = texGen[coord];
                 const value = computeTexGenCoordFlat(
                     mode, objectPlane, eyePlane, coord, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz,
                 );
-                if (coord === 2) cubeDirections![b / VERT_FLOATS * 2 + unit] = value;
+                if (coord === 3) textureQ![b / VERT_FLOATS * 2 + unit] = value;
+                else if (coord === 2) cubeDirections![b / VERT_FLOATS * 2 + unit] = value;
                 else buf[b + 11 + 2 * unit + coord] = value;
             }
         }
@@ -535,9 +538,13 @@ export function emitArenaDraw(
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
-    if (!preTransformed) applyTexGenFlat(ctx, arena.data, base, count, arena.cubeDirections);
+    if (!preTransformed) {
+        prepareGeneratedQ(ctx, base, count);
+        applyTexGenFlat(ctx, arena.data, base, count, arena.cubeDirections, arena.cubeQ);
+    }
     if (arena.cubeDirections && (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube)) applyCubeTextureMatrices(ctx, base, count);
-    const gpuLighting = !preTransformed && ctx.renderMode === GL_RENDER &&
+    extraFlags |= publishProjectiveQ(ctx, base, count);
+    const gpuLighting = !(extraFlags & (DF_PROJECTIVE0 | DF_PROJECTIVE1)) && !preTransformed && ctx.renderMode === GL_RENDER &&
         !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube && queueGpuLighting(ctx, arena.data, base, count, mode);
     if (!gpuLighting) {
         applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
