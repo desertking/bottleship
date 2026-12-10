@@ -154,3 +154,26 @@ test('oversize DLLs reuse a free heap span without crossing a live image', () =>
         system.process = previous;
     }
 });
+
+test('a live fixed-address reservation blocks a DLL preferred address until released', () => {
+    const space = mkWithLayout();
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    const base = 0x18000000;
+    expect(memory.canPlaceImageAt(base, 0x8000)).toBe(true);
+    memory.allocAt(base, 0x100000, 'HEAP', 'noaccess');
+    expect(memory.canPlaceImageAt(base, 0x8000)).toBe(false);
+    expect(memory.canPlaceImageAt(base - 0x10000, 0x20000)).toBe(false);
+    memory.free(base);
+    expect(memory.canPlaceImageAt(base, 0x8000)).toBe(true);
+});
+
+test('DLL heap overflow placement skips live fixed-address reservations', () => {
+    const space = mkWithLayout();
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    const initial = memory.findImageBaseInHeap(0x8000, () => false)!;
+    memory.allocAt(initial, 0x100000, 'HEAP', 'noaccess');
+    const next = memory.findImageBaseInHeap(0x8000, () => false)!;
+    expect(next).toBeGreaterThanOrEqual(initial + 0x100000);
+});

@@ -311,6 +311,11 @@ export class MemoryManager {
         if (size <= 0 || start === 0 || (start % DLL_IMAGE_GRANULARITY) !== 0) return false;
         if (end <= start || end > this.addressSpace.getMemorySize()) return false;
         if (this.addressSpace.findBlockingRegion(start, span)) return false;
+        // MemoryManager records are deliberately omitted by findBlockingRegion,
+        // which also serves sub-allocation. Fixed-address reservations can sit
+        // above the bump high-water mark, so image placement must consult the
+        // live allocation table as well as that frontier.
+        if (this.allocs.firstOverlapping(start, end, () => false)) return false;
 
         // EXE window — everything between low memory and the heap.
         if (start >= MEM_LOWMEM_SIZE && end <= MEM_HEAP_BASE) return true;
@@ -334,8 +339,13 @@ export class MemoryManager {
             let base = this.alignUp(heap.everMax + DLL_IMAGE_GRANULARITY, DLL_IMAGE_GRANULARITY);
             while (base + span <= limit) {
                 const blocker = this.addressSpace.findBlockingRegion(base, span, isStaleImage);
-                if (!blocker) return base;
-                base = this.alignUp(blocker.base + blocker.size, DLL_IMAGE_GRANULARITY);
+                const allocation = this.allocs.firstOverlapping(base, base + span, () => false);
+                if (!blocker && !allocation) return base;
+                const blockedEnd = Math.max(
+                    blocker ? blocker.base + blocker.size : base,
+                    allocation ? allocation.addr + allocation.size : base,
+                );
+                base = this.alignUp(blockedEnd, DLL_IMAGE_GRANULARITY);
             }
         }
         return undefined;
