@@ -268,4 +268,15 @@ it('a hardware single-step exposes the following EIP and cleared TF in its Win32
     expect(f.v.getUint32(s + L.CONTEXT + 0xb8, true)).toBe(0x14001);
     expect(f.v.getUint32(s + L.CONTEXT + 0xc0, true)).toBe(0x202);
     expect(f.v.getUint32(s + L.CONTEXT + 0xb0, true)).toBe(1);
+    expect(f.v.getUint32(f.esp + 20, true)).toBe(0x202);
+});
+
+it('hardware exception dispatch keeps TF in a fault CONTEXT but disables it in the dispatcher frame', () => {
+    const f = fixture(); f.r.add(0, 0x19000);
+    f.v.setUint32(f.esp + 20, 0x302, true);
+    expect(f.d._setupSehDispatchStub(f.cpu, 0, 0x14000, false,
+        f.esp, 1, 0, f.v, f.teb, 0xffffffff, 0xc0000005)).toBe(true);
+    const s = f.context().scratchAddr;
+    expect(f.v.getUint32(s + L.CONTEXT + 0xc0, true)).toBe(0x302);
+    expect(f.v.getUint32(f.esp + 20, true)).toBe(0x202);
 });

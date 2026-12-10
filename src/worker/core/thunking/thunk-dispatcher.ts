@@ -8124,7 +8124,7 @@ export class ThunkDispatcher {
         // Windows delivers a single-step event with TF cleared in CONTEXT,
         // allowing ContinueExecution to run until the handler requests another step.
         this._snapshotSehControlContext(cpu, view, ctxBase,
-            exceptionCode === 0x80000004 ? savedFlags & ~0x100 : savedFlags);
+            exceptionCode === 0x80000004 ? (savedFlags & ~0x100) | 0x202 : savedFlags);
         view.setUint32(ctxBase + 0x9C, regs[7], true);        // EDI
         view.setUint32(ctxBase + 0xA0, regs[6], true);        // ESI
         view.setUint32(ctxBase + 0xA4, regs[3], true);        // EBX
@@ -8185,6 +8185,10 @@ export class ThunkDispatcher {
 
         // --- Redirect IRET to static dispatch stub ---
         view.setUint32(esp + 12, this.sehDispatchStubAddress, true);
+        // This IRET enters Windows' exception dispatcher, not the continued
+        // user context. Keep TF disabled while VEH/SEH handlers run; NtContinue
+        // restores the handler's chosen CONTEXT flags when resuming user code.
+        view.setUint32(esp + 20, savedFlags & ~0x100, true);
 
         // --- Push dispatch context ---
         this.sehDispatchGeneration = (this.sehDispatchGeneration + 1) >>> 0;
