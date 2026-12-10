@@ -1,4 +1,4 @@
-import { appendCubeDirections, setImmediateCubeDirection } from "./cube-coordinates";
+import { setImmediateCubeDirection } from "./cube-coordinates";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext, VERT_FLOATS, DF_ELEMENTS_INDEXED } from "./context";
 import { selectDraw } from "./selection";
@@ -8,7 +8,7 @@ import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
 import {
-    gatherCubeDirections, gatherCubeQ, guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
+    gatherArenaTextureSideband, gatherCubeDirections, gatherCubeQ, guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
     cvaLock, cvaUnlock, VertexSpace, validateClientArrayRange,
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
@@ -107,10 +107,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
             const base = arenaReserve(ctx, denseCount);
             const space = gatherVertices(ctx, denseIndices, denseCount, ctx.vertArena.data, base, true);
-            const directions = gatherCubeDirections(ctx, denseIndices, denseCount, ctx.vertArena.data, base);
-            // indexedQuads here means identity ordering, including ranges not
-            // divisible by three: the actual triangles live in the index stream.
-            if (directions) appendCubeDirections(ctx.vertArena, directions, denseCount, mode, base, true, gatherCubeQ(ctx, denseIndices, denseCount));
+            gatherArenaTextureSideband(ctx, denseIndices, denseCount, base);
             const offset = ctx.commands.appendIndices(idx, indexCount, min);
             emitArenaDraw(ctx, mode, base, denseCount, space === VertexSpace.CLIP, DF_ELEMENTS_INDEXED);
             ctx.commands.setIndexRange(ctx.commands.count - 1, offset, indexCount);
@@ -122,8 +119,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (direct === 0) return;
             const base = arenaReserve(ctx, direct);
             const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
-            const directions = gatherCubeDirections(ctx, idx, direct, ctx.vertArena.data, base);
-            if (directions) appendCubeDirections(ctx.vertArena, directions, direct, mode, base, true, gatherCubeQ(ctx, idx, direct));
+            gatherArenaTextureSideband(ctx, idx, direct, base);
             emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
             return;
         }

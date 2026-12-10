@@ -38,6 +38,27 @@ test('DrawElements four-component coordinates preserve indexed Q and other units
  call('glVertexPointer',3,0x1406,0,0x1000);call('glTexCoordPointer',4,0x1406,0,0x2000);call('glEnableClientState',0x8074);call('glEnableClientState',0x8078);call('glDrawElements',4,3,0x1401,0x3000);
  expect([ctx.vertArena.cubeDirections![0],ctx.vertArena.cubeDirections![2],ctx.vertArena.cubeDirections![4]]).toEqual([Math.fround(1.9),Math.fround(.1),1]);
 });
+test('direct array draws default the new Q range and preserve earlier projective coordinates', () => {
+    const { mem, ctx, call, f } = fixture();
+    new Float32Array(mem.buffer, 0x1000, 9).set([-1, 0, 0, 1, 0, 0, 0, 1, 0]);
+    new Float32Array(mem.buffer, 0x2000, 12).set([0, 0, 0, .25, 0, 0, 0, .5, 0, 0, 0, 1]);
+    call('glEnable', 0xde1);
+    call('glActiveTexture', 0x84c1);
+    call('glEnable', 0x8513);
+    call('glMultiTexCoord3f', 0x84c1, f(.25), f(.5), f(-1));
+    call('glVertexPointer', 3, 0x1406, 0, 0x1000);
+    call('glEnableClientState', 0x8074);
+    call('glEnableClientState', 0x8078);
+
+    call('glTexCoordPointer', 4, 0x1406, 16, 0x2000);
+    call('glDrawArrays', 4, 0, 3);
+    call('glTexCoordPointer', 3, 0x1406, 16, 0x2000);
+    call('glDrawArrays', 4, 0, 3);
+
+    expect([...ctx.vertArena.cubeQ!.slice(0, 12)]).toEqual([.25, 1, .5, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    expect([...ctx.vertArena.cubeDirections!.slice(0, 12)]).toEqual([.25, -1, .5, -1, 1, -1, 0, -1, 0, -1, 0, -1]);
+    expect(ctx.commands.count).toBe(2);
+});
 test('unit-one projection and simultaneous cube direction use distinct stream components',()=>{
  const {ctx,call,f}=fixture();call('glEnable',0xde1);call('glTexCoord4f',f(.65),f(.5),f(0),f(.25));
  call('glActiveTexture',0x84c1);call('glEnable',0x8513);call('glMultiTexCoord3f',0x84c1,f(0),f(0),f(-1));

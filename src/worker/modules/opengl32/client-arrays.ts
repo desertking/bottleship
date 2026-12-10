@@ -1,4 +1,4 @@
-import { needsTextureSideband } from "./cube-coordinates";
+import { needsTextureSideband, reserveCubeDirections } from "./cube-coordinates";
 /**
  * Client vertex arrays — the gather behind glDrawArrays / glDrawElements /
  * glArrayElement, and EXT_compiled_vertex_array's lock cache.
@@ -13,7 +13,7 @@ import { needsTextureSideband } from "./cube-coordinates";
  */
 
 import {
-    OpenGLContext, GLArrayPointer, VERT_FLOATS, mat4Multiply, hasTexGen,
+    OpenGLContext, GLArrayPointer, type GLVertexArena, VERT_FLOATS, mat4Multiply, hasTexGen,
 } from "./context";
 import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { Logger, LogCategory } from "../../core/logger";
@@ -829,24 +829,48 @@ function gatherUnit(
 export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number,
     dst: Float32Array, dstBase: number): Float32Array | null {
     if (!needsTextureSideband(ctx)) return null;
-    const out = new Float32Array(count * 2), views = guestViews(ctx);
+    const out = new Float32Array(count * 2);
+    writeCubeDirections(ctx, idx, count, dst, dstBase, out, 0);
+    return out;
+}
+
+function writeCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number,
+    dst: Float32Array, dstBase: number, out: Float32Array, offset: number): void {
+    const views = guestViews(ctx);
     for (let unit = 0; unit < 2; unit++) {
         const arr = ctx.texCoordArrays[unit];
         const current = ctx.currentTexCoord[unit];
         const enabled = arr.enabled && arr.pointer !== 0;
-        const step = enabled ? arrayStride(arr, arr.size) : 0;
-        const componentBytes = enabled ? elemSize(arr.type) : 0;
-        for (let i = 0; i < count; i++) {
-            out[i * 2 + unit] = enabled ? (arr.size > 2 ? readComp(views, arr.pointer + idx[i] * step + componentBytes * 2, arr.type) : 0) : current[2];
-            // Disabled texture coordinate arrays use the current coordinate. Keep
-            // this correction confined to the new cube path during its introduction.
-            if (!enabled && (ctx.textureUnits[unit].enabledCube || ctx.textureUnits[unit].enabled2d)) {
-                const base = dstBase + i * VERT_FLOATS + 11 + unit * 2;
-                dst[base] = current[0]; dst[base + 1] = current[1];
+        let at = offset + unit;
+        if (enabled && arr.size > 2) {
+            const step = arrayStride(arr, arr.size);
+            const pointer = arr.pointer + elemSize(arr.type) * 2;
+            for (let i = 0; i < count; i++, at += 2) {
+                out[at] = readComp(views, pointer + idx[i] * step, arr.type);
+            }
+        } else {
+            const r = enabled ? 0 : current[2];
+            for (let i = 0; i < count; i++, at += 2) out[at] = r;
+        }
+        if (!enabled && (ctx.textureUnits[unit].enabledCube || ctx.textureUnits[unit].enabled2d)) {
+            // Disabled texture coordinate arrays use the current coordinate.
+            let base = dstBase + SLOT_TC0 + unit * 2;
+            for (let i = 0; i < count; i++, base += VERT_FLOATS) {
+                dst[base] = current[0];
+                dst[base + 1] = current[1];
             }
         }
     }
-    return out;
+}
+
+/** A direct draw already uses the final vertex order, including dense element ranges. */
+export function gatherArenaTextureSideband(ctx: OpenGLContext, idx: Uint32Array, count: number, base: number): void {
+    if (!needsTextureSideband(ctx)) return;
+    const arena = ctx.vertArena;
+    const offset = base / VERT_FLOATS * 2;
+    const out = reserveCubeDirections(arena, offset + count * 2);
+    writeCubeDirections(ctx, idx, count, arena.data, base, out, offset);
+    arena.cubeQ = gatherCubeQValues(ctx, idx, count, arena, offset);
 }
 
 
@@ -854,15 +878,42 @@ export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count
  * non-default homogeneous coordinate (TexCoord4 or a four-component array). */
 export function gatherCubeQ(ctx: OpenGLContext, idx: Uint32Array, count: number): Float32Array | null {
     if (!needsTextureSideband(ctx)) return null;
-    let out: Float32Array | null = null;
-    const views = guestViews(ctx);
+    return gatherCubeQValues(ctx, idx, count);
+}
+
+function gatherCubeQValues(ctx: OpenGLContext, idx: Uint32Array, count: number,
+    arena?: GLVertexArena, offset = 0): Float32Array | null {
+    const end = offset + count * 2;
+    let out = arena?.cubeQ ?? null;
+    if (out) {
+        if (out.length < end) {
+            const grown = new Float32Array(Math.max(end, out.length * 2)).fill(1);
+            grown.set(out);
+            out = grown;
+        }
+        out.fill(1, offset, end);
+    }
     for (let unit = 0; unit < 2; unit++) {
-        const arr = ctx.texCoordArrays[unit], enabled = arr.enabled && arr.pointer !== 0;
-        const step = enabled ? arrayStride(arr, arr.size) : 0, bytes = enabled ? elemSize(arr.type) : 0;
-        for (let i = 0; i < count; i++) {
-            const q = enabled ? (arr.size > 3 ? readComp(views, arr.pointer + idx[i] * step + bytes * 3, arr.type) : 1) : ctx.currentTexCoord[unit][3];
-            if (q !== 1) (out ??= new Float32Array(count * 2).fill(1))[i * 2 + unit] = q;
+        const arr = ctx.texCoordArrays[unit];
+        if (arr.enabled && arr.pointer) {
+            if (arr.size < 4) continue;
+            const views = guestViews(ctx);
+            const step = arrayStride(arr, arr.size);
+            const pointer = arr.pointer + elemSize(arr.type) * 3;
+            for (let i = 0; i < count; i++) {
+                const q = readComp(views, pointer + idx[i] * step, arr.type);
+                if (q !== 1) (out ??= newQSideband(end, !!arena))[offset + i * 2 + unit] = q;
+            }
+        } else {
+            const q = ctx.currentTexCoord[unit][3];
+            if (q === 1) continue;
+            out ??= newQSideband(end, !!arena);
+            for (let at = offset + unit; at < end; at += 2) out[at] = q;
         }
     }
     return out;
+}
+
+function newQSideband(end: number, arena: boolean): Float32Array {
+    return new Float32Array(arena ? Math.max(end, 256) : end).fill(1);
 }

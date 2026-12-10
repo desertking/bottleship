@@ -34,6 +34,16 @@ export function setImmediateCubeDirection(ctx: OpenGLContext, vertex: number, r0
     }
 }
 
+export function reserveCubeDirections(arena: GLVertexArena, needed: number): Float32Array {
+    let data = arena.cubeDirections;
+    if (!data || data.length < needed) {
+        const next = new Float32Array(Math.max(needed, data ? data.length * 2 : 256));
+        if (data) next.set(data);
+        arena.cubeDirections = data = next;
+    }
+    return data;
+}
+
 /** Copy cube R / projective Q in the same primitive order as assembleFlatVerts. */
 export function appendCubeDirections(arena: GLVertexArena, source: Float32Array, count: number,
     mode: number, floatOffset: number, indexedQuads = false, sourceQ: Float32Array | null = null): void {
@@ -50,12 +60,7 @@ export function appendCubeDirections(arena: GLVertexArena, source: Float32Array,
     }
     const outputCount = indices ? indices.length : indexedQuads ? count : Math.max(0, count - count % 3);
     const offset = floatOffset / VERT_FLOATS * 2, needed = offset + outputCount * 2;
-    let data = arena.cubeDirections;
-    if (!data || data.length < needed) {
-        const next = new Float32Array(Math.max(needed, data ? data.length * 2 : 256));
-        if (data) next.set(data);
-        arena.cubeDirections = data = next;
-    }
+    const data = reserveCubeDirections(arena, needed);
     let q = arena.cubeQ;
     if (sourceQ || q) {
         if (!q || q.length < needed) {
