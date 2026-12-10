@@ -420,7 +420,7 @@ describe("schema pin and mutation", () => {
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
             "cpu": { version: 1, schemaHash: "4aad346ee75f6054" },
             "window-manager": { version: 2, schemaHash: "fe8c3365611a98f5" },
-            "message-queue": { version: 1, schemaHash: "58fb335bdd9764ed" },
+            "message-queue": { version: 2, schemaHash: "1751784f458bae6d" },
             "user32": { version: 4, schemaHash: "f797c5950ec4a4bf" },
             "user32-timers": { version: 2, schemaHash: "ba3ad8089d775350" },
             "user32-input": { version: 6, schemaHash: "a2e7fcb811e5ca8e" },
