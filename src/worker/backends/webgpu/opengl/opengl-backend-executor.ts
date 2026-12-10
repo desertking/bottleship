@@ -502,14 +502,14 @@ export class OpenGLBackendExecutor {
         const wholeVertexBuffer = trimState && (this.directVertices || input.commands.lightingUsed === 0);
         let passPipeline: GPURenderPipeline | null = null;
         let passVertexBound: GPUBuffer | null = null;
-        let passIndexBound = false;
+        let passIndexBound: GPUBuffer | null = null;
         let vpX = NaN, vpY = NaN, vpWl = NaN, vpHl = NaN, vpMin = NaN, vpMax = NaN;
 
         const beginDrawPass = (): GPURenderPassEncoder => {
             if (renderPass) return renderPass;
             passPipeline = null;
             passVertexBound = null;
-            passIndexBound = false;
+            passIndexBound = null;
             vpX = NaN;
             renderPass = encoder.beginRenderPass({
                 colorAttachments: [{
@@ -722,16 +722,20 @@ export class OpenGLBackendExecutor {
                         if ((flags & DF_ELEMENTS_INDEXED) !== 0) {
                             const range = (i / CMD_I32) * 2;
                             const offset = input.commands.indexRanges[range], count = input.commands.indexRanges[range + 1];
-                            if (!this.elementIndexBuffer || !Number.isInteger(offset) || count <= 0 || offset < 0 || offset + count > input.commands.indexUsed) break;
-                            pass.setIndexBuffer(this.elementIndexBuffer, "uint32");
-                            passIndexBound = false;
+                            const indexBuffer = this.elementIndexBuffer;
+                            if (!indexBuffer || !Number.isInteger(offset) || count <= 0 || offset < 0 || offset + count > input.commands.indexUsed) break;
+                            if (!trimState || passIndexBound !== indexBuffer) {
+                                pass.setIndexBuffer(indexBuffer, "uint32");
+                                passIndexBound = indexBuffer;
+                            }
                             pass.drawIndexed(count, 1, offset, firstVertex, 0);
                         } else if ((flags & DF_QUADS_INDEXED) !== 0) {
                             const quads = vertexCount >> 2;
                             if (quads === 0 || quads > this.quadIndexCapacity) break;
-                            if (!trimState || !passIndexBound) {
-                                pass.setIndexBuffer(this.quadIndexBuffer!, "uint32");
-                                passIndexBound = true;
+                            const indexBuffer = this.quadIndexBuffer!;
+                            if (!trimState || passIndexBound !== indexBuffer) {
+                                pass.setIndexBuffer(indexBuffer, "uint32");
+                                passIndexBound = indexBuffer;
                             }
                             pass.drawIndexed(quads * 6, 1, 0, firstVertex, 0);
                         } else {
