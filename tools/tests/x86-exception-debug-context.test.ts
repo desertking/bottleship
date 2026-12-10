@@ -30,11 +30,11 @@ test('x86 context publishes the actual debug-register status rather than inventi
  cpu.dreg[6]=0xffff0ff0;d._snapshotSehControlContext(cpu,view,CONTEXT,0x202);
  expect(view.getUint32(CONTEXT+20,true)&0x4000).toBe(0);
 });
-function restore(contextFlags:number){
+function restore(contextFlags:number,direct=true){
  const{cpu,view}=guest(),d:any=Object.create(ThunkDispatcher.prototype);
  d.cachedDataView=view;d.sehScratchAddr=BASE;d.memLength=cpu.mem8.length;d.sehDispatchStack=[{scratchAddr:BASE,kind:'av',generation:1}];d._leaveSehCriticalRuntime=()=>{};
  view.setUint32(CONTEXT,contextFlags,true);for(let i=0;i<4;i++)view.setUint32(CONTEXT+4+i*4,0x1000+i,true);view.setUint32(CONTEXT+20,0,true);view.setUint32(CONTEXT+24,0xffffffff,true);view.setUint32(CONTEXT+0xb8,0x4000,true);view.setUint32(CONTEXT+0xc4,0x9000,true);
- cpu.resumeExceptionContext=(pc:number,sp:number)=>{cpu.instruction_pointer[0]=pc;cpu.reg32[4]=sp};cpu.dreg[6]=0xffff4ff0;cpu.dreg[7]=0x400;
+ if(direct)cpu.resumeExceptionContext=(pc:number,sp:number)=>{cpu.instruction_pointer[0]=pc;cpu.reg32[4]=sp};cpu.dreg[6]=0xffff4ff0;cpu.dreg[7]=0x400;
  d._handleSehDispatchResult(cpu);return cpu;
 }
 test('valid x86 debug return clears BS and preserves reserved bits',()=>{
@@ -47,4 +47,9 @@ for(const f of [0x10007,0x10,0x100010])test(`unavailable/wrong-architecture debu
 test('snapshot without a debug-register bank does not advertise unavailable fields',()=>{
  const{cpu,view}=guest(),d:any=Object.create(ThunkDispatcher.prototype);delete cpu.dreg;view.setUint32(CONTEXT,0x10007,true);
  d._snapshotSehControlContext(cpu,view,CONTEXT,0x202);expect(view.getUint32(CONTEXT,true)).toBe(0x10007);
+});
+
+test('legacy RET bridge restores the same debug context without changing its stack contract',()=>{
+ const cpu=restore(0x10017,false),v=new DataView(cpu.mem8.buffer);
+ expect(cpu.dreg[6]>>>0).toBe(0xffff0ff0);expect(cpu.reg32[4]).toBe(0x8ffc);expect(v.getUint32(0x8ffc,true)).toBe(0x4000);
 });
