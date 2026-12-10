@@ -4,6 +4,7 @@
  */
 
 export interface OpenGLPipelineConfig {
+    /** Bits 0/1 select cube units; bits 2/3 select projective 2D units. */
     cubeMask?: number;
     gpuLighting?: boolean;
     listMesh?: boolean;

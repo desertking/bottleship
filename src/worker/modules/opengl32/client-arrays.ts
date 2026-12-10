@@ -1,3 +1,4 @@
+import { needsTextureSideband } from "./cube-coordinates";
 /**
  * Client vertex arrays — the gather behind glDrawArrays / glDrawElements /
  * glArrayElement, and EXT_compiled_vertex_array's lock cache.
@@ -827,7 +828,7 @@ function gatherUnit(
  * vertex layout are unchanged; the extra input bytes are read only for cube draws. */
 export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number,
     dst: Float32Array, dstBase: number): Float32Array | null {
-    if (!ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube) return null;
+    if (!needsTextureSideband(ctx)) return null;
     const out = new Float32Array(count * 2), views = guestViews(ctx);
     for (let unit = 0; unit < 2; unit++) {
         const arr = ctx.texCoordArrays[unit];
@@ -839,7 +840,7 @@ export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count
             out[i * 2 + unit] = enabled ? (arr.size > 2 ? readComp(views, arr.pointer + idx[i] * step + componentBytes * 2, arr.type) : 0) : current[2];
             // Disabled texture coordinate arrays use the current coordinate. Keep
             // this correction confined to the new cube path during its introduction.
-            if (!enabled && ctx.textureUnits[unit].enabledCube) {
+            if (!enabled && (ctx.textureUnits[unit].enabledCube || ctx.textureUnits[unit].enabled2d)) {
                 const base = dstBase + i * VERT_FLOATS + 11 + unit * 2;
                 dst[base] = current[0]; dst[base + 1] = current[1];
             }
@@ -852,7 +853,7 @@ export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count
 /** Missing array Q components are one. Allocate only when a cube vertex uses a
  * non-default homogeneous coordinate (TexCoord4 or a four-component array). */
 export function gatherCubeQ(ctx: OpenGLContext, idx: Uint32Array, count: number): Float32Array | null {
-    if (!ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube) return null;
+    if (!needsTextureSideband(ctx)) return null;
     let out: Float32Array | null = null;
     const views = guestViews(ctx);
     for (let unit = 0; unit < 2; unit++) {
