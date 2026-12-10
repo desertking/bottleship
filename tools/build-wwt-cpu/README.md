@@ -161,8 +161,10 @@ unit and makes the probe an external entry in subsequent units.
 
 The default ABI 11 function-regions provider supports the x86 Trap Flag through
 `abi11-trap-flag.patch`. Its dispatcher selects a separate checked single-instruction
-translation while TF is set. Normal translations do not test TF after each instruction;
-POPF returns to the dispatcher so newly enabled TF takes effect on the next instruction.
+translation while TF is set. Normal translations do not test TF after each instruction. A POPF that enables TF
+leaves the entire translated call chain before the next instruction; ordinary POPF
+continues in its translated block. This execution barrier also survives callee inlining
+and chained demand/PE translations.
 The step path handles branch/call/return targets, one REP iteration, fault priority,
 and MOV/POP SS debug inhibition. Its private cache compares current instruction bytes
 and does not replace ordinary code entries.
@@ -172,5 +174,6 @@ The boot IDT routes #DB through the existing recoverable exception dispatch as
 reference under Wine; a handler may request another step in the continued CONTEXT.
 
 `bun test tools/tests/wwt-trap-flag.test.ts` checks CPU semantics. The VEH and bootloader
-tests cover the Windows route. The protected provider and optional legacy ABI 11
-artifacts have not yet been rebuilt with the Trap Flag extension.
+tests cover the Windows route. The PE and compact PE translation providers use the same execution barrier. The
+protected provider and optional legacy ABI 11 execution artifacts have not yet been
+rebuilt with the Trap Flag extension.

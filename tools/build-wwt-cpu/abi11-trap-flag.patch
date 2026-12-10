@@ -21,6 +21,27 @@ index 51bf415..a895049 100644
 +    cfg.lift.single_step = true;
 +    result(wwt::translate::translate_step(bytes, base, &cfg))
 +}
+diff --git a/crates/wwt/src/abi.rs b/crates/wwt/src/abi.rs
+index ec0ae0b..5e274d4 100644
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -171,6 +171,8 @@ pub mod flags {
+ /// Fault codes passed to the host's `fault` import, which returns the
+ /// address to continue at. Values are the Windows exception codes.
+ pub mod fault {
++    /// Leave the generated call chain after POPF enables TF; info is the next IP.
++    pub const TF_RESUME: u32 = 0xE057_0010;
+     pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
+     pub const INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+     pub const INTEGER_OVERFLOW: u32 = 0xC000_0095;
+@@ -409,6 +411,7 @@ pub fn abi_json() -> String {
+         ("PRIVILEGED_INSTRUCTION", fault::PRIVILEGED_INSTRUCTION),
+         ("BREAKPOINT", fault::BREAKPOINT),
+         ("SINGLE_STEP", fault::SINGLE_STEP),
++        ("TF_RESUME", fault::TF_RESUME),
+         ("UNSUPPORTED", fault::UNSUPPORTED),
+         ("SOFTWARE_INTERRUPT", fault::SOFTWARE_INTERRUPT),
+         ("ACCESS_VIOLATION_WRITE", fault::ACCESS_VIOLATION_WRITE),
 diff --git a/crates/wwt/src/kernel.rs b/crates/wwt/src/kernel.rs
 index 65511f1..c90e0e5 100644
 --- a/crates/wwt/src/kernel.rs
@@ -50,7 +71,7 @@ index 65511f1..c90e0e5 100644
          yield_ = addr::YIELD as i32,
      )
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
-index f0392ca..1674aa0 100644
+index f0392ca..354fead 100644
 --- a/crates/wwt/src/lift.rs
 +++ b/crates/wwt/src/lift.rs
 @@ -77,6 +77,8 @@ fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
@@ -95,19 +116,23 @@ index f0392ca..1674aa0 100644
              if self.smc_deopt() {
                  let writes = |inst: &Inst| match inst.op {
                      Op::Store { mem, .. } | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
-@@ -1587,6 +1601,11 @@ impl<'a> Lifter<'a> {
+@@ -1587,6 +1601,15 @@ impl<'a> Lifter<'a> {
                  } else {
                      self.set_full_eflags(v);
                  }
-+                // POPF samples TF before the instruction. A newly set TF takes
-+                // effect on the following instruction, through the dispatcher.
-+                let next = self.ac(self.next);
-+                self.terminate(Term::Ret(next));
-+                return false;
++                // A plain return can be inlined into a chained indirect jump.
++                // Enabling TF must leave the entire translated call chain before
++                // the following instruction; ordinary POPF stays in its block.
++                if !self.cfg.single_step {
++                    let sys = self.load_native(Ty::I32, 4, crate::abi::cpu::EFLAGS_SYS);
++                    let tf = self.bini(BinOp::I32And, sys, fl::TF);
++                    let next = self.ac(self.next);
++                    self.fault_if(tf, fault::TF_RESUME, next);
++                }
              }
              M::Lahf => {
                  let e = self.eflags();
-@@ -3495,7 +3514,7 @@ impl<'a> Lifter<'a> {
+@@ -3495,7 +3518,7 @@ impl<'a> Lifter<'a> {
          } else {
              self.is_zero(ECX)
          };
@@ -116,7 +141,7 @@ index f0392ca..1674aa0 100644
              && !a32
              && matches!(
                  m,
-@@ -3590,6 +3609,17 @@ impl<'a> Lifter<'a> {
+@@ -3590,6 +3613,17 @@ impl<'a> Lifter<'a> {
              self.aopi(BinOp::I32Sub, ECX, 1)
          };
          self.set_gpr(ECX, n);
@@ -134,7 +159,7 @@ index f0392ca..1674aa0 100644
          if is_cmp {
              // Continue while ecx != 0 and ZF matches the prefix.
              let nz = self.aopi(BinOp::I32Ne, n, 0);
-@@ -3742,6 +3772,10 @@ impl<'a> Lifter<'a> {
+@@ -3742,6 +3776,10 @@ impl<'a> Lifter<'a> {
                          (self.read_reg(r), self.loaded_from[idx])
                      }
                  };
@@ -145,7 +170,7 @@ index f0392ca..1674aa0 100644
                  match (self.disc.jump_tables.get(&self.eip), from_addr) {
                      (Some(jt), Some(addr)) => {
                          let jt = jt.clone();
-@@ -3793,6 +3827,11 @@ impl<'a> Lifter<'a> {
+@@ -3793,6 +3831,11 @@ impl<'a> Lifter<'a> {
                      self.terminate(Term::Jump(b));
                      return false;
                  }
@@ -157,7 +182,7 @@ index f0392ca..1674aa0 100644
                  let cont = self.target_block(ret);
                  self.terminate(Term::Call {
                      target: CallTarget::Direct(t),
-@@ -3809,6 +3848,10 @@ impl<'a> Lifter<'a> {
+@@ -3809,6 +3852,10 @@ impl<'a> Lifter<'a> {
                  if self.smc_deopt() {
                      self.effect(Op::SmcBarrier(target));
                  }
@@ -169,14 +194,13 @@ index f0392ca..1674aa0 100644
                  self.terminate(Term::Call {
                      target: CallTarget::Indirect(target),
 diff --git a/crates/wwt/src/translate.rs b/crates/wwt/src/translate.rs
-index 4d1d171..140e85d 100644
+index 4d1d171..950ca1c 100644
 --- a/crates/wwt/src/translate.rs
 +++ b/crates/wwt/src/translate.rs
-@@ -1139,3 +1139,18 @@ fn looks_like_c_string(src: &dyn CodeSource, va: u64) -> bool {
-     }
-     false
+@@ -1121,6 +1121,21 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
+     (f, lifted.unsupported)
  }
-+
+ 
 +/// Translate exactly one architectural instruction for the TF slow path.
 +pub fn translate_step(code: &[u8], base: u64, cfg: &Config) -> Vec<u8> {
 +    let mut decoder = iced_x86::Decoder::with_ip(32, code, base, iced_x86::DecoderOptions::NONE);
@@ -191,3 +215,7 @@ index 4d1d171..140e85d 100644
 +    wasm.extend_from_slice(&[0, 10, 8, b'w', b'w', b't', b'.', b's', b't', b'e', b'p', suppress as u8]);
 +    wasm
 +}
++
+ /// Builds a module from already-optimized functions without direct calls
+ /// between them (their entries may coincide).
+ pub fn build_module(funcs: &[Function], cfg: &Config) -> Vec<u8> {

@@ -33,8 +33,8 @@ const FUNCTION_ADMISSION_SLOTS = 4096;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const BACKGROUND_PE_COMPILE_BUDGET_MS = 180_000;
-const LATE_PE_COMPILER_HASH = "3cb956ad3eed5e773324f622bf98e36a50c999500950be874f20d23751567cea";
-const LATE_PE_COMPACT_COMPILER_HASH = "d331cdc1f1ea4d69caeda9c6564e26afcb86d49b12272c02ab2ccd30e0785997";
+const LATE_PE_COMPILER_HASH = "d5932924c7c4202afdfe5d7c193abc2a716fc51f925234f3edc41974665e4180";
+const LATE_PE_COMPACT_COMPILER_HASH = "4785c7a0c2a022a6e2eb5a8487bcf53a908664bd936b55f309aad15e669d4c3b";
 const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
 const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
@@ -470,6 +470,11 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumeFault(cpu: number, code: number, eip: number, info: number): number {
         const fault = code >>> 0;
+        if (fault === this.abi.fault.TF_RESUME) {
+            this.flushSmc(cpu);
+            this.restartAfterSmc = info >>> 0;
+            return this.yieldAddress;
+        }
         if (fault === this.abi.fault.SMC_CHECK) {
             return Number(this.invalidateDemandCodeWrite(eip >>> 0, info >>> 0));
         }
@@ -1869,7 +1874,8 @@ export class BottleShipMachine implements WwtMachine {
                     return result;
                 }
                 this.restartAfterSmc = undefined;
-                if (this.hotSmcHits >= 16 && this.hotSmcPage === resume >>> 12 && this.onHotSmc?.(cpu, resume)) {
+                if (this.hotSmcHits >= 16 && this.hotSmcPage === resume >>> 12 &&
+                    !(this.words[(cpu + this.abi.cpu.EFLAGS_SYS) >>> 2] & 0x100) && this.onHotSmc?.(cpu, resume)) {
                     return this.yieldAddress;
                 }
                 eip = resume;

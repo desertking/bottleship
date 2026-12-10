@@ -95,3 +95,15 @@ test("POP SS delays the debug trap and advances the stack", async () => {
     const f = await execute([0x17, 0x41, 0x43, 0xcc], v => v.setUint32(STACK, 0x2b, true));
     expect([f.code, f.eip, f.gpr[1], f.gpr[3], f.gpr[4]]).toEqual([0x80000004, ENTRY + 2, 1, 0, STACK + 4]);
 });
+test("TF enabled inside a bundled read-only callee leaves the entire translated call chain", async () => {
+    const callee = ENTRY + 0x100;
+    const f = await execute([0xe8, ...u32(callee - ENTRY - 5), 0x43, 0xcc], (_v, _cpu, _a, m) => {
+        const code = Uint8Array.of(0x68, ...u32(0x302), 0x9d, 0x40, 0x41, 0xc3);
+        new Uint8Array(m.memory.buffer).set(code, callee);
+        m.codeEnd = () => callee + code.length;
+        m.canWriteCode = () => false;
+        m.canExecute = pc => pc >= ENTRY && pc < callee + code.length;
+        m.loadModuleSync(m.compiler.translate(code, callee, [], LIMIT, false, 1), "known-callee");
+    }, false);
+    expect([f.code, f.eip, f.gpr[0], f.gpr[1], f.gpr[3]]).toEqual([0x80000004, callee + 7, 1, 0, 0]);
+});
