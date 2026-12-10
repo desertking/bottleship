@@ -3,7 +3,7 @@
  * Column-major 4x4 matrices (OpenGL convention).
  */
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { OpenGLContext, mat4Identity, mat4Multiply, GLMatrixStack } from "./context";
+import { OpenGLContext, mat4Identity, mat4Multiply, GLMatrixStack, textureStackForUnit } from "./context";
 import { GL_MODELVIEW, GL_PROJECTION, GL_TEXTURE, GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW,
          GL_INVALID_ENUM, GL_NO_ERROR } from "./constants";
 
@@ -159,7 +159,7 @@ function getStackForMode(ctx: OpenGLContext, mode: number): GLMatrixStack | null
     switch (mode) {
         case GL_MODELVIEW: return ctx.modelviewStack;
         case GL_PROJECTION: return ctx.projectionStack;
-        case GL_TEXTURE: return ctx.textureStack;
+        case GL_TEXTURE: return textureStackForUnit(ctx);
         default: return null;
     }
 }

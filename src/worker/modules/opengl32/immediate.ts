@@ -1,4 +1,4 @@
-import { captureCubeDirection, appendCubeDirections } from "./cube-coordinates";
+import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices } from "./cube-coordinates";
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
@@ -482,7 +482,7 @@ export function quadsIndexed(ctx: OpenGLContext, mode: number): boolean {
 
 export function emitDrawCommandFlat(
     ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, preTransformed = false,
-    transformSource = false, srcCube: Float32Array | null = null,
+    transformSource = false, srcCube: Float32Array | null = null, srcCubeQ: Float32Array | null = null,
 ): void {
     if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, src, 0, srcCount); return; }
     if (quadsIndexed(ctx, mode)) {
@@ -493,7 +493,7 @@ export function emitDrawCommandFlat(
         const base = arena.used;
         const dst = arena.data;
         for (let i = 0, d = base; i < quadVerts; i++, d += VERT_FLOATS) copyVert(src, i, dst, d);
-        if (srcCube) appendCubeDirections(arena, srcCube, quadVerts, mode, base, true);
+        if (srcCube) appendCubeDirections(arena, srcCube, quadVerts, mode, base, true, srcCubeQ);
         emitArenaDraw(ctx, mode, base, quadVerts, preTransformed, DF_QUADS_INDEXED);
         return;
     }
@@ -510,7 +510,7 @@ export function emitDrawCommandFlat(
     arena.reserve(expected);
     const base = arena.used;
     const asmCount = assembleFlatVerts(src, srcCount, mode, arena.data, base);
-    if (srcCube) appendCubeDirections(arena, srcCube, srcCount, mode, base);
+    if (srcCube) appendCubeDirections(arena, srcCube, srcCount, mode, base, false, srcCubeQ);
     if (asmCount === 0) return;
     emitArenaDraw(ctx, mode, base, asmCount, preTransformed);
 }
@@ -536,6 +536,7 @@ export function emitArenaDraw(
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
     if (!preTransformed) applyTexGenFlat(ctx, arena.data, base, count, arena.cubeDirections);
+    if (arena.cubeDirections && (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube)) applyCubeTextureMatrices(ctx, base, count);
     const gpuLighting = !preTransformed && ctx.renderMode === GL_RENDER &&
         !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube && queueGpuLighting(ctx, arena.data, base, count, mode);
     if (!gpuLighting) {
@@ -575,6 +576,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.immediatePrimMode = args[0] >>> 0;
         ctx.immediateFlatCount = 0;
         ctx.immediateCubeDirections = null;
+        ctx.immediateCubeQ = null;
         resetImmediateMaterials(ctx);
         return 0;
     };
@@ -585,9 +587,10 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
             return 0;
         }
         ctx.immediateMode = false;
-        emitDrawCommandFlat(ctx, ctx.immediatePrimMode, ctx.immediateFlatBuf, ctx.immediateFlatCount, false, true, ctx.immediateCubeDirections);
+        emitDrawCommandFlat(ctx, ctx.immediatePrimMode, ctx.immediateFlatBuf, ctx.immediateFlatCount, false, true, ctx.immediateCubeDirections, ctx.immediateCubeQ);
         ctx.immediateFlatCount = 0;
         ctx.immediateCubeDirections = null;
+        ctx.immediateCubeQ = null;
         resetImmediateMaterials(ctx);
         return 0;
     };
@@ -1237,6 +1240,18 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
 
+    for (const [name, implementation] of Object.entries(exports)) {
+        const match = /^glTexCoord([123])/.exec(name);
+        if (!match) continue;
+        const size = Number(match[1]);
+        exports[name] = (...args) => {
+            const result = implementation(...args), tc = ctx.currentTexCoord[ctx.activeTextureUnit];
+            if (size === 1) tc[1] = 0;
+            if (size <= 2) tc[2] = 0;
+            tc[3] = 1;
+            return result;
+        };
+    }
     return exports;
 }
 
@@ -1363,6 +1378,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
                 tc[0] = bitsToF32(mem32[ptr >> 2]);
                 tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                tc[2] = 0; tc[3] = 1;
             }, GL_RUN_TEXCOORD2);
     }
 
@@ -1380,6 +1396,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.immediatePrimMode = mem32[ptr >> 2] >>> 0;
             ctx.immediateFlatCount = 0;
             ctx.immediateCubeDirections = null;
+        ctx.immediateCubeQ = null;
             resetImmediateMaterials(ctx);
         }, GL_RUN_BEGIN);
 
@@ -1417,6 +1434,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
             tc[0] = bitsToF32(mem32[ptr >> 2]);
             tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                tc[2] = 0; tc[3] = 1;
         }, GL_RUN_TEXCOORD2);
 
     // --- glColor4f (r, g, b, a) ---

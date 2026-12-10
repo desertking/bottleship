@@ -847,3 +847,21 @@ export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count
     }
     return out;
 }
+
+
+/** Missing array Q components are one. Allocate only when a cube vertex uses a
+ * non-default homogeneous coordinate (TexCoord4 or a four-component array). */
+export function gatherCubeQ(ctx: OpenGLContext, idx: Uint32Array, count: number): Float32Array | null {
+    if (!ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube) return null;
+    let out: Float32Array | null = null;
+    const views = guestViews(ctx);
+    for (let unit = 0; unit < 2; unit++) {
+        const arr = ctx.texCoordArrays[unit], enabled = arr.enabled && arr.pointer !== 0;
+        const step = enabled ? arrayStride(arr, arr.size) : 0, bytes = enabled ? elemSize(arr.type) : 0;
+        for (let i = 0; i < count; i++) {
+            const q = enabled ? (arr.size > 3 ? readComp(views, arr.pointer + idx[i] * step + bytes * 3, arr.type) : 1) : ctx.currentTexCoord[unit][3];
+            if (q !== 1) (out ??= new Float32Array(count * 2).fill(1))[i * 2 + unit] = q;
+        }
+    }
+    return out;
+}

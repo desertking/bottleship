@@ -76,6 +76,10 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         if (cached !== undefined) return cached;
         const items: ListItem[] = [];
         const { commands } = list;
+        if (commands.some(command => command.fn === "glEnable" && command.args[0] === 0x8513)) {
+            localItems.set(list, null);
+            return null;
+        }
         for (let i = 0; i < commands.length; i++) {
             const command = commands[i];
             if (command.fn === "glBegin") {
@@ -163,7 +167,8 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.replayingList = true;
         replayDepth++;
         try {
-            const plan = replayDepth === 1 && !ctx.immediateMode && ctx.renderMode !== 0x1c02 ? resolvePlan(list) : null;
+            const plan = replayDepth === 1 && !ctx.immediateMode && ctx.renderMode !== 0x1c02
+                && !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube ? resolvePlan(list) : null;
             for (const item of plan ?? list.commands) {
                 if ("fn" in item) run(item);
                 else emitListPrimitive(ctx, item, run);

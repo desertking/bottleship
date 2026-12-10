@@ -89,6 +89,7 @@ export class GLRingRun implements WriteBufRunConsumer {
                     const tc = ctx.currentTexCoord[ctx.activeTextureUnit]!;
                     tc[0] = f32[a]!;
                     tc[1] = f32[a + 1]!;
+                    tc[2] = 0; tc[3] = 1;
                     break;
                 }
                 case GL_RUN_VERTEX2:
@@ -128,6 +129,7 @@ export class GLRingRun implements WriteBufRunConsumer {
                         ctx.immediatePrimMode = mem32[a]! >>> 0;
                         ctx.immediateFlatCount = 0;
                         ctx.immediateCubeDirections = null;
+                        ctx.immediateCubeQ = null;
                         resetImmediateMaterials(ctx);
                     }
                     break;

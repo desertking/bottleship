@@ -429,7 +429,7 @@ describe("schema pin and mutation", () => {
             "gdi32": { version: 5, schemaHash: "a56014f5aafdcd73" },
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 4, schemaHash: "414ee254f906410a" },
-            "opengl32": { version: 6, schemaHash: "0c646ca0c8d420de" },
+            "opengl32": { version: 7, schemaHash: "3e13d27a9cf9f9da" },
             "d3d9": { version: 4, schemaHash: "0f0f5174911673fe" },
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },

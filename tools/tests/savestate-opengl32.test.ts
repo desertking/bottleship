@@ -205,7 +205,7 @@ describe("texture coordinate generation", () => {
             delete unit.texGenMask;
         }
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 4, 6, "ca0bccc7148e42a1")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 4, 7, "ca0bccc7148e42a1")).toBe(true);
         restoreInto(b, savestateParticipants.migrate("opengl32", 4, saved), graph);
         expect(b.call("glIsEnabled", genT)).toBe(1);
         b.call("glActiveTexture", texture1);
@@ -630,8 +630,8 @@ describe("opengl32 savestate participant", () => {
         }
         const vertices = bytes(context.vertArena), commands = bytes(context.commands);
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 5, 6, "bb8044ebb5fc4461")).toBe(true);
-        expect(savestateParticipants.canMigrate("opengl32", 5, 6, "wrong")).toBe(false);
+        expect(savestateParticipants.canMigrate("opengl32", 5, 7, "bb8044ebb5fc4461")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 5, 7, "wrong")).toBe(false);
         const migrated = savestateParticipants.migrate("opengl32", 5, saved);
         const next = (migrated as { context: Record<string, SaveValue> }).context;
         expect(bytes(next.vertArena)).toBe(vertices); expect(bytes(next.commands)).toBe(commands);
@@ -644,10 +644,10 @@ describe("opengl32 savestate participant", () => {
         expect(b.ctx.textures.get(1)!.target).toBe(GL_TEXTURE_2D);
     });
 
-    test("the schema is version 6 with a pinned hash", () => {
+    test("the schema is version 7 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(6);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 6, schemaHash: "0c646ca0c8d420de" });
+        expect(r.participant.version).toBe(7);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 7, schemaHash: "3e13d27a9cf9f9da" });
     });
 });
 
