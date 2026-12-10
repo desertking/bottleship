@@ -42,7 +42,7 @@ import {
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
+    DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
@@ -260,6 +260,8 @@ export class OpenGLBackendExecutor {
     private vertexBufferSize = 0;
     private quadIndexBuffer: GPUBuffer | null = null;
     private quadIndexCapacity = 0;
+    private elementIndexBuffer: GPUBuffer | null = null;
+    private elementIndexBytes = 0;
     private vertexUploadCursor = 0;
     private frameArena: Float32Array | null = null;
     private pendingVertexSrc: Float32Array | null = null;
@@ -330,6 +332,8 @@ export class OpenGLBackendExecutor {
                 this.defaultSampler = null;
                 this.vertexBuffer = null;
                 this.vertexBufferSize = 0;
+                this.elementIndexBuffer = null;
+                this.elementIndexBytes = 0;
                 this.quadIndexBuffer = null;
                 this.quadIndexCapacity = 0;
                 this.vertexUploadCursor = 0;
@@ -455,6 +459,15 @@ export class OpenGLBackendExecutor {
             queue.writeBuffer(this.cubeVertexBuffer, 0, input.cubeDirections.buffer, input.cubeDirections.byteOffset, input.cubeDirections.byteLength);
         }
         this.ensureQuadIndexCapacity(device, queue, this.maxIndexedQuads(input.commands));
+        if (input.commands.indexUsed) {
+            const bytes = input.commands.indexUsed * 4;
+            if (bytes > this.elementIndexBytes || !this.elementIndexBuffer) {
+                this.elementIndexBuffer?.destroy();
+                this.elementIndexBytes = Math.max(bytes, this.elementIndexBytes * 2, 1024);
+                this.elementIndexBuffer = device.createBuffer({ size: this.elementIndexBytes, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+            }
+            queue.writeBuffer(this.elementIndexBuffer, 0, input.commands.indices.buffer, input.commands.indices.byteOffset, bytes);
+        }
 
         if (!this.offscreenView || !this.depthView || !this.uniformBuffer || !this.vertexBuffer) {
             Logger.warn(LogCategory.SYSTEM,
@@ -706,7 +719,14 @@ export class OpenGLBackendExecutor {
                             passVertexBound = this.vertexBuffer;
                         }
                         const firstVertex = wholeVertexBuffer && !cubeMask ? vertexOffset / stride : 0;
-                        if ((flags & DF_QUADS_INDEXED) !== 0) {
+                        if ((flags & DF_ELEMENTS_INDEXED) !== 0) {
+                            const range = (i / CMD_I32) * 2;
+                            const offset = input.commands.indexRanges[range], count = input.commands.indexRanges[range + 1];
+                            if (!this.elementIndexBuffer || !Number.isInteger(offset) || count <= 0 || offset < 0 || offset + count > input.commands.indexUsed) break;
+                            pass.setIndexBuffer(this.elementIndexBuffer, "uint32");
+                            passIndexBound = false;
+                            pass.drawIndexed(count, 1, offset, firstVertex, 0);
+                        } else if ((flags & DF_QUADS_INDEXED) !== 0) {
                             const quads = vertexCount >> 2;
                             if (quads === 0 || quads > this.quadIndexCapacity) break;
                             if (!trimState || !passIndexBound) {
@@ -718,7 +738,7 @@ export class OpenGLBackendExecutor {
                             pass.draw(vertexCount, 1, firstVertex, 0);
                         }
                     }
-                    if (audit) { audit.encodedDraws++; audit.encodedVertices += vertexCount * (list?.instances ?? 1); }
+                    if (audit) { audit.encodedDraws++; audit.encodedVertices += ((flags & DF_ELEMENTS_INDEXED) ? stream.indexRanges[c * 2 + 1] : vertexCount) * (list?.instances ?? 1); }
                     drawsIssued++;
                     break;
                 }
@@ -871,6 +891,9 @@ export class OpenGLBackendExecutor {
     }
 
     destroy(): void {
+        this.elementIndexBuffer?.destroy();
+        this.elementIndexBuffer = null;
+        this.elementIndexBytes = 0;
         releaseReadbackStaging(this);
         this.cubePipelines.clear(); this.cubeVertexBuffer?.destroy(); this.cubeVertexBuffer = null; this.cubeVertexBufferSize = 0;
         for (const tex of this.textureCache.values()) {

@@ -137,6 +137,7 @@ export const DF_COLOR_MASK_A = 1 << 9;
 export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
+export const DF_ELEMENTS_INDEXED = 1 << 19;
 export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;
 export const DF_CUBE0 = 1 << 15;
@@ -222,6 +223,40 @@ export class GLCommandStream {
     readonly listMeshes = new Map<number, ListMeshDraw>();
     listInstances = new Uint32Array(0);
     listInstanceCount = 0;
+    /** Optional frame-local element stream; absent on legacy/nonindexed frames. */
+    indices: Uint32Array = new Uint32Array(0);
+    indexUsed = 0;
+    indexRanges: Int32Array = new Int32Array(0);
+
+    appendIndices(source: Uint32Array, count: number, min: number): number {
+        const offset = this.indexUsed, end = offset + count;
+        if (end > this.indices.length) {
+            const next = new Uint32Array(Math.max(256, end, this.indices.length * 2));
+            next.set(this.indices.subarray(0, offset));
+            this.indices = next;
+        }
+        for (let i = 0; i < count; i++) this.indices[offset + i] = source[i] - min;
+        this.indexUsed = end;
+        return offset;
+    }
+
+    setIndexRange(command: number, offset: number, count: number): void {
+        if (this.indexRanges.length < this.capacity * 2) {
+            const next = new Int32Array(this.capacity * 2);
+            next.set(this.indexRanges);
+            this.indexRanges = next;
+        }
+        this.indexRanges[command * 2] = offset;
+        this.indexRanges[command * 2 + 1] = count;
+    }
+
+    restoreIndices(indices?: Uint32Array, ranges?: Int32Array): void {
+        this.indexUsed = indices?.length ?? 0;
+        if (!this.indexUsed) return;
+        if (!ranges || ranges.length !== this.count * 2) throw new Error("opengl32: invalid indexed command ranges");
+        this.indices = indices!;
+        this.indexRanges = ranges;
+    }
 
     appendListInstance(state: number): number {
         const index = this.listInstanceCount++;
@@ -276,11 +311,13 @@ export class GLCommandStream {
     reset(): void {
         this.count = 0;
         this.lightingUsed = 0;
+        this.indexUsed = 0;
         this.listMeshes.clear();
         this.listInstanceCount = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
+        this.indexUsed = 0;
         while (this.capacity < count) this.grow();
         this.i32.set(i32.subarray(0, count * CMD_I32));
         this.f32.set(f32.subarray(0, count * CMD_F32));
@@ -296,6 +333,11 @@ export class GLCommandStream {
         this.i32 = i32;
         this.f32 = f32;
         this.capacity = capacity;
+        if (this.indexRanges.length) {
+            const ranges = new Int32Array(capacity * 2);
+            ranges.set(this.indexRanges);
+            this.indexRanges = ranges;
+        }
     }
 }
 

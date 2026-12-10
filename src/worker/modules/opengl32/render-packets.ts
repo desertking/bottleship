@@ -7,7 +7,7 @@ import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu
 
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
-        count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array;
+        count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -57,6 +57,7 @@ export async function replayOpenGLPacket(
     for (const id of packet.removed) textures.delete(id);
     for (const tex of packet.changed) textures.set(tex.id, tex);
     commands.restore(packet.count, packet.i32, packet.f32);
+    commands.restoreIndices(packet.indices, packet.indexRanges);
     executor.setDrawableSize(packet.width, packet.height);
     const audit: GLWorkExecutorAudit | undefined = packet.audit
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }

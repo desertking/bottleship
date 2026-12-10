@@ -83,6 +83,9 @@ export interface GLFrameCapture {
     i32: Int32Array;
     f32: Float32Array;
     verts: Float32Array;
+    indices?: Uint32Array;
+    indexRanges?: Int32Array;
+    cubeDirections?: Float32Array;
     drawEmissions: GLDrawEmissionCapture[];
     emissionCoverage: { enabled: boolean; limit: number; dropped: number; commandsBeforeArm: number | null };
 }
@@ -183,6 +186,8 @@ export function captureGLFrameIfArmed(ctx: OpenGLContext, drawableW: number, dra
         i32,
         f32: new Float32Array(ctx.commands.f32.subarray(0, n * CMD_F32)),
         verts,
+        ...(stream.indexUsed ? { indices: stream.indices.slice(0, stream.indexUsed), indexRanges: stream.indexRanges.slice(0, n * 2) } : {}),
+        ...(ctx.vertArena.cubeDirections ? { cubeDirections: ctx.vertArena.cubeDirections.slice(0, ctx.vertArena.used / VERT_FLOATS * 2) } : {}),
         drawEmissions: emissions ?? [],
         emissionCoverage: { enabled: emissions !== null, limit: emissionLimit, dropped, commandsBeforeArm },
     };

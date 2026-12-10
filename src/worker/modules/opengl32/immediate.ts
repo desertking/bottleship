@@ -12,7 +12,7 @@ import {
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1,
+    DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1,
     writeTexEnvSlots, texEnvSlotsEqual, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -488,7 +488,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
 
     const last = stream.count - 1;
     const hint = ctx.drawMergeHint;
-    if (last >= 0 && isMergeableMode(mode) && stream.typeAt(last) === GLDrawCommandType.DRAW) {
+    if (!(flags & DF_ELEMENTS_INDEXED) && last >= 0 && isMergeableMode(mode) && stream.typeAt(last) === GLDrawCommandType.DRAW) {
         const p = last * CMD_I32;
         if (I[p + CI_VERT_OFFSET] + I[p + CI_VERT_COUNT] * VERT_FLOATS === vertOffset &&
             I[p + CI_VERT_COUNT] % mergePrimStride(mode, flags) === 0 &&

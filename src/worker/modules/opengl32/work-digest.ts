@@ -1,7 +1,7 @@
 /** Bounded, opt-in completed-present work evidence; no game logic or GPU completion claim. */
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
-    CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
+    DF_ELEMENTS_INDEXED, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1, CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
@@ -75,18 +75,27 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             }
             if (!Number.isSafeInteger(n) || n < 0 || off < 0 || off % VERT_FLOATS !== 0 || off + n * VERT_FLOATS > arena.used || arena.used > arena.data.length) throw new Error('invalid draw vertex extent');
             const gpuLighting = (I[i + CI_FLAGS]! & DF_GPU_LIGHTING) !== 0;
-            draws++; vertices += n; words += n * (gpuLighting ? VERT_FLOATS : 16);
+            const indexed = !!(I[i + CI_FLAGS] & DF_ELEMENTS_INDEXED);
+            const indexOffset = indexed ? s.indexRanges[c * 2] : 0;
+            const logicalCount = indexed ? s.indexRanges[c * 2 + 1] : n;
+            if (indexed && (!Number.isInteger(indexOffset) || !Number.isInteger(logicalCount) || indexOffset < 0 || logicalCount < 0 || indexOffset + logicalCount > s.indexUsed)) throw new Error('invalid draw index extent');
+            const sideband = I[i + CI_FLAGS] & (DF_CUBE0 | DF_CUBE1 | DF_PROJECTIVE0 | DF_PROJECTIVE1);
+            draws++; vertices += logicalCount; words += logicalCount * ((gpuLighting ? VERT_FLOATS : 16) + (sideband && arena.cubeDirections ? 2 : 0));
             if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
             if (!h) continue;
             // Arena offsets are storage, not work. Referenced data follows in draw order.
-            for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(I[i + k]!);
+            for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(k === CI_FLAGS ? I[i + k] & ~DF_ELEMENTS_INDEXED : k === CI_VERT_COUNT ? logicalCount : I[i + k]!);
             for (let k = 0; k < CMD_F32; k++) h.add(fb![f + k]!);
-            for (let v = 0; v < n; v++) {
-                const b = off + v * VERT_FLOATS;
+            const sb = sideband && arena.cubeDirections ? new Uint32Array(arena.cubeDirections.buffer, arena.cubeDirections.byteOffset, arena.cubeDirections.length) : null;
+            for (let v = 0; v < logicalCount; v++) {
+                const vertex = indexed ? s.indices[indexOffset + v] : v;
+                if (vertex >= n) throw new Error('invalid draw index value');
+                const b = off + vertex * VERT_FLOATS;
                 for (let k = 0; k < VERT_FLOATS; k++) {
                     if (!gpuLighting && (k === 9 || k === 10)) continue;
                     h.add(!gpuLighting && k === 8 && !(I[i + CI_FLAGS]! & DF_FOG) ? 0 : vb![b + k]!);
                 }
+                if (sb) { h.add(sb[b / VERT_FLOATS * 2]); h.add(sb[b / VERT_FLOATS * 2 + 1]); }
             }
         } else if (h && type === GLDrawCommandType.CLEAR) {
             h.add(I[i + 1]!); h.add(I[i + 2]!);

@@ -1,6 +1,6 @@
 import { appendCubeDirections, setImmediateCubeDirection } from "./cube-coordinates";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { OpenGLContext, VERT_FLOATS } from "./context";
+import { OpenGLContext, VERT_FLOATS, DF_ELEMENTS_INDEXED } from "./context";
 import { selectDraw } from "./selection";
 import { createArraySelectionCache, selectionListsEnabled } from "./selection-geometry";
 import { immediateMaterialIndex } from "./lighting";
@@ -16,7 +16,7 @@ import {
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_POLYGON, GL_QUADS, GL_QUAD_STRIP,
     GL_INVALID_VALUE, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_SELECT,
-    GL_FLOAT, GL_UNSIGNED_BYTE,
+    GL_FLOAT, GL_UNSIGNED_BYTE, GL_RENDER, GL_SMOOTH, GL_FILL, GL_LIGHTING,
     GL_V2F, GL_V3F, GL_C4UB_V2F, GL_C4UB_V3F, GL_C3F_V3F, GL_N3F_V3F, GL_C4F_N3F_V3F,
     GL_T2F_V3F, GL_T4F_V4F, GL_T2F_C4UB_V3F, GL_T2F_C3F_V3F, GL_T2F_N3F_V3F,
     GL_T2F_C4F_N3F_V3F, GL_T4F_C4F_N3F_V4F,
@@ -74,8 +74,12 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
     const exports: Record<string, ThunkImplementation> = {};
     const selectListArray = createArraySelectionCache();
 
+    // Separate from decodeIndices/sequentialIndices: gathering must not overwrite
+    // the source indices before their normalized stream has been published.
+    let denseIndices = new Uint32Array(0);
+
     // idx must come from the index scratch so that [min,max] describes it.
-    function draw(mode: number, idx: Uint32Array, count: number, args: number[]): void {
+    function draw(mode: number, idx: Uint32Array, count: number, args: number[], elements = false): void {
         if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
             ctx.error = GL_INVALID_OPERATION;
             return;
@@ -87,6 +91,29 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (!ctx.replayingList || !selectionListsEnabled() || !selectListArray(ctx, args, positions, count)) {
                 selectDraw(ctx, mode, positions, 0, count, 4);
             }
+            return;
+        }
+
+        // Preserve the topology only where vertex processing is independent of
+        // primitive/provoking order. Require a substantial net byte saving before
+        // adding an index upload. Sparse ranges retain the existing expansion.
+        const min = lastIndexMin(), denseCount = lastIndexMax() - min + 1;
+        const indexCount = count - count % 3;
+        if (!(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
+            ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
+            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0 &&
+            denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75) {
+            if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
+            for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
+            const base = arenaReserve(ctx, denseCount);
+            const space = gatherVertices(ctx, denseIndices, denseCount, ctx.vertArena.data, base, true);
+            const directions = gatherCubeDirections(ctx, denseIndices, denseCount, ctx.vertArena.data, base);
+            // indexedQuads here means identity ordering, including ranges not
+            // divisible by three: the actual triangles live in the index stream.
+            if (directions) appendCubeDirections(ctx.vertArena, directions, denseCount, mode, base, true, gatherCubeQ(ctx, denseIndices, denseCount));
+            const offset = ctx.commands.appendIndices(idx, indexCount, min);
+            emitArenaDraw(ctx, mode, base, denseCount, space === VertexSpace.CLIP, DF_ELEMENTS_INDEXED);
+            ctx.commands.setIndexRange(ctx.commands.count - 1, offset, indexCount);
             return;
         }
 
@@ -205,7 +232,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (count <= 0 || !indicesPtr) return 0;
         const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
         if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        draw(mode, idx, count, args);
+        draw(mode, idx, count, args, true);
         return 0;
     };
 
@@ -226,7 +253,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (count <= 0 || !indicesPtr) return 0;
         const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
         if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        draw(mode, idx, count, args);
+        draw(mode, idx, count, args, true);
         return 0;
     };
 
