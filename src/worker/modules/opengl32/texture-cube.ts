@@ -25,6 +25,7 @@ export function createCubeTextureExports(ctx: OpenGLContext, ensureTexture: (id:
     }
     function object(): GLTextureObject {
         const tex = ensureTexture(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], CUBE_TARGET));
+        if (!tex.target) { tex.minFilter = 0x2702; tex.magFilter = 0x2601; }
         tex.target = CUBE_TARGET;
         return tex;
     }
