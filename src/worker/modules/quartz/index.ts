@@ -1,3 +1,5 @@
+import { parseSmfSong } from "../../core/audio/smf-events";
+import { MIDI_WAVE_RATE, renderMidiWave } from "./midi-wave";
 /**
  * Quartz (DirectShow) Module — minimal FilterGraph for AVI cutscene playback.
  *
@@ -109,7 +111,13 @@ export class Quartz implements IModule {
             id: 'quartz', version: 1, order: 66, covers: ["quartz"],
             schema: { resources: "quartz-filter-graph-v1" },
             capture: () => null,
-            restore: () => {},
+            restore: async () => {
+                const pending: Array<Promise<void>> = [];
+                this.forEachFilterGraph(graph => {
+                    if (graph.midiSource) pending.push(graph.restoreMidiAudio());
+                });
+                await Promise.all(pending);
+            },
         });
     }
 
@@ -209,7 +217,7 @@ export class Quartz implements IModule {
 
     private isAudioPath(path: string): boolean {
         const ext = path.split("?")[0].split(".").pop()?.toLowerCase();
-        return ext === "mp3" || ext === "ogg" || ext === "wav";
+        return ext === "mp3" || ext === "ogg" || ext === "wav" || ext === "mid" || ext === "midi" || ext === "rmi";
     }
 
     private detectAudio(fileBytes: Uint8Array, path: string): DetectedAudio | null {
@@ -246,7 +254,7 @@ export class Quartz implements IModule {
 
             const filePath = this.readWideString(mem, lpwstrFile);
             Logger.log(LogCategory.COM, `[Quartz] IGraphBuilder::RenderFile("${filePath}")`);
-            fg.resetForRender();
+            const version = fg.resetForRender();
 
             if (filePath && EmulatorConfig.getInstance().skipVideo && !this.isAudioPath(filePath)) {
                 Logger.log(LogCategory.COM, `[Quartz] RenderFile: skipVideo=true, completing "${filePath}"`);
@@ -272,6 +280,16 @@ export class Quartz implements IModule {
             if (!fileBytes) {
                 Logger.warn(LogCategory.COM, `[Quartz] RenderFile: could not read "${vfsPath}" — skipping video`);
                 fg.markCompleted();
+                return S_OK;
+            }
+
+            const midi = parseSmfSong(fileBytes);
+            if (midi) {
+                const wave = await renderMidiWave(midi);
+                if (!wave || !fg.stillRendering(version) || this.getFilterGraph(mem, thisPtr) !== fg) return E_FAIL;
+                fg.prepareAudio(wave, "audio/wav", MIDI_WAVE_RATE, midi.lengthMs / 1000);
+                fg.midiSource = fileBytes;
+                Logger.log(LogCategory.COM, `[Quartz] RenderFile: prepared MIDI "${vfsPath}" (${midi.events.length} events, ${midi.lengthMs} ms)`);
                 return S_OK;
             }
 

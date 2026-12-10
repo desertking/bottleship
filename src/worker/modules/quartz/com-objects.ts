@@ -1,3 +1,5 @@
+import { parseSmfSong } from "../../core/audio/smf-events";
+import { renderMidiWave } from "./midi-wave";
 /**
  * FilterGraphObject — COM object implementing IGraphBuilder, IMediaControl, IMediaEvent, etc.
  *
@@ -46,6 +48,7 @@ interface FilterGraphState {
     video: [number, number, number, number];
     audio: {
         bytes: string | null;
+        midi?: string;
         mime: string;
         sampleRate: number;
         duration: number;
@@ -85,6 +88,8 @@ export class FilterGraphObject extends BaseComObject {
     // Encoded audio session (MP3/Ogg/WAV) routed through the host AudioEngine.
     audioId: number = 0;
     audioBytes: Uint8Array | null = null;
+    midiSource: Uint8Array | null = null;
+    private renderVersion = 0;
     audioMimeType: string = "";
     audioSampleRate: number = 44100;
     audioDuration: number = 0;
@@ -139,7 +144,7 @@ export class FilterGraphObject extends BaseComObject {
             tag: "quartz-filter-graph-v1",
             matches: (value): value is FilterGraphObject => value instanceof FilterGraphObject,
             capture: (graph, _ref, blob): FilterGraphState => {
-                if (graph.playbackTimer || graph.completionResolvers.length || graph.audioHostActive ||
+                if (graph.playbackTimer || graph.completionResolvers.length || (graph.audioHostActive && !graph.midiSource) ||
                     (graph.engineHandle && graph.state !== FilterState.COMPLETED)) {
                     throw new CaptureRefusal("quartz: a media session or completion wait is active");
                 }
@@ -148,8 +153,10 @@ export class FilterGraphObject extends BaseComObject {
                     state: graph.state,
                     video: [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount],
                     audio: {
-                        bytes: graph.audioBytes && blob(graph.audioBytes.slice()), mime: graph.audioMimeType,
-                        sampleRate: graph.audioSampleRate, duration: graph.audioDuration, position: graph.audioCurrentPosition,
+                        bytes: graph.midiSource ? null : graph.audioBytes && blob(graph.audioBytes.slice()),
+                        ...(graph.midiSource && { midi: blob(graph.midiSource) }),
+                        mime: graph.audioMimeType,
+                        sampleRate: graph.audioSampleRate, duration: graph.audioDuration, position: graph.getAudioCurrentPosition(),
                         stop: graph.audioStopTime, preroll: graph.audioPrerollTime, rate: graph.audioRate,
                         volume: graph.audioVolume, balance: graph.audioBalance,
                     },
@@ -166,6 +173,7 @@ export class FilterGraphObject extends BaseComObject {
                 [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount] = saved.video;
                 const audio = saved.audio;
                 graph.audioBytes = audio.bytes === null ? null : io.blob(audio.bytes).slice();
+                graph.midiSource = audio.midi ? io.blob(audio.midi).slice() : null;
                 graph.audioMimeType = audio.mime;
                 graph.audioSampleRate = audio.sampleRate;
                 graph.audioDuration = audio.duration;
@@ -311,7 +319,7 @@ export class FilterGraphObject extends BaseComObject {
         this.openVideoRouting();
     }
 
-    resetForRender(): void {
+    resetForRender(): number {
         this.stopPlayback();
         this.closeVideoRouting();
         if (this.engineHandle > 0) {
@@ -328,6 +336,7 @@ export class FilterGraphObject extends BaseComObject {
         this.stopAudio(true);
         this.audioId = 0;
         this.audioBytes = null;
+        this.midiSource = null;
         this.audioMimeType = "";
         this.audioSampleRate = 44100;
         this.audioDuration = 0;
@@ -340,6 +349,7 @@ export class FilterGraphObject extends BaseComObject {
         this.eventQueue.length = 0;
         this.videoOwnerHwnd = 0;
         this.state = FilterState.STOPPED;
+        return ++this.renderVersion;
     }
 
     /** Post WM_PAINT to the video owner so WaitMessage/GetMessage loops repaint. */
@@ -347,6 +357,18 @@ export class FilterGraphObject extends BaseComObject {
         const hwnd = this.videoOwnerHwnd || this.notifyHwnd;
         if (!hwnd) return;
         System.getInstance().windowManager.postMessage(hwnd, 0x000F /* WM_PAINT */, 0, 0);
+    }
+
+    stillRendering(version: number): boolean {
+        return version === this.renderVersion;
+    }
+
+    async restoreMidiAudio(): Promise<void> {
+        const song = this.midiSource && parseSmfSong(this.midiSource);
+        const wave = song && await renderMidiWave(song);
+        if (!wave) throw new Error("quartz: the saved MIDI source could not be rendered");
+        this.audioBytes = wave;
+        if (this.state === FilterState.RUNNING) this.startAudioPlayback();
     }
 
     prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {
