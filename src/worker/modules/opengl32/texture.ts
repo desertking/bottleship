@@ -150,7 +150,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         let tex = ctx.textures.get(id);
         if (!tex) {
             tex = {
-                id, width: 0, height: 0, internalFormat: GL_RGBA,
+                id, target: undefined, cubeImages: undefined, width: 0, height: 0, internalFormat: GL_RGBA,
                 data: null, wrapS: GL_REPEAT, wrapT: GL_REPEAT,
                 minFilter: GL_NEAREST, magFilter: GL_NEAREST,
                 dirty: false, gpuVersion: 0,
