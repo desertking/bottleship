@@ -1138,6 +1138,13 @@ export class WwtCpu {
         return opcode === 0xc2 ? this.mem8[at + 1] | (this.mem8[at + 2] << 8) : -1;
     }
 
+    /** NtContinue restores EIP/ESP directly; the dispatcher's private RET is
+     * not a user instruction that may generate a single-step event. */
+    resumeExceptionContext(eip: number, esp: number): void {
+        this.instruction_pointer[0] = eip;
+        this.reg32[4] = esp;
+    }
+
     /** Exact OUT DX,EAX used by the BottleShip thunk stubs. Leaves that only
      *  consume integer state can stay in the native WWT register file.
      *  Returns the next guest address, false when declined, null when not a stub. */
@@ -1163,7 +1170,8 @@ export class WwtCpu {
         this.words[regs] = this.reg32[0];
         let next = eip + 1;
         let counter = nextCounter;
-        const pop = this.inlineReturn ? this.returnPop(next) : -1;
+        const pop = this.inlineReturn && !(this.cpuWord(cpu, A.EFLAGS_SYS) & 0x100)
+            ? this.returnPop(next) : -1;
         const esp = this.words[regs + 4] >>> 0;
         if (pop >= 0 && esp + 4 <= this.mem8.length) {
             next = this.guestData.getUint32(esp, true);
@@ -1232,7 +1240,8 @@ export class WwtCpu {
             // Running that RET here is what the guest would execute next, including a parked
             // thunk whose [ESP] now names the spin loop.
             const after = (eip + 1) >>> 0;
-            const pop = this.inlineReturn && this.mem8[eip] === 0xef && (this.instruction_pointer[0] >>> 0) === after
+            const pop = this.inlineReturn && !(this.flags[0] & 0x100) &&
+                this.mem8[eip] === 0xef && (this.instruction_pointer[0] >>> 0) === after
                 ? this.returnPop(after) : -1;
             const esp = this.reg32[4] >>> 0;
             if (pop >= 0 && esp + 4 <= this.mem8.length) {

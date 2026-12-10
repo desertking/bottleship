@@ -177,3 +177,11 @@ reference under Wine; a handler may request another step in the continued CONTEX
 tests cover the Windows route. The PE and compact PE translation providers use the same execution barrier. The
 protected provider and optional legacy ABI 11 execution artifacts have not yet been
 rebuilt with the Trap Flag extension.
+
+With TF active, the HLE bridges leave their ordinary RET for the CPU step path;
+an API return must report the caller's return address before its next instruction.
+The private exception-dispatch return has different semantics: WWT resumes the
+restored EIP/ESP directly, as NtContinue does, so that private RET never becomes
+an extra user single-step event. Both integer and full-state bridges have CPU
+regression coverage. An independent Win32 PE steps across GetCurrentProcessId:
+Wine and the browser must observe the return address before the caller's MOV.

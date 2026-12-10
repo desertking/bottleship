@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 
 const ENTRY = 0x20000, STACK = 0x18000, DATA = 0x16000, LIMIT = 4 << 20;
 const provider = process.env.BS_TF_PROVIDER ?? new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url);
@@ -106,4 +108,41 @@ test("TF enabled inside a bundled read-only callee leaves the entire translated 
         m.loadModuleSync(m.compiler.translate(code, callee, [], LIMIT, false, 1), "known-callee");
     }, false);
     expect([f.code, f.eip, f.gpr[0], f.gpr[1], f.gpr[3]]).toEqual([0x80000004, callee + 7, 1, 0, 0]);
+});
+
+for (const integer of [false, true]) test(`TF observes the HLE RET before the caller continues (${integer ? "integer" : "full"} bridge)`, async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(provider).arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
+    await machine.init();
+    try {
+        const state = machine.nativeAlloc(4096, 4096);
+        const load = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();
+        const hypercall = await installWwtHypercall(machine, LIMIT, state,
+            { hypercall: await load("wwt-hypercall.wasm"), d3d9Arena: await load("wwt-d3d9-arena.wasm") });
+        const core = new WwtCpu(machine, LIMIT, hypercall, state);
+        const v = new DataView(machine.memory.buffer), continuation = ENTRY + 0x100;
+        v.setUint32(hypercall.pageAddress + 8, Number(integer), true);
+        v.setUint32(hypercall.pageAddress + 0x24, 42, true);
+        v.setUint8(hypercall.pageAddress + 0x101, 5); // Function 1 -> native GetLastError.
+        core.io.register_write(0xb077, null, undefined, undefined, () => {
+            if (integer) throw new Error("integer bridge unexpectedly fell back");
+            core.reg32[0] = 42;
+        });
+        core.mem8.set([0xef, 0xc3], ENTRY); // HLE boundary; ordinary RET.
+        core.mem8.set([0xbb, ...u32(0x76543210), 0xcc], continuation);
+        v.setUint32(STACK, continuation, true);
+        core.instruction_pointer[0] = ENTRY;
+        core.reg32[0] = 1; core.reg32[2] = 0xb077; core.reg32[4] = STACK;
+        core.flags[0] = 0x302;
+        const dispatch = machine.onFault!;
+        let captured: number[] | undefined;
+        machine.onFault = (cpu, code, eip, info) => {
+            if (code !== machine.abi.fault.SINGLE_STEP) return dispatch(cpu, code, eip, info);
+            captured = [eip, v.getUint32(cpu + machine.abi.cpu.GPR, true),
+                v.getUint32(cpu + machine.abi.cpu.GPR + 12, true), v.getUint32(cpu + machine.abi.cpu.GPR + 16, true)];
+            return machine.stopAddress;
+        };
+        core.main_loop();
+        expect(captured).toEqual([continuation, 42, 0, STACK + 4]);
+    } finally { machine.dispose(); }
 });

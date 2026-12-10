@@ -7143,6 +7143,9 @@ export class ThunkDispatcher {
                 ctxEsp = (raised.throwEsp + 4 + raised.cleanupBytes) >>> 0;
             }
 
+            // CPUs with a direct context transfer restore NtContinue's EIP/ESP without
+            // executing the private dispatcher RET as a user instruction. Other backends
+            // retain the return-slot bridge below.
             // ESP is part of the context, not an exception to it. Dispatch runs on a
             // scratch stack 0x200 below the fault, so resuming on the dispatcher's own ESP
             // hands the resumed code somebody else's stack: the first POP/RET in it reads
@@ -7156,7 +7159,9 @@ export class ThunkDispatcher {
             Logger.warn(LogCategory.SYSTEM,
                 `SEH dispatch: handler returned ContinueExecution, retrying EIP=0x${ctxEip.toString(16)} ` +
                 `ESP=0x${ctxEsp.toString(16)}${canRestoreEsp ? '' : ' (UNRESTORABLE — resuming on the dispatch stack)'}`);
-            if (canRestoreEsp) {
+            if (canRestoreEsp && typeof cpu.resumeExceptionContext === 'function') {
+                cpu.resumeExceptionContext(ctxEip, ctxEsp);
+            } else if (canRestoreEsp) {
                 guardStackWrite(retSlot, 4, 'thunk:sehContinueExec', ctxEip);
                 view.setUint32(retSlot, ctxEip, true);
                 cpu.reg32[4] = retSlot | 0;

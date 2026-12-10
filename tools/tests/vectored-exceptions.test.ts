@@ -280,3 +280,21 @@ it('hardware exception dispatch keeps TF in a fault CONTEXT but disables it in t
     expect(f.v.getUint32(s + L.CONTEXT + 0xc0, true)).toBe(0x302);
     expect(f.v.getUint32(f.esp + 20, true)).toBe(0x202);
 });
+
+it('a CPU with direct exception-context resume receives the restored EIP and ESP without a synthetic RET slot', () => {
+    const f = fixture(); f.r.add(0, 0x19000); f.raise();
+    const s = f.context().scratchAddr, nextEip = 0x14008, nextEsp = f.esp + 0x40;
+    f.v.setUint32(s + L.CONTEXT + 0xb8, nextEip, true);
+    f.v.setUint32(s + L.CONTEXT + 0xc4, nextEsp, true);
+    f.v.setUint32(s + L.CONTEXT + 0xc0, 0x302, true);
+    f.v.setUint32(nextEsp - 4, 0x12345678, true);
+    let resumed: number[] | undefined;
+    f.cpu.resumeExceptionContext = (eip: number, esp: number) => {
+        resumed = [eip, esp]; f.cpu.instruction_pointer[0] = eip; f.cpu.reg32[4] = esp;
+    };
+    f.result(-1);
+    expect(resumed).toEqual([nextEip, nextEsp]);
+    expect(f.cpu.flags[0]).toBe(0x302);
+    expect(f.v.getUint32(nextEsp - 4, true)).toBe(0x12345678);
+    expect(f.d.getSehDispatchDepth()).toBe(0);
+});
