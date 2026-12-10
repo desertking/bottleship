@@ -54,3 +54,26 @@ test("all mixed 2D/cube shader combinations validate and preserve the original s
  }
  expect(base).not.toContain("cubeR");
 });
+
+test("cube Normal/Reflection TexGen generates all three coordinates before position transforms",()=>{
+ for(const mode of [0x8511,0x8512]) {
+  const {ctx,call,f}=fixture();call("glEnable",0x8513);
+  call("glNormal3f",f(mode===0x8511?1:0),f(0),f(mode===0x8512?1:0));
+  for(let coord=0;coord<3;coord++){call("glTexGeni",0x2000+coord,0x2500,mode);call("glEnable",0xc60+coord);}
+  call("glTexCoord3f",f(0),f(0),f(-1));call("glBegin",4);
+  for(let i=0;i<3;i++)call("glVertex3f",f(0),f(0),f(-1));call("glEnd");
+  expect(ctx.vertArena.data[11]).toBe(mode===0x8511?1:0);
+  expect(ctx.vertArena.data[12]).toBe(0);
+  expect(ctx.vertArena.cubeDirections![0]).toBe(mode===0x8512?1:0);
+ }
+});
+test("Normal Map uses inverse-transpose normals and rejects Q without changing its mode",()=>{
+ const {ctx,call,f}=fixture();call("glEnable",0x8513);
+ ctx.modelviewStack.stack[0][0]=2;
+ call("glNormal3f",f(1),f(1),f(0));
+ for(let coord=0;coord<3;coord++){call("glTexGeni",0x2000+coord,0x2500,0x8511);call("glEnable",0xc60+coord);}
+ const previous=ctx.textureUnits[0].texGen[3].mode;
+ call("glTexGeni",0x2003,0x2500,0x8511);expect(ctx.error).toBe(0x500);expect(ctx.textureUnits[0].texGen[3].mode).toBe(previous);
+ call("glBegin",4);for(let i=0;i<3;i++)call("glVertex2f",f(0),f(0));call("glEnd");
+ expect(ctx.vertArena.data[11]).toBe(0.5);expect(ctx.vertArena.data[12]).toBe(1);
+});

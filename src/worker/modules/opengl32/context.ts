@@ -394,7 +394,9 @@ export interface GLTextureUnit {
 
 /** Only S and T are consumed by the two-dimensional texture draw path. */
 export function hasTexGen(ctx: OpenGLContext): boolean {
-    return ((ctx.textureUnits[0].texGenMask | ctx.textureUnits[1].texGenMask) & 3) !== 0;
+    const a = ctx.textureUnits[0], b = ctx.textureUnits[1];
+    return ((a.texGenMask | b.texGenMask) & 3) !== 0
+        || !!(a.enabledCube && (a.texGenMask & 4)) || !!(b.enabledCube && (b.texGenMask & 4));
 }
 
 /** Storage key for whatever this unit has bound, the default object included. */
