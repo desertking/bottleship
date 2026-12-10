@@ -1,3 +1,4 @@
+import { cubeImage, isCubeFace, CUBE_TARGET } from "./texture-cube";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { OpenGLContext, boundTextureStorageId } from "./context";
@@ -162,7 +163,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
                 writeInt(+isTexGenEnabled(pname));
                 break;
-            case GL_MAX_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
+            case GL_MAX_TEXTURE_SIZE: case 0x851C: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
+            case 0x8514: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTextureCube ?? 0); break;
             case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
             // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
             // that sizes a stack or a rasteriser tolerance from it gets a value no
@@ -400,8 +402,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetMaterialfv'] = (): number => 0;
     exports['glGetMaterialiv'] = (): number => 0;
 
-    function texParameterValue(pname: number): number | null {
-        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+    function texParameterValue(target: number, pname: number): number | null {
+        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
         if (!tex) return null;
         switch (pname) {
             case GL_TEXTURE_WRAP_S: return tex.wrapS;
@@ -414,7 +416,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameterfv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[1] >>> 0);
+        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
         if (!ptr || v === null) return 0;
         const mem = ctx.process.getCurrentMemory();
         new DataView(mem.buffer, mem.byteOffset).setFloat32(ptr, v, true);
@@ -423,7 +425,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameteriv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[1] >>> 0);
+        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
         if (!ptr || v === null) return 0;
         Mem.writeUint32(ptr, v | 0);
         return 0;
@@ -442,9 +444,10 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             height = ctx.proxyTextureHeight;
             internalFormat = ctx.proxyTextureInternalFormat;
         } else {
-            const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
-            if (!tex || level !== 0) return 0;
-            width = tex.width; height = tex.height; internalFormat = tex.internalFormat;
+            const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
+            const image = isCubeFace(target) ? cubeImage(ctx, target, level) : tex;
+            if (!image || (!isCubeFace(target) && level !== 0)) return 0;
+            width = image.width; height = image.height; internalFormat = image.internalFormat;
         }
         const present = width > 0 && height > 0;
         switch (pname) {
@@ -452,7 +455,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_HEIGHT: return height;
             case GL_TEXTURE_DEPTH: return present ? 1 : 0;
             case GL_TEXTURE_INTERNAL_FORMAT: return internalFormat;
-            case GL_TEXTURE_BORDER: return 0;
+            case GL_TEXTURE_BORDER: return isCubeFace(target) ? cubeImage(ctx, target, level)?.border ?? 0 : 0;
             // We decompress on upload and store RGBA8, so the component sizes a caller
             // sees are the ones it will actually sample.
             case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE:

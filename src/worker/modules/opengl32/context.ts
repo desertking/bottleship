@@ -334,7 +334,14 @@ export class GLVertexArena {
 
 // ---- Texture state ----
 
+export interface GLCubeImage {
+    width: number; height: number; internalFormat: number; border: number; data: Uint8Array;
+}
+
 export interface GLTextureObject {
+    /** Fixed by the first bind; generated names have no target yet. */
+    target?: number;
+    cubeImages?: Record<string, GLCubeImage>;
     id: number;
     width: number;
     height: number;
@@ -360,6 +367,9 @@ export interface GLTextureUnit {
     enabled2d: boolean;
     texGenMask: number;
     texGen: GLTexGenState[];
+    boundTexture1d?: number;
+    boundTexture3d?: number;
+    boundTextureCube?: number;
     boundTexture: number; // texture name (0 = the default texture object)
     texEnvMode: number;
     /** GL_TEXTURE_ENV_COLOR — the GL_CONSTANT combiner argument. */
@@ -382,8 +392,13 @@ export function hasTexGen(ctx: OpenGLContext): boolean {
 }
 
 /** Storage key for whatever this unit has bound, the default object included. */
-export function boundTextureStorageId(unit: GLTextureUnit): number {
-    return unit.boundTexture === 0 ? DEFAULT_TEXTURE_STORAGE_ID : unit.boundTexture;
+export function textureBindingKey(target: number): "boundTexture" | "boundTexture1d" | "boundTexture3d" | "boundTextureCube" {
+    return target === 0x0DE0 ? "boundTexture1d" : target === 0x806F ? "boundTexture3d"
+        : target === 0x8513 ? "boundTextureCube" : "boundTexture";
+}
+export function boundTextureStorageId(unit: GLTextureUnit, target = 0x0DE1): number {
+    const name = unit[textureBindingKey(target)] ?? 0;
+    return name || (DEFAULT_TEXTURE_STORAGE_ID + (target === 0x8513 ? 3 : target === 0x806F ? 2 : target === 0x0DE0 ? 1 : 0));
 }
 
 export function createTextureUnit(): GLTextureUnit {
@@ -396,7 +411,7 @@ export function createTextureUnit(): GLTextureUnit {
             createTexGenState([0, 0, 0, 0]),
             createTexGenState([0, 0, 0, 0]),
         ],
-        boundTexture: 0,
+        boundTexture: 0, boundTexture1d: 0, boundTexture3d: 0, boundTextureCube: 0,
         texEnvMode: GL_MODULATE,
         envColor: new Float32Array([0, 0, 0, 0]),
         combineRgb: GL_MODULATE,

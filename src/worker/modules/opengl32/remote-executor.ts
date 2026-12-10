@@ -99,7 +99,11 @@ export class OpenGLRemoteExecutor {
             this.textures.set(id, { ...tex });
             const data = tex.data?.slice() ?? null;
             if (data) transfer.push(data.buffer);
-            changed.push({ ...tex, data });
+            const cubeImages = tex.cubeImages && Object.fromEntries(Object.entries(tex.cubeImages).map(([key, image]) => {
+                const copy = image.data.slice(); transfer.push(copy.buffer);
+                return [key, { ...image, data: copy }];
+            }));
+            changed.push({ ...tex, data, cubeImages });
         }
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;

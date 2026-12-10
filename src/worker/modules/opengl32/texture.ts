@@ -1,7 +1,8 @@
+import { createCubeTextureExports, isCubeFace, cubeImage } from "./texture-cube";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
-import { OpenGLContext, GLTextureObject, boundTextureStorageId } from "./context";
+import { OpenGLContext, GLTextureObject, boundTextureStorageId, textureBindingKey } from "./context";
 import {
     GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_RGBA,
     GL_PROXY_TEXTURE_2D, GL_IMPL_MAX_TEXTURE_SIZE,
@@ -160,7 +161,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     }
 
     function isSupportedTextureTarget(target: number): boolean {
-        return target === GL_TEXTURE_1D || target === GL_TEXTURE_2D || target === GL_TEXTURE_3D;
+        return target === GL_TEXTURE_1D || target === GL_TEXTURE_2D || target === GL_TEXTURE_3D || target === 0x8513;
     }
 
     function uploadCompressedTexture(
@@ -186,7 +187,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             return 0;
         }
 
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ensureTexture(texId);
         tex.width = width;
         tex.height = texHeight;
@@ -230,7 +231,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             return 0;
         }
 
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         if (data === 0 || imageSize <= 0) return 0;
         const tex = ctx.textures.get(texId);
         if (!tex || !tex.data) return 0;
@@ -280,7 +281,10 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             if (id === 0) continue; // the default object is not deletable
             ctx.textures.delete(id);
             for (const unit of ctx.textureUnits) {
-                if (unit.boundTexture === id) unit.boundTexture = 0;
+                for (const target of [GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, 0x8513]) {
+                    const key = textureBindingKey(target);
+                    if (unit[key] === id) unit[key] = 0;
+                }
             }
         }
         return 0;
@@ -289,12 +293,17 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glBindTexture'] = (_c, _m, args): number => {
         const target = args[0] >>> 0;
         const texture = args[1] >>> 0;
-        if (!isSupportedTextureTarget(target)) return 0;
+        if (ctx.immediateMode) { ctx.error = GL_INVALID_OPERATION; return 0; }
+        if (!isSupportedTextureTarget(target)) { ctx.error = GL_INVALID_ENUM; return 0; }
+        const existing = ctx.textures.get(texture);
+        if (texture && existing?.target && existing.target !== target) { ctx.error = GL_INVALID_OPERATION; return 0; }
         const unit = ctx.textureUnits[ctx.activeTextureUnit];
-        unit.boundTexture = texture;
-        ensureTexture(boundTextureStorageId(unit));
+        unit[textureBindingKey(target)] = texture;
+        ensureTexture(boundTextureStorageId(unit, target)).target = target;
         return 0;
     };
+
+    const cube = createCubeTextureExports(ctx, ensureTexture);
 
     exports['glTexImage2D'] = (_c, _m, args): number => {
         const target = args[0] >>> 0;
@@ -321,9 +330,10 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             return 0;
         }
 
+        if (isCubeFace(target)) return cube.glTexImage2D(_c, _m, args);
         if (target !== GL_TEXTURE_2D || level !== 0) return 0;
 
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ensureTexture(texId);
 
         tex.width = width;
@@ -372,8 +382,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const type = args[7] >>> 0;
         const pixels = args[8] >>> 0;
 
+        if (isCubeFace(target)) return cube.glTexSubImage2D(_c, _m, args);
         if (target !== GL_TEXTURE_2D) return 0;
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ctx.textures.get(texId);
         if (!tex || !tex.data || pixels === 0) return 0;
 
@@ -488,7 +499,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             : format === GL_LUMINANCE_ALPHA ? 2
             : format === GL_RED || format === GL_GREEN || format === GL_BLUE
                 || format === GL_ALPHA || format === GL_LUMINANCE ? 1 : 0;
-        if (target !== GL_TEXTURE_2D || components === 0 || type !== GL_UNSIGNED_BYTE) {
+        if ((target !== GL_TEXTURE_2D && !isCubeFace(target)) || components === 0 || type !== GL_UNSIGNED_BYTE) {
             ctx.error = GL_INVALID_ENUM;
             return 0;
         }
@@ -498,8 +509,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
         // Only level zero is currently defined by the texture upload path. Undefined
         // levels have width/height zero, so a read leaves the destination untouched.
-        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
-        if (level !== 0 || !tex?.data || tex.width <= 0 || tex.height <= 0) return 0;
+        const tex = isCubeFace(target) ? cubeImage(ctx, target, level)
+            : ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
+        if ((!isCubeFace(target) && level !== 0) || !tex?.data || tex.width <= 0 || tex.height <= 0) return 0;
         const rowLength = ctx.packRowLength || tex.width;
         const skipPixels = ctx.packSkipPixels || 0, skipRows = ctx.packSkipRows || 0;
         const alignment = ctx.packAlignment || 4;
@@ -548,7 +560,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const pname = args[1] >>> 0;
         const param = args[2] | 0;
         if (!isSupportedTextureTarget(target)) return 0;
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ensureTexture(texId);
         switch (pname) {
             case GL_TEXTURE_WRAP_S: tex.wrapS = param; break;
@@ -564,7 +576,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const pname = args[1] >>> 0;
         const param = bitsToF32(args[2]) | 0;
         if (!isSupportedTextureTarget(target)) return 0;
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ensureTexture(texId);
         switch (pname) {
             case GL_TEXTURE_WRAP_S: tex.wrapS = param; break;
