@@ -44,6 +44,18 @@ function snapshotDrawState(ctx: OpenGLContext) {
         colorMaterial: { enabled: ctx.enableFlags.has(GL_COLOR_MATERIAL), face: ctx.colorMaterialFace, parameter: ctx.colorMaterialParam },
         currentColor: Array.from(ctx.currentColor),
         currentNormal: Array.from(ctx.currentNormal),
+        textureUnits: ctx.textureUnits.map((unit, index) => {
+            // Reading diagnostics must not lazily allocate a texture stack.
+            const stack = index === 0 ? ctx.textureStack : unit.textureStack;
+            return {
+                index, enabled2d: unit.enabled2d, enabledCube: !!unit.enabledCube,
+                boundTexture: unit.boundTexture, boundTextureCube: unit.boundTextureCube ?? 0,
+                currentCoord: Array.from(ctx.currentTexCoord[index]), texGenMask: unit.texGenMask,
+                texGen: unit.texGen.map(coord => ({ mode: coord.mode,
+                    objectPlane: Array.from(coord.objectPlane), eyePlane: Array.from(coord.eyePlane) })),
+                textureMatrix: stack ? Array.from(stack.stack[stack.top]) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+            };
+        }),
         colorArray: { ...ctx.colorArray }, normalArray: { ...ctx.normalArray },
         material: {
             ambient: Array.from(ctx.materialFrontAmbient), diffuse: Array.from(ctx.materialFrontDiffuse),

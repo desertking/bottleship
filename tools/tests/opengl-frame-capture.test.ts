@@ -129,3 +129,16 @@ test('packet diagnostics distinguish shadow write masks and preserve blend/alpha
     expect(color.depthFunc).toBe(0x0203); expect(color.depthTest).toBe(true); expect(color.depthWrite).toBe(false);
     expect(color.stencil.ref).toBe(7);
 });
+
+test('draw metadata freezes per-unit projective planes and matrices without allocating GL state',()=>{
+    const ctx=context(),unit=ctx.textureUnits[1];
+    unit.enabled2d=true;unit.texGenMask=8;unit.texGen[3].mode=0x2401;
+    unit.texGen[3].objectPlane.set([.9,0,0,1]);ctx.textureStack.stack[0][12]=.25;
+    armGLFrameCapture({drawState:true},ctx);emitDrawCommandFlat(ctx,GL_TRIANGLES,triangle(),3);
+    expect(unit.textureStack).toBeNull();unit.texGenMask=0;unit.texGen[3].objectPlane.fill(0);ctx.textureStack.stack[0][12]=0;
+    captureGLFrameIfArmed(ctx,640,480);
+    const units=takeGLFrameCapture()!.drawEmissions[0].state.textureUnits;
+    expect(units[1].texGenMask).toBe(8);expect(units[1].texGen[3].objectPlane).toEqual([Math.fround(.9),0,0,1]);
+    expect(units[1].texGen[3].mode).toBe(0x2401);expect(units[0].textureMatrix[12]).toBe(.25);
+    expect(units[1].textureMatrix).toEqual([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+});
