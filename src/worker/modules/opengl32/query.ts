@@ -31,7 +31,7 @@ import {
     GL_COMPRESSED_LUMINANCE_ALPHA_LATC2_EXT, GL_COMPRESSED_SIGNED_LUMINANCE_ALPHA_LATC2_EXT,
     GL_SAMPLE_BUFFERS, GL_SAMPLES,
     GL_TEXTURE0, GL_TRUE, GL_FALSE,
-    GL_IMPL_MAX_TEXTURE_SIZE, GL_PROXY_TEXTURE_2D,
+    GL_IMPL_MAX_TEXTURE_SIZE, GL_PROXY_TEXTURE_2D, GL_MAX_CUBE_MAP_TEXTURE_SIZE,
     GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR,
     GL_COMBINE_RGB, GL_COMBINE_ALPHA, GL_RGB_SCALE, GL_ALPHA_SCALE,
     GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SOURCE2_RGB,
@@ -128,6 +128,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 // env mode (applyTexEnv), also spelled both ways by different engines.
                 str = [
                     "GL_ARB_multitexture",
+                    // Six face/mip storage, per-unit directions/TexGen/matrices and
+                    // genuine WebGPU cube views are implemented and pixel-checked.
+                    "GL_ARB_texture_cube_map",
                     "GL_EXT_compiled_vertex_array",
                     "GL_ARB_texture_env_add",
                     "GL_EXT_texture_env_add",
@@ -164,7 +167,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
                 writeInt(+isTexGenEnabled(pname));
                 break;
-            case GL_MAX_TEXTURE_SIZE: case 0x851C: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
+            case GL_MAX_TEXTURE_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
             case 0x8514: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTextureCube ?? 0); break;
             case 0x8513: writeInt(+!!ctx.textureUnits[ctx.activeTextureUnit].enabledCube); break;
             case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
