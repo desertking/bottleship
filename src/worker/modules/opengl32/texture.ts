@@ -299,7 +299,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (texture && existing?.target && existing.target !== target) { ctx.error = GL_INVALID_OPERATION; return 0; }
         const unit = ctx.textureUnits[ctx.activeTextureUnit];
         unit[textureBindingKey(target)] = texture;
-        ensureTexture(boundTextureStorageId(unit, target)).target = target;
+        const tex = ensureTexture(boundTextureStorageId(unit, target));
+        if (!tex.target && target === 0x8513) { tex.minFilter = 0x2702; tex.magFilter = 0x2601; }
+        tex.target = target;
         return 0;
     };
 
@@ -331,7 +333,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
 
         if (isCubeFace(target)) return cube.glTexImage2D(_c, _m, args);
-        if (target !== GL_TEXTURE_2D || level !== 0) return 0;
+        if (target !== GL_TEXTURE_2D) { ctx.error = GL_INVALID_ENUM; return 0; }
+        if (level !== 0) return 0;
 
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ensureTexture(texId);
@@ -383,7 +386,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const pixels = args[8] >>> 0;
 
         if (isCubeFace(target)) return cube.glTexSubImage2D(_c, _m, args);
-        if (target !== GL_TEXTURE_2D) return 0;
+        if (target !== GL_TEXTURE_2D) { ctx.error = GL_INVALID_ENUM; return 0; }
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target);
         const tex = ctx.textures.get(texId);
         if (!tex || !tex.data || pixels === 0) return 0;
