@@ -272,6 +272,18 @@ export function adoptDrawableExtent(ctx: OpenGLContext, width: number, height: n
 }
 
 export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+    function setTexGenMode(coord: number, value: number): number {
+        if (ctx.immediateMode) { ctx.error = GL_INVALID_OPERATION; return 0; }
+        const state = getTexGenState(ctx, coord), mode = Math.trunc(value);
+        if (!state || ![GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_NORMAL_MAP, GL_REFLECTION_MAP].includes(mode)
+            || (mode === GL_SPHERE_MAP && coord !== 0x2000 && coord !== 0x2001)
+            || ((mode === GL_NORMAL_MAP || mode === GL_REFLECTION_MAP) && coord === 0x2003)) {
+            ctx.error = GL_INVALID_ENUM; return 0;
+        }
+        state.mode = mode;
+        return 0;
+    }
+
     function validPixelStore(pname: number, param: number): boolean {
         const alignment = pname === GL_PACK_ALIGNMENT || pname === GL_UNPACK_ALIGNMENT;
         if ((alignment && param !== 1 && param !== 2 && param !== 4 && param !== 8)
@@ -1286,37 +1298,16 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // TexGen
         glTexGeni: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                const mode = args[2] >>> 0;
-                if (mode !== GL_OBJECT_LINEAR && mode !== GL_EYE_LINEAR && mode !== GL_SPHERE_MAP &&
-                    mode !== GL_NORMAL_MAP && mode !== GL_REFLECTION_MAP) {
-                    ctx.error = GL_INVALID_ENUM; return 0;
-                }
-                if ((args[0] >>> 0) === 0x2003 && (mode === GL_NORMAL_MAP || mode === GL_REFLECTION_MAP)) {
-                    ctx.error = GL_INVALID_ENUM; return 0;
-                }
-                tg.mode = mode;
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
+            if ((args[1] >>> 0) !== GL_TEXTURE_GEN_MODE) { ctx.error = GL_INVALID_ENUM; return 0; }
+            return setTexGenMode(args[0] >>> 0, args[2] | 0);
         },
         glTexGenf: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                tg.mode = args[2] >>> 0;
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
+            if ((args[1] >>> 0) !== GL_TEXTURE_GEN_MODE) { ctx.error = GL_INVALID_ENUM; return 0; }
+            return setTexGenMode(args[0] >>> 0, bitsToF32(args[2]));
         },
         glTexGend: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                tg.mode = args[2] >>> 0;
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
+            if ((args[1] >>> 0) !== GL_TEXTURE_GEN_MODE) { ctx.error = GL_INVALID_ENUM; return 0; }
+            return setTexGenMode(args[0] >>> 0, bitsToF64(args[2], args[3]));
         },
         glTexGenfv: (_c, _m, args) => {
             const tg = getTexGenState(ctx, args[0] >>> 0);
@@ -1325,7 +1316,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const ptr = args[2] >>> 0;
             const mem = getMem();
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = readU32(mem, ptr);
+                return setTexGenMode(args[0] >>> 0, readF32(mem, ptr));
             } else if (pname === GL_OBJECT_PLANE) {
                 readF32x4(mem, ptr, tg.objectPlane);
             } else if (pname === GL_EYE_PLANE) {
@@ -1341,7 +1332,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const mem = getMem();
             const view = new DataView(mem.buffer, mem.byteOffset);
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = view.getInt32(ptr, true);
+                return setTexGenMode(args[0] >>> 0, view.getInt32(ptr, true));
             } else if (pname === GL_OBJECT_PLANE) {
                 for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getInt32(ptr + i * 4, true);
             } else if (pname === GL_EYE_PLANE) {
@@ -1357,7 +1348,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const mem = getMem();
             const view = new DataView(mem.buffer, mem.byteOffset);
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = view.getFloat64(ptr, true) | 0;
+                return setTexGenMode(args[0] >>> 0, view.getFloat64(ptr, true));
             } else if (pname === GL_OBJECT_PLANE) {
                 for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getFloat64(ptr + i * 8, true);
             } else if (pname === GL_EYE_PLANE) {

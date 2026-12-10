@@ -100,3 +100,24 @@ test("disabled cube coordinate arrays use the current 3D coordinate without allo
  call("glEnable",0x8513);call("glTexCoord3f",f(0.25),f(0.5),f(-1));call("glDrawArrays",4,0,3);
  expect(ctx.vertArena.data[11]).toBe(0.25);expect(ctx.vertArena.data[12]).toBe(0.5);expect(ctx.vertArena.cubeDirections![0]).toBe(-1);
 });
+
+test("TexGen mode scalar/vector float and double ABIs agree with the integer enum",()=>{
+ const {ctx,mem,call,f}=fixture();const view=new DataView(mem.buffer);view.setFloat64(0x1000,34066,true);
+ const lo=view.getUint32(0x1000,true),hi=view.getUint32(0x1004,true);
+ for(const name of ["glTexGenf","glTexGend","glTexGenfv","glTexGendv","glTexGeniv","glTexGeni"]) {
+  for(let coord=0;coord<3;coord++) {
+   ctx.textureUnits[0].texGen[coord].mode=0x2400;
+   if(name==="glTexGenf")call(name,0x2000+coord,0x2500,f(34066));
+   else if(name==="glTexGend")call(name,0x2000+coord,0x2500,lo,hi);
+   else if(name==="glTexGeni")call(name,0x2000+coord,0x2500,34066);
+   else {
+    if(name==="glTexGenfv")view.setFloat32(0x1000,34066,true);
+    else if(name==="glTexGendv")view.setFloat64(0x1000,34066,true);
+    else view.setInt32(0x1000,34066,true);
+    call(name,0x2000+coord,0x2500,0x1000);
+   }
+   expect(ctx.textureUnits[0].texGen[coord].mode).toBe(34066);
+  }
+ }
+ call("glTexGenf",0x2003,0x2500,f(34066));expect(ctx.error).toBe(0x500);
+});
