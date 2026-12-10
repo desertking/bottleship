@@ -3,7 +3,7 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { boundTextureStorageId, type OpenGLContext, type GLTextureObject, type GLCubeImage } from "./context";
 import { GL_IMPL_MAX_TEXTURE_SIZE, GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION } from "./constants";
-import { applyInternalFormatComponents } from "./texture";
+import { applyInternalFormatComponents, resolveTexImage2DInternalFormat } from "./texture";
 
 export const CUBE_TARGET = 0x8513;
 export const CUBE_FIRST_FACE = 0x8515;
@@ -50,7 +50,8 @@ export function createCubeTextureExports(ctx: OpenGLContext, ensureTexture: (id:
     }
     const exports: Record<string, SyncThunk> = {};
     exports.glTexImage2D = (_c, _m, args) => {
-        const [target, level, internalFormat, width, height, border, format, type, pixels] = args.map(v => v | 0);
+        const [target, level, requestedFormat, width, height, border, format, type, pixels] = args.map(v => v | 0);
+        const internalFormat = resolveTexImage2DInternalFormat(requestedFormat);
         if (!validLevel(level)) return 0;
         const interior = width - 2 * border;
         if (border < 0 || border > 1 || width !== height || interior < 0 || !powerOfTwoOrZero(interior)
