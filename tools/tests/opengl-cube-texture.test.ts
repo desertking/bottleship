@@ -1,3 +1,4 @@
+import {GL_IMPL_MAX_TEXTURE_SIZE} from "../../src/worker/modules/opengl32/constants";
 import {expect, test} from "bun:test";
 import {Mem} from "../../src/worker/core/memory/mem-accessor";
 import {createTextureExports} from "../../src/worker/modules/opengl32/texture";
@@ -96,4 +97,11 @@ test("cube image texels survive capture without aliasing live state and restore"
     expect(ctx.textureUnits[0].boundTextureCube).toBe(7);
     expect(ctx.textures.get(7)!.cubeImages!["0:0"].data[0]).toBe(77);
     expect(ctx.textures.get(7)!.cubeImages!["1:1"].data[0]).toBe(77);
+});
+
+
+test("cube maximum and binding queries match the implemented storage limits",()=>{
+ const {ctx,call}=fixture();
+ call("glGetIntegerv",0x851c,0x3000);expect(Mem.readUint32(0x3000)).toBe(GL_IMPL_MAX_TEXTURE_SIZE);
+ call("glBindTexture",0x8513,7);call("glGetIntegerv",0x8514,0x3000);expect(Mem.readUint32(0x3000)).toBe(7);
 });
