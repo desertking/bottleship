@@ -395,7 +395,7 @@ describe("dinput", () => {
             deviceType: "joystick", dataFormat: "joystick", isDI8: true, dataSize: 80, acquired: false, inputLost: true,
             exclusive: true, lastMouseX: 11, lastMouseY: 12, notifyEvent: 0x4c, isActionMapped: true,
             actionMap: [{ dwSemantic: 1, dwObjID: 2, uAppData: 3, lastValue: 0 }], actionMapGuid: "{map}", seq: 99,
-            mousePollPrevButtons: 3,
+            mousePollPrevButtons: 3, customFormat: [{ sourceOffset: 0, offset: 12, width: 4 }],
         };
         expect(Object.keys(values).sort()).toEqual(SAVED_INPUT_DEVICE_KEYS.filter(k => k !== "base").sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof SavedInputDevice, unknown]>) {
@@ -403,6 +403,17 @@ describe("dinput", () => {
             const back = DirectInputDeviceObject.restoreObject(structuredClone(saved));
             expect({ field, value: bytes(DirectInputDeviceObject.captureObject(back)[field]) }).toEqual({ field, value: bytes(value) });
         }
+    });
+
+    test("old input snapshots default to the standard layout; custom layouts survive restore", () => {
+        const d = device();
+        d.customFormat = [{ sourceOffset: 0x11, offset: 12, width: 1 }];
+        const saved = DirectInputDeviceObject.captureObject(d);
+        const back = DirectInputDeviceObject.restoreObject(saved);
+        expect(back.customFormat).toEqual(d.customFormat);
+        expect(back.customFormat).not.toBe(d.customFormat);
+        delete saved.customFormat;
+        expect(DirectInputDeviceObject.restoreObject(saved).customFormat).toBeNull();
     });
 
     test("a restored acquired keyboard signals its saved notification when input is buffered", () => {
