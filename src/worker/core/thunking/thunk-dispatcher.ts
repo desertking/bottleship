@@ -16,8 +16,10 @@ import {
     writeShadowGetterTrampoline,
     writeQueryPollTrampoline,
     writeDecRefStubTrampoline,
+    normalizeStructCaptureGuards,
 } from '../../modules/d3d9/capture-trampolines';
-import type { ShadowGetterSpec, ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
+import type { ShadowGetterSpec, ShadowTrampolineSpec, StructCaptureScalarGuard } from '../../modules/d3d9/capture-trampolines';
+export type { StructCaptureScalarGuard };
 import { sehOnCatchCompletion, dispatchCxxException, recordSehUnwindTrace } from '../seh-dispatch';
 import { JMP_REL8, JMP_LOOP, HLT } from './thunk-constants';
 import { parseStdcallCleanup, normalizeApiName } from './thunk-utils';
@@ -597,7 +599,7 @@ export class ThunkDispatcher {
     // Pending registrations for stubs that aren't created yet
     private pendingRegistrations: Map<string, { impl: ThunkImplementation; dllName: string; functionName: string }> = new Map();
     private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean; poll?: PollKind }> = new Map();
-    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; ownerDisarm?: boolean }> = new Map();
+    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number; guards?: StructCaptureScalarGuard[] }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; ownerDisarm?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
     private lazyPatches = new Map<string, { dllName: string; functionName: string; argCount: number; getter: boolean }>();
@@ -5647,17 +5649,28 @@ export class ThunkDispatcher {
         ptrArgIndex: number,
         payloadDwords: number,
         handler: WriteBufHandler,
+        guards?: readonly StructCaptureScalarGuard[],
     ): void {
+        const clonedGuards = normalizeStructCaptureGuards(argCount, ptrArgIndex, guards);
         const key = `${dllName}:${funcName}`.toLowerCase();
         this.pendingWriteBufRegistrations.set(key, {
             handler, dllName, functionName: funcName, argCount, isStdcall: true,
-            structCapture: { ptrArgIndex, payloadDwords },
+            structCapture: {
+                ptrArgIndex,
+                payloadDwords,
+                ...(clonedGuards ? { guards: clonedGuards } : {}),
+            },
         });
         if (this.writeBufControlAddr === 0 || !this.thunkMemoryManager || !this.getMemory) return;
         const h = writeStructCaptureTrampoline(
             this.thunkMemoryManager.stubAllocator,
             this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity,
-            { argCount, ptrArgIndex, payloadDwords });
+            {
+                argCount,
+                ptrArgIndex,
+                payloadDwords,
+                ...(clonedGuards ? { guards: clonedGuards } : {}),
+            });
         try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
         const id = this.patchStubToTrampoline(dllName, funcName, h.trampAddr);
         if (id < 0) {
@@ -8944,7 +8957,7 @@ export class ThunkDispatcher {
             this.registerStructCaptureWriteBufferFunction(
                 pending.dllName, pending.functionName, pending.argCount,
                 pending.structCapture.ptrArgIndex, pending.structCapture.payloadDwords,
-                pending.handler);
+                pending.handler, pending.structCapture.guards);
             return;
         }
 

@@ -10,8 +10,12 @@ import { createListPrimitiveCompiler, emitListPrimitive, type ListPrimitive } fr
 
 import { compileListMesh, drawListMesh, type ListMesh } from "./list-mesh";
 import { savestatesEnabled } from "../../savestate/participant";
+import { applyLoadMatrixfBits } from "./matrix";
+import { applyTexGenPlaneBits } from "./state";
 
 const RECORDED_CALL_LISTS = "glCallListsRecorded";
+export const RECORDED_LOAD_MATRIXF = "glLoadMatrixfRecorded";
+export const RECORDED_TEX_GENFV = "glTexGenfvRecorded";
 const MAX_LIST_NESTING = 64;
 const MAX_PLAN_ITEMS = 65536;
 const MAX_LIST_GEOMETRY_BYTES = 32 * 1024 * 1024;
@@ -162,6 +166,10 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const run = (cmd: GLListCommand): void => {
             if (cmd.fn === RECORDED_CALL_LISTS) {
                 for (const name of cmd.args) replayList(sysCtx, mem, [(ctx.listBase + name) >>> 0]);
+            } else if (cmd.fn === RECORDED_LOAD_MATRIXF) {
+                applyLoadMatrixfBits(ctx, cmd.args);
+            } else if (cmd.fn === RECORDED_TEX_GENFV) {
+                applyTexGenPlaneBits(ctx, cmd.args[0], cmd.args[1], cmd.args, 2);
             } else {
                 const fn = table[cmd.fn];
                 if (typeof fn === "function") fn(sysCtx, mem, cmd.args);

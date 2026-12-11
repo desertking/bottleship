@@ -621,19 +621,57 @@ export function writeOwnerDisarmScalarTrampoline(
  * shadow/heap stubs; the fixed trampoline block is covered by the parked-thread head-reset
  * deferral instead, which does not know about dynamically allocated regions).
  */
+export interface StructCaptureScalarGuard {
+    argIndex: number;
+    min: number;
+    max: number;
+}
+
+/**
+ * Validate and clone optional scalar-argument unsigned inclusive-range guards for
+ * {@link writeStructCaptureTrampoline}. Returns `undefined` when no guards are present.
+ */
+export function normalizeStructCaptureGuards(
+    argCount: number,
+    ptrArgIndex: number,
+    guards?: readonly StructCaptureScalarGuard[],
+): StructCaptureScalarGuard[] | undefined {
+    if (guards === undefined) return undefined;
+    if (!Array.isArray(guards)) {
+        throw new Error(`writeStructCaptureTrampoline: bad guards ${JSON.stringify(guards)}`);
+    }
+    if (guards.length === 0) return undefined;
+    return guards.map((g) => {
+        if (!g || typeof g !== 'object' ||
+            !Number.isInteger(g.argIndex) || g.argIndex < 0 || g.argIndex >= argCount ||
+            g.argIndex === ptrArgIndex ||
+            !Number.isInteger(g.min) || !Number.isInteger(g.max) ||
+            g.min < 0 || g.max > 0xFFFFFFFF || g.min > g.max) {
+            throw new Error(`writeStructCaptureTrampoline: bad guard ${JSON.stringify(g)}`);
+        }
+        return { argIndex: g.argIndex, min: g.min >>> 0, max: g.max >>> 0 };
+    });
+}
+
 export function writeStructCaptureTrampoline(
     allocator: StubAllocator,
     getMemory: () => Uint8Array,
     ctrlAddr: number,
     dataBase: number,
     capacity: number,
-    spec: { argCount: number; ptrArgIndex: number; payloadDwords: number },
+    spec: {
+        argCount: number;
+        ptrArgIndex: number;
+        payloadDwords: number;
+        guards?: readonly StructCaptureScalarGuard[];
+    },
 ): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
     const { argCount, ptrArgIndex, payloadDwords } = spec;
     if (argCount < 1 || argCount > 8 || ptrArgIndex < 0 || ptrArgIndex >= argCount || payloadDwords < 1 || payloadDwords > 64) {
         throw new Error(`writeStructCaptureTrampoline: bad spec ${JSON.stringify(spec)}`);
     }
-    const CODE_SIZE = 224;
+    const guards = normalizeStructCaptureGuards(argCount, ptrArgIndex, spec.guards);
+    const CODE_SIZE = guards ? 224 + guards.length * 32 : 224;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
     const mem = getMemory();
     const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -654,6 +692,24 @@ export function writeStructCaptureTrampoline(
     if (pf) w8(0x9C);                                            // pushfd
     w8(0x52); w8(0x53); w8(0x51); w8(0x56); w8(0x57);            // push edx,ebx,ecx,esi,edi
     w8(0x89); w8(0xC7);                                          // mov edi, eax (funcId)
+    if (guards) {
+        for (const g of guards) {
+            w8(0x8B); w8(0x44); w8(0x24); w8(argDisp(g.argIndex)); // mov eax, [esp+argDisp]
+            if (g.min === g.max) {
+                w8(0x3D); w32(g.min);                              // cmp eax, min
+                w8(0x0F); w8(0x85); ovfPatch.push(off); w32(0);    // jne .ovf
+            } else {
+                if (g.min !== 0) {
+                    w8(0x2D); w32(g.min);                          // sub eax, min
+                }
+                const span = (g.max - g.min) >>> 0;
+                if (span !== 0xFFFFFFFF) {
+                    w8(0x3D); w32(span);                           // cmp eax, max-min
+                    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0); // ja .ovf
+                }
+            }
+        }
+    }
     w8(0x8B); w8(0x74); w8(0x24); w8(argDisp(ptrArgIndex));      // mov esi, [esp+ptrDisp]
     w8(0x85); w8(0xF6);                                          // test esi, esi
     w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);              // jz .ovf

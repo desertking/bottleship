@@ -117,6 +117,19 @@ function readFloat32Matrix(mem: Uint8Array, ptr: number, out: Float32Array): voi
     }
 }
 
+/** Apply a 16-float column-major matrix from `mem` at `offset` to the active matrix stack. */
+export function applyLoadMatrixfFromMemory(ctx: OpenGLContext, mem: Uint8Array, offset: number): void {
+    readFloat32Matrix(mem, offset, ctx.currentMatrix());
+}
+
+/** Apply 16 IEEE-754 float32 bit patterns to the active matrix stack (used by display-list replay). */
+export function applyLoadMatrixfBits(ctx: OpenGLContext, bits: readonly number[]): void {
+    const out = ctx.currentMatrix();
+    for (let i = 0; i < 16; i++) {
+        out[i] = bitsToF32(bits[i]);
+    }
+}
+
 function readFloat64Matrix(mem: Uint8Array, ptr: number, out: Float32Array): void {
     const view = new DataView(mem.buffer, mem.byteOffset);
     for (let i = 0; i < 16; i++) {

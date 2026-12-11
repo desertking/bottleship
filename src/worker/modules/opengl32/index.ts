@@ -13,11 +13,12 @@ import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
 import { createWglExports, createWglState, resetWglState, type WglState } from "./wgl";
-import { createListExports, snapshotCallLists } from "./lists";
+import { createListExports, RECORDED_LOAD_MATRIXF, RECORDED_TEX_GENFV, snapshotCallLists } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
-import { GL_COMPILE, GL_TEXTURE0 } from "./constants";
+import { registerWriteBufferGLPointerStateFunctions } from "./pointer-state-wbuf";
+import { GL_COMPILE, GL_EYE_PLANE, GL_OBJECT_PLANE, GL_Q, GL_S, GL_TEXTURE0 } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
@@ -63,6 +64,63 @@ function snapshotAttributeVector(name: string, args: number[], ctx: OpenGLContex
         }
     }
     return { fn: name.replace(/v(ARB)?$/, "$1"), args: values };
+}
+
+/**
+ * Snapshot pointer-state float payloads (`glLoadMatrixf` and plane `glTexGenfv`) into owned
+ * uint32 bit arrays during display-list compilation so replay never depends on the guest address.
+ * Invalid coords/pnames, `GL_TEXTURE_GEN_MODE`, and null/OOB pointers stay raw for existing semantics.
+ */
+function snapshotPointerStateCommand(
+    name: string,
+    args: number[],
+    ctx: OpenGLContext,
+): { fn: string; args: number[] } | null {
+    if (name === "glLoadMatrixf") {
+        const ptr = args[0] >>> 0;
+        const memory = ctx.process.getCurrentMemory();
+        if (ptr === 0 || ptr + 64 > memory.byteLength) return null;
+        const view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
+        const bits: number[] = new Array(16);
+        for (let i = 0; i < 16; i++) bits[i] = view.getUint32(ptr + i * 4, true);
+        return { fn: RECORDED_LOAD_MATRIXF, args: bits };
+    }
+    if (name === "glTexGenfv") {
+        const coord = args[0] >>> 0;
+        const pname = args[1] >>> 0;
+        if (coord < GL_S || coord > GL_Q || (pname !== GL_OBJECT_PLANE && pname !== GL_EYE_PLANE)) {
+            return null;
+        }
+        const ptr = args[2] >>> 0;
+        const memory = ctx.process.getCurrentMemory();
+        if (ptr === 0 || ptr + 16 > memory.byteLength) return null;
+        const view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
+        return {
+            fn: RECORDED_TEX_GENFV,
+            args: [
+                coord,
+                pname,
+                view.getUint32(ptr, true),
+                view.getUint32(ptr + 4, true),
+                view.getUint32(ptr + 8, true),
+                view.getUint32(ptr + 12, true),
+            ],
+        };
+    }
+    return null;
+}
+
+export function recordOpenGLDisplayListCall(
+    ctx: OpenGLContext,
+    name: string,
+    args: number[],
+): boolean {
+    if (ctx.compilingList === null) return false;
+    const snapshot = name === "glCallLists" ? snapshotCallLists(ctx, args)
+        : snapshotAttributeVector(name, args, ctx)
+        ?? snapshotPointerStateCommand(name, args, ctx);
+    ctx.compilingCommands.push(snapshot ?? { fn: name, args: [...args] });
+    return ctx.compilingListMode === GL_COMPILE;
 }
 
 export class OpenGL32 implements IModule {
@@ -135,15 +193,8 @@ export class OpenGL32 implements IModule {
                     return impl(sysCtx, mem, args);
                 }
 
-                if (ctx.compilingList !== null) {
-                    const snapshot = name === "glCallLists" ? snapshotCallLists(ctx, args)
-                        : snapshotAttributeVector(name, args, ctx);
-                    ctx.compilingCommands.push(snapshot ?? { fn: name, args: [...args] });
-
-                    // GL_COMPILE: record only, no execution side effects.
-                    if (ctx.compilingListMode === GL_COMPILE) {
-                        return 0;
-                    }
+                if (recordOpenGLDisplayListCall(ctx, name, args)) {
+                    return 0;
                 }
 
                 return impl(sysCtx, mem, args);
@@ -159,6 +210,7 @@ export class OpenGL32 implements IModule {
         // State / bind / array-pointer entrypoints drain through the table above, so this
         // must run AFTER the display-list wrapper has replaced every entry.
         registerWriteBufferGLStateFunctions(process.dispatcher, this.exports, raw, this.context, runner);
+        registerWriteBufferGLPointerStateFunctions(process.dispatcher, this.exports, raw, this.context);
         registerFastPathGLFunctions(process.dispatcher, this.exports);
     }
 

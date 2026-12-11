@@ -32,7 +32,9 @@ import type { GLRingRun } from "./ring-run";
  *   glUnlockArraysEXT                   — ends the CVA lock; dropping the cache must not be
  *                                        deferred past a following trap that reads arrays.
  *   glLoadMatrix* / glMultMatrix* / gl*fv — GL dereferences the pointer AT CALL TIME, so a
- *                                        deferred read can see a scratch the guest reused.
+ *                                        deferred scalar read can see a scratch the guest reused.
+ *                                        (glLoadMatrixf and plane glTexGenfv use StructCapture
+ *                                        in pointer-state-wbuf.ts to snapshot the payload inline.)
  *   glOrtho / glFrustum                 — six GLdoubles = 12 DWORDs, past the 8-arg trampolines.
  *   glViewport / glClear                — append to the command stream, not just context state.
  *   glGet* / glIsEnabled / glGetError / glReadPixels — the guest reads the result.

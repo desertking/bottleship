@@ -159,6 +159,58 @@ function getTexGenState(ctx: OpenGLContext, coord: number): GLTexGenState | null
     return ctx.textureUnits[ctx.activeTextureUnit].texGen[coord - GL_S] ?? null;
 }
 
+/** Apply a 4-float texgen plane (GL_OBJECT_PLANE / GL_EYE_PLANE) from `mem` at `offset`. */
+export function applyTexGenPlaneFromMemory(
+    ctx: OpenGLContext,
+    coord: number,
+    pname: number,
+    mem: Uint8Array,
+    offset: number,
+): boolean {
+    const tg = getTexGenState(ctx, coord >>> 0);
+    if (!tg) {
+        ctx.error = GL_INVALID_ENUM;
+        return false;
+    }
+    const p = pname >>> 0;
+    if (p === GL_OBJECT_PLANE) {
+        readF32x4(mem, offset, tg.objectPlane);
+        return true;
+    }
+    if (p === GL_EYE_PLANE) {
+        readF32x4(mem, offset, tg.eyePlane);
+        return true;
+    }
+    ctx.error = GL_INVALID_ENUM;
+    return false;
+}
+
+/** Apply 4 IEEE-754 float32 bit patterns to a texgen plane (used by display-list replay). */
+export function applyTexGenPlaneBits(
+    ctx: OpenGLContext,
+    coord: number,
+    pname: number,
+    bits: readonly number[],
+    bitsOffset = 0,
+): boolean {
+    const tg = getTexGenState(ctx, coord >>> 0);
+    if (!tg) {
+        ctx.error = GL_INVALID_ENUM;
+        return false;
+    }
+    const p = pname >>> 0;
+    const dst = p === GL_OBJECT_PLANE ? tg.objectPlane
+        : p === GL_EYE_PLANE ? tg.eyePlane : null;
+    if (!dst) {
+        ctx.error = GL_INVALID_ENUM;
+        return false;
+    }
+    for (let i = 0; i < 4; i++) {
+        dst[i] = bitsToF32(bits[bitsOffset + i]);
+    }
+    return true;
+}
+
 // ---- Known enable caps ----
 
 /** @transient(constant table of supported capabilities, never written after load) */
