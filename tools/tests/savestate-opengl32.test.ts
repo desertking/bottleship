@@ -6,6 +6,7 @@ import { OpenGL32 } from "../../src/worker/modules/opengl32";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
+import { gammaService } from "../../src/worker/core/gamma-service";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_FLAGS, CMD_F32, createOpenGLContext, DF_GPU_LIGHTING, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
@@ -205,7 +206,7 @@ describe("texture coordinate generation", () => {
             delete unit.texGenMask;
         }
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 4, 7, "ca0bccc7148e42a1")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 4, 8, "ca0bccc7148e42a1")).toBe(true);
         restoreInto(b, savestateParticipants.migrate("opengl32", 4, saved), graph);
         expect(b.call("glIsEnabled", genT)).toBe(1);
         b.call("glActiveTexture", texture1);
@@ -630,8 +631,8 @@ describe("opengl32 savestate participant", () => {
         }
         const vertices = bytes(context.vertArena), commands = bytes(context.commands);
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 5, 7, "bb8044ebb5fc4461")).toBe(true);
-        expect(savestateParticipants.canMigrate("opengl32", 5, 7, "wrong")).toBe(false);
+        expect(savestateParticipants.canMigrate("opengl32", 5, 8, "bb8044ebb5fc4461")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 5, 8, "wrong")).toBe(false);
         const migrated = savestateParticipants.migrate("opengl32", 5, saved);
         const next = (migrated as { context: Record<string, SaveValue> }).context;
         expect(bytes(next.vertArena)).toBe(vertices); expect(bytes(next.commands)).toBe(commands);
@@ -644,10 +645,10 @@ describe("opengl32 savestate participant", () => {
         expect(b.ctx.textures.get(1)!.target).toBe(GL_TEXTURE_2D);
     });
 
-    test("the schema is version 7 with a pinned hash", () => {
+    test("the schema is version 8 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(7);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 7, schemaHash: "3e13d27a9cf9f9da" });
+        expect(r.participant.version).toBe(8);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 8, schemaHash: "97a91ef48ee13eda" });
     });
 });
 
@@ -671,4 +672,26 @@ test("filled polygon offset is stored per draw and stops when disabled", () => {
     expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(-2);
     expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_FACTOR]).toBe(0);
     expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_UNITS]).toBe(0);
+});
+
+
+test("the active OpenGL display gamma ramp survives an image restore", () => {
+    const rig = makeRig();
+    const render = System.getInstance().services.render;
+    const previous = render.getActive();
+    const gammaBefore = gammaService.captureRamp();
+    cleanups.push(() => {
+        render.setActive(previous);
+        gammaService.restoreRamp(gammaBefore);
+    });
+    render.setActive(rig.ctx.presenter);
+    const ramp = {
+        red: new Float32Array(256).fill(0.25), green: new Float32Array(256).fill(0.5),
+        blue: new Float32Array(256).fill(0.75), isIdentity: false,
+    };
+    gammaService.restoreRamp(ramp);
+    const {saved, graph} = capture(rig);
+    gammaService.restoreRamp(null);
+    restoreInto(rig, saved, graph);
+    expect(gammaService.captureRamp()).toEqual(ramp);
 });
