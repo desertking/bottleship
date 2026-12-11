@@ -201,7 +201,7 @@ export function createWglExports(
             return addr;
         }
 
-        // Map ARB extensions to core GL 1.3 functions
+        // Map compatible extension entry points to their core equivalents.
         const aliasMap: Record<string, string> = {
             'glActiveTextureARB': 'glActiveTexture',
             'glClientActiveTextureARB': 'glClientActiveTexture',
@@ -218,6 +218,7 @@ export function createWglExports(
             'glCompressedTexSubImage2DARB': 'glCompressedTexSubImage2D',
             'glCompressedTexSubImage3DARB': 'glCompressedTexSubImage3D',
             'glGetCompressedTexImageARB': 'glGetCompressedTexImage',
+            'glDrawRangeElementsEXT': 'glDrawRangeElements',
         };
 
         const mapped = aliasMap[name];

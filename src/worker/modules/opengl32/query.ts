@@ -132,6 +132,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     // genuine WebGPU cube views are implemented and pixel-checked.
                     "GL_ARB_texture_cube_map",
                     "GL_EXT_compiled_vertex_array",
+                    "GL_EXT_draw_range_elements",
                     "GL_ARB_texture_env_add",
                     "GL_EXT_texture_env_add",
                     "GL_ARB_texture_env_combine",
