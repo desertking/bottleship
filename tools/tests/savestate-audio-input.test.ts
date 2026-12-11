@@ -348,6 +348,19 @@ describe("dsound", () => {
 });
 
 describe("dinput", () => {
+    test("restores both released version-one schemas and rejects unknown schemas", () => {
+        const unregister = new DInput().registerSavestate();
+        try {
+            expect(savestateParticipants.canMigrate("dinput", 1, 2, "d7eaf2cafce58a42")).toBe(true);
+            expect(savestateParticipants.canMigrate("dinput", 1, 2, "444accd3b36d124d")).toBe(true);
+            expect(savestateParticipants.canMigrate("dinput", 1, 2, "0000000000000000")).toBe(false);
+            const state = savestateParticipants.all().find(x => x.id === "dinput")!.capture({} as never);
+            expect(savestateParticipants.migrate("dinput", 1, state)).toEqual(state);
+        } finally {
+            unregister();
+        }
+    });
+
     class Plain extends BaseComObject {
         constructor() {
             super("00000000-0000-0000-c000-000000000046", 0);

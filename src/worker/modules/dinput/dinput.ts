@@ -10,7 +10,7 @@ import { InterfaceRegistry } from "../../core/com/interface-registry";
 import { readGuidFromMem } from "../../core/com/typelib/typelib-types";
 import { BaseComObject, ComObjectFactory, type ComBaseState } from "../../core/com/base-com-object";
 import { objectCodecs, CaptureRefusal } from "../../savestate/object-codecs";
-import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
+import { savestateParticipants, savestatesEnabled, schemaHash, stateKeys, type FieldPolicy } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import type { DInputBufferLane, DInputBufferState, DInputBufferedEvent } from "../../runtime/input/input-manager";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
@@ -643,16 +643,31 @@ export class DInput implements IModule {
             capture: (o) => DirectInputDeviceObject.captureObject(o),
             restore: (d: SavedInputDevice) => DirectInputDeviceObject.restoreObject(d),
         });
+        const schema = {
+            module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
+            state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
+            input: stateKeys<DInputBufferState>({ mouse: true, keyboard: true, gamepad: true }),
+            lane: stateKeys<DInputBufferLane>({ size: true, seq: true, events: true, overflowed: true }),
+            event: stateKeys<DInputBufferedEvent>({ dwOfs: true, dwData: true, dwTimeStamp: true, dwSequence: true }),
+            actionMapRow: ['registryKey', 'bindings'],
+        };
+        const { customFormat: _customFormat, ...legacyDeviceFields } = DINPUT_DEVICE_FIELDS;
+        const legacySchema = {
+            ...schema, deviceFields: legacyDeviceFields,
+            device: SAVED_INPUT_DEVICE_KEYS.filter(key => key !== 'customFormat'),
+        };
         return savestateParticipants.add({
-            id: 'dinput', version: 1, order: 62, covers: ['dinput', 'dinput8'],
-            schema: {
-                module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
-                state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
-                input: stateKeys<DInputBufferState>({ mouse: true, keyboard: true, gamepad: true }),
-                lane: stateKeys<DInputBufferLane>({ size: true, seq: true, events: true, overflowed: true }),
-                event: stateKeys<DInputBufferedEvent>({ dwOfs: true, dwData: true, dwTimeStamp: true, dwSequence: true }),
-                actionMapRow: ['registryKey', 'bindings'],
-            } as unknown as SaveValue,
+            id: 'dinput', version: 2, order: 62, covers: ['dinput', 'dinput8'],
+            schema: schema as unknown as SaveValue,
+            // Device records are restored by the resource codec, which supplies the
+            // standard layout when the optional field is absent. The section data itself
+            // is identical. Some test builds saved the new device shape under version 1.
+            migrations: {
+                1: {
+                    schemaHash: [schemaHash(legacySchema as unknown as SaveValue), schemaHash(schema as unknown as SaveValue)],
+                    migrate: saved => saved,
+                },
+            },
             capture: () => ({
                 savedActionMaps: [...this.savedActionMaps].map(([k, v]) => [k, structuredClone(v)]),
                 input: System.getInstance().inputManager.captureDInputBuffers(),
