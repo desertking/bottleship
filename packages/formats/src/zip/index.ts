@@ -100,7 +100,11 @@ export interface ZipEntry {
 
 export interface ZipArchiveOptions {
     blockCacheBytes?: number;
+    /** Limit each eagerly read archive index, without limiting the archive's asset data. */
+    maxIndexBytes?: number;
 }
+
+export class ZipReadLimitError extends Error {}
 
 const DEFAULT_BLOCK_CACHE_BYTES = 16 * 1024 * 1024;
 
@@ -310,6 +314,7 @@ export class ZipArchive {
     private readonly blockCache = new Map<number, Uint8Array>();
     private blockCacheBytes = 0;
     private readonly blockCacheBudget: number;
+    private readonly maxIndexBytes: number | undefined;
     blockIndexState: "absent" | "loaded" | "rejected" = "absent";
     blockIndexError: string | null = null;
     audioIndexState: "absent" | "loaded" | "rejected" = "absent";
@@ -319,6 +324,7 @@ export class ZipArchive {
     constructor(source: ZipSource, options: ZipArchiveOptions = {}) {
         this.source = source;
         this.blockCacheBudget = options.blockCacheBytes ?? DEFAULT_BLOCK_CACHE_BYTES;
+        this.maxIndexBytes = options.maxIndexBytes;
     }
 
     getEntry(name: string): ZipEntry | undefined {
@@ -386,6 +392,14 @@ export class ZipArchive {
         this.prefixDelta = delta > 0 ? delta : 0;
 
         const cdStart = cdOffset + this.prefixDelta;
+        if (this.maxIndexBytes !== undefined) {
+            if (cdSize > this.maxIndexBytes) {
+                throw new ZipReadLimitError(`ZIP: central directory exceeds the ${this.maxIndexBytes}-byte read limit`);
+            }
+            if (cdStart + cdSize > cdEndFileOffset) {
+                throw new ZipReadLimitError("ZIP: central directory extends beyond the end of the index");
+            }
+        }
         const cd = await this.source.readRange(cdStart, cdStart + cdSize);
         this.parseCentralDirectory(cd);
         await this.loadBlockIndex();
@@ -397,8 +411,9 @@ export class ZipArchive {
         if (!entry || entry.isDirectory || entry.compression !== 0 || entry.compressedSize !== entry.uncompressedSize) return;
         let rows: AudioIndexRow[];
         try {
-            rows = decodeAudioIndex(await this.readEntryRange(entry, 0, entry.uncompressedSize));
+            rows = decodeAudioIndex(await this.readEntry(entry, this.maxIndexBytes));
         } catch (e) {
+            if (e instanceof ZipReadLimitError) throw e;
             this.audioIndexState = "rejected";
             this.audioIndexError = e instanceof Error ? e.message : String(e);
             return;
@@ -412,8 +427,9 @@ export class ZipArchive {
         if (!entry || entry.isDirectory || entry.compression !== 0) return;
         let rows: BlockIndexRow[];
         try {
-            rows = decodeBlockIndex(await this.readEntryRange(entry, 0, entry.uncompressedSize));
+            rows = decodeBlockIndex(await this.readEntry(entry, this.maxIndexBytes));
         } catch (e) {
+            if (e instanceof ZipReadLimitError) throw e;
             this.blockIndexState = "rejected";
             this.blockIndexError = e instanceof Error ? e.message : String(e);
             return;
@@ -506,7 +522,12 @@ export class ZipArchive {
         return this.source.syncFaultCapable !== false;
     }
 
-    async readEntry(entry: ZipEntry): Promise<Uint8Array> {
+    async readEntry(entry: ZipEntry, maxBytes?: number): Promise<Uint8Array> {
+        if (maxBytes !== undefined && (
+            entry.uncompressedSize > maxBytes || entry.compressedSize > maxBytes + 64 * 1024
+        )) {
+            throw new ZipReadLimitError(`ZIP: ${entry.name} exceeds the ${maxBytes}-byte read limit`);
+        }
         if (entry.compression === 0 || entry.audio) {
             return this.readEntryRange(entry, 0, entry.uncompressedSize);
         }
@@ -516,7 +537,7 @@ export class ZipArchive {
         const compressed = await this.source.readRange(dataStart, dataEnd, entry.blocks ? this.blockHint(entry, dataStart, dataStart, true) : undefined);
 
         if (entry.compression === 8) {
-            return inflateRaw(compressed, entry.uncompressedSize);
+            return inflateRaw(compressed, entry.uncompressedSize, maxBytes !== undefined);
         }
         throw new Error(`Unsupported compression ${entry.compression} for ${entry.name}`);
     }
@@ -860,13 +881,35 @@ export async function unzipToMap(data: Uint8Array): Promise<Map<string, Uint8Arr
     return out;
 }
 
-async function inflateRaw(data: Uint8Array, expectedSize: number): Promise<Uint8Array> {
+async function inflateRaw(data: Uint8Array, expectedSize: number, bounded: boolean): Promise<Uint8Array> {
     if (typeof DecompressionStream === "undefined") {
         const out = new Uint8Array(expectedSize), result = inflateRawInto(data, out);
+        if (bounded && result.status === "output-full") {
+            throw new ZipReadLimitError(`ZIP: DEFLATE exceeds declared size (${expectedSize} bytes)`);
+        }
         if (result.status !== 'ok' || result.written !== expectedSize) throw new Error(`ZIP: invalid DEFLATE (${result.status}, ${result.written}/${expectedSize})`);
         return out;
     }
     const stream = new Blob([asBlobPart(data)]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    const buf = await new Response(stream).arrayBuffer();
-    return new Uint8Array(buf);
+    if (!bounded) return new Uint8Array(await new Response(stream).arrayBuffer());
+
+    const output = new Uint8Array(expectedSize);
+    const reader = stream.getReader();
+    let written = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value.byteLength > output.byteLength - written) {
+                await reader.cancel();
+                throw new ZipReadLimitError(`ZIP: DEFLATE exceeds declared size (${expectedSize} bytes)`);
+            }
+            output.set(value, written);
+            written += value.byteLength;
+        }
+    } finally {
+        reader.releaseLock();
+    }
+    if (written !== expectedSize) throw new Error(`ZIP: short DEFLATE output (${written}/${expectedSize} bytes)`);
+    return output;
 }
