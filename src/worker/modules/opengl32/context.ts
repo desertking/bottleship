@@ -138,6 +138,8 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
 export const DF_ELEMENTS_INDEXED = 1 << 19;
+export const DF_VERTEX_REUSED = 1 << 20;
+export const MAX_VERTEX_REUSE_RANGES = 512;
 export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;
 export const DF_CUBE0 = 1 << 15;
@@ -343,6 +345,8 @@ export class GLCommandStream {
 
 /** Growable per-frame vertex store. Draw commands hold (offset, count) into it. */
 export class GLVertexArena {
+    /** Transient identity of the current immutable frame prefix. */
+    epoch = 0;
     data: Float32Array;
     /** Optional cube R / projective 2D Q per unit and vertex, selected by DRAW flags. */
     cubeDirections: Float32Array | null = null;
@@ -367,12 +371,14 @@ export class GLVertexArena {
     }
 
     reset(): void {
+        this.epoch++;
         this.used = 0;
         this.cubeDirections = null;
         this.cubeQ = null;
     }
 
     restore(data: Float32Array): void {
+        this.epoch++;
         if (data.length > this.data.length) {
             let capacity = this.data.length;
             while (capacity < data.length) capacity *= 2;

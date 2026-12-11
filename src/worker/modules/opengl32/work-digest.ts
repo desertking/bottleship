@@ -1,11 +1,13 @@
 /** Bounded, opt-in completed-present work evidence; no game logic or GPU completion claim. */
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
-    DF_ELEMENTS_INDEXED, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1, CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
+    DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1, CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
     encodedDraws: number; encodedVertices: number; submissions: number; fallback: boolean;
+    /** Main arena vertex buffer only; excludes sideband, list meshes and uniforms. */
+    vertexUploadBytes?: number; vertexUploadReusedBytes?: number;
 }
 export interface GLCounterSample { value: number | null; unavailable: string | null; }
 export interface GLWorkFrame extends GLWorkExecutorAudit {
@@ -84,7 +86,7 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
             if (!h) continue;
             // Arena offsets are storage, not work. Referenced data follows in draw order.
-            for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(k === CI_FLAGS ? I[i + k] & ~DF_ELEMENTS_INDEXED : k === CI_VERT_COUNT ? logicalCount : I[i + k]!);
+            for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(k === CI_FLAGS ? I[i + k] & ~(DF_ELEMENTS_INDEXED | DF_VERTEX_REUSED) : k === CI_VERT_COUNT ? logicalCount : I[i + k]!);
             for (let k = 0; k < CMD_F32; k++) h.add(fb![f + k]!);
             const sb = sideband && arena.cubeDirections ? new Uint32Array(arena.cubeDirections.buffer, arena.cubeDirections.byteOffset, arena.cubeDirections.length) : null;
             for (let v = 0; v < logicalCount; v++) {

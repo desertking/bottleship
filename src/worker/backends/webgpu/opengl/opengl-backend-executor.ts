@@ -42,7 +42,7 @@ import {
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
+    MAX_VERTEX_REUSE_RANGES, DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
@@ -263,6 +263,9 @@ export class OpenGLBackendExecutor {
     private elementIndexBuffer: GPUBuffer | null = null;
     private elementIndexBytes = 0;
     private vertexUploadCursor = 0;
+    private vertexReuseActive = false;
+    private vertexRanges: Map<number, { bytes: number; offset: number }> | null = null;
+    private vertexReusedBytes = 0;
     private frameArena: Float32Array | null = null;
     private pendingVertexSrc: Float32Array | null = null;
     private pendingVertexSrcByte = 0;
@@ -818,7 +821,11 @@ export class OpenGLBackendExecutor {
         queue.submit([encoder.finish()]);
         if (this.listBufferBytes > LIST_BUFFER_BUDGET) this.trimListBuffers();
         this.offscreenBatchPending = !presentToCanvas;
-        if (audit) audit.submissions++;
+        if (audit) {
+            audit.submissions++;
+            audit.vertexUploadBytes = this.vertexUploadCursor;
+            audit.vertexUploadReusedBytes = this.vertexReusedBytes;
+        }
 
         Logger.verbose(
             LogCategory.SYSTEM,
@@ -1110,8 +1117,21 @@ export class OpenGLBackendExecutor {
 
     private countDrawCommands(stream: GLCommandStream): number {
         let count = 0;
+        this.vertexRanges?.clear(); this.vertexReuseActive = false; this.vertexReusedBytes = 0;
         for (let c = 0; c < stream.count; c++) {
-            if (stream.i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.DRAW) count++;
+            if (stream.i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.DRAW) {
+                count++;
+                if (stream.i32[c * CMD_I32 + CI_FLAGS] & DF_VERTEX_REUSED) {
+                    this.vertexReuseActive = true;
+                    const first = stream.i32[c * CMD_I32 + CI_VERT_OFFSET];
+                    const ranges = this.vertexRanges ??= new Map();
+                    if (!ranges.has(first) && ranges.size < MAX_VERTEX_REUSE_RANGES) {
+                        ranges.set(first, {
+                            bytes: stream.i32[c * CMD_I32 + CI_VERT_COUNT] * ARENA_BYTE_STRIDE, offset: -1,
+                        });
+                    }
+                }
+            }
         }
         return count;
     }
@@ -1297,9 +1317,18 @@ export class OpenGLBackendExecutor {
 
     private uploadVertices(queue: GPUQueue, vertices: Float32Array, first: number, byteLength: number): number {
         if (!this.vertexBuffer) return -1;
+        // The reused prefix is immutable for this executeFrame. Scratch-built
+        // layouts never participate. First and byteLength jointly identify a range.
+        const range = this.vertexReuseActive && vertices === this.frameArena ? this.vertexRanges?.get(first) : undefined;
+        const reusable = range && range.bytes === byteLength;
+        if (reusable && range.offset >= 0) {
+            this.vertexReusedBytes += byteLength;
+            return range.offset;
+        }
         const offset = this.vertexUploadCursor;
         this.vertexUploadCursor += byteLength;
         if (this.vertexUploadCursor > this.vertexBufferSize) return -1;
+        if (reusable) range.offset = offset;
         const srcByte = vertices.byteOffset + first * 4;
         if (!this.coalesceVertexUploads || vertices !== this.frameArena) {
             this.flushVertexUploads(queue);

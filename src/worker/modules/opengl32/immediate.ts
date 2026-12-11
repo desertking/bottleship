@@ -22,6 +22,7 @@ import {
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_NORMAL_MAP, GL_REFLECTION_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
 } from "./constants";
 import { selectDraw } from "./selection";
+import { dedupEmittedVertices } from "./vertex-dedup";
 import { Logger, LogCategory } from "../../core/logger";
 import { guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
@@ -507,6 +508,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = vertOffset;
     stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = vertCount;
     if (capture) capture.commandIndex = idx;
+    if ((flags & DF_ELEMENTS_INDEXED) && vertCount >= 64) dedupEmittedVertices(ctx, idx, capture);
     ctx.frameSnapshot.drawCalls++;
 }
 

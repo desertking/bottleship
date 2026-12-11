@@ -35,6 +35,8 @@ import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeG
 import type { OpenGLContext, GLTextureObject } from "../../modules/opengl32/context";
 import { armGLWorkDigest, readGLWorkDigest, offGLWorkDigest, type GLWorkOptions } from "../../modules/opengl32/work-digest";
 
+import { vertexDedupReport } from "../../modules/opengl32/vertex-dedup";
+
 function glCtx(): OpenGLContext {
     const mod = getModule("opengl32") as { getContext?: () => OpenGLContext | null } | undefined;
     const ctx = mod?.getContext?.();
@@ -108,6 +110,7 @@ export function describeGLDrawPacket(I: Int32Array, F: Float32Array, i: number, 
 }
 
 export function registerGlCommands(svc: HarnessService): void {
+    svc.register("glVertexDedup", () => vertexDedupReport(glCtx()));
     /** Absolute GL guest-present window; engine demo frames are an independent oracle. */
     svc.register("glWorkDigest", (args) => {
         const opts = (args[0] ?? {}) as GLWorkOptions & { phase?: "arm" | "read" | "off" };
