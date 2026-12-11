@@ -102,6 +102,7 @@ export interface ZipArchiveOptions {
     blockCacheBytes?: number;
     /** Limit each eagerly read archive index, without limiting the archive's asset data. */
     maxIndexBytes?: number;
+    rejectDuplicateEntries?: boolean;
 }
 
 export class ZipReadLimitError extends Error {}
@@ -315,6 +316,7 @@ export class ZipArchive {
     private blockCacheBytes = 0;
     private readonly blockCacheBudget: number;
     private readonly maxIndexBytes: number | undefined;
+    private readonly rejectDuplicateEntries: boolean;
     blockIndexState: "absent" | "loaded" | "rejected" = "absent";
     blockIndexError: string | null = null;
     audioIndexState: "absent" | "loaded" | "rejected" = "absent";
@@ -325,6 +327,7 @@ export class ZipArchive {
         this.source = source;
         this.blockCacheBudget = options.blockCacheBytes ?? DEFAULT_BLOCK_CACHE_BYTES;
         this.maxIndexBytes = options.maxIndexBytes;
+        this.rejectDuplicateEntries = options.rejectDuplicateEntries ?? false;
     }
 
     getEntry(name: string): ZipEntry | undefined {
@@ -488,6 +491,9 @@ export class ZipArchive {
             const name = (flags & 0x0800) ? decoderUtf8.decode(nameBytes) : decoderUtf8.decode(nameBytes);
             const isDirectory = name.endsWith("/");
 
+            if (this.rejectDuplicateEntries && this.entries.has(name)) {
+                throw new Error(`ZIP: duplicate entry ${name}`);
+            }
             this.entries.set(name, {
                 name,
                 compressedSize,
