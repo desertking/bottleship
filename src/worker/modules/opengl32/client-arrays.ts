@@ -19,7 +19,7 @@ import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { Logger, LogCategory } from "../../core/logger";
 import {
     GL_FLOAT, GL_DOUBLE, GL_INT, GL_SHORT, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
-    GL_UNSIGNED_INT, GL_BYTE, GL_FOG,
+    GL_UNSIGNED_INT, GL_BYTE, GL_FOG, GL_RENDER, GL_OBJECT_LINEAR, GL_EYE_LINEAR,
 } from "./constants";
 
 // Interleaved vertex layout (VERT_FLOATS floats):
@@ -864,13 +864,26 @@ function writeCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number
 }
 
 /** A direct draw already uses the final vertex order, including dense element ranges. */
-export function gatherArenaTextureSideband(ctx: OpenGLContext, idx: Uint32Array, count: number, base: number): void {
+export function gatherArenaTextureSideband(ctx: OpenGLContext, idx: Uint32Array, count: number, base: number,
+    generatedQWillBeApplied = false): void {
     if (!needsTextureSideband(ctx)) return;
     const arena = ctx.vertArena;
     const offset = base / VERT_FLOATS * 2;
     const out = reserveCubeDirections(arena, offset + count * 2);
     writeCubeDirections(ctx, idx, count, arena.data, base, out, offset);
-    arena.cubeQ = gatherCubeQValues(ctx, idx, count, arena, offset);
+    // Only direct array draws promise an immediate emitArenaDraw: its TexGen
+    // overwrites every generated Q before any texture matrix or renderer reads it.
+    // Raw gather/ArrayElement/list recording must retain the original coordinate.
+    let overwrittenQ = 0;
+    if (generatedQWillBeApplied && ctx.renderMode === GL_RENDER) {
+        for (let unit = 0; unit < 2; unit++) {
+            const texture = ctx.textureUnits[unit];
+            const mode = texture.texGen[3].mode;
+            if ((texture.enabled2d || texture.enabledCube) && (texture.texGenMask & 8)
+                && (mode === GL_OBJECT_LINEAR || mode === GL_EYE_LINEAR)) overwrittenQ |= 1 << unit;
+        }
+    }
+    arena.cubeQ = gatherCubeQValues(ctx, idx, count, arena, offset, overwrittenQ);
 }
 
 
@@ -882,7 +895,7 @@ export function gatherCubeQ(ctx: OpenGLContext, idx: Uint32Array, count: number)
 }
 
 function gatherCubeQValues(ctx: OpenGLContext, idx: Uint32Array, count: number,
-    arena?: GLVertexArena, offset = 0): Float32Array | null {
+    arena?: GLVertexArena, offset = 0, overwrittenQ = 0): Float32Array | null {
     const end = offset + count * 2;
     let out = arena?.cubeQ ?? null;
     if (out) {
@@ -894,6 +907,7 @@ function gatherCubeQValues(ctx: OpenGLContext, idx: Uint32Array, count: number,
         out.fill(1, offset, end);
     }
     for (let unit = 0; unit < 2; unit++) {
+        if (overwrittenQ & (1 << unit)) continue;
         const arr = ctx.texCoordArrays[unit];
         if (arr.enabled && arr.pointer) {
             if (arr.size < 4) continue;

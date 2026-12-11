@@ -107,7 +107,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
             const base = arenaReserve(ctx, denseCount);
             const space = gatherVertices(ctx, denseIndices, denseCount, ctx.vertArena.data, base, true);
-            gatherArenaTextureSideband(ctx, denseIndices, denseCount, base);
+            gatherArenaTextureSideband(ctx, denseIndices, denseCount, base, true);
             const offset = ctx.commands.appendIndices(idx, indexCount, min);
             emitArenaDraw(ctx, mode, base, denseCount, space === VertexSpace.CLIP, DF_ELEMENTS_INDEXED);
             ctx.commands.setIndexRange(ctx.commands.count - 1, offset, indexCount);
@@ -119,7 +119,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (direct === 0) return;
             const base = arenaReserve(ctx, direct);
             const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
-            gatherArenaTextureSideband(ctx, idx, direct, base);
+            gatherArenaTextureSideband(ctx, idx, direct, base, true);
             emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
             return;
         }
