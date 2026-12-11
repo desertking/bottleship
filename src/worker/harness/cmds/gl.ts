@@ -20,7 +20,7 @@ import { debugDumpPath } from "./screen";
 import { encodePngBase64 } from "./textures";
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType,
-    CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1,
+    CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1, CI_CULL_FACE, CI_FRONT_FACE,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
     CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -121,7 +121,7 @@ export function registerGlCommands(svc: HarnessService): void {
         return { ...readGLWorkDigest(ctx), currentFrame: ctx.frameId };
     });
     svc.register("glFrame", async (args) => {
-        const opts = (args[0] ?? {}) as GLFrameCaptureOptions & { timeoutMs?: number };
+        const opts = (args[0] ?? {}) as GLFrameCaptureOptions & { timeoutMs?: number; sampleTextures?: number[] };
         const ctx = glCtx(); // fail fast when the title is not GL
         armGLFrameCapture(opts, ctx);
         const deadline = Date.now() + (opts.timeoutMs ?? 3000);
@@ -133,6 +133,19 @@ export function registerGlCommands(svc: HarnessService): void {
         if (!cap) { cancelGLFrameCapture(); throw new HarnessError("no present within timeout (frame loop stalled?)", HarnessErrorCode.TIMEOUT); }
 
         const { i32: I, f32: F, verts } = cap;
+        const sampleTextures = new Set((opts.sampleTextures ?? []).slice(0, 8));
+        const sampledDraws = new Set<number>();
+        if (sampleTextures.size) {
+            for (let k = 0; k < cap.count && sampledDraws.size < 29; k++) {
+                const i = k * CMD_I32;
+                if (I[i + CI_TYPE] !== GLDrawCommandType.DRAW) continue;
+                if (sampleTextures.has(I[i + CI_TEX_ID0]) || sampleTextures.has(I[i + CI_TEX_ID1])) {
+                    sampledDraws.add(k - 1); sampledDraws.add(k); sampledDraws.add(k + 1);
+                }
+            }
+        }
+        let vertexBudget = 4096;
+        const samples: unknown[] = [];
         const commands: unknown[] = [];
         for (let k = 0; k < cap.count; k++) {
             const i = k * CMD_I32;
@@ -150,6 +163,16 @@ export function registerGlCommands(svc: HarnessService): void {
             }
             const off = I[i + CI_VERT_OFFSET];
             const n = I[i + CI_VERT_COUNT];
+            if (sampledDraws.has(k) && n > 0 && n <= vertexBudget) {
+                vertexBudget -= n;
+                const start = off / VERT_FLOATS * 2;
+                samples.push({
+                    k, vertexCount: n, stride: VERT_FLOATS, cullFace: I[i + CI_CULL_FACE], frontFace: I[i + CI_FRONT_FACE],
+                    vertices: Array.from(verts.subarray(off, off + n * VERT_FLOATS)),
+                    textureDirections: cap.cubeDirections ? Array.from(cap.cubeDirections.subarray(start, start + n * 2)) : null,
+                });
+            }
+
             const gpuLighting = (I[i + CI_FLAGS] & DF_GPU_LIGHTING) !== 0;
             const fogOverwritesNormal = !gpuLighting && (I[i + CI_FLAGS] & DF_FOG) !== 0;
             // Vertices reach the arena in CLIP space; /w gives the NDC the GPU sees.
@@ -201,6 +224,7 @@ export function registerGlCommands(svc: HarnessService): void {
             render: space ? [space.renderW, space.renderH] : null,
             internalScale: space ? Math.round(space.scale * 1000) / 1000 : null,
             count: cap.count, commands,
+            ...(sampleTextures.size ? { samples } : {}),
             drawEmissions: cap.drawEmissions,
             emissionCoverage: cap.emissionCoverage,
         };
