@@ -87,6 +87,7 @@ export class OpenGLPresenter implements RenderActive {
                 const submitted = ctx.executor.executeFrame({
                     commands: ctx.commands,
                     vertArena: ctx.vertArena.data,
+                    vertexArenaOwner: ctx.vertArena,
                     cubeDirections: ctx.vertArena.cubeDirections,
                     usedVertices: ctx.vertArena.used,
                     textures: ctx.textures,

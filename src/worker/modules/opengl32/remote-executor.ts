@@ -10,6 +10,8 @@ import { Logger, LogCategory } from "../../core/logger";
 import { System } from "../../core/system";
 
 const owner = { kind: "opengl", label: "OpenGL", logCategory: LogCategory.SYSTEM, packetOnly: true };
+const MIN_VERTEX_TRANSFER_BYTES = 8 * 1024 * 1024;
+const MAX_VERTEX_STORAGE_BYTES = 40 * 1024 * 1024;
 /** @transient(render address, unique for each executor as long as this worker exists) */
 let nextSlot = 1;
 
@@ -36,6 +38,8 @@ export class OpenGLRemoteExecutor {
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
+    /** @transient(worker-owned scratch storage until the packet reply returns it) */
+    private spareVertexStorage?: Float32Array<ArrayBuffer>;
 
     getTransportStats(): { frames: number; reads: number } {
         return { frames: this.workerFrames, reads: this.workerReads };
@@ -79,14 +83,32 @@ export class OpenGLRemoteExecutor {
         return next;
     }
 
+    private takeVertexStorage(input: OpenGLFrameInput, present: boolean, used: number): Float32Array<ArrayBuffer> | undefined {
+        const source = input.vertArena;
+        const arena = input.vertexArenaOwner;
+        if (!present || !this.workerFrames || this.local || arena?.data !== source
+            || !(source.buffer instanceof ArrayBuffer) || source.byteOffset !== 0 || source.byteLength !== source.buffer.byteLength
+            || !Number.isInteger(used) || used > source.length || used * Float32Array.BYTES_PER_ELEMENT < MIN_VERTEX_TRANSFER_BYTES
+            || source.byteLength > MAX_VERTEX_STORAGE_BYTES) return;
+        const spare = this.spareVertexStorage;
+        if (!spare || spare.length < source.length) {
+            try { arena.data = new Float32Array(source.length); }
+            catch { return; }
+        } else {
+            arena.data = spare;
+        }
+        this.spareVertexStorage = undefined;
+        return new Float32Array(source.buffer, 0, used);
+    }
+
     executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, present = true): Promise<boolean> {
         const { commands, vertArena } = input;
         const [width, height] = this.getDrawableSize();
         const i32 = commands.i32.slice(0, commands.count * CMD_I32);
         const f32 = commands.f32.slice(0, commands.count * CMD_F32);
-        const vertices = vertArena.slice(0, input.usedVertices);
-        const cubeDirections = input.cubeDirections?.slice(0, vertices.length / VERT_FLOATS * 2);
-        const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
+        const used = Math.min(input.usedVertices ?? vertArena.length, vertArena.length);
+        const cubeDirections = input.cubeDirections?.slice(0, used / VERT_FLOATS * 2);
+        const transfer: Transferable[] = [i32.buffer, f32.buffer];
         if (cubeDirections) transfer.push(cubeDirections.buffer);
         const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
         const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
@@ -113,9 +135,16 @@ export class OpenGLRemoteExecutor {
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
+        const ownedVertices = this.takeVertexStorage(input, present, used);
+        const vertices = ownedVertices ?? vertArena.slice(0, used);
+        transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, cubeDirections, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
+            cubeDirections, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
+            if (!this.destroyed && reply.recycledVertexStorage instanceof ArrayBuffer) {
+                this.spareVertexStorage = new Float32Array(reply.recycledVertexStorage);
+            }
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);
             if (!reply.bitmap) return reply.submitted;
@@ -150,6 +179,7 @@ export class OpenGLRemoteExecutor {
         if (this.destroyed) return;
         this.destroyed = true;
         this.screen.destroy();
+        this.spareVertexStorage = undefined;
         this.textures.clear();
         void this.enqueue({ type: "drop" }).catch(error =>
             Logger.warn(LogCategory.SYSTEM, `OpenGL drop: ${String(error)}`));

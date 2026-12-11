@@ -8,6 +8,7 @@ import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
+        recycleVertexStorage?: boolean;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -17,6 +18,7 @@ export interface OpenGLFrameReply {
     submitted: boolean;
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
+    recycledVertexStorage?: ArrayBuffer;
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
 }
@@ -65,5 +67,10 @@ export async function replayOpenGLPacket(
     const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, cubeDirections: packet.cubeDirections, textures }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
-    return { value, transfer: bitmap ? [bitmap] : [] };
+    const transfer: Transferable[] = bitmap ? [bitmap] : [];
+    if (packet.recycleVertexStorage && packet.vertices.buffer instanceof ArrayBuffer) {
+        value.recycledVertexStorage = packet.vertices.buffer;
+        transfer.push(value.recycledVertexStorage);
+    }
+    return { value, transfer };
 }

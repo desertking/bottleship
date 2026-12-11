@@ -1,4 +1,4 @@
-import { GLCommandStream, GLTextureObject } from "../../../modules/opengl32/context";
+import type { GLCommandStream, GLTextureObject, GLVertexArena } from "../../../modules/opengl32/context";
 
 export interface OpenGLFrameInput {
     commands: GLCommandStream;
@@ -8,5 +8,7 @@ export interface OpenGLFrameInput {
     cubeDirections?: Float32Array | null;
     /** Live prefix to transfer when the backing arena is reused by the front. */
     usedVertices?: number;
+    /** A presenting caller may give the remote executor ownership of this arena's vertex storage. */
+    vertexArenaOwner?: GLVertexArena;
     textures: Map<number, GLTextureObject>;
 }
