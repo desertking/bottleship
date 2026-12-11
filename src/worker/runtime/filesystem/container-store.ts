@@ -17,38 +17,43 @@ import { gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 
 export const BOTTLESHIP_ROOT = "bottleship";
 export const GAMES_DIR = "games";
+export const MAX_SAVE_CONTENT_BYTES = 256 * 1024 * 1024;
 /** CoW tombstones live beside overlay/ and travel with the persistent save layer. */
 export const SHADOW_INDEX_FILE = "overlay-shadow.json";
 /** Container-root files that belong to the persistent (exportable) layer, besides overlay/**. */
 export const PERSISTENT_ROOT_FILES: readonly string[] = ["registry.json", "meta.json", SHADOW_INDEX_FILE];
 
-async function readPersistentFile(handle: FileSystemFileHandle, path: string): Promise<Uint8Array> {
+async function readPersistentFile(
+    handle: FileSystemFileHandle, path: string, remaining: number,
+): Promise<Uint8Array> {
+    const file = await handle.getFile().catch(cause => {
+        throw new Error(`Cannot read ${path}. Close the running game and retry the export.`, { cause });
+    });
+    if (file.size > remaining) throw new Error("Saved data exceeds the export size limit");
     try {
-        const file = await handle.getFile();
         return new Uint8Array(await file.arrayBuffer());
     } catch (cause) {
         throw new Error(`Cannot read ${path}. Close the running game and retry the export.`, { cause });
     }
 }
 
-async function collectOverlayFiles(
-    directory: FileSystemDirectoryHandle,
-    prefix: string,
-    files: Map<string, Uint8Array>,
-): Promise<void> {
-    for await (const [name, handle] of directory.entries()) {
-        const path = `${prefix}/${name}`;
-        if (handle.kind === "file") {
-            files.set(path, await readPersistentFile(handle as FileSystemFileHandle, path));
-        } else {
-            await collectOverlayFiles(handle as FileSystemDirectoryHandle, path, files);
-        }
-    }
-}
-
 /** Collect a complete persistent layer before constructing the export ZIP. */
 export async function collectPersistentFiles(container: FileSystemDirectoryHandle): Promise<Map<string, Uint8Array>> {
     const files = new Map<string, Uint8Array>();
+    let remaining = MAX_SAVE_CONTENT_BYTES;
+    async function add(path: string, handle: FileSystemFileHandle): Promise<void> {
+        const data = await readPersistentFile(handle, path, remaining);
+        remaining -= data.byteLength;
+        files.set(path, data);
+    }
+    async function collectOverlay(directory: FileSystemDirectoryHandle, prefix: string): Promise<void> {
+        for await (const [name, handle] of directory.entries()) {
+            const path = `${prefix}/${name}`;
+            if (handle.kind === "file") await add(path, handle as FileSystemFileHandle);
+            else await collectOverlay(handle as FileSystemDirectoryHandle, path);
+        }
+    }
+
     for (const name of PERSISTENT_ROOT_FILES) {
         let handle: FileSystemFileHandle;
         try {
@@ -57,7 +62,7 @@ export async function collectPersistentFiles(container: FileSystemDirectoryHandl
             if ((error as DOMException).name === "NotFoundError") continue;
             throw error;
         }
-        files.set(name, await readPersistentFile(handle, name));
+        await add(name, handle);
     }
     let overlay: FileSystemDirectoryHandle;
     try {
@@ -66,7 +71,7 @@ export async function collectPersistentFiles(container: FileSystemDirectoryHandl
         if ((error as DOMException).name === "NotFoundError") return files;
         throw error;
     }
-    await collectOverlayFiles(overlay, "overlay", files);
+    await collectOverlay(overlay, "overlay");
     return files;
 }
 
