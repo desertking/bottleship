@@ -22,7 +22,7 @@ window.compareDeferredThirdTexturePixels = async () => {
     };
     const validationErrors = [];
     device.addEventListener("uncapturederror", event => validationErrors.push(event.error.message));
-    const flags = ["__openglThirdTextureUnit", "__openglVboEnabled", "__openglDeferredVboGeometry", "__openglDeferredThirdTexture"];
+    const flags = ["__openglThirdTextureUnit", "__openglVboEnabled", "__openglDeferredVboGeometry", "__openglDeferredThirdTexture", "__openglDeferSparseVboTriangles"];
     const prior = flags.map(name => globalThis[name]);
     const results = [];
     try {
@@ -61,12 +61,12 @@ window.compareDeferredThirdTexturePixels = async () => {
             texture(2, [255, 0, 0, 255, 0, 255, 0, 255]);
             plane(GL.GL_S, 0, .75);
             plane(GL.GL_T, 0, .5);
-            floats.set([-1,-1,0, 1,-1,0, -1,1,0, 1,1,0], 1024 / 4);
+            floats.set([-1,-1,0, 1,-1,0, 0,0,0, 0,0,0, -1,1,0, 1,1,0], 1024 / 4);
             call("glBindBuffer", 0x8892, 1);
-            call("glBufferData", 0x8892, 48, 1024, 0x88e4);
+            call("glBufferData", 0x8892, 72, 1024, 0x88e4);
             call("glVertexPointer", 3, GL.GL_FLOAT, 0, 0);
             call("glEnableClientState", GL.GL_VERTEX_ARRAY);
-            new Uint16Array(mem.buffer, 512, 6).set([0,1,2, 1,3,2]);
+            new Uint16Array(mem.buffer, 512, 6).set([0,1,4, 1,5,4]);
             function draw(x, y, useWorker) {
                 ctx.executor = { supportsDeferredVboGeometry: deferred && useWorker };
                 call("glViewport", x, y, 16, 16);
@@ -83,8 +83,9 @@ window.compareDeferredThirdTexturePixels = async () => {
             draw(16, 16, true);               // Both ordinary units remain active.
             const counters = getDeferredVboGeometryStats(ctx);
             if (counters.acceptedDraws !== (deferred ? 3 : 0)
+                || counters.acceptedSparseDraws !== (deferred ? 3 : 0)
                 || counters.acceptedThirdDraws !== (deferred ? 2 : 0)
-                || counters.acceptedThirdVertices !== (deferred ? 8 : 0)) {
+                || counters.acceptedThirdVertices !== (deferred ? 12 : 0)) {
                 throw new Error(JSON.stringify({ arm, counters }));
             }
             const transfer = takeDeferredVboFrame(ctx);
