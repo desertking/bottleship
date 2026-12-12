@@ -6,7 +6,7 @@ import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
 import * as GL from "../../src/worker/modules/opengl32/constants.ts";
 import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context.ts";
 import { createContextBufferExports } from "../../src/worker/modules/opengl32/buffer-context.ts";
-import { takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
+import { configureDeferredGeometryContext, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
 import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets.ts";
 
 window.compareGpuVboPixels = async () => {
@@ -33,6 +33,8 @@ window.compareGpuVboPixels = async () => {
         const gl = new OpenGL32();
         gl.initialize({ getCurrentMemory: () => memory, dispatcher: {}, getModule: () => gl });
         const ctx = gl.getContext();
+        // This fixture replays packets directly, with exactly one context and no WGL window.
+        configureDeferredGeometryContext(ctx, () => true);
         ctx.executor = { supportsDeferredVboGeometry: true };
         const glBuffers = createContextBufferExports(ctx);
         const call = (name, ...args) => gl.exports[name](null, memory, args);
