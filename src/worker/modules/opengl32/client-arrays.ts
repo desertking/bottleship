@@ -1,4 +1,5 @@
 import { needsTextureSideband, reserveCubeDirections } from "./cube-coordinates";
+import { getIndexRangeScanner, type RangeScanner } from "./index-range";
 /**
  * Client vertex arrays — the gather behind glDrawArrays / glDrawElements /
  * glArrayElement, and EXT_compiled_vertex_array's lock cache.
@@ -53,6 +54,7 @@ export interface GuestViews {
     f32: Float32Array | null;
     u16: Uint16Array | null;
     u32: Uint32Array | null;
+    indexRangeScanner?: RangeScanner;
 }
 
 /** @transient(cache key of the guest-memory views, rebuilt whenever the buffer differs) */
@@ -229,10 +231,36 @@ let _indexScratch = new Uint32Array(8192);
 let _idxMin = 0;
 /** @transient(index range of the draw in flight) */
 let _idxMax = 0;
+/** @transient(aggregate diagnostic for direct SIMD range reads) */
+let simdIndexWords = 0;
 
 /** Lowest / highest index of the most recent decode — the range a lock must cover. */
 export function lastIndexMin(): number { return _idxMin; }
 export function lastIndexMax(): number { return _idxMax; }
+export function getSimdIndexWords(): number { return simdIndexWords; }
+
+/** Index storage is borrowed only for the current draw. The remote packet takes its own copy. */
+export function decodeDrawIndicesSimd(
+    memory: WebAssembly.Memory | undefined,
+    views: GuestViews,
+    ptr: number,
+    type: number,
+    count: number,
+): Uint32Array | null {
+    if (type !== GL_UNSIGNED_INT || count < 128 || ptr <= 0 || (ptr & 3) || !views.u32) return null;
+    const start = ptr >>> 2;
+    const end = start + count;
+    const address = views.u8.byteOffset + ptr;
+    if (end > views.u32.length || address + count * 4 > 0x8000_0000) return null;
+    const scan = views.indexRangeScanner ?? getIndexRangeScanner(memory, views.u8);
+    if (!scan) return null;
+    views.indexRangeScanner = scan;
+    const result = scan(address, count);
+    _idxMin = Number(result & 0xffff_ffffn);
+    _idxMax = Number(result >> 32n) >>> 0;
+    simdIndexWords += count;
+    return views.u32.subarray(start, end);
+}
 
 function ensureIndexScratch(n: number): Uint32Array {
     if (_indexScratch.length < n) {
