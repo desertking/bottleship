@@ -945,3 +945,34 @@ function gatherCubeQValues(ctx: OpenGLContext, idx: Uint32Array, count: number,
 function newQSideband(end: number, arena: boolean): Float32Array {
     return new Float32Array(arena ? Math.max(end, 256) : end).fill(1);
 }
+
+/** Read R and Q components (defaulting to 0 and 1) for an enabled texcoord array regardless of texture enable state. */
+export function gatherTexCoordRQ(
+    ctx: OpenGLContext,
+    unit: number,
+    idx: Uint32Array,
+    count: number,
+): Float32Array | null {
+    const arr = ctx.texCoordArrays[unit];
+    if (!arr) return null;
+    const buf = getAttributeBuffer(ctx, BUFFER_SLOT_TC0 + unit);
+    if (!arr.enabled || (arr.pointer === 0 && buf === null)) return null;
+    const out = new Float32Array(count * 2);
+    if (arr.size <= 2) {
+        for (let i = 0; i < count; i++) {
+            out[i * 2] = 0;
+            out[i * 2 + 1] = 1;
+        }
+        return out;
+    }
+    const views = buf ? bufferViews(buf) : guestViews(ctx);
+    const step = arrayStride(arr, arr.size);
+    const rPtr = arr.pointer + elemSize(arr.type) * 2;
+    const qPtr = arr.size >= 4 ? arr.pointer + elemSize(arr.type) * 3 : 0;
+    for (let i = 0; i < count; i++) {
+        const off = idx[i] * step;
+        out[i * 2] = readComp(views, rPtr + off, arr.type);
+        out[i * 2 + 1] = arr.size >= 4 ? readComp(views, qPtr + off, arr.type) : 1;
+    }
+    return out;
+}

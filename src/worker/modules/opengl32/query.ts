@@ -47,6 +47,24 @@ import {
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
+import {
+    BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
+    checkedGuestMemoryView, peekBufferBindings,
+} from "./buffer-context";
+import { getClientAttribStackDepth } from "./client-attrib";
+
+const GL_INVALID_ENUM = 0x0500;
+const GL_CLIENT_ATTRIB_STACK_DEPTH = 0x0BB1;
+const GL_ARRAY_BUFFER_BINDING = 0x8894;
+const GL_ELEMENT_ARRAY_BUFFER_BINDING = 0x8895;
+const GL_VERTEX_ARRAY_BUFFER_BINDING = 0x8896;
+const GL_NORMAL_ARRAY_BUFFER_BINDING = 0x8897;
+const GL_COLOR_ARRAY_BUFFER_BINDING = 0x8898;
+const GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING = 0x889A;
+const GL_VERTEX_ARRAY_POINTER = 0x808E;
+const GL_NORMAL_ARRAY_POINTER = 0x808F;
+const GL_COLOR_ARRAY_POINTER = 0x8090;
+const GL_TEXTURE_COORD_ARRAY_POINTER = 0x8092;
 
 const GL_RED_BITS = 0x0D52;
 const GL_GREEN_BITS = 0x0D53;
@@ -86,7 +104,7 @@ const COMPRESSED_TEXTURE_FORMATS = [
     GL_COMPRESSED_SIGNED_LUMINANCE_ALPHA_LATC2_EXT,
 ];
 
-export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+export function createQueryExports(ctx: OpenGLContext, options?: { vboDiagnosticsAllowed?: () => boolean }): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     function allocGuestString(str: string): number {
@@ -143,7 +161,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     "GL_EXT_texture_compression_s3tc",
                     "GL_ARB_texture_compression_rgtc",
                     "GL_EXT_texture_compression_latc",
-                ].join(" ");
+                ].concat(options?.vboDiagnosticsAllowed?.() ? ["GL_ARB_vertex_buffer_object"] : []).join(" ");
                 break;
             default: return 0;
         }
@@ -156,6 +174,23 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     const isTexGenEnabled = (cap: number) =>
         (ctx.textureUnits[ctx.activeTextureUnit].texGenMask & (1 << (cap - GL_TEXTURE_GEN_S))) !== 0;
 
+    const clientBufferOrStackScalar = (pname: number): number | null => {
+        switch (pname) {
+            case GL_CLIENT_ATTRIB_STACK_DEPTH: return getClientAttribStackDepth(ctx);
+            case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: return 16;
+            case GL_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.arrayBinding?.name ?? 0;
+            case GL_ELEMENT_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.elementBinding?.name ?? 0;
+            case GL_VERTEX_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_VERTEX)?.name ?? 0;
+            case GL_NORMAL_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_NORMAL)?.name ?? 0;
+            case GL_COLOR_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_COLOR)?.name ?? 0;
+            case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING: {
+                const unit = ctx.clientActiveTextureUnit;
+                return unit < 2 ? (peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_TC0 + unit)?.name ?? 0) : 0;
+            }
+            default: return null;
+        }
+    };
+
     exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0;
         const ptr = args[1] >>> 0;
@@ -163,6 +198,13 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         const writeInt = (v: number) => Mem.writeUint32(ptr, v);
         const writeInts = (vals: number[]) => { for (let i = 0; i < vals.length; i++) Mem.writeUint32(ptr + i * 4, vals[i]); };
+
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            const out = checkedGuestMemoryView(ctx, ptr, 4, true);
+            new DataView(out.buffer, out.byteOffset, 4).setInt32(0, clientVal, true);
+            return 0;
+        }
 
         switch (pname) {
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
@@ -253,6 +295,13 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const writeF32 = (v: number) => view.setFloat32(ptr, v, true);
         const writeF32s = (vals: ArrayLike<number>) => { for (let i = 0; i < vals.length; i++) view.setFloat32(ptr + i * 4, vals[i], true); };
 
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            const out = checkedGuestMemoryView(ctx, ptr, 4, true);
+            new DataView(out.buffer, out.byteOffset, 4).setFloat32(0, clientVal, true);
+            return 0;
+        }
+
         switch (pname) {
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
                 writeF32(+isTexGenEnabled(pname));
@@ -283,6 +332,13 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const view = new DataView(mem.buffer, mem.byteOffset);
         const writeF64 = (v: number) => view.setFloat64(ptr, v, true);
 
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            const out = checkedGuestMemoryView(ctx, ptr, 8, true);
+            new DataView(out.buffer, out.byteOffset, 8).setFloat64(0, clientVal, true);
+            return 0;
+        }
+
         switch (pname) {
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
                 writeF64(+isTexGenEnabled(pname));
@@ -310,6 +366,12 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const pname = args[0] >>> 0;
         const ptr = args[1] >>> 0;
         if (!ptr) return 0;
+
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            checkedGuestMemoryView(ctx, ptr, 1, true)[0] = clientVal !== 0 ? 1 : 0;
+            return 0;
+        }
 
         let val = 0;
         switch (pname) {
@@ -491,7 +553,22 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glGetPointerv'] = (): number => 0;
+    exports['glGetPointerv'] = (_ctx, _mem, args): number => {
+        const pname = args[0] >>> 0;
+        const ptr = args[1] >>> 0;
+        let val: number;
+        switch (pname) {
+            case GL_VERTEX_ARRAY_POINTER: val = ctx.vertexArray.pointer; break;
+            case GL_NORMAL_ARRAY_POINTER: val = ctx.normalArray.pointer; break;
+            case GL_COLOR_ARRAY_POINTER: val = ctx.colorArray.pointer; break;
+            case GL_TEXTURE_COORD_ARRAY_POINTER: val = ctx.texCoordArrays[ctx.clientActiveTextureUnit]?.pointer ?? 0; break;
+            default: ctx.error = GL_INVALID_ENUM; return 0;
+        }
+        if (!ptr) return 0;
+        const view = checkedGuestMemoryView(ctx, ptr, 4, true);
+        new DataView(view.buffer, view.byteOffset, view.byteLength).setUint32(0, val >>> 0, true);
+        return 0;
+    };
     exports['glAreTexturesResident'] = (): number => GL_TRUE;
 
     return exports;

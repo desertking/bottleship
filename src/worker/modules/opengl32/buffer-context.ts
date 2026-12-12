@@ -1,3 +1,4 @@
+import { getDenseBufferCensus, resetDenseBufferCensus } from "./buffer-census";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { MemoryAccessError } from "../../core/thunking/thunk-errors";
 import { MemoryAllocationError } from "../../core/memory/allocation-error";
@@ -49,6 +50,9 @@ export interface GLBufferDiagnostics {
     attributeBindings: Record<number, number>;
     counters: GLBufferCounters;
     drawCounters: GLBufferDrawCounters;
+    contextCount?: number;
+    scope?: string;
+    census?: ReturnType<typeof getDenseBufferCensus>;
 }
 
 interface BufferContextEntry {
@@ -66,14 +70,57 @@ interface ShadowViewCacheEntry {
 
 const contextEntries = new WeakMap<OpenGLContext, BufferContextEntry>();
 const shadowViewsCache = new WeakMap<GLBufferObject, ShadowViewCacheEntry>();
+const namespaceOwners = new WeakMap<GLBufferNamespace, Set<OpenGLContext>>();
 
 function freeGuestMapping(ctx: OpenGLContext): (ptr: number) => void {
     return (ptr: number) => ctx.process.memory.free(ptr);
 }
 
+export function freeGuestMappingFn(ctx: OpenGLContext): (ptr: number) => void {
+    return freeGuestMapping(ctx);
+}
+
 /** Non-allocating lookup: returns null when no buffer API has been called on `ctx`. */
 export function peekBufferBindings(ctx: OpenGLContext): GLBufferBindings | null {
     return contextEntries.get(ctx)?.bindings ?? null;
+}
+
+/** True when VBO feature is explicitly opted in or buffer state has already been created on `ctx`. */
+export function isBufferFeatureActive(ctx: OpenGLContext): boolean {
+    return (globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true
+        || peekBufferBindings(ctx) !== null;
+}
+
+export function checkedGuestMemoryView(ctx: OpenGLContext, ptr: number, size: number, write = false): Uint8Array {
+    const addr = ptr >>> 0;
+    const mem = toPlainGuestMemory(ctx.process.getCurrentMemory());
+    if (addr === 0 || size < 0 || addr + size > mem.length) {
+        throw new MemoryAccessError(
+            `opengl32 buffer memory access out of bounds: 0x${addr.toString(16)} (${size} bytes)`,
+        );
+    }
+    const proc = ctx.process as unknown as {
+        addressSpace?: {
+            validateRange?(p: number, s: number, access: "r" | "w"): boolean;
+            pageTableManager?: { isRangeAccessible?(p: number, s: number, write?: boolean): boolean };
+        };
+        pageTableManager?: { isRangeAccessible?(p: number, s: number, write?: boolean): boolean };
+    };
+    if (proc.addressSpace?.validateRange) {
+        const ok = proc.addressSpace.validateRange(addr, size, write ? "w" : "r");
+        if (ok === false) {
+            throw new MemoryAccessError(
+                `opengl32 buffer memory range invalid: 0x${addr.toString(16)} (${size} bytes)`,
+            );
+        }
+    }
+    const ptm = proc.pageTableManager ?? proc.addressSpace?.pageTableManager;
+    if (ptm?.isRangeAccessible && !ptm.isRangeAccessible(addr, size, write)) {
+        throw new MemoryAccessError(
+            `opengl32 buffer page range not accessible: 0x${addr.toString(16)} (${size} bytes)`,
+        );
+    }
+    return mem.subarray(addr, addr + size);
 }
 
 function ensureContextEntry(ctx: OpenGLContext): BufferContextEntry {
@@ -86,6 +133,7 @@ function ensureContextEntry(ctx: OpenGLContext): BufferContextEntry {
             drawCounters: { vboDraws: 0, vboVertices: 0, clientIndexBytes: 0 },
         };
         contextEntries.set(ctx, entry);
+        namespaceOwners.set(ns, new Set([ctx]));
     }
     return entry;
 }
@@ -95,37 +143,7 @@ function ensureBufferExports(ctx: OpenGLContext): GLBufferExports {
     if (!entry.exports) {
         const freeFn = freeGuestMapping(ctx);
         entry.exports = createBufferExports(ctx, entry.bindings, {
-            view(ptr: number, size: number, write = false): Uint8Array {
-                const addr = ptr >>> 0;
-                const mem = toPlainGuestMemory(ctx.process.getCurrentMemory());
-                if (addr === 0 || size < 0 || addr + size > mem.length) {
-                    throw new MemoryAccessError(
-                        `opengl32 buffer memory access out of bounds: 0x${addr.toString(16)} (${size} bytes)`,
-                    );
-                }
-                const proc = ctx.process as unknown as {
-                    addressSpace?: {
-                        validateRange?(p: number, s: number, access: "r" | "w"): boolean;
-                        pageTableManager?: { isRangeAccessible?(p: number, s: number, write?: boolean): boolean };
-                    };
-                    pageTableManager?: { isRangeAccessible?(p: number, s: number, write?: boolean): boolean };
-                };
-                if (proc.addressSpace?.validateRange) {
-                    const ok = proc.addressSpace.validateRange(addr, size, write ? "w" : "r");
-                    if (ok === false) {
-                        throw new MemoryAccessError(
-                            `opengl32 buffer memory range invalid: 0x${addr.toString(16)} (${size} bytes)`,
-                        );
-                    }
-                }
-                const ptm = proc.pageTableManager ?? proc.addressSpace?.pageTableManager;
-                if (ptm?.isRangeAccessible && !ptm.isRangeAccessible(addr, size, write)) {
-                    throw new MemoryAccessError(
-                        `opengl32 buffer page range not accessible: 0x${addr.toString(16)} (${size} bytes)`,
-                    );
-                }
-                return mem.subarray(addr, addr + size);
-            },
+            view: (ptr: number, size: number, write = false) => checkedGuestMemoryView(ctx, ptr, size, write),
             alloc(size: number): number {
                 try {
                     return ctx.process.memory.alloc(size, "HEAP", undefined, 16) >>> 0;
@@ -205,7 +223,7 @@ export function recordBufferDrawStats(ctx: OpenGLContext, vertexCount: number, c
     entry.drawCounters.clientIndexBytes += clientIndexBytes;
 }
 
-export function getBufferDiagnostics(ctx: OpenGLContext): GLBufferDiagnostics | null {
+export function getBufferDiagnostics(ctx: OpenGLContext, contextCount?: number): GLBufferDiagnostics | null {
     const entry = contextEntries.get(ctx);
     if (!entry) return null;
     const { bindings, drawCounters } = entry;
@@ -224,14 +242,22 @@ export function getBufferDiagnostics(ctx: OpenGLContext): GLBufferDiagnostics | 
         attributeBindings,
         counters: { ...ns.counters },
         drawCounters: { ...drawCounters },
+        ...(contextCount !== undefined ? { contextCount } : {}),
+        scope: "singleContext/noAB2",
+        census: getDenseBufferCensus(ctx),
     };
 }
 
 export function disposeBufferBindings(ctx: OpenGLContext): void {
+    resetDenseBufferCensus(ctx);
     const entry = contextEntries.get(ctx);
     if (!entry) return;
     const freeFn = freeGuestMapping(ctx);
     entry.bindings.dispose(freeFn);
-    entry.bindings.namespace.dispose(freeFn);
+    const owners = namespaceOwners.get(entry.bindings.namespace);
+    owners?.delete(ctx);
+    if (!owners || owners.size === 0) {
+        entry.bindings.namespace.dispose(freeFn);
+    }
     contextEntries.delete(ctx);
 }

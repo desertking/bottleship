@@ -17,8 +17,13 @@ import { createListExports, RECORDED_LOAD_MATRIXF, RECORDED_TEX_GENFV, snapshotC
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
 import {
-    createContextBufferExports, disposeBufferBindings, getBufferDiagnostics, type GLBufferDiagnostics,
+    createContextBufferExports, disposeBufferBindings, getBufferDiagnostics,
+    isBufferFeatureActive, peekBufferBindings, type GLBufferDiagnostics,
 } from "./buffer-context";
+import { createClientAttribExports, resetClientAttribStack } from "./client-attrib";
+import {
+    notifyListRecordingCommand, recordArrayListCommand, resetListRecordingState,
+} from "./array-list-recording";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { registerWriteBufferGLPointerStateFunctions } from "./pointer-state-wbuf";
 import { GL_COMPILE, GL_EYE_PLANE, GL_OBJECT_PLANE, GL_Q, GL_S, GL_TEXTURE0 } from "./constants";
@@ -113,16 +118,41 @@ function snapshotPointerStateCommand(
     return null;
 }
 
+const IMMEDIATE_CLIENT_STATE_COMMANDS = new Set<string>([
+    "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer",
+    "glEdgeFlagPointer", "glIndexPointer",
+    "glEnableClientState", "glDisableClientState",
+    "glClientActiveTexture", "glClientActiveTextureARB",
+    "glInterleavedArrays",
+    "glPushClientAttrib", "glPopClientAttrib",
+    "glLockArraysEXT", "glUnlockArraysEXT",
+    "glGetIntegerv", "glGetFloatv", "glGetDoublev", "glGetBooleanv",
+    "glGetPointerv", "glGetString", "glGetError", "glIsEnabled", "glIsTexture",
+    "glGetTexEnvfv", "glGetTexEnviv", "glGetTexParameterfv", "glGetTexParameteriv",
+    "glGetTexLevelParameterfv", "glGetTexLevelParameteriv", "glAreTexturesResident",
+]);
+
+function isImmediateClientStateCommand(name: string): boolean {
+    return IMMEDIATE_CLIENT_STATE_COMMANDS.has(name);
+}
+
 export function recordOpenGLDisplayListCall(
     ctx: OpenGLContext,
     name: string,
     args: number[],
 ): boolean {
     if (ctx.compilingList === null) return false;
+    if (isBufferFeatureActive(ctx) && recordArrayListCommand(ctx, name, args)) {
+        return ctx.compilingListMode === GL_COMPILE;
+    }
     const snapshot = name === "glCallLists" ? snapshotCallLists(ctx, args)
         : snapshotAttributeVector(name, args, ctx)
         ?? snapshotPointerStateCommand(name, args, ctx);
-    ctx.compilingCommands.push(snapshot ?? { fn: name, args: [...args] });
+    const recorded = snapshot ?? { fn: name, args: [...args] };
+    ctx.compilingCommands.push(recorded);
+    if (isBufferFeatureActive(ctx)) {
+        notifyListRecordingCommand(ctx, recorded.fn, recorded.args.length);
+    }
     return ctx.compilingListMode === GL_COMPILE;
 }
 
@@ -142,12 +172,17 @@ export class OpenGL32 implements IModule {
                 6: { schemaHash: '0c646ca0c8d420de', migrate: migrateOpenGLCubeMatrix },
                 7: { schemaHash: '3e13d27a9cf9f9da', migrate: saved => saved },
             },
-            prepare: () => prepareOpenGL(this.context),
+            prepare: () => {
+                if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot be saved as AB2");
+                return prepareOpenGL(this.context);
+            },
             capture: (io) => {
+                if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot be captured as AB2");
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
                 return captureOpenGL(this.context, this.wgl, io) as unknown as SaveValue;
             },
             restore: (saved, io) => {
+                if ((globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true || (this.context && peekBufferBindings(this.context))) throw new Error("opengl32: diagnostic VBO mode cannot restore AB2");
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
                 restoreOpenGL(this.context, this.wgl, saved as unknown as OpenGLSavedState, io.blob, this.restoreDebt);
                 const glu = this.context.process?.getModule?.("glu32") as { dropCachedStrings?: () => void } | undefined;
@@ -163,14 +198,24 @@ export class OpenGL32 implements IModule {
         this.context = createOpenGLContext(process);
         this.context.presenter = new OpenGLPresenter(this.context);
 
+        let raw: Record<string, ThunkImplementation> = {};
         Object.assign(this.exports, createStateExports(this.context));
+        Object.assign(this.exports, createClientAttribExports(this.context));
         Object.assign(this.exports, createMatrixExports(this.context));
-        Object.assign(this.exports, createQueryExports(this.context));
+        Object.assign(this.exports, createQueryExports(this.context, {
+            vboDiagnosticsAllowed: () => (globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true
+                && this.wgl.contexts.size === 1 && this.wgl.currentHglrc !== 0,
+        }));
         Object.assign(this.exports, createImmediateExports(this.context));
         Object.assign(this.exports, createTextureExports(this.context));
         Object.assign(this.exports, createWglExports(this.context, undefined, this.wgl));
         Object.assign(this.exports, createListExports(this.context));
-        Object.assign(this.exports, createArrayExports(this.context));
+        Object.assign(this.exports, createArrayExports(this.context, () => ({
+            color4f: raw["glColor4f"],
+            normal3f: raw["glNormal3f"],
+            vertex4f: raw["glVertex4f"],
+            multiTexCoord4f: raw["glMultiTexCoord4f"],
+        })));
         Object.assign(this.exports, createMultitextureExports(this.context));
         Object.assign(this.exports, createContextBufferExports(this.context));
 
@@ -201,12 +246,15 @@ export class OpenGL32 implements IModule {
             "glGetBufferPointerv", "glGetBufferPointervARB",
         ]);
 
-        const raw: Record<string, ThunkImplementation> = { ...this.exports };
+        raw = { ...this.exports };
         for (const [name, impl] of Object.entries(this.exports)) {
             if (listControl.has(name)) continue;
             this.exports[name] = (sysCtx, mem, args) => {
                 const ctx = this.context;
                 if (!ctx || ctx.replayingList) {
+                    return impl(sysCtx, mem, args);
+                }
+                if (ctx.compilingList !== null && isBufferFeatureActive(ctx) && isImmediateClientStateCommand(name)) {
                     return impl(sysCtx, mem, args);
                 }
 
@@ -253,7 +301,7 @@ export class OpenGL32 implements IModule {
 
     getBufferDiagnostics(): GLBufferDiagnostics | null {
         if (!this.context) return null;
-        return getBufferDiagnostics(this.context);
+        return getBufferDiagnostics(this.context, this.wgl.contexts.size);
     }
 
     getContext(): OpenGLContext | null {
@@ -262,6 +310,8 @@ export class OpenGL32 implements IModule {
 
     reset(): void {
         if (this.context) {
+            resetListRecordingState(this.context);
+            resetClientAttribStack(this.context);
             disposeBufferBindings(this.context);
             resetOpenGLContext(this.context);
             resetImmediateMaterials(this.context);
