@@ -1,3 +1,5 @@
+import { DeferredVboReplaySession } from "./deferred-vbo-replay";
+import type { PersistentVboFrameTransfer } from "./deferred-vbo-frame";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { GLCommandStream, type GLTextureObject } from "./context";
@@ -9,6 +11,7 @@ export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
         recycleVertexStorage?: boolean;
+        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -19,11 +22,12 @@ export interface OpenGLFrameReply {
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
+    deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number };
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
 }
 
-type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject> };
+type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject>; deferred?: DeferredVboReplaySession };
 /** @transient(render-worker resources keyed by the lifetime of a front executor) */
 const renderers = new Map<number, Renderer>();
 
@@ -59,15 +63,29 @@ export async function replayOpenGLPacket(
     for (const id of packet.removed) textures.delete(id);
     for (const tex of packet.changed) textures.set(tex.id, tex);
     commands.restore(packet.count, packet.i32, packet.f32);
-    commands.restoreIndices(packet.indices, packet.indexRanges);
+    if (!packet.deferredMode) commands.restoreIndices(packet.indices, packet.indexRanges);
     executor.setDrawableSize(packet.width, packet.height);
     const audit: GLWorkExecutorAudit | undefined = packet.audit
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
-    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, cubeDirections: packet.cubeDirections, textures }, audit, packet.present);
+    let vertices = packet.vertices, directions = packet.cubeDirections;
+    let deferredReply: OpenGLFrameReply["deferredReply"];
+    if (packet.deferredMode) {
+        const session = renderer.deferred ??= new DeferredVboReplaySession();
+        const result = session.materializeFrame(commands, packet.deferredGeometry ?? null,
+            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ);
+        if (result.errors) throw new Error(`OpenGL deferred geometry: ${result.errors} invalid events`);
+        vertices = result.vertArena;
+        directions = result.cubeDirections ?? undefined;
+        deferredReply = { buffer: packet.deferredGeometry?.buffer, frameId: packet.deferredGeometry?.frameId,
+            completedDraws: result.completedDraws, errors: 0 };
+    }
+    const submitted = executor.executeFrame({ commands, vertArena: vertices, cubeDirections: directions,
+        usedVertices: vertices.length, textures }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
-    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
+    const value: OpenGLFrameReply = { submitted, bitmap, audit, deferredReply, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
+    if (deferredReply?.buffer) transfer.push(deferredReply.buffer);
     if (packet.recycleVertexStorage && packet.vertices.buffer instanceof ArrayBuffer) {
         value.recycledVertexStorage = packet.vertices.buffer;
         transfer.push(value.recycledVertexStorage);

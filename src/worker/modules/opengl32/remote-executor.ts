@@ -1,3 +1,5 @@
+import { acknowledgeDeferredVboFrame, completeDeferredNativeFrame,
+    onDeferredVboTransportError, recordDeferredFrameSubmitted } from "./deferred-vbo-geometry";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
@@ -25,6 +27,8 @@ export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend)
 }
 
 export class OpenGLRemoteExecutor {
+    readonly supportsDeferredVboGeometry = true;
+    private deferredInFlight = 0;
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
     private readonly textures = new Map<number, GLTextureObject>();
@@ -41,8 +45,8 @@ export class OpenGLRemoteExecutor {
     /** @transient(worker-owned scratch storage until the packet reply returns it) */
     private spareVertexStorage?: Float32Array<ArrayBuffer>;
 
-    getTransportStats(): { frames: number; reads: number } {
-        return { frames: this.workerFrames, reads: this.workerReads };
+    getTransportStats(): { frames: number; reads: number; localFallback: boolean } {
+        return { frames: this.workerFrames, reads: this.workerReads, localFallback: this.local };
     }
 
     constructor(private readonly backend: WebGPUBackend, private readonly ready: Promise<SplitRenderClient | null>,
@@ -110,6 +114,12 @@ export class OpenGLRemoteExecutor {
         const cubeDirections = input.cubeDirections?.slice(0, used / VERT_FLOATS * 2);
         const transfer: Transferable[] = [i32.buffer, f32.buffer];
         if (cubeDirections) transfer.push(cubeDirections.buffer);
+        const deferredMode = !!input.deferredContext;
+        const cubeQ = deferredMode ? input.cubeQ?.slice(0, used / VERT_FLOATS * 2) : undefined;
+        if (cubeQ) transfer.push(cubeQ.buffer);
+        const deferredGeometry = input.deferredGeometry ?? undefined;
+        if (deferredGeometry) transfer.push(deferredGeometry.buffer);
+        if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
         const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
         const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
         if (indices && indexRanges) transfer.push(indices.buffer, indexRanges.buffer);
@@ -140,8 +150,16 @@ export class OpenGLRemoteExecutor {
         transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
-            cubeDirections, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            cubeDirections, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
+            if (deferredMode) {
+                this.deferredInFlight--;
+                if (!reply.deferredReply) onDeferredVboTransportError(input.deferredContext);
+                else if (deferredGeometry) acknowledgeDeferredVboFrame(input.deferredContext,
+                    reply.deferredReply.buffer, reply.deferredReply.frameId,
+                    reply.deferredReply.completedDraws, reply.deferredReply.errors, deferredGeometry.poolId);
+                else if (input.deferredContext) completeDeferredNativeFrame(input.deferredContext);
+            }
             if (!this.destroyed && reply.recycledVertexStorage instanceof ArrayBuffer) {
                 this.spareVertexStorage = new Float32Array(reply.recycledVertexStorage);
             }
@@ -152,6 +170,10 @@ export class OpenGLRemoteExecutor {
             if (this.destroyed || !this.isActive()) { reply.bitmap.close(); return false; }
             return this.screen.import(reply.bitmap, reply.rect);
         }, error => {
+            if (deferredMode) {
+                this.deferredInFlight--;
+                onDeferredVboTransportError(input.deferredContext);
+            }
             // The worker may not hold the textures this frame carried: replace its whole set.
             this.textures.clear();
             this.resetTextures = true;
