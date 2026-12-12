@@ -2,7 +2,7 @@ import { cubeImage, isCubeFace, CUBE_TARGET } from "./texture-cube";
 import { baseInternalFormat, BaseFormat } from "./texture";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
-import { OpenGLContext, boundTextureStorageId, textureStackForUnit } from "./context";
+import { OpenGLContext, boundTextureStorageId, configuredTextureUnitCount, textureStackForUnit } from "./context";
 import {
     GL_NO_ERROR, GL_INVALID_OPERATION, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_UNITS, GL_MAX_MODELVIEW_STACK_DEPTH,
@@ -212,7 +212,7 @@ export function createQueryExports(ctx: OpenGLContext, options?: { vboDiagnostic
             case GL_MAX_TEXTURE_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
             case 0x8514: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTextureCube ?? 0); break;
             case 0x8513: writeInt(+!!ctx.textureUnits[ctx.activeTextureUnit].enabledCube); break;
-            case GL_MAX_TEXTURE_UNITS: writeInt(ctx.textureUnits.length); break;
+            case GL_MAX_TEXTURE_UNITS: writeInt(configuredTextureUnitCount(ctx)); break;
             // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
             // that sizes a stack or a rasteriser tolerance from it gets a value no
             // conformant driver could return.
