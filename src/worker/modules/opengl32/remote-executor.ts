@@ -42,12 +42,15 @@ export class OpenGLRemoteExecutor {
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
+    private readonly gpuVbo = { draws: 0, vertices: 0, sourceBytes: 0 };
     /** @transient(worker-owned scratch storage until the packet reply returns it) */
     private spareVertexStorage?: Float32Array<ArrayBuffer>;
 
     getTransportStats(): { frames: number; reads: number; localFallback: boolean } {
         return { frames: this.workerFrames, reads: this.workerReads, localFallback: this.local };
     }
+
+    getGpuVboStats() { return { ...this.gpuVbo }; }
 
     constructor(private readonly backend: WebGPUBackend, private readonly ready: Promise<SplitRenderClient | null>,
         private readonly isActive: () => boolean) {
@@ -76,6 +79,7 @@ export class OpenGLRemoteExecutor {
             const client = await this.ready;
             if (!client) {
                 this.local = true;
+                if (packet.type === "frame") packet.gpuVbo = false;
                 return (await replayOpenGLPacket(this.backend, null, this.slot, packet)).value;
             }
             const value = await client.packet("opengl", this.slot, packet, transfer);
@@ -119,6 +123,7 @@ export class OpenGLRemoteExecutor {
         if (cubeQ) transfer.push(cubeQ.buffer);
         const deferredGeometry = input.deferredGeometry ?? undefined;
         if (deferredGeometry) transfer.push(deferredGeometry.buffer);
+        const gpuVbo = !!deferredGeometry && (globalThis as { __openglVboGpuPrep?: boolean }).__openglVboGpuPrep === true;
         if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
         const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
         const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
@@ -150,8 +155,13 @@ export class OpenGLRemoteExecutor {
         transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
-            cubeDirections, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            cubeDirections, cubeQ, deferredGeometry, deferredMode, gpuVbo, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
+            if (reply.gpuVboReply) {
+                this.gpuVbo.draws += reply.gpuVboReply.draws;
+                this.gpuVbo.vertices += reply.gpuVboReply.vertices;
+                this.gpuVbo.sourceBytes += reply.gpuVboReply.sourceBytes;
+            }
             if (deferredMode) {
                 this.deferredInFlight--;
                 if (!reply.deferredReply) onDeferredVboTransportError(input.deferredContext);

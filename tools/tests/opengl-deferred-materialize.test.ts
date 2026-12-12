@@ -3,13 +3,13 @@ import { armGLWorkDigest, offGLWorkDigest } from "../../src/worker/modules/openg
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
 import type { OpenGLPacket } from "../../src/worker/modules/opengl32/render-packets";
 import { expect, test } from "bun:test";
-import { createOpenGLContext, GLCommandStream, CMD_I32, CI_VERT_OFFSET, CI_VERT_COUNT, DF_VERTEX_REUSED, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { createOpenGLContext, GLCommandStream, CMD_I32, CI_FLAGS, CI_VERT_OFFSET, CI_VERT_COUNT, DF_GPU_VBO, DF_VERTEX_REUSED, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createContextBufferExports, peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
 import { acknowledgeDeferredVboFrame, getDeferredVboGeometryStats, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry";
 import { DeferredVboReplaySession } from "../../src/worker/modules/opengl32/deferred-vbo-replay";
 
-function render(deferred: boolean) {
+function render(deferred: boolean, defaultCubeCoordinate = false) {
     const memory = new Uint8Array(16384);
     const process = { getCurrentMemory: () => memory } as unknown as OpenGLContext["process"];
     const ctx = createOpenGLContext(process);
@@ -26,7 +26,7 @@ function render(deferred: boolean) {
     ctx.textureUnits[0].texGen[3].mode = 0x2401;
     ctx.textureUnits[0].texGen[3].objectPlane.set([1, 0, 0, 1]);
     ctx.textureUnits[1].enabledCube = true;
-    ctx.currentTexCoord[1].set([0, 0, 1, 1]);
+    ctx.currentTexCoord[1].set([0, 0, defaultCubeCoordinate ? 0 : 1, 1]);
     const index = new Uint16Array(memory.buffer, 4096, 62 * 3);
     for (let i = 0; i < 62; i++) index.set([0, i + 1, i + 2], i * 3);
     ctx.executor = { supportsDeferredVboGeometry: true } as unknown as OpenGLContext["executor"];
@@ -47,6 +47,31 @@ function render(deferred: boolean) {
 function words(data: Float32Array) {
     return Array.from(new Uint32Array(data.buffer, data.byteOffset, data.length));
 }
+
+test("GPU preparation preserves CPU clip positions and keeps fallback draws in the same frame", () => {
+    const native = render(false, true), deferred = render(true, true);
+    const transfer = takeDeferredVboFrame(deferred)!;
+    const commands = deferred.commands;
+    const inputVertices = deferred.vertArena.data.subarray(0, deferred.vertArena.used);
+    const inputDirections = deferred.vertArena.cubeDirections ?? undefined;
+    const range = commands.indexRanges.slice(0, commands.count * 2);
+    const index = commands.indices.slice(0, commands.indexUsed);
+    const output = new DeferredVboReplaySession().materializeFrame(commands, transfer, inputVertices,
+        inputDirections, index, range, deferred.vertArena.cubeQ ?? undefined, true);
+    expect(output.errors).toBe(0);
+    expect(output.completedDraws).toBe(2);
+    expect(commands.i32[CI_FLAGS] & DF_GPU_VBO).toBe(DF_GPU_VBO);
+    expect(commands.i32[CMD_I32 + CI_FLAGS] & DF_GPU_VBO).toBe(0);
+    expect(commands.i32[2 * CMD_I32 + CI_FLAGS] & DF_GPU_VBO).toBe(DF_GPU_VBO);
+    const clip = output.gpuFrame!.clip;
+    expect(clip.length).toBe(128 * 4);
+    const base = native.commands.i32[CI_VERT_OFFSET];
+    for (let vertex = 0; vertex < 64; vertex++) {
+        const expectClip = words(native.vertArena.data.subarray(base + vertex * 18, base + vertex * 18 + 4));
+        expect(words(clip.subarray(vertex * 4, vertex * 4 + 4))).toEqual(expectClip);
+        expect(words(clip.subarray((vertex + 64) * 4, (vertex + 64) * 4 + 4))).toEqual(expectClip);
+    }
+});
 
 test("real array API skips Main prep and mixed Worker output matches native with Q and dedup", () => {
     const native = render(false), deferred = render(true);

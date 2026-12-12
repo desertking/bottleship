@@ -1,5 +1,6 @@
 import { DeferredVboReplaySession } from "./deferred-vbo-replay";
 import type { PersistentVboFrameTransfer } from "./deferred-vbo-frame";
+import type { OpenGLVboGpuFrame } from "./deferred-vbo-gpu-frame";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { GLCommandStream, type GLTextureObject } from "./context";
@@ -11,7 +12,7 @@ export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
         recycleVertexStorage?: boolean;
-        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array;
+        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array; gpuVbo?: boolean;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -23,6 +24,7 @@ export interface OpenGLFrameReply {
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
     deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number };
+    gpuVboReply?: { draws: number; vertices: number; sourceBytes: number };
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
 }
@@ -69,21 +71,27 @@ export async function replayOpenGLPacket(
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
     let vertices = packet.vertices, directions = packet.cubeDirections;
+    let gpuVbo: OpenGLVboGpuFrame | undefined;
     let deferredReply: OpenGLFrameReply["deferredReply"];
     if (packet.deferredMode) {
         const session = renderer.deferred ??= new DeferredVboReplaySession();
+        const gpuEnabled = packet.gpuVbo === true && !!packet.deferredGeometry && await executor.enableGpuVboPreparation();
         const result = session.materializeFrame(commands, packet.deferredGeometry ?? null,
-            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ);
+            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ, gpuEnabled);
         if (result.errors) throw new Error(`OpenGL deferred geometry: ${result.errors} invalid events`);
         vertices = result.vertArena;
         directions = result.cubeDirections ?? undefined;
+        gpuVbo = result.gpuFrame;
         deferredReply = { buffer: packet.deferredGeometry?.buffer, frameId: packet.deferredGeometry?.frameId,
             completedDraws: result.completedDraws, errors: 0 };
     }
+    const gpuDrawsBefore = gpuVbo ? executor.getRenderedGpuVboDraws() : 0;
     const submitted = executor.executeFrame({ commands, vertArena: vertices, cubeDirections: directions,
-        usedVertices: vertices.length, textures }, audit, packet.present);
+        usedVertices: vertices.length, textures, gpuVbo }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, deferredReply, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
+    if (gpuVbo) value.gpuVboReply = { draws: executor.getRenderedGpuVboDraws() - gpuDrawsBefore,
+        vertices: gpuVbo.vertexCount, sourceBytes: gpuVbo.source.byteLength };
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
     if (deferredReply?.buffer) transfer.push(deferredReply.buffer);
     if (packet.recycleVertexStorage && packet.vertices.buffer instanceof ArrayBuffer) {
