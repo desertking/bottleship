@@ -1,5 +1,5 @@
 import { acknowledgeDeferredVboFrame, completeDeferredNativeFrame,
-    onDeferredVboTransportError, recordDeferredFrameSubmitted } from "./deferred-vbo-geometry";
+    onDeferredVboTransportError, recordDeferredFrameSubmitted, recordDeferredThirdReceipt } from "./deferred-vbo-geometry";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
@@ -170,6 +170,7 @@ export class OpenGLRemoteExecutor {
                     reply.deferredReply.completedDraws, reply.deferredReply.errors, deferredGeometry.poolId);
                 else if (input.deferredContext) completeDeferredNativeFrame(input.deferredContext);
             }
+            if (deferredMode) recordDeferredThirdReceipt(input.deferredContext, reply.thirdGeometry);
             if (!this.destroyed && reply.recycledVertexStorage instanceof ArrayBuffer) {
                 this.spareVertexStorage = new Float32Array(reply.recycledVertexStorage);
             }

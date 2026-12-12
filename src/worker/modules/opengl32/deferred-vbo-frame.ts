@@ -1,5 +1,8 @@
+import { MAX_THIRD_COORD_WORDS } from "./third-texture";
 import { elemSize } from "./client-arrays";
 import {
+    GL_EYE_LINEAR,
+    GL_OBJECT_LINEAR,
     GL_FILL,
     GL_FOG,
     GL_LIGHTING,
@@ -24,7 +27,7 @@ export const VBO_MAX_EVENTS = 8192;
 export const PERSISTENT_VBO_MAX_BYTES = 64 * 1024 * 1024;
 export const PERSISTENT_VBO_MAX_OBJECTS = 16384;
 export const VBO_DRAW_DESC_WORDS = 64;
-export const DRAW_STATE_F32_STRIDE = 144;
+export const DRAW_STATE_F32_STRIDE = 172;
 
 export const EVENT_I32_STRIDE = 4;
 export const EVENT_F64_STRIDE = 2;
@@ -45,6 +48,7 @@ export const VDI_TEX1_BITS = 6;
 export const VDI_TEXGEN0_MODES = 7; // 7..10
 export const VDI_TEXGEN1_MODES = 11; // 11..14
 export const VDI_COMMAND_INDEX = 15;
+export const VDI_TEX2_BITS = 62; // after the five Float64 serial/epoch pairs
 export const VDI_ARRAYS_BASE = 16; // 5 * 5 words = 25 words -> 16..40
 // 41 reserved for 8-byte alignment
 export const VDF64_SLOTS_BASE = 21; // Float64 index (= word 42 / 2), 5 * 2 F64s -> 21..30
@@ -123,6 +127,7 @@ export interface PersistentVboFrameTransfer {
     frameId: number;
     eventCount: number;
     drawCount: number;
+    thirdDrawCount?: number;
     resourceBytesUsed: number;
     indexWordsUsed: number;
     layout: PersistentVboFrameLayout;
@@ -133,6 +138,7 @@ export interface PersistentVboFrameView {
     frameId: number;
     eventCount: number;
     drawCount: number;
+    thirdDrawCount?: number;
     resourceBytesUsed: number;
     indexWordsUsed: number;
     layout: PersistentVboFrameLayout;
@@ -267,6 +273,20 @@ export function packFlatCpuPrepState(
             off += 8;
         }
     }
+    const u2 = ctx.textureUnits[2];
+    const tex2Word = enableWordIdx - VDI_ENABLE_BITS + VDI_TEX2_BITS;
+    descI32[tex2Word] = 0;
+    if (u2?.enabled2d) {
+        let bits = 1 | ((u2.texGenMask & 0xf) << 1);
+        stateF32.set(ctx.currentTexCoord[2], fBase + 144);
+        for (let lane = 0; lane < 3; lane++) {
+            const coord = lane === 2 ? 3 : lane;
+            if (u2.texGen[coord].mode === GL_EYE_LINEAR) bits |= 1 << (5 + lane);
+            stateF32.set(u2.texGen[coord].objectPlane, fBase + 148 + lane * 8);
+            stateF32.set(u2.texGen[coord].eyePlane, fBase + 152 + lane * 8);
+        }
+        descI32[tex2Word] = bits;
+    }
 }
 
 export function unpackFlatCpuPrepState(
@@ -346,6 +366,7 @@ export class PersistentVboFrame {
 
     private eventCount = 0;
     private drawCount = 0;
+    private thirdDrawCount = 0;
     private resourceByteCursor = 0;
     private indexWordCursor = 0;
 
@@ -395,6 +416,7 @@ export class PersistentVboFrame {
     private resetCursors(): void {
         this.eventCount = 0;
         this.drawCount = 0;
+        this.thirdDrawCount = 0;
         this.resourceByteCursor = 0;
         this.indexWordCursor = 0;
     }
@@ -413,6 +435,7 @@ export class PersistentVboFrame {
                 frameId,
                 eventCount: this.eventCount,
                 drawCount: this.drawCount,
+                thirdDrawCount: this.thirdDrawCount,
                 resourceBytesUsed: this.resourceByteCursor,
                 indexWordsUsed: this.indexWordCursor,
                 layout: this.layout,
@@ -469,12 +492,27 @@ export class PersistentVboFrame {
         if (!this.isUsable()) {
             return { ok: false, reason: "frame buffer not owned" };
         }
-        // The worker packet carries the first two units. Third-unit draws retain
-        // their independent coordinate stream and use the native preparation path.
         const third = ctx.textureUnits[2];
         if (ctx.textureUnits.length < 2 || ctx.textureUnits.length > 3 || ctx.texCoordArrays.length !== ctx.textureUnits.length
-            || third?.enabled2d || third?.enabledCube || ctx.texCoordArrays[2]?.enabled) {
+            || ctx.texCoordArrays[2]?.enabled) {
             return { ok: false, reason: "unsupported coordinate-unit packet layout" };
+        }
+        if (third && (third.enabled2d || third.enabledCube)) {
+            if ((globalThis as { __openglDeferredThirdTexture?: boolean }).__openglDeferredThirdTexture !== true
+                || !third.enabled2d || third.enabledCube) {
+                return { ok: false, reason: "unsupported third texture unit state" };
+            }
+            const matrix = textureStackForUnit(ctx, 2);
+            if (!matrix.stack[matrix.top].every((v, i) => v === (i % 5 === 0 ? 1 : 0))) {
+                return { ok: false, reason: "unsupported third texture matrix" };
+            }
+            for (let lane = 0; lane < 3; lane++) {
+                const coord = lane === 2 ? 3 : lane;
+                const mode = third.texGen[coord].mode;
+                if ((third.texGenMask & (1 << coord)) && mode !== GL_OBJECT_LINEAR && mode !== GL_EYE_LINEAR) {
+                    return { ok: false, reason: "unsupported third texgen mode" };
+                }
+            }
         }
         if (ctx.renderMode !== GL_RENDER || ctx.enableFlags.has(GL_LIGHTING) ||
             ctx.shadeModel !== GL_SMOOTH || ctx.polygonModeFront !== GL_FILL ||
@@ -487,6 +525,11 @@ export class PersistentVboFrame {
         const denseCount = max - min + 1;
         if (!Number.isSafeInteger(denseCount) || denseCount <= 0) {
             return { ok: false, reason: "invalid dense vertex count" };
+        }
+
+        if (third?.enabled2d && ctx.vertArena.thirdTexCoordUsed + ctx.vertArena.deferredThirdTexCoordUsed
+            + denseCount * 3 > MAX_THIRD_COORD_WORDS) {
+            return { ok: false, reason: "third coordinate arena cap" };
         }
 
         const bindings = peekBufferBindings(ctx);
@@ -617,6 +660,7 @@ export class PersistentVboFrame {
         this.indexWordCursor = nextIndexCursor;
 
         const drawIndex = this.drawCount++;
+        if (third?.enabled2d) this.thirdDrawCount++;
         const dBase = drawIndex * this.layout.descWordsStride;
         const descI32 = this.descI32;
         const descU32 = this.descU32;
@@ -678,9 +722,14 @@ export function createPersistentVboFrameView(transfer: PersistentVboFrameTransfe
     if (!Number.isInteger(drawCount) || drawCount < 0 || drawCount > layout.maxDraws) {
         throw new Error(`Invalid drawCount: ${drawCount}`);
     }
+    const thirdDrawCount = transfer.thirdDrawCount ?? 0;
+    if (!Number.isInteger(thirdDrawCount) || thirdDrawCount < 0 || thirdDrawCount > drawCount) {
+        throw new Error("Invalid deferred third draw count");
+    }
     return {
         buffer,
         frameId,
+        thirdDrawCount,
         eventCount,
         drawCount,
         resourceBytesUsed,
