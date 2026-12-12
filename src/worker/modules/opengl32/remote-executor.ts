@@ -167,7 +167,7 @@ export class OpenGLRemoteExecutor {
                 if (!reply.deferredReply) onDeferredVboTransportError(input.deferredContext);
                 else if (deferredGeometry) acknowledgeDeferredVboFrame(input.deferredContext,
                     reply.deferredReply.buffer, reply.deferredReply.frameId,
-                    reply.deferredReply.completedDraws, reply.deferredReply.errors, deferredGeometry.poolId);
+                    reply.deferredReply.completedDraws, reply.deferredReply.errors, deferredGeometry.poolId, reply.deferredReply);
                 else if (input.deferredContext) completeDeferredNativeFrame(input.deferredContext);
             }
             if (deferredMode) recordDeferredThirdReceipt(input.deferredContext, reply.thirdGeometry);
