@@ -1,3 +1,4 @@
+import { hasPendingDeferredGeometry } from "./deferred-vbo-geometry";
 /**
  * One-shot completed GL frame capture. Optional bounded emission metadata records
  * state before later UI calls change it and normals before fog reuses their slot.
@@ -91,7 +92,11 @@ let last: GLFrameCapture | null = null;
 
 export interface GLFrameCaptureOptions { drawState?: boolean; maxDrawStates?: number; }
 /** Arming midway through a frame cannot recover earlier state: coverage says so. */
+export function isGLFrameCaptureArmed(ctx: OpenGLContext): boolean {
+    return armed && (!armedContext || armedContext === ctx);
+}
 export function armGLFrameCapture(options: GLFrameCaptureOptions = {}, ctx?: OpenGLContext): void {
+    if (hasPendingDeferredGeometry(ctx)) throw new Error("Deferred geometry already accepted; capture a subsequent native frame");
     armed = true;
     last = null;
     armedContext = ctx;

@@ -1,3 +1,4 @@
+import { configureDeferredGeometryContext, disposeDeferredVboGeometry, getDeferredVboGeometryStats } from "./deferred-vbo-geometry";
 import { registerFastPathGLFunctions } from "./fast-draw";
 import { IModule } from "../../core/module";
 import { Process } from "../../core/process";
@@ -196,6 +197,7 @@ export class OpenGL32 implements IModule {
         this.wgl = createWglState();
         this.restoreDebt = createRestoreDebt();
         this.context = createOpenGLContext(process);
+        configureDeferredGeometryContext(this.context, () => this.wgl.contexts.size === 1 && this.wgl.currentHglrc !== 0);
         this.context.presenter = new OpenGLPresenter(this.context);
 
         let raw: Record<string, ThunkImplementation> = {};
@@ -304,12 +306,17 @@ export class OpenGL32 implements IModule {
         return getBufferDiagnostics(this.context, this.wgl.contexts.size);
     }
 
+    getDeferredGeometryStats(): ReturnType<typeof getDeferredVboGeometryStats> | null {
+        return this.context ? getDeferredVboGeometryStats(this.context) : null;
+    }
+
     getContext(): OpenGLContext | null {
         return this.context;
     }
 
     reset(): void {
         if (this.context) {
+            disposeDeferredVboGeometry(this.context);
             resetListRecordingState(this.context);
             resetClientAttribStack(this.context);
             disposeBufferBindings(this.context);

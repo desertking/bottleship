@@ -1,3 +1,4 @@
+import { isDeferredGeometryEnabled } from "./deferred-vbo-geometry";
 import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ } from "./cube-coordinates";
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
@@ -508,8 +509,22 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = vertOffset;
     stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = vertCount;
     if (capture) capture.commandIndex = idx;
-    if ((flags & DF_ELEMENTS_INDEXED) && vertCount >= 64) dedupEmittedVertices(ctx, idx, capture);
+    if ((flags & DF_ELEMENTS_INDEXED) && vertCount >= 64 && !isDeferredGeometryEnabled(ctx)) dedupEmittedVertices(ctx, idx, capture);
     ctx.frameSnapshot.drawCalls++;
+}
+
+export function emitDeferredIndexedDrawCommand(ctx: OpenGLContext, mode: number, denseCount: number): number {
+    if (ctx.renderMode !== GL_RENDER) return -1;
+    const flags = drawFlags(ctx) | DF_ELEMENTS_INDEXED;
+    const stream = ctx.commands;
+    ctx.frameSnapshot.vertexCount += denseCount;
+    const idx = stream.alloc(GLDrawCommandType.DRAW);
+    if (ctx.drawMergeHint !== -2) ctx.drawMergeHint = idx;
+    writeDrawRecord(ctx, stream.i32, stream.f32, idx * CMD_I32, idx * CMD_F32, mode, flags);
+    stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = 0;
+    stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = denseCount;
+    ctx.frameSnapshot.drawCalls++;
+    return idx;
 }
 
 export function quadsIndexed(ctx: OpenGLContext, mode: number): boolean {

@@ -17,6 +17,7 @@ import {
     BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
     captureArrayBuffer, isBufferFeatureActive, recordBufferDrawStats,
 } from "./buffer-context";
+import { isDeferredGeometryEnabled, recordDeferredDrawAttempt, tryEnqueueDeferredVboDraw } from "./deferred-vbo-geometry";
 import {
     ArrayImmediateHandlers, decodeElementIndices, executeVboArrayElement, indexElemSize,
 } from "./array-list-recording";
@@ -96,6 +97,7 @@ export function createArrayExports(
             return;
         }
         recordBufferDrawStats(ctx, count, clientIndexBytes, elements);
+        const countedDeferredAttempt = recordDeferredDrawAttempt(ctx);
 
         const selecting = ctx.renderMode === GL_SELECT;
         if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
@@ -116,6 +118,10 @@ export function createArrayExports(
             !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0 &&
             denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75) {
             recordDenseBufferCensus(ctx, min, denseCount, indexCount);
+            if (isDeferredGeometryEnabled(ctx) &&
+                tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt)) {
+                return;
+            }
             if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
             const base = arenaReserve(ctx, denseCount);

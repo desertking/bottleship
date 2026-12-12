@@ -1,3 +1,4 @@
+import { hasPendingDeferredGeometry } from "./deferred-vbo-geometry";
 /** Bounded, opt-in completed-present work evidence; no game logic or GPU completion claim. */
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
@@ -174,7 +175,11 @@ export class GLWorkWindow {
 }
 /** @transient(harness observer, never guest/save state) */
 let active: { ctx: OpenGLContext; window: GLWorkWindow } | null = null;
+export function isGLWorkDigestArmed(ctx: OpenGLContext): boolean {
+    return !!active && active.ctx === ctx && active.window.status === "armed";
+}
 export function armGLWorkDigest(ctx: OpenGLContext, opts: GLWorkOptions = {}) {
+    if (hasPendingDeferredGeometry(ctx)) throw new Error("Deferred geometry already accepted; arm work digest on a subsequent native frame");
     if (active?.window.status === 'armed') throw new Error('work digest already armed; explicitly off first');
     const window = new GLWorkWindow(ctx.frameId, opts);
     active = { ctx, window }; return window.read();
