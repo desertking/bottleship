@@ -1213,12 +1213,18 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonOffsetUnits: 0,
     };
 
-    if ((globalThis as { __openglThirdTextureUnit?: boolean }).__openglThirdTextureUnit === true) {
+    configuredTextureUnitCount(ctx);
+    return ctx;
+}
+
+export function configuredTextureUnitCount(ctx: OpenGLContext): number {
+    if (ctx.textureUnits.length === 2
+        && (globalThis as { __openglThirdTextureUnit?: boolean }).__openglThirdTextureUnit === true) {
         ctx.textureUnits.push(createTextureUnit());
         ctx.texCoordArrays.push(defaultArrayPointer());
         ctx.currentTexCoord.push(new Float32Array([0, 0, 0, 1]));
     }
-    return ctx;
+    return ctx.textureUnits.length;
 }
 
 export function resetOpenGLContext(ctx: OpenGLContext): void {
