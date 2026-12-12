@@ -229,10 +229,13 @@ let _indexScratch = new Uint32Array(8192);
 let _idxMin = 0;
 /** @transient(index range of the draw in flight) */
 let _idxMax = 0;
+/** @transient(aggregate diagnostic, updated only for the opt-in borrowed input path) */
+let borrowedDrawIndexWords = 0;
 
 /** Lowest / highest index of the most recent decode — the range a lock must cover. */
 export function lastIndexMin(): number { return _idxMin; }
 export function lastIndexMax(): number { return _idxMax; }
+export function getBorrowedDrawIndexWords(): number { return borrowedDrawIndexWords; }
 
 function ensureIndexScratch(n: number): Uint32Array {
     if (_indexScratch.length < n) {
@@ -245,7 +248,26 @@ function ensureIndexScratch(n: number): Uint32Array {
 
 /** Decode `count` indices of `type` at guest `ptr`; records the touched [min,max].
  *  Null for an index type GL does not define — the caller must raise GL_INVALID_ENUM. */
-export function decodeIndices(v: GuestViews, ptr: number, type: number, count: number): Uint32Array | null {
+export function decodeIndices(v: GuestViews, ptr: number, type: number, count: number, borrowAligned = false): Uint32Array | null {
+    if (borrowAligned && type === GL_UNSIGNED_INT && count >= 64 && !(ptr & 3) && v.u32) {
+        const start = ptr >>> 2;
+        const end = start + count;
+        if (end <= v.u32.length) {
+            // The caller consumes this view synchronously. Deferred packets still copy
+            // indices into their owning arena before the guest resumes.
+            const src = v.u32;
+            let lo = 0xffffffff, hi = 0;
+            for (let at = start; at < end; at++) {
+                const index = src[at];
+                if (index < lo) lo = index;
+                if (index > hi) hi = index;
+            }
+            _idxMin = lo;
+            _idxMax = hi;
+            borrowedDrawIndexWords += count;
+            return src.subarray(start, end);
+        }
+    }
     const out = ensureIndexScratch(count);
     let lo = 0xFFFFFFFF, hi = 0;
     switch (type) {

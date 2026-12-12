@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import {
-    gatherVertices, decodeIndices, sequentialIndices, guestViews,
+    gatherVertices, decodeIndices, sequentialIndices, guestViews, lastIndexMin, lastIndexMax,
     cvaLock, cvaUnlock, createCvaState, VertexSpace, validateClientArrayRange,
 } from "../../src/worker/modules/opengl32/client-arrays";
 import { VERT_FLOATS, mat4Identity, createTextureUnit, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
@@ -80,6 +80,25 @@ describe("index decode", () => {
         expect(Array.from(decodeIndices(v, 0x100, GL_UNSIGNED_BYTE, 3)!.subarray(0, 3))).toEqual([7, 2, 9]);
         expect(Array.from(decodeIndices(v, 0x200, GL_UNSIGNED_SHORT, 2)!.subarray(0, 2))).toEqual([5, 40000]);
         expect(Array.from(decodeIndices(v, 0x300, GL_UNSIGNED_INT, 2)!.subarray(0, 2))).toEqual([123456, 3]);
+    });
+
+    it("aligned draw indices can use a synchronous view without changing range or scratch", () => {
+        const { ctx } = makeCtx();
+        const v = guestViews(ctx);
+        const src = v.u32!.subarray(0x300 / 4, 0x300 / 4 + 128);
+        for (let i = 0; i < src.length; i++) src[i] = 100 + (17 * i) % 133;
+        const baseline = decodeIndices(v, 0x300, GL_UNSIGNED_INT, 128)!.slice(0, 128);
+        const borrowed = decodeIndices(v, 0x300, GL_UNSIGNED_INT, 128, true)!;
+        expect(borrowed.buffer).toBe(src.buffer);
+        expect(borrowed).toEqual(baseline);
+        expect(lastIndexMin()).toBe(Math.min(...baseline));
+        expect(lastIndexMax()).toBe(Math.max(...baseline));
+        sequentialIndices(2, 128);
+        expect(borrowed).toEqual(baseline);
+        const small = decodeIndices(v, 0x300, GL_UNSIGNED_INT, 32, true)!;
+        expect(small.buffer).not.toBe(src.buffer);
+        const unaligned = decodeIndices(v, 0x301, GL_UNSIGNED_INT, 64, true)!;
+        expect(unaligned.buffer).not.toBe(src.buffer);
     });
 
     it("reads a misaligned index pointer through the fallback", () => {

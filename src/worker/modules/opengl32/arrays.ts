@@ -256,13 +256,19 @@ export function createArrayExports(
         return 0;
     };
 
+    function canBorrowIndices(): boolean {
+        return (globalThis as { __openglBorrowDrawIndices?: boolean }).__openglBorrowDrawIndices === true
+            && ctx.renderMode === GL_RENDER && ctx.compilingList === null && !ctx.replayingList
+            && isDeferredGeometryEnabled(ctx);
+    }
+
     exports['glDrawElements'] = (_c, _m, args): number => {
         const mode = args[0] >>> 0;
         const count = args[1] | 0;
         const type = args[2] >>> 0;
         const indicesPtr = args[3] >>> 0;
         if (count <= 0) return 0;
-        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr);
+        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr, canBorrowIndices());
         if (!idx) return 0;
         draw(mode, idx, count, args, true, clientIndexBytes);
         return 0;
@@ -283,7 +289,7 @@ export function createArrayExports(
         const indicesPtr = args[5] >>> 0;
         if (end < start) { ctx.error = GL_INVALID_VALUE; return 0; }
         if (count <= 0) return 0;
-        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr);
+        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr, canBorrowIndices());
         if (!idx) return 0;
         draw(mode, idx, count, args, true, clientIndexBytes);
         return 0;
