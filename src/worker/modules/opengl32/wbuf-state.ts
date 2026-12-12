@@ -74,6 +74,10 @@ const RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
     ["glLockArraysEXT", 2],
 ];
 
+const VBO_BIND_RING_FUNCTIONS = [
+    ["glBindBuffer", 2], ["glBindBufferARB", 2],
+] as const;
+
 const ZERO_ARG_RING_FUNCTIONS: ReadonlyArray<string> = [
     "glPushMatrix", "glPopMatrix", "glLoadIdentity", "glEnd",
 ];
@@ -123,8 +127,11 @@ export function registerWriteBufferGLStateFunctions(
     }
 
     const apiRegistry = APIRegistry.getInstance();
+    const flags = globalThis as { __openglVboEnabled?: boolean; __openglVboBindWbuf?: boolean };
+    const functions = flags.__openglVboEnabled === true && flags.__openglVboBindWbuf === true
+        ? [...RING_FUNCTIONS, ...VBO_BIND_RING_FUNCTIONS] : RING_FUNCTIONS;
     let count = 0;
-    for (const [name, argCount] of RING_FUNCTIONS) {
+    for (const [name, argCount] of functions) {
         const impl = exports[name];
         if (typeof impl !== "function") continue;
         const plain = plainImpl(name, impl, raw, ctx);
