@@ -74,6 +74,7 @@ export function decodeElementIndices(
     count: number,
     type: number,
     indicesPtr: number,
+    borrowAligned = false,
 ): { idx: Uint32Array | null; clientIndexBytes: number } {
     const elemBuf = getElementBuffer(ctx);
     if (elemBuf !== null) {
@@ -90,10 +91,10 @@ export function decodeElementIndices(
             ctx.error = GL_INVALID_OPERATION;
             return { idx: null, clientIndexBytes: 0 };
         }
-        return { idx: decodeIndices(bufferViews(elemBuf), indicesPtr, type, count), clientIndexBytes: 0 };
+        return { idx: decodeIndices(bufferViews(elemBuf), indicesPtr, type, count, borrowAligned), clientIndexBytes: 0 };
     }
     if (!indicesPtr) return { idx: null, clientIndexBytes: 0 };
-    const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
+    const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count, borrowAligned);
     if (!idx) {
         ctx.error = GL_INVALID_ENUM;
         return { idx: null, clientIndexBytes: 0 };

@@ -1,3 +1,4 @@
+import { getBorrowedDrawIndexWords } from "./client-arrays";
 import { configureDeferredGeometryContext, disposeDeferredVboGeometry, getDeferredVboGeometryStats } from "./deferred-vbo-geometry";
 import { readThirdTextureStats } from "./third-texture";
 import { registerFastPathGLFunctions } from "./fast-draw";
@@ -320,8 +321,8 @@ export class OpenGL32 implements IModule {
         return peekBufferBindings(this.context);
     }
 
-    getDeferredGeometryStats(): ReturnType<typeof getDeferredVboGeometryStats> | null {
-        return this.context ? getDeferredVboGeometryStats(this.context) : null;
+    getDeferredGeometryStats(): (ReturnType<typeof getDeferredVboGeometryStats> & { borrowedIndexWords: number }) | null {
+        return this.context ? { ...getDeferredVboGeometryStats(this.context), borrowedIndexWords: getBorrowedDrawIndexWords() } : null;
     }
 
     getThirdTextureStats() {
