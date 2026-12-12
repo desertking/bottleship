@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
     CI_FLAGS, CI_VERT_COUNT, CI_VERT_OFFSET, CMD_I32, createOpenGLContext,
-    DF_THIRD_TEXTURE, GLCommandStream, type OpenGLContext,
+    DF_ELEMENTS_INDEXED, DF_THIRD_TEXTURE, GLCommandStream, VERT_FLOATS, type OpenGLContext,
 } from "../../src/worker/modules/opengl32/context";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createContextBufferExports, peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
@@ -18,13 +18,14 @@ const flags = globalThis as {
     __openglDeferredThirdTexture?: boolean;
     __openglVboEnabled?: boolean;
     __openglDeferredVboSubDataJournal?: boolean;
+    __openglDeferSparseVboTriangles?: boolean;
 };
 
 function words(data: Float32Array): number[] {
     return Array.from(new Uint32Array(data.buffer, data.byteOffset, data.length));
 }
 
-function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1, updateGeometry = false) {
+function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1, updateGeometry = false, sparser = false) {
     const old = {
         __openglThirdTextureUnit: flags.__openglThirdTextureUnit,
         __openglDeferredVboGeometry: flags.__openglDeferredVboGeometry,
@@ -47,8 +48,10 @@ function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1, updateGeome
         bindings.setAttributeBinding(0, bindings.arrayBinding);
         bindings.arrayBinding!.contentEpoch = epoch;
         Object.assign(ctx.vertexArray, { enabled: true, size: 4, type: 0x1406, stride: 0, pointer: 0 });
-        const index = new Uint16Array(memory.buffer, 4096, 56 * 3);
-        for (let i = 0; i < 56; i++) index.set([5, i + 6, i + 7], i * 3);
+        const triangleCount = sparser ? 21 : 56;
+        const index = new Uint16Array(memory.buffer, 4096, triangleCount * 3);
+        for (let i = 0; i < triangleCount; i++) index.set([5, i + 6, i + 7], i * 3);
+        if (sparser) index[index.length - 1] = 62;
         ctx.executor = { supportsDeferredVboGeometry: true } as never;
         const api = createArrayExports(ctx);
         const draw = () => api.glDrawElements(null as never, memory, [4, index.length, 0x1403, 4096]);
@@ -182,6 +185,44 @@ test("a sparse VBO union preserves each third-coordinate draw around the changed
         });
     } finally {
         flags.__openglDeferredVboSubDataJournal = previous;
+    }
+});
+
+test("the looser worker threshold preserves referenced triangles while the native fallback still expands them", () => {
+    const previous = flags.__openglDeferSparseVboTriangles;
+    flags.__openglDeferSparseVboTriangles = true;
+    try {
+        const native = scene(false, false, 1, false, true).ctx;
+        const mixed = scene(true, true, 1, false, true).ctx;
+        const output = materialize(mixed);
+        expect(output.errors).toBe(0);
+        expect(output.completedDraws).toBe(4);
+        expect(getDeferredVboGeometryStats(mixed)).toMatchObject({ acceptedSparseDraws: 4, acceptedSparseVertices: 4 * 58 });
+        expect(native.commands.count).toBe(mixed.commands.count);
+        for (let draw = 0; draw < native.commands.count; draw++) {
+            const at = draw * CMD_I32;
+            const referenceBase = native.commands.i32[at + CI_VERT_OFFSET];
+            const replayBase = mixed.commands.i32[at + CI_VERT_OFFSET];
+            const count = native.commands.i32[at + CI_VERT_COUNT];
+            const indexed = (mixed.commands.i32[at + CI_FLAGS] & DF_ELEMENTS_INDEXED) !== 0;
+            const indicesBase = mixed.commands.indexRanges[draw * 2];
+            expect(indexed).toBe(draw !== 1);
+            expect(mixed.commands.i32[at + CI_FLAGS] & ~DF_ELEMENTS_INDEXED).toBe(native.commands.i32[at + CI_FLAGS]);
+            for (let index = 0; index < count; index++) {
+                const vertex = indexed ? mixed.commands.indices[indicesBase + index] : index;
+                const replayAt = replayBase + vertex * VERT_FLOATS;
+                const referenceAt = referenceBase + index * VERT_FLOATS;
+                expect(words(output.vertArena.subarray(replayAt, replayAt + VERT_FLOATS)))
+                    .toEqual(words(native.vertArena.data.subarray(referenceAt, referenceAt + VERT_FLOATS)));
+                const wanted = native.commands.thirdTextures?.get(draw);
+                const got = mixed.commands.thirdTextures?.get(draw);
+                if (!wanted || !got) continue;
+                expect(words(output.thirdTexCoords!.subarray(got.coordOffset + vertex * 3, got.coordOffset + vertex * 3 + 3)))
+                    .toEqual(words(native.vertArena.thirdTexCoords!.subarray(wanted.coordOffset + index * 3, wanted.coordOffset + index * 3 + 3)));
+            }
+        }
+    } finally {
+        flags.__openglDeferSparseVboTriangles = previous;
     }
 });
 

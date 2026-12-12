@@ -109,20 +109,23 @@ export function createArrayExports(
             return;
         }
 
-        // Preserve the topology only where vertex processing is independent of
-        // primitive/provoking order. Require a substantial net byte saving before
-        // adding an index upload. Sparse ranges retain the existing expansion.
+        // Preserve topology only where vertex processing is independent of
+        // primitive/provoking order. Native gathering still requires substantial
+        // byte savings; the worker may accept a bounded amount of extra gathering.
         const min = lastIndexMin(), denseCount = lastIndexMax() - min + 1;
         const indexCount = count - count % 3;
-        if (!(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
+        const supportsIndexed = !(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
             ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
-            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0 &&
-            denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75) {
-            recordDenseBufferCensus(ctx, min, denseCount, indexCount);
-            if (isDeferredGeometryEnabled(ctx) &&
-                tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt)) {
-                return;
-            }
+            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0;
+        const preferIndexed = supportsIndexed && denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75;
+        if (preferIndexed) recordDenseBufferCensus(ctx, min, denseCount, indexCount);
+        const allowSparseWorker = !preferIndexed && supportsIndexed && denseCount * 10 <= indexCount * 11 &&
+            (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles === true;
+        if ((preferIndexed || allowSparseWorker) && isDeferredGeometryEnabled(ctx) &&
+            tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt, allowSparseWorker)) {
+            return;
+        }
+        if (preferIndexed) {
             if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
             const base = arenaReserve(ctx, denseCount);
