@@ -3,13 +3,14 @@ import { armGLWorkDigest, offGLWorkDigest } from "../../src/worker/modules/openg
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
 import type { OpenGLPacket } from "../../src/worker/modules/opengl32/render-packets";
 import { expect, test } from "bun:test";
-import { createOpenGLContext, GLCommandStream, CMD_I32, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, DF_THIRD_TEXTURE, DF_VERTEX_REUSED, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { createOpenGLContext, GLCommandStream, CMD_I32, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, DF_THIRD_TEXTURE, DF_GPU_VBO, DF_VERTEX_REUSED, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createContextBufferExports, peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
 import { acknowledgeDeferredVboFrame, getDeferredVboGeometryStats, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry";
+import { GL_VBO_GPU_DRAW_WORDS, OpenGLVboGpuFrameBuilder } from "../../src/worker/modules/opengl32/deferred-vbo-gpu-frame";
 import { DeferredVboReplaySession } from "../../src/worker/modules/opengl32/deferred-vbo-replay";
 
-function render(deferred: boolean, thirdTexture = false) {
+function render(deferred: boolean, thirdTexture = false, defaultCubeCoordinate = false) {
     const memory = new Uint8Array(16384);
     const process = { getCurrentMemory: () => memory } as unknown as OpenGLContext["process"];
     const ctx = createOpenGLContext(process);
@@ -26,7 +27,7 @@ function render(deferred: boolean, thirdTexture = false) {
     ctx.textureUnits[0].texGen[3].mode = 0x2401;
     ctx.textureUnits[0].texGen[3].objectPlane.set([1, 0, 0, 1]);
     ctx.textureUnits[1].enabledCube = true;
-    ctx.currentTexCoord[1].set([0, 0, 1, 1]);
+    ctx.currentTexCoord[1].set([0, 0, defaultCubeCoordinate ? 0 : 1, 1]);
     const index = new Uint16Array(memory.buffer, 4096, 62 * 3);
     for (let i = 0; i < 62; i++) index.set([0, i + 1, i + 2], i * 3);
     ctx.executor = { supportsDeferredVboGeometry: true } as unknown as OpenGLContext["executor"];
@@ -83,6 +84,105 @@ test("worker materialization preserves a native third-texture draw between two d
     } finally {
         flags.__openglThirdTextureUnit = previous;
     }
+});
+
+test("GPU preparation preserves CPU clip positions and keeps fallback draws in the same frame", () => {
+    const native = render(false, false, true), deferred = render(true, false, true);
+    const transfer = takeDeferredVboFrame(deferred)!;
+    const commands = deferred.commands;
+    const inputVertices = deferred.vertArena.data.subarray(0, deferred.vertArena.used);
+    const inputDirections = deferred.vertArena.cubeDirections ?? undefined;
+    const range = commands.indexRanges.slice(0, commands.count * 2);
+    const index = commands.indices.slice(0, commands.indexUsed);
+    const output = new DeferredVboReplaySession().materializeFrame(commands, transfer, inputVertices,
+        inputDirections, index, range, deferred.vertArena.cubeQ ?? undefined, undefined, true);
+    expect(output.errors).toBe(0);
+    expect(output.completedDraws).toBe(2);
+    expect(commands.i32[CI_FLAGS] & DF_GPU_VBO).toBe(DF_GPU_VBO);
+    expect(commands.i32[CMD_I32 + CI_FLAGS] & DF_GPU_VBO).toBe(0);
+    expect(commands.i32[2 * CMD_I32 + CI_FLAGS] & DF_GPU_VBO).toBe(DF_GPU_VBO);
+    const clip = output.gpuFrame!.clip;
+    expect(clip.length).toBe(128 * 4);
+    const base = native.commands.i32[CI_VERT_OFFSET];
+    for (let vertex = 0; vertex < 64; vertex++) {
+        const expectClip = words(native.vertArena.data.subarray(base + vertex * 18, base + vertex * 18 + 4));
+        expect(words(clip.subarray(vertex * 4, vertex * 4 + 4))).toEqual(expectClip);
+        expect(words(clip.subarray((vertex + 64) * 4, (vertex + 64) * 4 + 4))).toEqual(expectClip);
+    }
+});
+
+test("resident GPU sources reuse only submitted versions and preserve earlier draws after mutations", () => {
+    const ctx = render(false, false, true);
+    const bindings = peekBufferBindings(ctx)!;
+    const object = bindings.getAttributeBinding(0)!;
+    const builder = new OpenGLVboGpuFrameBuilder(true);
+    const byteCount = object.data.byteLength;
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const first = builder.frame()!;
+    expect(first.sourceWriteOffset).toBe(0);
+    expect(first.source.byteLength).toBe(byteCount);
+
+    builder.reset();
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    expect(builder.frame()!.source.byteLength).toBe(byteCount);
+    builder.commitSourceWrites();
+    builder.reset();
+
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    expect(builder.frame()!.source.byteLength).toBe(0);
+    const updated = object.data.slice();
+    new Float32Array(updated.buffer)[0] = 0.25;
+    bindings.namespace.checkAndApplyData(object, byteCount, object.usage, updated);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const mixed = builder.frame()!;
+    expect(mixed.sourceWriteOffset).toBe(byteCount);
+    expect(mixed.source.byteLength).toBe(byteCount);
+    expect(mixed.draws[0]).toBe(0);
+    expect(mixed.draws[GL_VBO_GPU_DRAW_WORDS]).toBe(byteCount / 4);
+    expect(mixed.clip[0]).toBe(0);
+    expect(mixed.clip[64 * 4]).toBe(0.25);
+
+    builder.commitSourceWrites();
+    builder.reset();
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const resident = builder.frame()!;
+    expect(resident.source.byteLength).toBe(0);
+    expect(resident.draws[0]).toBe(byteCount / 4);
+    expect(resident.clip[0]).toBe(0.25);
+});
+
+test("GPU clip preparation shares exact source and transform without sharing draw state", () => {
+    const ctx = render(false, false, true);
+    const bindings = peekBufferBindings(ctx)!;
+    const builder = new OpenGLVboGpuFrameBuilder(true, true);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    ctx.currentColor.set([0, 0, 1, 1]);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const stride = GL_VBO_GPU_DRAW_WORDS;
+    const first = builder.frame()!;
+    expect(first.draws[3]).toBe(0);
+    expect(first.draws[stride + 3]).toBe(0);
+    expect(first.clip.length).toBe(64 * 4);
+    expect(first.reusedClipVertices).toBe(64);
+    ctx.projectionStack.stack[0][12] = 0.125;
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const changed = builder.frame()!;
+    expect(changed.draws[2 * stride + 3]).toBe(64);
+    expect(changed.clip.length).toBe(128 * 4);
+    expect(changed.clip[0]).toBe(0);
+    expect(changed.clip[64 * 4]).toBe(0.125);
+    const object = bindings.getAttributeBinding(0)!;
+    const updated = object.data.slice();
+    new Float32Array(updated.buffer)[0] = 0.25;
+    bindings.namespace.checkAndApplyData(object, updated.byteLength, object.usage, updated);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const revision = builder.frame()!;
+    expect(revision.draws[3 * stride + 3]).toBe(128);
+    expect(revision.clip[128 * 4]).toBe(0.375);
+    builder.commitSourceWrites();
+    builder.reset();
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    expect(builder.frame()!.reusedClipVertices).toBe(0);
 });
 
 test("real array API skips Main prep and mixed Worker output matches native with Q and dedup", () => {

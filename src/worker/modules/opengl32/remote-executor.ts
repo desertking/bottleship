@@ -42,6 +42,7 @@ export class OpenGLRemoteExecutor {
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
+    private readonly gpuVbo = { draws: 0, vertices: 0, sourceBytes: 0, clipBytes: 0, reusedClipVertices: 0 };
     private renderedThirdTextureDraws = 0;
 
     getRenderedThirdTextureDraws(): number {
@@ -53,6 +54,8 @@ export class OpenGLRemoteExecutor {
     getTransportStats(): { frames: number; reads: number; localFallback: boolean } {
         return { frames: this.workerFrames, reads: this.workerReads, localFallback: this.local };
     }
+
+    getGpuVboStats() { return { ...this.gpuVbo }; }
 
     constructor(private readonly backend: WebGPUBackend, private readonly ready: Promise<SplitRenderClient | null>,
         private readonly isActive: () => boolean) {
@@ -81,6 +84,7 @@ export class OpenGLRemoteExecutor {
             const client = await this.ready;
             if (!client) {
                 this.local = true;
+                if (packet.type === "frame") packet.gpuVbo = false;
                 return (await replayOpenGLPacket(this.backend, null, this.slot, packet)).value;
             }
             const value = await client.packet("opengl", this.slot, packet, transfer);
@@ -124,6 +128,9 @@ export class OpenGLRemoteExecutor {
         if (cubeQ) transfer.push(cubeQ.buffer);
         const deferredGeometry = input.deferredGeometry ?? undefined;
         if (deferredGeometry) transfer.push(deferredGeometry.buffer);
+        const gpuVbo = !!deferredGeometry && (globalThis as { __openglVboGpuPrep?: boolean }).__openglVboGpuPrep === true;
+        const reuseGpuClip = gpuVbo && (globalThis as { __openglVboClipReuse?: boolean }).__openglVboClipReuse === true;
+        const residentGpuSource = gpuVbo && (globalThis as { __openglVboResidentSource?: boolean }).__openglVboResidentSource === true;
         if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
         const thirdTexCoords = input.thirdTexCoords?.slice();
         const thirdTextures = commands.thirdTextures?.size ? [...commands.thirdTextures] : undefined;
@@ -159,9 +166,16 @@ export class OpenGLRemoteExecutor {
         transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
-            cubeDirections, thirdTexCoords, thirdTextures, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            cubeDirections, thirdTexCoords, thirdTextures, cubeQ, deferredGeometry, deferredMode, gpuVbo, residentGpuSource, reuseGpuClip, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             if (reply.thirdTextureDraws) this.renderedThirdTextureDraws += reply.thirdTextureDraws;
+            if (reply.gpuVboReply) {
+                this.gpuVbo.draws += reply.gpuVboReply.draws;
+                this.gpuVbo.vertices += reply.gpuVboReply.vertices;
+                this.gpuVbo.sourceBytes += reply.gpuVboReply.sourceBytes;
+                this.gpuVbo.clipBytes += reply.gpuVboReply.clipBytes;
+                this.gpuVbo.reusedClipVertices += reply.gpuVboReply.reusedClipVertices;
+            }
             if (deferredMode) {
                 this.deferredInFlight--;
                 if (!reply.deferredReply) onDeferredVboTransportError(input.deferredContext);

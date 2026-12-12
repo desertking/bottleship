@@ -102,6 +102,7 @@ window.compareDeferredThirdTexturePixels = async () => {
                 thirdTexCoords: ctx.vertArena.thirdTexCoords?.slice(0, ctx.vertArena.thirdTexCoordUsed),
                 thirdTextures: ctx.commands.thirdTextures ? [...ctx.commands.thirdTextures] : undefined,
                 deferredMode: deferred, deferredGeometry: transfer ?? undefined,
+                gpuVbo: deferred, residentGpuSource: deferred, reuseGpuClip: deferred,
             };
             const wire = structuredClone(packet, { transfer: transfer ? [transfer.buffer] : [] });
             if (transfer && transfer.buffer.byteLength !== 0) throw new Error("Untransferred frame ownership");
@@ -111,7 +112,8 @@ window.compareDeferredThirdTexturePixels = async () => {
                 const reply = await replayOpenGLPacket(backend, null, slot, wire);
                 if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== 4
                     || reply.value.thirdTextureDraws !== 3
-                    || (deferred && (reply.value.deferredReply?.completedDraws !== 3 || reply.value.deferredReply?.errors))) {
+                    || (deferred && (reply.value.deferredReply?.completedDraws !== 3
+                        || reply.value.deferredReply?.errors || reply.value.gpuVboReply?.draws !== 1))) {
                     throw new Error(JSON.stringify({ arm, reply }));
                 }
                 const reading = await replayOpenGLPacket(backend, null, slot, { type: "read", x: 0, y: 0, width, height });
@@ -124,7 +126,7 @@ window.compareDeferredThirdTexturePixels = async () => {
                     if (item.actual.some((v, i) => Math.abs(v - item.expected[i]) > 1)) throw new Error(JSON.stringify({ arm, item }));
                 }
                 results.push({ arm, counters, samples, rgba: Array.from(rgba),
-                    workerDraws: reply.value.deferredReply?.completedDraws ?? 0 });
+                    workerDraws: reply.value.deferredReply?.completedDraws ?? 0, gpuDraws: reply.value.gpuVboReply?.draws ?? 0 });
             } finally {
                 await replayOpenGLPacket(backend, null, slot, { type: "drop" });
                 const scoped = await device.popErrorScope();
@@ -136,7 +138,7 @@ window.compareDeferredThirdTexturePixels = async () => {
         return results[0].samples.map((sample, i) => ({
             q: i === 0 ? 2 : i === 1 ? 1 : i === 4 ? "third-disabled" : "1 + .9*x",
             x: sample.x, y: sample.y, native: sample.actual, deferred: results[1].samples[i].actual,
-            expected: sample.expected, workerDraws: results[1].workerDraws,
+            expected: sample.expected, workerDraws: results[1].workerDraws, gpuDraws: results[1].gpuDraws,
             fullFramePixels: results[0].rgba.length / 4, bitmismatches: mismatches, validationErrors,
             adapter: adapter.info, acceptedThirdDraws: results[1].counters.acceptedThirdDraws,
         }));

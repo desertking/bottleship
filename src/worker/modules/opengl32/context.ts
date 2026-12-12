@@ -140,6 +140,8 @@ export const DF_QUADS_INDEXED = 1 << 12;
 export const DF_ELEMENTS_INDEXED = 1 << 19;
 export const DF_VERTEX_REUSED = 1 << 20;
 export const DF_THIRD_TEXTURE = 1 << 21;
+/** This draw reads the optional GPU-prepared buffers in the render worker. */
+export const DF_GPU_VBO = 1 << 22;
 export const MAX_VERTEX_REUSE_RANGES = 512;
 export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;

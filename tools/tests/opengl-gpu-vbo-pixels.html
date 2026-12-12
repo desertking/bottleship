@@ -1,0 +1,155 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OpenGL prepared buffer depth and projection probe</title>
+<script type="module">
+import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
+import * as GL from "../../src/worker/modules/opengl32/constants.ts";
+import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context.ts";
+import { createContextBufferExports } from "../../src/worker/modules/opengl32/buffer-context.ts";
+import { acknowledgeDeferredVboFrame, configureDeferredGeometryContext, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
+import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets.ts";
+
+window.compareGpuVboPixels = async () => {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw Error('No WebGPU adapter');
+    const device = await adapter.requestDevice();
+    const width = 32, height = 32;
+    const screen = new OffscreenCanvas(width, height).getContext('webgpu');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    screen.configure({ device, format });
+    const backend = {
+        getDevice: () => device, getQueue: () => device.queue, getContext: () => screen,
+        getFormat: () => format, drawTexture: () => {},
+    };
+    globalThis.__openglVboEnabled = true;
+
+    async function render(slot, q, gpuVbo, residentGpuSource = false, generated = true, reuseGpuClip = false) {
+        const memory = new Uint8Array(65536);
+        const floats = new Float32Array(memory.buffer);
+        const floatWord = (value) => {
+            floats[0] = value;
+            return new Uint32Array(floats.buffer, 0, 1)[0];
+        };
+        const gl = new OpenGL32();
+        gl.initialize({ getCurrentMemory: () => memory, dispatcher: {}, getModule: () => gl });
+        const ctx = gl.getContext();
+        // This fixture replays packets directly, with exactly one context and no WGL window.
+        configureDeferredGeometryContext(ctx, () => true);
+        ctx.executor = { supportsDeferredVboGeometry: true };
+        const glBuffers = createContextBufferExports(ctx);
+        const call = (name, ...args) => gl.exports[name](null, memory, args);
+        const plane = (coord, value) => {
+            call('glTexGeni', coord, GL.GL_TEXTURE_GEN_MODE, GL.GL_OBJECT_LINEAR);
+            floats.set([0, 0, 0, value], 8192 / 4);
+            call('glTexGenfv', coord, GL.GL_OBJECT_PLANE, 8192);
+            call('glEnable', GL.GL_TEXTURE_GEN_S + coord - GL.GL_S);
+        };
+
+        function drawFrame(first) {
+            globals(false);
+            ctx.commands.reset();
+            ctx.vertArena.reset();
+            glBuffers.glBindBuffer(null, memory, [0x8892, 0]);
+            call('glDepthMask', 1);
+            call('glDisable', GL.GL_TEXTURE_2D);
+            call('glDisable', GL.GL_TEXTURE_GEN_S);
+            call('glDisable', GL.GL_TEXTURE_GEN_T);
+            call('glDisable', GL.GL_TEXTURE_GEN_Q);
+            call('glViewport', 0, 0, width, height);
+            call('glClear', GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT);
+            call('glEnable', GL.GL_DEPTH_TEST);
+            call('glDepthFunc', GL.GL_LESS);
+            floats.set([-1,-1,0, 1,-1,0, -1,1,0, 1,1,0], 1024 / 4);
+            new Uint16Array(memory.buffer, 512, 6).set([0,1,2, 1,3,2]);
+            call('glColor4f', ...[0, 0, 1, 1].map(floatWord));
+            call('glVertexPointer', 3, GL.GL_FLOAT, 0, 1024);
+            call('glEnableClientState', GL.GL_VERTEX_ARRAY);
+            call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+
+            call('glDepthFunc', GL.GL_EQUAL);
+            call('glDepthMask', 0);
+            call('glColor4f', ...[1, 1, 1, 1].map(floatWord));
+            call('glEnable', GL.GL_TEXTURE_2D);
+            call('glBindTexture', GL.GL_TEXTURE_2D, 1);
+            call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST);
+            call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
+            memory.set([255,0,0,255, 0,255,0,255], 4096);
+            call('glTexImage2D', GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, 2, 1, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, 4096);
+            if (generated) {
+                plane(GL.GL_S, .75);
+                plane(GL.GL_T, .5);
+                plane(GL.GL_Q, q);
+            } else {
+                call('glTexCoord4f', ...[.75, .5, 0, q].map(floatWord));
+                call('glNormal3f', ...[.5, .5, 0].map(floatWord));
+            }
+            glBuffers.glBindBuffer(null, memory, [0x8892, 1]);
+            if (first) glBuffers.glBufferData(null, memory, [0x8892, 48, 1024, 0x88e4]);
+            call('glVertexPointer', 3, GL.GL_FLOAT, 0, 0);
+            globals(gpuVbo);
+            call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+            if (reuseGpuClip) call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+        }
+
+        const gpuDrawCount = reuseGpuClip ? 2 : 1;
+        device.pushErrorScope('validation');
+        try {
+            let pixels;
+            for (let frame = 0; frame < (residentGpuSource ? 2 : 1); frame++) {
+                drawFrame(frame === 0);
+                const commands = ctx.commands;
+                const deferredGeometry = gpuVbo ? takeDeferredVboFrame(ctx) : undefined;
+                if (gpuVbo && deferredGeometry?.drawCount !== gpuDrawCount) throw Error('GPU fixture did not defer its VBO');
+                const reply = await replayOpenGLPacket(backend, null, slot, {
+                    type: 'frame', width, height, present: true, audit: true, count: commands.count,
+                    i32: commands.i32.slice(0, commands.count * CMD_I32), f32: commands.f32.slice(0, commands.count * CMD_F32),
+                    vertices: ctx.vertArena.data.slice(0, ctx.vertArena.used), changed: [...ctx.textures.values()], removed: [],
+                    indices: commands.indices.slice(0, commands.indexUsed), indexRanges: commands.indexRanges.slice(0, commands.count * 2),
+                    cubeDirections: ctx.vertArena.cubeDirections ?? undefined, cubeQ: ctx.vertArena.cubeQ ?? undefined,
+                    deferredGeometry, deferredMode: gpuVbo, gpuVbo, residentGpuSource, reuseGpuClip,
+                });
+                if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== gpuDrawCount + 1) throw Error('Missing draw commands');
+                if (gpuVbo && reply.value.gpuVboReply?.draws !== gpuDrawCount) throw Error('GPU VBO draw did not reach WebGPU');
+                if (reuseGpuClip && (reply.value.gpuVboReply.clipBytes !== 64 || reply.value.gpuVboReply.reusedClipVertices !== 4)) {
+                    throw Error('Repeated GPU draw did not reuse the four clip positions');
+                }
+                const reading = await replayOpenGLPacket(backend, null, slot, { type: 'read', x: 0, y: 0, width, height });
+                if (residentGpuSource && reply.value.gpuVboReply.sourceBytes !== (frame === 0 ? 48 : 0)) {
+                    throw Error(`Unexpected GPU source upload in frame ${frame}`);
+                }
+                if (gpuVbo) {
+                    const receipt = reply.value.deferredReply;
+                    acknowledgeDeferredVboFrame(ctx, receipt.buffer, receipt.frameId, receipt.completedDraws, receipt.errors);
+                }
+                pixels = reading.value;
+            }
+            return pixels;
+        } finally {
+            await replayOpenGLPacket(backend, null, slot, { type: 'drop' });
+            const error = await device.popErrorScope();
+            if (error) throw Error(error.message);
+        }
+    }
+
+    function globals(deferred) { globalThis.__openglDeferredVboGeometry = deferred; }
+    const results = [];
+    const cases = [
+        { q: 2, expected: [255, 0, 0, 255], generated: true },
+        { q: 1, expected: [0, 255, 0, 255], generated: true },
+        { q: 2, expected: [255, 0, 0, 255], generated: false },
+    ];
+    for (const [index, { q, expected, generated }] of cases.entries()) {
+        const native = await render(index * 3, q, false, false, generated);
+        const gpu = await render(index * 3 + 1, q, true, false, generated);
+        const resident = await render(index * 3 + 2, q, true, true, generated, true);
+        const center = (width * (height / 2) + width / 2) * 4;
+        const sample = Array.from(gpu.subarray(center, center + 4));
+        if (sample.join() !== expected.join() || native.length !== gpu.length || native.length !== resident.length || native.some((value, i) => value !== gpu[i] || value !== resident[i])) {
+            throw Error(JSON.stringify({ q, native: Array.from(native.subarray(center, center + 4)), sample, expected }));
+        }
+        results.push({ q, generated, sample, fullFramePixels: native.length / 4, residentSourceBytes: [48, 0] });
+    }
+    device.destroy();
+    return results;
+};
+</script>

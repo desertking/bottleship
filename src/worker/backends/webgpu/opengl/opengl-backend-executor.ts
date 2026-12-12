@@ -1,6 +1,7 @@
 import { uploadCubeTexture, type CubeTextureResource } from "./opengl-cube-texture";
 import { thirdTextureShaderCode } from "./opengl-third-texture-shader";
 import { cubeShaderCode } from "./opengl-cube-shader";
+import { OpenGLVboPrepare } from "./opengl-vbo-prepare";
 /**
  * OpenGL Backend Executor
  *
@@ -43,7 +44,7 @@ import {
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR, DF_THIRD_TEXTURE, type GLThirdTextureDraw,
-    MAX_VERTEX_REUSE_RANGES, DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
+    MAX_VERTEX_REUSE_RANGES, DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_GPU_VBO, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
@@ -284,6 +285,9 @@ export class OpenGLBackendExecutor {
     private vertexScratch = new Float32Array(0);
     private readonly directVertices = !(globalThis as { __noGlDirectVertexUpload?: boolean }).__noGlDirectVertexUpload;
     private readonly vertexLayout = openglVertexLayout(this.directVertices);
+    private vboPrepare?: OpenGLVboPrepare;
+    private vboPrepareDevice?: GPUDevice;
+    private renderedGpuVboDraws = 0;
     /** Staging for polygon-mode wireframe / line-loop closing expansions. */
     private expandScratch = new Float32Array(0);
 
@@ -325,6 +329,8 @@ export class OpenGLBackendExecutor {
                 this.targetFormat = null;
                 this.cubePipelines.clear(); this.cubeVertexBuffer = null; this.cubeVertexBufferSize = 0;
                 this.thirdTexCoordBuffer = undefined;
+                this.vboPrepare = undefined;
+                this.vboPrepareDevice = undefined;
                 this.shaderModule = null;
                 this.bindGroupLayout = null;
                 this.pipelineLayout = null;
@@ -357,6 +363,25 @@ export class OpenGLBackendExecutor {
             },
         });
     }
+
+    async enableGpuVboPreparation(): Promise<boolean> {
+        const device = this.backend.getDevice();
+        if (!device || !this.directVertices) return false;
+        if (this.vboPrepareDevice !== device) {
+            this.vboPrepare?.destroy();
+            this.vboPrepare = undefined;
+            this.vboPrepareDevice = device;
+            const preparation = await OpenGLVboPrepare.create(device);
+            if (this.vboPrepareDevice !== device) {
+                preparation?.destroy();
+                return false;
+            }
+            this.vboPrepare = preparation ?? undefined;
+        }
+        return !!this.vboPrepare;
+    }
+
+    getRenderedGpuVboDraws(): number { return this.renderedGpuVboDraws; }
 
     /**
      * The GUEST-space extent of the default framebuffer, published by the opengl32 module
@@ -510,10 +535,13 @@ export class OpenGLBackendExecutor {
         this.applyColorSeed(queue, renderW, renderH);
 
         const encoder = device.createCommandEncoder();
+        const vboBuffers = input.gpuVbo ? this.vboPrepare?.encode(encoder, input.gpuVbo) : undefined;
+        if (input.gpuVbo && !vboBuffers) throw new Error("GPU VBO preparation is unavailable after admission");
         let renderPass: GPURenderPassEncoder | null = null;
         let colorHasContent = this.offscreenInitialized;
         let depthStencilHasContent = this.depthStencilInitialized;
         let drawsIssued = 0;
+        let gpuVboDraws = 0;
 
         const endPass = (): void => {
             if (!renderPass) return;
@@ -594,14 +622,15 @@ export class OpenGLBackendExecutor {
                     if (cullEnabled && cullFace === GL_FRONT_AND_BACK) break;
 
                     const gpuLighting = (flags & DF_GPU_LIGHTING) !== 0;
+                    const gpuVbo = (flags & DF_GPU_VBO) !== 0;
                     const list = (flags & DF_LIST_MESH) !== 0 ? stream.listMeshes.get(c) : undefined;
-                    const prepared = list ? null : this.prepareDrawData(
+                    const prepared = list || gpuVbo ? null : this.prepareDrawData(
                         input.vertArena, I[i + CI_VERT_OFFSET], vertCount,
                         I[i + CI_MODE] >>> 0, I[i + CI_POLYGON_MODE] >>> 0, gpuLighting);
-                    if (!list && (!prepared || prepared.vertexCount <= 0)) break;
+                    if (!list && !gpuVbo && (!prepared || prepared.vertexCount <= 0)) break;
                     const topology = prepared?.topology ?? "triangle-list";
                     const vertexCount = prepared?.vertexCount ?? vertCount;
-                    const vertexOffset = prepared
+                    const vertexOffset = gpuVbo ? I[i + CI_VERT_OFFSET] * 4 : prepared
                         ? this.uploadVertices(queue, prepared.data, prepared.first, prepared.byteLength) : 0;
                     if (vertexOffset < 0) break;
 
@@ -611,7 +640,7 @@ export class OpenGLBackendExecutor {
                         | (tex0 && (flags & DF_PROJECTIVE0) ? 4 : 0) | (tex1 && (flags & DF_PROJECTIVE1) ? 8 : 0);
                     // Initial vertical slice: explicitly supplied directions and filled
                     // triangle geometry. Other cube input paths remain unadvertised.
-                    if (cubeMask && (!input.cubeDirections || !this.cubeVertexBuffer || gpuLighting || list
+                    if (!gpuVbo && cubeMask && (!input.cubeDirections || !this.cubeVertexBuffer || gpuLighting || list
                         || !this.isTriangleLikeMode(I[i + CI_MODE]) || I[i + CI_POLYGON_MODE] !== GL_FILL
                         || (I[i + CI_VERT_OFFSET] / VERT_FLOATS + vertexCount) * 2 > input.cubeDirections.length)) break;
                     const third = (flags & DF_THIRD_TEXTURE) !== 0 ? stream.thirdTextures?.get(c) : undefined;
@@ -744,14 +773,18 @@ export class OpenGLBackendExecutor {
                         pass.setVertexBuffer(1, this.listInstanceBuffer!);
                         pass.draw(vertexCount, list.instances, 0, list.firstInstance);
                     } else {
-                        if (cubeMask) pass.setVertexBuffer(1, this.cubeVertexBuffer!, I[i + CI_VERT_OFFSET] / VERT_FLOATS * 8, vertexCount * 8);
+                        const vertexBuffer = gpuVbo ? vboBuffers!.vertices : this.vertexBuffer!;
+                        if (cubeMask) {
+                            const directionBuffer = gpuVbo ? vboBuffers!.directions : this.cubeVertexBuffer!;
+                            pass.setVertexBuffer(1, directionBuffer, I[i + CI_VERT_OFFSET] / VERT_FLOATS * 8, vertexCount * 8);
+                        }
                         if (tex2) pass.setVertexBuffer(cubeMask ? 2 : 1, this.thirdTexCoordBuffer!, third!.coordOffset * 4, vertexCount * 12);
                         if (!wholeVertexBuffer || variantMask) {
-                            pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared!.byteLength);
+                            pass.setVertexBuffer(0, vertexBuffer, vertexOffset, gpuVbo ? vertexCount * ARENA_BYTE_STRIDE : prepared!.byteLength);
                             passVertexBound = null;
-                        } else if (passVertexBound !== this.vertexBuffer) {
-                            pass.setVertexBuffer(0, this.vertexBuffer!);
-                            passVertexBound = this.vertexBuffer;
+                        } else if (passVertexBound !== vertexBuffer) {
+                            pass.setVertexBuffer(0, vertexBuffer);
+                            passVertexBound = vertexBuffer;
                         }
                         const firstVertex = wholeVertexBuffer && !variantMask ? vertexOffset / stride : 0;
                         if ((flags & DF_ELEMENTS_INDEXED) !== 0) {
@@ -780,6 +813,7 @@ export class OpenGLBackendExecutor {
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += ((flags & DF_ELEMENTS_INDEXED) ? stream.indexRanges[c * 2 + 1] : vertexCount) * (list?.instances ?? 1); }
                     if (tex2) this.renderedThirdTextureDraws++;
                     drawsIssued++;
+                    if (gpuVbo) gpuVboDraws++;
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:
@@ -852,6 +886,7 @@ export class OpenGLBackendExecutor {
             this.compositeStatsOverlay(targetView, encoder);
         }
         queue.submit([encoder.finish()]);
+        this.renderedGpuVboDraws += gpuVboDraws;
         if (this.listBufferBytes > LIST_BUFFER_BUDGET) this.trimListBuffers();
         this.offscreenBatchPending = !presentToCanvas;
         if (audit) {
@@ -935,6 +970,9 @@ export class OpenGLBackendExecutor {
     }
 
     destroy(): void {
+        this.vboPrepare?.destroy();
+        this.vboPrepare = undefined;
+        this.vboPrepareDevice = undefined;
         this.elementIndexBuffer?.destroy();
         this.elementIndexBuffer = null;
         this.elementIndexBytes = 0;
@@ -1176,7 +1214,7 @@ export class OpenGLBackendExecutor {
         let totalBytes = 0;
         for (let c = 0; c < stream.count; c++) {
             const i = c * CMD_I32;
-            if (I[i + CI_TYPE] !== GLDrawCommandType.DRAW || (I[i + CI_FLAGS] & DF_LIST_MESH) !== 0) continue;
+            if (I[i + CI_TYPE] !== GLDrawCommandType.DRAW || (I[i + CI_FLAGS] & (DF_LIST_MESH | DF_GPU_VBO)) !== 0) continue;
             const mode = I[i + CI_MODE] >>> 0;
             let count = I[i + CI_VERT_COUNT];
             if (mode === GL_LINE_LOOP) count += 1;

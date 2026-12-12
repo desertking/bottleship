@@ -1,5 +1,6 @@
 import { createContextBufferExports, peekBufferBindings } from "./buffer-context";
 import type { GLBufferBindings, GLBufferObject } from "./buffer-objects";
+import { OpenGLVboGpuFrameBuilder, type OpenGLVboGpuFrame } from "./deferred-vbo-gpu-frame";
 import {
     elemSize,
     gatherArenaTextureSideband,
@@ -17,6 +18,7 @@ import {
     createTextureUnit,
     DF_THIRD_TEXTURE,
     DF_ELEMENTS_INDEXED,
+    DF_GPU_VBO,
     DF_VERTEX_REUSED,
     GLDrawCommandType,
     textureStackForUnit,
@@ -84,6 +86,7 @@ export interface DeferredMaterializeResult {
     completedDraws: number;
     errors: number;
     thirdGeometry: DeferredThirdReceipt;
+    gpuFrame?: OpenGLVboGpuFrame;
 }
 
 function copyArrayDescriptor(dst: GLArrayPointer, src: GLArrayPointer): void {
@@ -145,6 +148,7 @@ export class DeferredVboReplaySession {
     private outputIndexRanges: Int32Array = new Int32Array(0);
     private liveBytes = 0;
     private indexScratch = new Uint32Array(0);
+    private gpuBuilder?: OpenGLVboGpuFrameBuilder;
 
     constructor(maxBytes = DEFAULT_WORKER_VBO_MAX_BYTES, maxObjects = DEFAULT_WORKER_VBO_MAX_OBJECTS) {
         this.maxBytes = maxBytes;
@@ -271,6 +275,7 @@ export class DeferredVboReplaySession {
         commands: GLCommandStream,
         drawIndex: number,
         cmdIdx: number,
+        gpuBuilder?: OpenGLVboGpuFrameBuilder,
     ): boolean {
         if (drawIndex < 0 || drawIndex >= view.drawCount || cmdIdx < 0 || cmdIdx >= commands.count) {
             return false;
@@ -346,6 +351,18 @@ export class DeferredVboReplaySession {
         copyArrayDescriptor(ctx.texCoordArrays[0], ptrs[3]);
         copyArrayDescriptor(ctx.texCoordArrays[1], ptrs[4]);
 
+        // The third fixed unit retains the original CPU coordinate path.
+        const accelerated = thirdBits & 1 ? undefined : gpuBuilder?.tryAdd(ctx, this.bindings, denseCount);
+        if (accelerated) {
+            const at = cmdIdx * CMD_I32;
+            commands.i32[at + CI_VERT_OFFSET] = accelerated.first * VERT_FLOATS;
+            commands.i32[at + CI_VERT_COUNT] = denseCount;
+            commands.i32[at + CI_FLAGS] |= DF_GPU_VBO | accelerated.flags;
+            const indices = indexU32.subarray(indexOffsetWords, indexOffsetWords + indexCount);
+            commands.setIndexRange(cmdIdx, commands.appendIndices(indices, indexCount, min), indexCount);
+            return true;
+        }
+
         const seqIdx = sequentialIndices(0, denseCount);
         const arena = ctx.vertArena;
         const base = arena.used;
@@ -390,6 +407,14 @@ export class DeferredVboReplaySession {
         return true;
     }
 
+    resetGpuPreparation(): void {
+        this.gpuBuilder = undefined;
+    }
+
+    commitGpuSourceWrites(): void {
+        this.gpuBuilder?.commitSourceWrites();
+    }
+
     materializeFrame(
         commands: GLCommandStream,
         transfer: PersistentVboFrameTransfer | null,
@@ -399,8 +424,16 @@ export class DeferredVboReplaySession {
         nativeIndexRanges: Int32Array | undefined,
         nativeCubeQ?: Float32Array,
         nativeThirdTexCoords?: Float32Array,
+        gpuPreparation = false,
+        residentGpuSource = false,
+        reuseGpuClip = false,
     ): DeferredMaterializeResult {
         const view = transfer ? createPersistentVboFrameView(transfer) : null;
+        if (gpuPreparation && (this.gpuBuilder?.resident !== residentGpuSource || this.gpuBuilder.reuseClip !== reuseGpuClip)) {
+            this.gpuBuilder = new OpenGLVboGpuFrameBuilder(residentGpuSource, reuseGpuClip);
+        }
+        const gpuBuilder = gpuPreparation ? this.gpuBuilder : undefined;
+        gpuBuilder?.reset();
         this.ctx.vertArena.reset();
         const arena = this.ctx.vertArena;
         const hasDeferredThird = (view?.thirdDrawCount ?? 0) > 0;
@@ -471,7 +504,7 @@ export class DeferredVboReplaySession {
                         commands, nextNativeCmd++, nativeVertices, nativeCubeDirections, nativeIndices, nativeIndexRanges, nativeCubeQ,
                     );
                 }
-                if (this.materializeDeferredDraw(view, commands, drawIndex, targetCmd)) {
+                if (this.materializeDeferredDraw(view, commands, drawIndex, targetCmd, gpuBuilder)) {
                     completedDraws++;
                     if (hasDeferredThird && (view.descI32[drawIndex * view.layout.descWordsStride + VDI_TEX2_BITS] & 1)) {
                         thirdGeometry.completedDraws++;
@@ -505,6 +538,7 @@ export class DeferredVboReplaySession {
             usedVertices: arena.used,
             completedDraws,
             errors,
+            gpuFrame: gpuBuilder?.frame(),
         };
     }
 }
