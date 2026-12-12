@@ -5,7 +5,7 @@
 import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
 import * as GL from "../../src/worker/modules/opengl32/constants.ts";
 import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context.ts";
-import { takeDeferredVboFrame, getDeferredVboGeometryStats } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
+import { takeDeferredVboFrame, getDeferredVboGeometryStats, configureDeferredGeometryContext } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
 import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets.ts";
 
 window.compareDeferredThirdTexturePixels = async () => {
@@ -33,6 +33,9 @@ window.compareDeferredThirdTexturePixels = async () => {
             const gl = new OpenGL32();
             gl.initialize({ getCurrentMemory: () => mem, dispatcher: {}, getModule: () => gl });
             const ctx = gl.getContext();
+            // This isolated fixture owns exactly one context and no WGL/window objects.
+            // The real game retains its ordinary active-single-WGL-context gate.
+            configureDeferredGeometryContext(ctx, () => true);
             const call = (name, ...args) => gl.exports[name](null, mem, args);
             function texture(unit, pixels) {
                 call("glActiveTexture", GL.GL_TEXTURE0 + unit);
@@ -134,7 +137,7 @@ window.compareDeferredThirdTexturePixels = async () => {
             q: i === 0 ? 2 : i === 1 ? 1 : i === 4 ? "third-disabled" : "1 + .9*x",
             x: sample.x, y: sample.y, native: sample.actual, deferred: results[1].samples[i].actual,
             expected: sample.expected, workerDraws: results[1].workerDraws,
-            fullFramePixels: results[0].rgba.length / 4, mismatches, validationErrors,
+            fullFramePixels: results[0].rgba.length / 4, bitmismatches: mismatches, validationErrors,
             adapter: adapter.info, acceptedThirdDraws: results[1].counters.acceptedThirdDraws,
         }));
     } finally {
