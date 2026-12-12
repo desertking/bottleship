@@ -42,6 +42,11 @@ export class OpenGLRemoteExecutor {
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
+    private renderedThirdTextureDraws = 0;
+
+    getRenderedThirdTextureDraws(): number {
+        return this.renderedThirdTextureDraws;
+    }
     /** @transient(worker-owned scratch storage until the packet reply returns it) */
     private spareVertexStorage?: Float32Array<ArrayBuffer>;
 
@@ -156,6 +161,7 @@ export class OpenGLRemoteExecutor {
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
             cubeDirections, thirdTexCoords, thirdTextures, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
+            if (reply.thirdTextureDraws) this.renderedThirdTextureDraws += reply.thirdTextureDraws;
             if (deferredMode) {
                 this.deferredInFlight--;
                 if (!reply.deferredReply) onDeferredVboTransportError(input.deferredContext);

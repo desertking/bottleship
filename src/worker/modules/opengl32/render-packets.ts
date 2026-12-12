@@ -20,6 +20,7 @@ export type OpenGLPacket =
 
 export interface OpenGLFrameReply {
     submitted: boolean;
+    thirdTextureDraws?: number;
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
@@ -70,6 +71,7 @@ export async function replayOpenGLPacket(
     const audit: GLWorkExecutorAudit | undefined = packet.audit
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
+    const renderedThirdBefore = packet.thirdTextures?.length ? executor.getRenderedThirdTextureDraws() : undefined;
     let vertices = packet.vertices, directions = packet.cubeDirections;
     let deferredReply: OpenGLFrameReply["deferredReply"];
     if (packet.deferredMode) {
@@ -86,6 +88,7 @@ export async function replayOpenGLPacket(
         usedVertices: vertices.length, thirdTexCoords: packet.thirdTexCoords, textures }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, deferredReply, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
+    if (renderedThirdBefore !== undefined) value.thirdTextureDraws = executor.getRenderedThirdTextureDraws() - renderedThirdBefore;
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
     if (deferredReply?.buffer) transfer.push(deferredReply.buffer);
     if (packet.recycleVertexStorage && packet.vertices.buffer instanceof ArrayBuffer) {

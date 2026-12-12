@@ -325,7 +325,8 @@ export class OpenGL32 implements IModule {
     }
 
     getThirdTextureStats() {
-        return readThirdTextureStats(this.context);
+        const captured = readThirdTextureStats(this.context);
+        return captured ? { ...captured, renderedDraws: this.context?.executor?.getRenderedThirdTextureDraws() ?? 0 } : null;
     }
 
     getContext(): OpenGLContext | null {
