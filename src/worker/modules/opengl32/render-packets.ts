@@ -26,7 +26,7 @@ export interface OpenGLFrameReply {
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
-    deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number };
+    deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number; workerDataBytes: number; workerSubDataBytes: number };
     gpuVboReply?: { draws: number; vertices: number; sourceBytes: number; clipBytes: number; reusedClipVertices: number };
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
@@ -103,7 +103,8 @@ export async function replayOpenGLPacket(
         thirdGeometry = result.thirdGeometry;
         gpuVbo = result.gpuFrame;
         deferredReply = { buffer: packet.deferredGeometry?.buffer, frameId: packet.deferredGeometry?.frameId,
-            completedDraws: result.completedDraws, errors: 0 };
+            completedDraws: result.completedDraws, errors: 0,
+            workerDataBytes: result.workerDataBytes, workerSubDataBytes: result.workerSubDataBytes };
     }
     const gpuDrawsBefore = gpuVbo ? executor.getRenderedGpuVboDraws() : 0;
     const submitted = executor.executeFrame({ commands, vertArena: vertices, cubeDirections: directions,

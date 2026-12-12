@@ -233,7 +233,8 @@ test("real remote FIFO transfers ownership, completes receipts, and reuses Worke
             bits: words(out.vertArena) });
         const reply = { submitted: true, bitmap: null,
             deferredReply: { buffer: wire.deferredGeometry?.buffer, frameId: wire.deferredGeometry?.frameId,
-                completedDraws: out.completedDraws, errors: 0 },
+                completedDraws: out.completedDraws, errors: 0,
+                workerDataBytes: out.workerDataBytes, workerSubDataBytes: out.workerSubDataBytes },
             space: { guestW: 1920, guestH: 1200, renderW: 1920, renderH: 1200, scale: 1 }, rect: null };
         return structuredClone(reply, { transfer: reply.deferredReply.buffer ? [reply.deferredReply.buffer] : [] });
     }};
@@ -272,6 +273,9 @@ test("real remote FIFO transfers ownership, completes receipts, and reuses Worke
     expect(receipt.acceptedDraws).toBe(3);
     expect(receipt.completedDraws).toBe(3);
     expect(receipt.completedFrames).toBe(2);
+    expect(receipt.mainDataBytes).toBe(768);
+    expect(receipt.workerDataBytes).toBe(768);
+    expect(receipt.workerSubDataBytes).toBe(0);
     expect(receipt.errors).toBe(0);
     expect(seen.map(frame => frame.draws)).toEqual([2, 1]);
     expect(seen.map(frame => frame.resourceBytes)).toEqual([64 * 3 * 4, 0]);
@@ -331,7 +335,8 @@ test("queued nonpresent native fallback and readback retain FIFO and completion 
         expect(result.errors).toBe(0);
         const reply = { submitted: true, bitmap: null,
             deferredReply: { buffer: wire.deferredGeometry?.buffer, frameId: wire.deferredGeometry?.frameId,
-                completedDraws: result.completedDraws, errors: 0 },
+                completedDraws: result.completedDraws, errors: 0,
+                workerDataBytes: result.workerDataBytes, workerSubDataBytes: result.workerSubDataBytes },
             space: { guestW: 1920, guestH: 1200, renderW: 1920, renderH: 1200, scale: 1 }, rect: null };
         return structuredClone(reply, { transfer: reply.deferredReply.buffer ? [reply.deferredReply.buffer] : [] });
     }};

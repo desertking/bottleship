@@ -1,4 +1,5 @@
 import { MAX_THIRD_COORD_WORDS } from "./third-texture";
+import { isSubDataJournalEnabled, lookupJournalUnion } from "./deferred-vbo-journal";
 import { elemSize } from "./client-arrays";
 import {
     GL_EYE_LINEAR,
@@ -36,6 +37,8 @@ export const EVENT_DATA = 1;
 export const EVENT_SUBDATA = 2;
 export const EVENT_DELETE = 3;
 export const EVENT_DRAW = 4;
+export const EVENT_SUBDATA_SNAPSHOT = 5;
+export const JOURNAL_HEADER_BYTES = 12;
 
 // Draw descriptor word offsets (relative to draw * 64)
 export const VDI_MIN = 0;
@@ -130,6 +133,15 @@ export interface PersistentVboFrameTransfer {
     thirdDrawCount?: number;
     resourceBytesUsed: number;
     indexWordsUsed: number;
+    mainDataBytes: number;
+    mainSubDataBytes: number;
+    subDataHits: number;
+    subDataFallbacks: number;
+    journalHeaderBytes: number;
+    journalSnapshots: number;
+    journalRevisions: number;
+    journalPayloadBytes: number;
+    journalFallbacks: number;
     layout: PersistentVboFrameLayout;
 }
 
@@ -369,11 +381,26 @@ export class PersistentVboFrame {
     private thirdDrawCount = 0;
     private resourceByteCursor = 0;
     private indexWordCursor = 0;
+    private mainDataBytes = 0;
+    private mainSubDataBytes = 0;
+    private subDataHits = 0;
+    private subDataFallbacks = 0;
+    private journalHeaderBytes = 0;
+    private journalSnapshots = 0;
+    private journalRevisions = 0;
+    private journalPayloadBytes = 0;
+    private journalFallbacks = 0;
+    private resourceDV: DataView | null = null;
 
     private readonly slotSerials = new Float64Array(5);
     private readonly slotEpochs = new Float64Array(5);
     private readonly slotArrays: (GLArrayPointer | null)[] = [null, null, null, null, null];
     private readonly slotObjects: (GLBufferObject | null)[] = [null, null, null, null, null];
+    private readonly slotEventKind = new Uint8Array(5);
+    private readonly slotPayloadOffset = new Int32Array(5);
+    private readonly slotPayloadLength = new Int32Array(5);
+    private readonly slotJournalRevisions = new Int32Array(5);
+    private readonly slotJournalUnion = new Uint32Array(10);
 
     constructor(layout?: PersistentVboFrameLayout) {
         this.layout = { ...(layout ?? PERSISTENT_VBO_FRAME_LAYOUT) };
@@ -404,6 +431,7 @@ export class PersistentVboFrame {
         const l = this.layout;
         this.buffer = buffer;
         this.resourceU8 = new Uint8Array(buffer, l.resourceByteOffset, l.resourceByteLength);
+        this.resourceDV = null;
         this.indexU32 = new Uint32Array(buffer, l.indexByteOffset, l.indexWordLength);
         this.eventI32 = new Int32Array(buffer, l.eventI32ByteOffset, l.maxEvents * EVENT_I32_STRIDE);
         this.eventF64 = new Float64Array(buffer, l.eventF64ByteOffset, l.maxEvents * EVENT_F64_STRIDE);
@@ -419,6 +447,15 @@ export class PersistentVboFrame {
         this.thirdDrawCount = 0;
         this.resourceByteCursor = 0;
         this.indexWordCursor = 0;
+        this.mainDataBytes = 0;
+        this.mainSubDataBytes = 0;
+        this.subDataHits = 0;
+        this.subDataFallbacks = 0;
+        this.journalHeaderBytes = 0;
+        this.journalSnapshots = 0;
+        this.journalRevisions = 0;
+        this.journalPayloadBytes = 0;
+        this.journalFallbacks = 0;
     }
 
     takeTransfer(): TakePersistentTransferResult {
@@ -438,6 +475,15 @@ export class PersistentVboFrame {
                 thirdDrawCount: this.thirdDrawCount,
                 resourceBytesUsed: this.resourceByteCursor,
                 indexWordsUsed: this.indexWordCursor,
+                mainDataBytes: this.mainDataBytes,
+                mainSubDataBytes: this.mainSubDataBytes,
+                subDataHits: this.subDataHits,
+                subDataFallbacks: this.subDataFallbacks,
+                journalHeaderBytes: this.journalHeaderBytes,
+                journalSnapshots: this.journalSnapshots,
+                journalRevisions: this.journalRevisions,
+                journalPayloadBytes: this.journalPayloadBytes,
+                journalFallbacks: this.journalFallbacks,
                 layout: this.layout,
             },
         };
@@ -547,13 +593,16 @@ export class PersistentVboFrame {
         let neededResourceBytes = 0;
         let neededNewObjects = 0;
         let ledgerByteDelta = 0;
+        const allowSubData = (globalThis as { __openglDeferredVboSubDataRanges?: boolean }).__openglDeferredVboSubDataRanges === true;
 
+        const allowJournal = isSubDataJournalEnabled();
         for (let slot = 0; slot < 5; slot++) {
             const arr = this.slotArrays[slot]!;
             if (!arr.enabled) {
                 this.slotSerials[slot] = 0;
                 this.slotEpochs[slot] = 0;
                 this.slotObjects[slot] = null;
+                this.slotEventKind[slot] = 0;
                 continue;
             }
             const obj = bindings.getAttributeBinding(slot);
@@ -589,7 +638,48 @@ export class PersistentVboFrame {
                     break;
                 }
             }
-            if (!duplicateInDraw && knownEpochs.get(obj.serial) !== obj.contentEpoch) {
+            const prevEpoch = knownEpochs.get(obj.serial);
+            if (duplicateInDraw || prevEpoch === obj.contentEpoch) {
+                this.slotEventKind[slot] = 0;
+                continue;
+            }
+
+            const stamp = obj.lastSubDataStamp;
+            const useSubData = allowSubData
+                && prevEpoch !== undefined
+                && stamp.valid
+                && stamp.predecessorEpoch === prevEpoch
+                && stamp.newEpoch === obj.contentEpoch
+                && stamp.newEpoch === prevEpoch + 1
+                && stamp.logicalStoreSize === obj.size
+                && stamp.logicalStoreSize === obj.data.byteLength
+                && (!ledger || ledger.sizesBySerial.get(obj.serial) === stamp.logicalStoreSize)
+                && stamp.size > 0
+                && stamp.offset >= 0
+                && stamp.offset + stamp.size <= obj.data.byteLength;
+
+            const revisions = !useSubData && allowJournal && prevEpoch !== undefined
+                && ledger?.sizesBySerial.get(obj.serial) === obj.size
+                ? lookupJournalUnion(obj, prevEpoch, this.slotJournalUnion, slot * 2) : 0;
+            const dirtyStart = this.slotJournalUnion[slot * 2];
+            const dirtyLength = revisions ? this.slotJournalUnion[slot * 2 + 1] - dirtyStart : 0;
+            if (revisions && dirtyLength + JOURNAL_HEADER_BYTES < obj.data.byteLength) {
+                this.slotEventKind[slot] = EVENT_SUBDATA_SNAPSHOT;
+                this.slotPayloadOffset[slot] = dirtyStart;
+                this.slotPayloadLength[slot] = dirtyLength;
+                this.slotJournalRevisions[slot] = revisions;
+                neededEvents++;
+                neededResourceBytes += JOURNAL_HEADER_BYTES + dirtyLength;
+            } else if (useSubData) {
+                this.slotEventKind[slot] = EVENT_SUBDATA;
+                this.slotPayloadOffset[slot] = stamp.offset;
+                this.slotPayloadLength[slot] = stamp.size;
+                neededEvents++;
+                neededResourceBytes += stamp.size;
+            } else {
+                this.slotEventKind[slot] = EVENT_DATA;
+                this.slotPayloadOffset[slot] = 0;
+                this.slotPayloadLength[slot] = obj.data.byteLength;
                 neededEvents++;
                 neededResourceBytes += obj.data.byteLength;
                 if (ledger) {
@@ -628,30 +718,53 @@ export class PersistentVboFrame {
 
         // All checks passed: commit resource events, indices, and draw descriptor atomically.
         for (let slot = 0; slot < 5; slot++) {
-            const obj = this.slotObjects[slot];
-            if (!obj) continue;
-            if (knownEpochs.get(obj.serial) === obj.contentEpoch) continue;
-
-            const byteLen = obj.data.byteLength;
+            const kind = this.slotEventKind[slot];
+            if (kind === 0) continue;
+            const obj = this.slotObjects[slot]!;
+            const payloadOff = this.slotPayloadOffset[slot];
+            const payloadLen = this.slotPayloadLength[slot];
             const srcOff = this.resourceByteCursor;
-            if (byteLen > 0) {
-                this.resourceU8.set(obj.data, srcOff);
+
+            if (kind === EVENT_SUBDATA) {
+                this.resourceU8.set(obj.data.subarray(payloadOff, payloadOff + payloadLen), srcOff);
+                this.mainSubDataBytes += payloadLen;
+                this.subDataHits++;
+                this.resourceByteCursor = srcOff + payloadLen;
+            } else if (kind === EVENT_SUBDATA_SNAPSHOT) {
+                const header = this.resourceDV ??= new DataView(this.buffer, this.layout.resourceByteOffset, this.layout.resourceByteLength);
+                header.setFloat64(srcOff, knownEpochs.get(obj.serial)!, true);
+                header.setUint32(srcOff + 8, obj.size, true);
+                this.resourceU8.set(obj.data.subarray(payloadOff, payloadOff + payloadLen), srcOff + JOURNAL_HEADER_BYTES);
+                this.mainSubDataBytes += payloadLen;
+                this.journalPayloadBytes += payloadLen;
+                this.journalHeaderBytes += JOURNAL_HEADER_BYTES;
+                this.journalSnapshots++;
+                this.journalRevisions += this.slotJournalRevisions[slot];
+                this.resourceByteCursor = srcOff + JOURNAL_HEADER_BYTES + payloadLen;
+            } else {
+                if (payloadLen > 0) {
+                    this.resourceU8.set(obj.data, srcOff);
+                }
+                this.mainDataBytes += payloadLen;
+                this.subDataFallbacks++;
+                if (allowJournal) this.journalFallbacks++;
+                this.resourceByteCursor = srcOff + payloadLen;
             }
             const evIdx = this.eventCount++;
             const iBase = evIdx * EVENT_I32_STRIDE;
             const fBase = evIdx * EVENT_F64_STRIDE;
-            this.eventI32[iBase + 0] = EVENT_DATA;
+            this.eventI32[iBase + 0] = kind;
             this.eventI32[iBase + 1] = srcOff;
-            this.eventI32[iBase + 2] = byteLen;
-            this.eventI32[iBase + 3] = 0;
+            this.eventI32[iBase + 2] = payloadLen;
+            this.eventI32[iBase + 3] = (kind === EVENT_SUBDATA || kind === EVENT_SUBDATA_SNAPSHOT) ? payloadOff : 0;
             this.eventF64[fBase + 0] = obj.serial;
             this.eventF64[fBase + 1] = obj.contentEpoch;
-            this.resourceByteCursor = srcOff + byteLen;
             knownEpochs.set(obj.serial, obj.contentEpoch);
-            if (ledger) {
+            if (ledger && kind === EVENT_DATA) {
+                const fullLen = obj.data.byteLength;
                 const prevSize = ledger.sizesBySerial.get(obj.serial) ?? 0;
-                ledger.totalBytes += byteLen - prevSize;
-                ledger.sizesBySerial.set(obj.serial, byteLen);
+                ledger.totalBytes += fullLen - prevSize;
+                ledger.sizesBySerial.set(obj.serial, fullLen);
             }
         }
 
