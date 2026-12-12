@@ -1,3 +1,4 @@
+import { recordFullSnapshotReason, SNAPSHOT_CENSUS_WORDS, snapshotCensusEnabled } from "./buffer-snapshot-census";
 import { elemSize } from "./client-arrays";
 import {
     GL_FILL,
@@ -129,6 +130,7 @@ export interface PersistentVboFrameTransfer {
     mainSubDataBytes: number;
     subDataHits: number;
     subDataFallbacks: number;
+    fullSnapshotCensus?: Float64Array;
     layout: PersistentVboFrameLayout;
 }
 
@@ -356,6 +358,7 @@ export class PersistentVboFrame {
     private mainSubDataBytes = 0;
     private subDataHits = 0;
     private subDataFallbacks = 0;
+    private fullSnapshotCensus?: Float64Array;
 
     private readonly slotSerials = new Float64Array(5);
     private readonly slotEpochs = new Float64Array(5);
@@ -412,6 +415,7 @@ export class PersistentVboFrame {
         this.mainSubDataBytes = 0;
         this.subDataHits = 0;
         this.subDataFallbacks = 0;
+        this.fullSnapshotCensus?.fill(0);
     }
 
     takeTransfer(): TakePersistentTransferResult {
@@ -434,6 +438,7 @@ export class PersistentVboFrame {
                 mainSubDataBytes: this.mainSubDataBytes,
                 subDataHits: this.subDataHits,
                 subDataFallbacks: this.subDataFallbacks,
+                fullSnapshotCensus: this.fullSnapshotCensus?.slice(),
                 layout: this.layout,
             },
         };
@@ -649,6 +654,11 @@ export class PersistentVboFrame {
                 }
                 this.mainDataBytes += payloadLen;
                 this.subDataFallbacks++;
+                if (snapshotCensusEnabled()) {
+                    this.fullSnapshotCensus ??= new Float64Array(SNAPSHOT_CENSUS_WORDS);
+                    recordFullSnapshotReason(this.fullSnapshotCensus, obj, knownEpochs.get(obj.serial),
+                        ledger?.sizesBySerial.get(obj.serial), payloadLen);
+                }
             }
             const evIdx = this.eventCount++;
             const iBase = evIdx * EVENT_I32_STRIDE;

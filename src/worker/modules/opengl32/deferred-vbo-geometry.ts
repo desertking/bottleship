@@ -1,3 +1,4 @@
+import { createSnapshotReasonRows, type SnapshotReasonRow } from "./buffer-snapshot-census";
 import { isGLFrameCaptureArmed } from "./frame-capture";
 import { isGLWorkDigestArmed } from "./work-digest";
 import type { OpenGLContext } from "./context";
@@ -21,6 +22,7 @@ export interface DeferredGeometryStats {
     resourceBytes: number;
     indexBytes: number;
     errors: number;
+    fullSnapshotCensus?: SnapshotReasonRow[];
     mainDataBytes: number;
     mainSubDataBytes: number;
     workerDataBytes: number;
@@ -170,6 +172,14 @@ export function takeDeferredVboFrame(ctx: OpenGLContext): PersistentVboFrameTran
     state.stats.mainSubDataBytes += res.transfer.mainSubDataBytes;
     state.stats.subDataHits += res.transfer.subDataHits;
     state.stats.subDataFallbacks += res.transfer.subDataFallbacks;
+    if (res.transfer.fullSnapshotCensus) {
+        const totals = state.stats.fullSnapshotCensus ??= createSnapshotReasonRows();
+        for (let i = 0; i < totals.length; i++) {
+            totals[i].events += res.transfer.fullSnapshotCensus[i * 3];
+            totals[i].bytes += res.transfer.fullSnapshotCensus[i * 3 + 1];
+            totals[i].revisions += res.transfer.fullSnapshotCensus[i * 3 + 2];
+        }
+    }
     return res.transfer;
 }
 
@@ -258,5 +268,7 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
             subDataFallbacks: 0,
         };
     }
-    return { ...state.stats };
+    return { ...state.stats,
+        fullSnapshotCensus: state.stats.fullSnapshotCensus?.map(row => ({ ...row })),
+    };
 }

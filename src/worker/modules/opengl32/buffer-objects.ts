@@ -1,3 +1,4 @@
+import { recordSnapshotMutation } from "./buffer-snapshot-census";
 export type Thunk = (_ctx: unknown, mem: Uint8Array, args: number[]) => number;
 
 export const GL_BUFFER_CONSTANTS = {
@@ -671,6 +672,7 @@ export function createBufferExports(
       if (guestView) ns.counters.bytesSourceCopied += size;
       else ns.counters.nullDataUploads++;
       obj.lastSubDataStamp.valid = false;
+      recordSnapshotMutation(obj, "data", dataPtr === 0);
       notifyBufferMutation("data", ns, obj, 0, size);
       return 0;
     });
@@ -713,6 +715,7 @@ export function createBufferExports(
       } else if (stamp.valid) {
         stamp.valid = false;
       }
+      recordSnapshotMutation(obj, "subdata");
       notifyBufferMutation("subdata", ns, obj, offset, size);
       return 0;
     });
@@ -777,6 +780,7 @@ export function createBufferExports(
       obj.mapLength = obj.size;
       obj.lastSubDataStamp.valid = false;
       ns.counters.maps++;
+      recordSnapshotMutation(obj, "map");
       return ptr;
     });
 
@@ -805,6 +809,7 @@ export function createBufferExports(
         memory.free(ptr);
       }
       ns.counters.unmaps++;
+      recordSnapshotMutation(obj, "unmap");
       return 1;
     });
 
