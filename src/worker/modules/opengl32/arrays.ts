@@ -1,4 +1,5 @@
 import { recordDenseBufferCensus } from "./buffer-census";
+import { storeRawBufferGather, tryCopyRawBufferGather } from "./buffer-gather-cache";
 import { setImmediateCubeDirection } from "./cube-coordinates";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext, VERT_FLOATS, DF_ELEMENTS_INDEXED } from "./context";
@@ -119,7 +120,15 @@ export function createArrayExports(
             if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
             const base = arenaReserve(ctx, denseCount);
-            const space = gatherVertices(ctx, denseIndices, denseCount, ctx.vertArena.data, base, true);
+            let space: VertexSpace;
+            if (tryCopyRawBufferGather(ctx, min, denseCount, ctx.vertArena.data, base)) {
+                space = VertexSpace.OBJECT;
+            } else {
+                space = gatherVertices(ctx, denseIndices, denseCount, ctx.vertArena.data, base, true);
+                if (space === VertexSpace.OBJECT) {
+                    storeRawBufferGather(ctx, ctx.vertArena.data, base, denseCount);
+                }
+            }
             gatherArenaTextureSideband(ctx, denseIndices, denseCount, base);
             const offset = ctx.commands.appendIndices(idx, indexCount, min);
             emitArenaDraw(ctx, mode, base, denseCount, space === VertexSpace.CLIP, DF_ELEMENTS_INDEXED);

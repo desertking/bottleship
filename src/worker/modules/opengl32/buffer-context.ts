@@ -1,3 +1,4 @@
+import { getRawBufferGatherDiagnostics, resetRawBufferGatherCache } from "./buffer-gather-cache";
 import { getDenseBufferCensus, resetDenseBufferCensus } from "./buffer-census";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { MemoryAccessError } from "../../core/thunking/thunk-errors";
@@ -53,6 +54,7 @@ export interface GLBufferDiagnostics {
     contextCount?: number;
     scope?: string;
     census?: ReturnType<typeof getDenseBufferCensus>;
+    gatherCache?: ReturnType<typeof getRawBufferGatherDiagnostics>;
 }
 
 interface BufferContextEntry {
@@ -245,11 +247,13 @@ export function getBufferDiagnostics(ctx: OpenGLContext, contextCount?: number):
         ...(contextCount !== undefined ? { contextCount } : {}),
         scope: "singleContext/noAB2",
         census: getDenseBufferCensus(ctx),
+        gatherCache: getRawBufferGatherDiagnostics(ctx),
     };
 }
 
 export function disposeBufferBindings(ctx: OpenGLContext): void {
     resetDenseBufferCensus(ctx);
+    resetRawBufferGatherCache(ctx);
     const entry = contextEntries.get(ctx);
     if (!entry) return;
     const freeFn = freeGuestMapping(ctx);
