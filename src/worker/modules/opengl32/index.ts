@@ -16,6 +16,9 @@ import { createWglExports, createWglState, resetWglState, type WglState } from "
 import { createListExports, RECORDED_LOAD_MATRIXF, RECORDED_TEX_GENFV, snapshotCallLists } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
+import {
+    createContextBufferExports, disposeBufferBindings, getBufferDiagnostics, type GLBufferDiagnostics,
+} from "./buffer-context";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { registerWriteBufferGLPointerStateFunctions } from "./pointer-state-wbuf";
 import { GL_COMPILE, GL_EYE_PLANE, GL_OBJECT_PLANE, GL_Q, GL_S, GL_TEXTURE0 } from "./constants";
@@ -168,6 +171,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createListExports(this.context));
         Object.assign(this.exports, createArrayExports(this.context));
         Object.assign(this.exports, createMultitextureExports(this.context));
+        Object.assign(this.exports, createContextBufferExports(this.context));
 
         // Display-list recording wrapper:
         // when glNewList(.., GL_COMPILE/GL_COMPILE_AND_EXECUTE) is active,
@@ -182,6 +186,18 @@ export class OpenGL32 implements IModule {
             "glSelectBuffer",
             "glFeedbackBuffer",
             "glRenderMode",
+            // Buffer object APIs execute immediately even during GL_COMPILE.
+            "glBindBuffer", "glBindBufferARB",
+            "glGenBuffers", "glGenBuffersARB",
+            "glDeleteBuffers", "glDeleteBuffersARB",
+            "glIsBuffer", "glIsBufferARB",
+            "glBufferData", "glBufferDataARB",
+            "glBufferSubData", "glBufferSubDataARB",
+            "glGetBufferSubData", "glGetBufferSubDataARB",
+            "glMapBuffer", "glMapBufferARB",
+            "glUnmapBuffer", "glUnmapBufferARB",
+            "glGetBufferParameteriv", "glGetBufferParameterivARB",
+            "glGetBufferPointerv", "glGetBufferPointervARB",
         ]);
 
         const raw: Record<string, ThunkImplementation> = { ...this.exports };
@@ -234,12 +250,18 @@ export class OpenGL32 implements IModule {
         return buildOpenGLDebugInfo(this.context);
     }
 
+    getBufferDiagnostics(): GLBufferDiagnostics | null {
+        if (!this.context) return null;
+        return getBufferDiagnostics(this.context);
+    }
+
     getContext(): OpenGLContext | null {
         return this.context;
     }
 
     reset(): void {
         if (this.context) {
+            disposeBufferBindings(this.context);
             resetOpenGLContext(this.context);
             resetImmediateMaterials(this.context);
         }
