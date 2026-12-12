@@ -1,3 +1,4 @@
+import { invalidateJournal, reclaimJournal, recordJournalSubData } from "./deferred-vbo-journal";
 export type Thunk = (_ctx: unknown, mem: Uint8Array, args: number[]) => number;
 
 export const GL_BUFFER_CONSTANTS = {
@@ -285,6 +286,7 @@ export class GLBufferNamespace {
     obj.data = newData;
     obj.size = newSize;
     obj.contentEpoch++;
+    invalidateJournal(obj);
     obj.lastSubDataStamp.valid = false;
     this.counters.uploads++;
     this.counters.bytesUploaded += newSize;
@@ -312,6 +314,7 @@ export class GLBufferNamespace {
   private reclaimObject(obj: GLBufferObject, freeFn?: (ptr: number) => void): void {
     if (obj.reclaimed) return;
     obj.reclaimed = true;
+    reclaimJournal(this, obj);
     obj.lastSubDataStamp.valid = false;
     if (obj.mapped && obj.mapPointer !== 0) {
       const free = freeFn ?? this._onFreeMapping;
@@ -643,6 +646,7 @@ export function createBufferExports(
       obj.data.set(guestView, offset);
       const predecessorEpoch = obj.contentEpoch;
       const newEpoch = ++obj.contentEpoch;
+      recordJournalSubData(ns, obj, predecessorEpoch, newEpoch, offset, size);
       ns.counters.subUpdates++;
       ns.counters.bytesSubUpdated += size;
       ns.counters.contentEpochs++;
@@ -715,6 +719,7 @@ export function createBufferExports(
         }
       }
       obj.mapped = true;
+      invalidateJournal(obj);
       obj.access = access;
       obj.mapPointer = ptr;
       obj.mapLength = obj.size;
@@ -740,6 +745,7 @@ export function createBufferExports(
         ns.counters.contentEpochs++;
       }
       obj.lastSubDataStamp.valid = false;
+      invalidateJournal(obj);
       const ptr = obj.mapPointer;
       obj.mapped = false;
       obj.mapPointer = 0;
