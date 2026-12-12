@@ -469,8 +469,11 @@ export class PersistentVboFrame {
         if (!this.isUsable()) {
             return { ok: false, reason: "frame buffer not owned" };
         }
-        // This first packet contract captures exactly two coordinate units.
-        if (ctx.textureUnits.length !== 2 || ctx.texCoordArrays.length !== 2) {
+        // The worker packet carries the first two units. Third-unit draws retain
+        // their independent coordinate stream and use the native preparation path.
+        const third = ctx.textureUnits[2];
+        if (ctx.textureUnits.length < 2 || ctx.textureUnits.length > 3 || ctx.texCoordArrays.length !== ctx.textureUnits.length
+            || third?.enabled2d || third?.enabledCube || ctx.texCoordArrays[2]?.enabled) {
             return { ok: false, reason: "unsupported coordinate-unit packet layout" };
         }
         if (ctx.renderMode !== GL_RENDER || ctx.enableFlags.has(GL_LIGHTING) ||
