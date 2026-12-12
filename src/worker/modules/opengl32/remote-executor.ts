@@ -124,6 +124,7 @@ export class OpenGLRemoteExecutor {
         const deferredGeometry = input.deferredGeometry ?? undefined;
         if (deferredGeometry) transfer.push(deferredGeometry.buffer);
         const gpuVbo = !!deferredGeometry && (globalThis as { __openglVboGpuPrep?: boolean }).__openglVboGpuPrep === true;
+        const residentGpuSource = gpuVbo && (globalThis as { __openglVboResidentSource?: boolean }).__openglVboResidentSource === true;
         if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
         const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
         const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
@@ -155,7 +156,7 @@ export class OpenGLRemoteExecutor {
         transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
-            cubeDirections, cubeQ, deferredGeometry, deferredMode, gpuVbo, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            cubeDirections, cubeQ, deferredGeometry, deferredMode, gpuVbo, residentGpuSource, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             if (reply.gpuVboReply) {
                 this.gpuVbo.draws += reply.gpuVboReply.draws;

@@ -6,7 +6,7 @@ import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
 import * as GL from "../../src/worker/modules/opengl32/constants.ts";
 import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context.ts";
 import { createContextBufferExports } from "../../src/worker/modules/opengl32/buffer-context.ts";
-import { configureDeferredGeometryContext, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
+import { acknowledgeDeferredVboFrame, configureDeferredGeometryContext, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
 import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets.ts";
 
 window.compareGpuVboPixels = async () => {
@@ -23,7 +23,7 @@ window.compareGpuVboPixels = async () => {
     };
     globalThis.__openglVboEnabled = true;
 
-    async function render(slot, q, gpuVbo) {
+    async function render(slot, q, gpuVbo, residentGpuSource = false) {
         const memory = new Uint8Array(65536);
         const floats = new Float32Array(memory.buffer);
         const floatWord = (value) => {
@@ -45,53 +45,75 @@ window.compareGpuVboPixels = async () => {
             call('glEnable', GL.GL_TEXTURE_GEN_S + coord - GL.GL_S);
         };
 
-        globals(false);
-        call('glViewport', 0, 0, width, height);
-        call('glClear', GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT);
-        call('glEnable', GL.GL_DEPTH_TEST);
-        call('glDepthFunc', GL.GL_LESS);
-        floats.set([-1,-1,0, 1,-1,0, -1,1,0, 1,1,0], 1024 / 4);
-        new Uint16Array(memory.buffer, 512, 6).set([0,1,2, 1,3,2]);
-        call('glColor4f', ...[0, 0, 1, 1].map(floatWord));
-        call('glVertexPointer', 3, GL.GL_FLOAT, 0, 1024);
-        call('glEnableClientState', GL.GL_VERTEX_ARRAY);
-        call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+        function drawFrame(first) {
+            globals(false);
+            ctx.commands.reset();
+            ctx.vertArena.reset();
+            glBuffers.glBindBuffer(null, memory, [0x8892, 0]);
+            call('glDepthMask', 1);
+            call('glDisable', GL.GL_TEXTURE_2D);
+            call('glDisable', GL.GL_TEXTURE_GEN_S);
+            call('glDisable', GL.GL_TEXTURE_GEN_T);
+            call('glDisable', GL.GL_TEXTURE_GEN_Q);
+            call('glViewport', 0, 0, width, height);
+            call('glClear', GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT);
+            call('glEnable', GL.GL_DEPTH_TEST);
+            call('glDepthFunc', GL.GL_LESS);
+            floats.set([-1,-1,0, 1,-1,0, -1,1,0, 1,1,0], 1024 / 4);
+            new Uint16Array(memory.buffer, 512, 6).set([0,1,2, 1,3,2]);
+            call('glColor4f', ...[0, 0, 1, 1].map(floatWord));
+            call('glVertexPointer', 3, GL.GL_FLOAT, 0, 1024);
+            call('glEnableClientState', GL.GL_VERTEX_ARRAY);
+            call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
 
-        call('glDepthFunc', GL.GL_EQUAL);
-        call('glDepthMask', 0);
-        call('glColor4f', ...[1, 1, 1, 1].map(floatWord));
-        call('glEnable', GL.GL_TEXTURE_2D);
-        call('glBindTexture', GL.GL_TEXTURE_2D, 1);
-        call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST);
-        call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
-        memory.set([255,0,0,255, 0,255,0,255], 4096);
-        call('glTexImage2D', GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, 2, 1, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, 4096);
-        plane(GL.GL_S, .75);
-        plane(GL.GL_T, .5);
-        plane(GL.GL_Q, q);
-        glBuffers.glBindBuffer(null, memory, [0x8892, 1]);
-        glBuffers.glBufferData(null, memory, [0x8892, 48, 1024, 0x88e4]);
-        call('glVertexPointer', 3, GL.GL_FLOAT, 0, 0);
-        globals(gpuVbo);
-        call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+            call('glDepthFunc', GL.GL_EQUAL);
+            call('glDepthMask', 0);
+            call('glColor4f', ...[1, 1, 1, 1].map(floatWord));
+            call('glEnable', GL.GL_TEXTURE_2D);
+            call('glBindTexture', GL.GL_TEXTURE_2D, 1);
+            call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST);
+            call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
+            memory.set([255,0,0,255, 0,255,0,255], 4096);
+            call('glTexImage2D', GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, 2, 1, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, 4096);
+            plane(GL.GL_S, .75);
+            plane(GL.GL_T, .5);
+            plane(GL.GL_Q, q);
+            glBuffers.glBindBuffer(null, memory, [0x8892, 1]);
+            if (first) glBuffers.glBufferData(null, memory, [0x8892, 48, 1024, 0x88e4]);
+            call('glVertexPointer', 3, GL.GL_FLOAT, 0, 0);
+            globals(gpuVbo);
+            call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+        }
 
-        const commands = ctx.commands;
-        const deferredGeometry = gpuVbo ? takeDeferredVboFrame(ctx) : undefined;
-        if (gpuVbo && deferredGeometry?.drawCount !== 1) throw Error('GPU fixture did not defer its VBO');
         device.pushErrorScope('validation');
         try {
-            const reply = await replayOpenGLPacket(backend, null, slot, {
-                type: 'frame', width, height, present: true, audit: true, count: commands.count,
-                i32: commands.i32.slice(0, commands.count * CMD_I32), f32: commands.f32.slice(0, commands.count * CMD_F32),
-                vertices: ctx.vertArena.data.slice(0, ctx.vertArena.used), changed: [...ctx.textures.values()], removed: [],
-                indices: commands.indices.slice(0, commands.indexUsed), indexRanges: commands.indexRanges.slice(0, commands.count * 2),
-                cubeDirections: ctx.vertArena.cubeDirections ?? undefined, cubeQ: ctx.vertArena.cubeQ ?? undefined,
-                deferredGeometry, deferredMode: gpuVbo, gpuVbo,
-            });
-            if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== 2) throw Error('Missing draw commands');
-            if (gpuVbo && reply.value.gpuVboReply?.draws !== 1) throw Error('GPU VBO draw did not reach WebGPU');
-            const reading = await replayOpenGLPacket(backend, null, slot, { type: 'read', x: 0, y: 0, width, height });
-            return reading.value;
+            let pixels;
+            for (let frame = 0; frame < (residentGpuSource ? 2 : 1); frame++) {
+                drawFrame(frame === 0);
+                const commands = ctx.commands;
+                const deferredGeometry = gpuVbo ? takeDeferredVboFrame(ctx) : undefined;
+                if (gpuVbo && deferredGeometry?.drawCount !== 1) throw Error('GPU fixture did not defer its VBO');
+                const reply = await replayOpenGLPacket(backend, null, slot, {
+                    type: 'frame', width, height, present: true, audit: true, count: commands.count,
+                    i32: commands.i32.slice(0, commands.count * CMD_I32), f32: commands.f32.slice(0, commands.count * CMD_F32),
+                    vertices: ctx.vertArena.data.slice(0, ctx.vertArena.used), changed: [...ctx.textures.values()], removed: [],
+                    indices: commands.indices.slice(0, commands.indexUsed), indexRanges: commands.indexRanges.slice(0, commands.count * 2),
+                    cubeDirections: ctx.vertArena.cubeDirections ?? undefined, cubeQ: ctx.vertArena.cubeQ ?? undefined,
+                    deferredGeometry, deferredMode: gpuVbo, gpuVbo, residentGpuSource,
+                });
+                if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== 2) throw Error('Missing draw commands');
+                if (gpuVbo && reply.value.gpuVboReply?.draws !== 1) throw Error('GPU VBO draw did not reach WebGPU');
+                const reading = await replayOpenGLPacket(backend, null, slot, { type: 'read', x: 0, y: 0, width, height });
+                if (residentGpuSource && reply.value.gpuVboReply.sourceBytes !== (frame === 0 ? 48 : 0)) {
+                    throw Error(`Unexpected GPU source upload in frame ${frame}`);
+                }
+                if (gpuVbo) {
+                    const receipt = reply.value.deferredReply;
+                    acknowledgeDeferredVboFrame(ctx, receipt.buffer, receipt.frameId, receipt.completedDraws, receipt.errors);
+                }
+                pixels = reading.value;
+            }
+            return pixels;
         } finally {
             await replayOpenGLPacket(backend, null, slot, { type: 'drop' });
             const error = await device.popErrorScope();
@@ -104,12 +126,13 @@ window.compareGpuVboPixels = async () => {
     for (const [q, expected] of [[2,[255,0,0,255]], [1,[0,255,0,255]]]) {
         const native = await render(q * 2, q, false);
         const gpu = await render(q * 2 + 1, q, true);
+        const resident = await render(q + 5, q, true, true);
         const center = (width * (height / 2) + width / 2) * 4;
         const sample = Array.from(gpu.subarray(center, center + 4));
-        if (sample.join() !== expected.join() || native.length !== gpu.length || native.some((value, i) => value !== gpu[i])) {
+        if (sample.join() !== expected.join() || native.length !== gpu.length || native.length !== resident.length || native.some((value, i) => value !== gpu[i] || value !== resident[i])) {
             throw Error(JSON.stringify({ q, native: Array.from(native.subarray(center, center + 4)), sample, expected }));
         }
-        results.push({ q, sample, fullFramePixels: native.length / 4 });
+        results.push({ q, sample, fullFramePixels: native.length / 4, residentSourceBytes: [48, 0] });
     }
     device.destroy();
     return results;

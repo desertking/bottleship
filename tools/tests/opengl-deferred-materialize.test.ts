@@ -7,6 +7,7 @@ import { createOpenGLContext, GLCommandStream, CMD_I32, CI_FLAGS, CI_VERT_OFFSET
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createContextBufferExports, peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
 import { acknowledgeDeferredVboFrame, getDeferredVboGeometryStats, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry";
+import { GL_VBO_GPU_DRAW_WORDS, OpenGLVboGpuFrameBuilder } from "../../src/worker/modules/opengl32/deferred-vbo-gpu-frame";
 import { DeferredVboReplaySession } from "../../src/worker/modules/opengl32/deferred-vbo-replay";
 
 function render(deferred: boolean, defaultCubeCoordinate = false) {
@@ -71,6 +72,46 @@ test("GPU preparation preserves CPU clip positions and keeps fallback draws in t
         expect(words(clip.subarray(vertex * 4, vertex * 4 + 4))).toEqual(expectClip);
         expect(words(clip.subarray((vertex + 64) * 4, (vertex + 64) * 4 + 4))).toEqual(expectClip);
     }
+});
+
+test("resident GPU sources reuse only submitted versions and preserve earlier draws after mutations", () => {
+    const ctx = render(false, true);
+    const bindings = peekBufferBindings(ctx)!;
+    const object = bindings.getAttributeBinding(0)!;
+    const builder = new OpenGLVboGpuFrameBuilder(true);
+    const byteCount = object.data.byteLength;
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const first = builder.frame()!;
+    expect(first.sourceWriteOffset).toBe(0);
+    expect(first.source.byteLength).toBe(byteCount);
+
+    builder.reset();
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    expect(builder.frame()!.source.byteLength).toBe(byteCount);
+    builder.commitSourceWrites();
+    builder.reset();
+
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    expect(builder.frame()!.source.byteLength).toBe(0);
+    const updated = object.data.slice();
+    new Float32Array(updated.buffer)[0] = 0.25;
+    bindings.namespace.checkAndApplyData(object, byteCount, object.usage, updated);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const mixed = builder.frame()!;
+    expect(mixed.sourceWriteOffset).toBe(byteCount);
+    expect(mixed.source.byteLength).toBe(byteCount);
+    expect(mixed.draws[0]).toBe(0);
+    expect(mixed.draws[GL_VBO_GPU_DRAW_WORDS]).toBe(byteCount / 4);
+    expect(mixed.clip[0]).toBe(0);
+    expect(mixed.clip[64 * 4]).toBe(0.25);
+
+    builder.commitSourceWrites();
+    builder.reset();
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const resident = builder.frame()!;
+    expect(resident.source.byteLength).toBe(0);
+    expect(resident.draws[0]).toBe(byteCount / 4);
+    expect(resident.clip[0]).toBe(0.25);
 });
 
 test("real array API skips Main prep and mixed Worker output matches native with Q and dedup", () => {

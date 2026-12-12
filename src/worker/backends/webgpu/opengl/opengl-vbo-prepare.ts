@@ -23,10 +23,14 @@ export class OpenGLVboPrepare {
     }
 
     encode(encoder: GPUCommandEncoder, frame: OpenGLVboGpuFrame): { vertices: GPUBuffer; directions: GPUBuffer } {
-        const inputs = [frame.source, frame.clip, frame.draws, frame.groups];
+        const source = this.ensureBuffer(0, frame.sourceCapacity || frame.source.byteLength, GPUBufferUsage.COPY_DST);
+        if (frame.source.byteLength > 0) {
+            this.device.queue.writeBuffer(source, frame.sourceWriteOffset, frame.source.buffer, frame.source.byteOffset, frame.source.byteLength);
+        }
+        const inputs = [frame.clip, frame.draws, frame.groups];
         for (let slot = 0; slot < inputs.length; slot++) {
             const data = inputs[slot];
-            const buffer = this.ensureBuffer(slot, data.byteLength, GPUBufferUsage.COPY_DST);
+            const buffer = this.ensureBuffer(slot + 1, data.byteLength, GPUBufferUsage.COPY_DST);
             this.device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, data.byteLength);
         }
         const vertices = this.ensureBuffer(4, frame.vertexCount * VERT_FLOATS * 4, GPUBufferUsage.VERTEX);

@@ -12,7 +12,7 @@ export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
         recycleVertexStorage?: boolean;
-        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array; gpuVbo?: boolean;
+        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array; gpuVbo?: boolean; residentGpuSource?: boolean;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -77,7 +77,7 @@ export async function replayOpenGLPacket(
         const session = renderer.deferred ??= new DeferredVboReplaySession();
         const gpuEnabled = packet.gpuVbo === true && !!packet.deferredGeometry && await executor.enableGpuVboPreparation();
         const result = session.materializeFrame(commands, packet.deferredGeometry ?? null,
-            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ, gpuEnabled);
+            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ, gpuEnabled, packet.residentGpuSource === true);
         if (result.errors) throw new Error(`OpenGL deferred geometry: ${result.errors} invalid events`);
         vertices = result.vertArena;
         directions = result.cubeDirections ?? undefined;
@@ -90,8 +90,11 @@ export async function replayOpenGLPacket(
         usedVertices: vertices.length, textures, gpuVbo }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, deferredReply, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
-    if (gpuVbo) value.gpuVboReply = { draws: executor.getRenderedGpuVboDraws() - gpuDrawsBefore,
-        vertices: gpuVbo.vertexCount, sourceBytes: gpuVbo.source.byteLength };
+    if (gpuVbo) {
+        const draws = executor.getRenderedGpuVboDraws() - gpuDrawsBefore;
+        if (submitted && draws > 0) renderer.deferred?.commitGpuSourceWrites();
+        value.gpuVboReply = { draws, vertices: gpuVbo.vertexCount, sourceBytes: gpuVbo.source.byteLength };
+    }
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
     if (deferredReply?.buffer) transfer.push(deferredReply.buffer);
     if (packet.recycleVertexStorage && packet.vertices.buffer instanceof ArrayBuffer) {

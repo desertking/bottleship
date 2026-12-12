@@ -1,14 +1,18 @@
 import type { GLBufferBindings, GLBufferObject } from "./buffer-objects";
+import { PERSISTENT_VBO_MAX_OBJECTS } from "./deferred-vbo-frame";
 import { GL_FLOAT, GL_FOG, GL_LIGHTING, GL_OBJECT_LINEAR, GL_UNSIGNED_BYTE } from "./constants";
 import { DF_PROJECTIVE0, DF_PROJECTIVE1, mat4Multiply, textureStackForUnit, type GLArrayPointer, type OpenGLContext } from "./context";
 
 const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
+export const RESIDENT_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_VERTICES = 512 * 1024;
 const MAX_GROUPS = 8192;
 export const GL_VBO_GPU_DRAW_WORDS = 56;
 
 export interface OpenGLVboGpuFrame {
     source: Uint8Array<ArrayBuffer>;
+    sourceWriteOffset: number;
+    sourceCapacity: number;
     clip: Float32Array<ArrayBuffer>;
     draws: Uint32Array<ArrayBuffer>;
     groups: Uint32Array<ArrayBuffer>;
@@ -27,7 +31,9 @@ export class OpenGLVboGpuFrameBuilder {
     private readonly versions = new Map<number, SourceVersion>();
     private readonly mvp = new Float32Array(16);
     private source = new Uint8Array(0);
-    private sourceFloats = new Float32Array(this.source.buffer);
+    private readonly floatViews = new WeakMap<Uint8Array, Float32Array>();
+    private sourceWriteOffset = 0;
+    private sourceCommitted = false;
     private sourceUsed = 0;
     private clip = new Float32Array(0);
     private drawWords = new Uint32Array(0);
@@ -37,9 +43,25 @@ export class OpenGLVboGpuFrameBuilder {
     private groups = 0;
     private vertices = 0;
 
+    constructor(readonly resident: boolean) {}
+
     reset(): void {
-        this.versions.clear();
+        const nextOffset = this.sourceWriteOffset + this.sourceUsed;
+        // Reuse only bytes queued for upload in the last encoded frame. The next frame
+        // still has a full frame's capacity, even if it writes all sources anew.
+        if (this.resident && this.sourceCommitted && nextOffset <= RESIDENT_SOURCE_BYTES - MAX_SOURCE_BYTES
+            && this.versions.size <= PERSISTENT_VBO_MAX_OBJECTS) {
+            this.sourceWriteOffset = nextOffset;
+        } else {
+            this.sourceWriteOffset = 0;
+            this.versions.clear();
+        }
+        this.sourceCommitted = false;
         this.sourceUsed = this.draws = this.groups = this.vertices = 0;
+    }
+
+    commitSourceWrites(): void {
+        this.sourceCommitted = true;
     }
 
     private store(object: GLBufferObject): number {
@@ -52,13 +74,13 @@ export class OpenGLVboGpuFrameBuilder {
             const next = new Uint8Array(Math.min(MAX_SOURCE_BYTES, Math.max(4096, end, this.source.length * 2)));
             next.set(this.source.subarray(0, offset));
             this.source = next;
-            this.sourceFloats = new Float32Array(next.buffer);
         }
         this.source.set(object.data, offset);
         this.source.fill(0, offset + object.data.byteLength, end);
         this.sourceUsed = end;
-        this.versions.set(object.serial, { epoch: object.contentEpoch, offset });
-        return offset;
+        const gpuOffset = this.sourceWriteOffset + offset;
+        this.versions.set(object.serial, { epoch: object.contentEpoch, offset: gpuOffset });
+        return gpuOffset;
     }
 
     tryAdd(ctx: OpenGLContext, bindings: GLBufferBindings, count: number): { first: number; flags: number } | null {
@@ -99,7 +121,8 @@ export class OpenGLVboGpuFrameBuilder {
             this.drawFloats = new Float32Array(next.buffer);
         }
         const base = this.draws * GL_VBO_GPU_DRAW_WORDS;
-        if (!this.setSource(base, position, bindings.getAttributeBinding(0))
+        const positionObject = bindings.getAttributeBinding(0);
+        if (!positionObject || !this.setSource(base, position, positionObject)
             || !this.setSource(base + 4, color, bindings.getAttributeBinding(1))
             || !this.setSource(base + 8, tex0, bindings.getAttributeBinding(3))
             || !this.setSource(base + 12, tex1, bindings.getAttributeBinding(4))) return null;
@@ -131,8 +154,13 @@ export class OpenGLVboGpuFrameBuilder {
         const mv = ctx.modelviewStack, projection = ctx.projectionStack;
         mat4Multiply(this.mvp, projection.stack[projection.top], mv.stack[mv.top]);
         const m = this.mvp;
-        const raw = this.sourceFloats;
-        let cursor = this.drawWords[base];
+        const positionData = positionObject.data;
+        let raw = this.floatViews.get(positionData);
+        if (!raw) {
+            raw = new Float32Array(positionData.buffer, positionData.byteOffset, Math.floor(positionData.byteLength / 4));
+            this.floatViews.set(positionData, raw);
+        }
+        let cursor = position.pointer / 4;
         const stride = this.drawWords[base + 1];
         for (let vertex = first; vertex < end; vertex++, cursor += stride) {
             const x = raw[cursor], y = raw[cursor + 1], z = raw[cursor + 2], w = position.size === 4 ? raw[cursor + 3] : 1;
@@ -158,7 +186,7 @@ export class OpenGLVboGpuFrameBuilder {
             return true;
         }
         const stride = attribute.stride || attribute.size * (attribute.type === GL_FLOAT ? 4 : 1);
-        if (!object || (stride & 3) !== 0 || (attribute.pointer & 3) !== 0) return false;
+        if (!object || ((stride | attribute.pointer | object.data.byteOffset) & 3) !== 0) return false;
         const offset = this.store(object);
         if (offset < 0) return false;
         this.drawWords[base] = (offset + attribute.pointer) / 4;
@@ -170,7 +198,9 @@ export class OpenGLVboGpuFrameBuilder {
     frame(): OpenGLVboGpuFrame | undefined {
         if (this.draws === 0) return undefined;
         return {
-            source: this.source.subarray(0, this.sourceUsed), clip: this.clip.subarray(0, this.vertices * 4),
+            source: this.source.subarray(0, this.sourceUsed), sourceWriteOffset: this.sourceWriteOffset,
+            sourceCapacity: this.resident ? RESIDENT_SOURCE_BYTES : 0,
+            clip: this.clip.subarray(0, this.vertices * 4),
             draws: this.drawWords.subarray(0, this.draws * GL_VBO_GPU_DRAW_WORDS), groups: this.groupWords.subarray(0, this.groups * 2),
             vertexCount: this.vertices,
         };

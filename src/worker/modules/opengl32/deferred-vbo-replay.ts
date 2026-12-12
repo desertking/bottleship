@@ -357,6 +357,10 @@ export class DeferredVboReplaySession {
         return true;
     }
 
+    commitGpuSourceWrites(): void {
+        this.gpuBuilder?.commitSourceWrites();
+    }
+
     materializeFrame(
         commands: GLCommandStream,
         transfer: PersistentVboFrameTransfer | null,
@@ -366,9 +370,13 @@ export class DeferredVboReplaySession {
         nativeIndexRanges: Int32Array | undefined,
         nativeCubeQ?: Float32Array,
         gpuPreparation = false,
+        residentGpuSource = false,
     ): DeferredMaterializeResult {
         const view = transfer ? createPersistentVboFrameView(transfer) : null;
-        const gpuBuilder = gpuPreparation ? (this.gpuBuilder ??= new OpenGLVboGpuFrameBuilder()) : undefined;
+        if (gpuPreparation && this.gpuBuilder?.resident !== residentGpuSource) {
+            this.gpuBuilder = new OpenGLVboGpuFrameBuilder(residentGpuSource);
+        }
+        const gpuBuilder = gpuPreparation ? this.gpuBuilder : undefined;
         gpuBuilder?.reset();
         this.ctx.vertArena.reset();
         this.ctx.commands = commands;
