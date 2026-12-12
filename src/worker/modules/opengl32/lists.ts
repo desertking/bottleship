@@ -12,6 +12,7 @@ import { compileListMesh, drawListMesh, type ListMesh } from "./list-mesh";
 import { savestatesEnabled } from "../../savestate/participant";
 import { applyLoadMatrixfBits } from "./matrix";
 import { applyTexGenPlaneBits } from "./state";
+import { INTERNAL_LIST_BARRIER, resetListRecordingState } from "./array-list-recording";
 
 const RECORDED_CALL_LISTS = "glCallListsRecorded";
 export const RECORDED_LOAD_MATRIXF = "glLoadMatrixfRecorded";
@@ -170,6 +171,8 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
                 applyLoadMatrixfBits(ctx, cmd.args);
             } else if (cmd.fn === RECORDED_TEX_GENFV) {
                 applyTexGenPlaneBits(ctx, cmd.args[0], cmd.args[1], cmd.args, 2);
+            } else if (cmd.fn === INTERNAL_LIST_BARRIER) {
+                // No-op barrier forcing raw replay for snapshotted VBO/array draws.
             } else {
                 const fn = table[cmd.fn];
                 if (typeof fn === "function") fn(sysCtx, mem, cmd.args);
@@ -226,6 +229,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.compilingList = list;
         ctx.compilingListMode = mode;
         ctx.compilingCommands = [];
+        resetListRecordingState(ctx);
         return 0;
     };
 
@@ -246,6 +250,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         plans = new WeakMap();
         ctx.compilingList = null;
         ctx.compilingCommands = [];
+        resetListRecordingState(ctx);
         return 0;
     };
 

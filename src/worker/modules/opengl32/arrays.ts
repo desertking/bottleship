@@ -1,3 +1,4 @@
+import { recordDenseBufferCensus } from "./buffer-census";
 import { setImmediateCubeDirection } from "./cube-coordinates";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext, VERT_FLOATS, DF_ELEMENTS_INDEXED } from "./context";
@@ -14,8 +15,11 @@ import {
 } from "./client-arrays";
 import {
     BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
-    bufferViews, captureArrayBuffer, getElementBuffer, recordBufferDrawStats,
+    captureArrayBuffer, isBufferFeatureActive, recordBufferDrawStats,
 } from "./buffer-context";
+import {
+    ArrayImmediateHandlers, decodeElementIndices, executeVboArrayElement, indexElemSize,
+} from "./array-list-recording";
 import {
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_POLYGON, GL_QUADS, GL_QUAD_STRIP,
@@ -25,15 +29,6 @@ import {
     GL_T2F_V3F, GL_T4F_V4F, GL_T2F_C4UB_V3F, GL_T2F_C3F_V3F, GL_T2F_N3F_V3F,
     GL_T2F_C4F_N3F_V3F, GL_T4F_C4F_N3F_V4F,
 } from "./constants";
-
-function indexElemSize(type: number): number {
-    switch (type) {
-        case GL_UNSIGNED_BYTE: return 1;
-        case GL_UNSIGNED_SHORT: return 2;
-        case GL_UNSIGNED_INT: return 4;
-        default: return 0;
-    }
-}
 
 /**
  * Vertices a mode consumes straight through, or -1 when it needs primitive assembly.
@@ -83,44 +78,16 @@ const INTERLEAVED_FORMATS: Record<number, InterleavedFormat> = {
     [GL_T4F_C4F_N3F_V4F]: { st: 4, sc: 4, colorType: GL_FLOAT,         hasNormal: true,  sv: 4, pc: 16, pn: 32, pv: 44, stride: 60 },
 };
 
-export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+export function createArrayExports(
+    ctx: OpenGLContext,
+    getImmediateHandlers?: () => ArrayImmediateHandlers,
+): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const selectListArray = createArraySelectionCache();
 
     // Separate from decodeIndices/sequentialIndices: gathering must not overwrite
     // the source indices before their normalized stream has been published.
     let denseIndices = new Uint32Array(0);
-
-    function decodeDrawElementsIndices(
-        count: number,
-        type: number,
-        indicesPtr: number,
-    ): { idx: Uint32Array | null; clientIndexBytes: number } {
-        const elemBuf = getElementBuffer(ctx);
-        if (elemBuf !== null) {
-            if (elemBuf.mapped) {
-                ctx.error = GL_INVALID_OPERATION;
-                return { idx: null, clientIndexBytes: 0 };
-            }
-            const es = indexElemSize(type);
-            if (es === 0) {
-                ctx.error = GL_INVALID_ENUM;
-                return { idx: null, clientIndexBytes: 0 };
-            }
-            if (indicesPtr + count * es > elemBuf.size) {
-                ctx.error = GL_INVALID_OPERATION;
-                return { idx: null, clientIndexBytes: 0 };
-            }
-            return { idx: decodeIndices(bufferViews(elemBuf), indicesPtr, type, count), clientIndexBytes: 0 };
-        }
-        if (!indicesPtr) return { idx: null, clientIndexBytes: 0 };
-        const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
-        if (!idx) {
-            ctx.error = GL_INVALID_ENUM;
-            return { idx: null, clientIndexBytes: 0 };
-        }
-        return { idx, clientIndexBytes: count * indexElemSize(type) };
-    }
 
     // idx must come from the index scratch so that [min,max] describes it.
     function draw(mode: number, idx: Uint32Array, count: number, args: number[], elements = false, clientIndexBytes = 0): void {
@@ -148,6 +115,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
             !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0 &&
             denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75) {
+            recordDenseBufferCensus(ctx, min, denseCount, indexCount);
             if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
             const base = arenaReserve(ctx, denseCount);
@@ -242,7 +210,11 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glArrayElement'] = (_c, _m, args): number => {
+    exports['glArrayElement'] = (sysCtx, mem, args): number => {
+        if (isBufferFeatureActive(ctx) && getImmediateHandlers) {
+            executeVboArrayElement(ctx, args[0] | 0, getImmediateHandlers(), sysCtx, mem);
+            return 0;
+        }
         const idx = sequentialIndices(args[0] | 0, 1);
         if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
             ctx.error = GL_INVALID_OPERATION;
@@ -275,7 +247,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const type = args[2] >>> 0;
         const indicesPtr = args[3] >>> 0;
         if (count <= 0) return 0;
-        const { idx, clientIndexBytes } = decodeDrawElementsIndices(count, type, indicesPtr);
+        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr);
         if (!idx) return 0;
         draw(mode, idx, count, args, true, clientIndexBytes);
         return 0;
@@ -296,7 +268,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const indicesPtr = args[5] >>> 0;
         if (end < start) { ctx.error = GL_INVALID_VALUE; return 0; }
         if (count <= 0) return 0;
-        const { idx, clientIndexBytes } = decodeDrawElementsIndices(count, type, indicesPtr);
+        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr);
         if (!idx) return 0;
         draw(mode, idx, count, args, true, clientIndexBytes);
         return 0;

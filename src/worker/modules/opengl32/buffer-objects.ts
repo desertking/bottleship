@@ -96,7 +96,10 @@ export interface GLBufferCounters {
   subUpdates: number;
   maps: number;
   unmaps: number;
-  bytesUploaded: number;
+  bytesUploaded: number; // allocated store bytes, including NULL-source BufferData
+  bytesSourceCopied: number;
+  nullDataUploads: number;
+  bytesMapWritten: number;
   bytesSubUpdated: number;
   contentEpochs: number;
   reclaims: number;
@@ -138,6 +141,9 @@ export class GLBufferNamespace {
     maps: 0,
     unmaps: 0,
     bytesUploaded: 0,
+    bytesSourceCopied: 0,
+    nullDataUploads: 0,
+    bytesMapWritten: 0,
     bytesSubUpdated: 0,
     contentEpochs: 0,
     reclaims: 0,
@@ -588,6 +594,8 @@ export function createBufferExports(
         newData.set(guestView);
       }
       ns.checkAndApplyData(obj, size, usage, newData, memory.free);
+      if (guestView) ns.counters.bytesSourceCopied += size;
+      else ns.counters.nullDataUploads++;
       return 0;
     });
 
@@ -693,6 +701,7 @@ export function createBufferExports(
         if (obj.mapLength > 0 && obj.mapPointer !== 0) {
           const guestView = memory.view(obj.mapPointer, obj.mapLength);
           obj.data.set(guestView);
+          ns.counters.bytesMapWritten += obj.mapLength;
         }
         obj.contentEpoch++;
         ns.counters.contentEpochs++;
