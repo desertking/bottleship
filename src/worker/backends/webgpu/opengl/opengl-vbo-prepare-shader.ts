@@ -7,6 +7,8 @@ struct Draw {
     range: vec4<u32>,
     currentColor: vec4<f32>,
     planes: array<vec4<f32>, 8>,
+    currentNormal: vec4<f32>,
+    currentTexCoord: array<vec4<f32>, 2>,
 }
 
 @group(0) @binding(0) var<storage, read> source: array<u32>;
@@ -29,7 +31,8 @@ fn readColor(arraySource: vec4<u32>, vertex: u32, current: vec4<f32>) -> vec4<f3
     return unpack4x8unorm(source[arraySource.x + vertex * arraySource.y]);
 }
 
-fn readTexCoord(arraySource: vec4<u32>, vertex: u32) -> vec4<f32> {
+fn readTexCoord(arraySource: vec4<u32>, vertex: u32, current: vec4<f32>) -> vec4<f32> {
+    if arraySource.z == 0u { return current; }
     var coordinate = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if arraySource.z > 0u {
         let address = arraySource.x + vertex * arraySource.y;
@@ -53,7 +56,7 @@ fn texGen(coordinate: vec4<f32>, position: vec4<f32>, draw: u32, unit: u32, bits
 
 fn direction(coordinate: vec4<f32>, bits: u32) -> f32 {
     if (bits & 2u) != 0u { return coordinate.z; }
-    if (bits & 33u) == 33u { return coordinate.w; }
+    if (bits & 64u) != 0u { return coordinate.w; }
     return 0.0;
 }
 
@@ -68,8 +71,8 @@ fn prepare(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocatio
     let base = outputVertex * 18u;
     let position = readPosition(draws[draw].position, local);
     let color = readColor(draws[draw].color, local, draws[draw].currentColor);
-    let t0 = texGen(readTexCoord(draws[draw].tex0, local), position, draw, 0u, range.z);
-    let t1 = texGen(readTexCoord(draws[draw].tex1, local), position, draw, 1u, range.w);
+    let t0 = texGen(readTexCoord(draws[draw].tex0, local, draws[draw].currentTexCoord[0]), position, draw, 0u, range.z);
+    let t1 = texGen(readTexCoord(draws[draw].tex1, local, draws[draw].currentTexCoord[1]), position, draw, 1u, range.w);
     let clip = clipPositions[outputVertex];
     vertices[base] = clip.x;
     vertices[base + 1u] = clip.y;
@@ -79,9 +82,10 @@ fn prepare(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocatio
     vertices[base + 5u] = color.g;
     vertices[base + 6u] = color.b;
     vertices[base + 7u] = color.a;
-    vertices[base + 8u] = 0.0;
-    vertices[base + 9u] = 0.0;
-    vertices[base + 10u] = 1.0;
+    let normal = draws[draw].currentNormal;
+    vertices[base + 8u] = normal.x;
+    vertices[base + 9u] = normal.y;
+    vertices[base + 10u] = normal.z;
     vertices[base + 11u] = t0.x;
     vertices[base + 12u] = t0.y;
     vertices[base + 13u] = t1.x;

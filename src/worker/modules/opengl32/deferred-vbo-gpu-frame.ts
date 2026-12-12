@@ -1,3 +1,4 @@
+import { needsTextureSideband } from "./cube-coordinates";
 import type { GLBufferBindings, GLBufferObject } from "./buffer-objects";
 import { PERSISTENT_VBO_MAX_OBJECTS } from "./deferred-vbo-frame";
 import { GL_FLOAT, GL_FOG, GL_LIGHTING, GL_OBJECT_LINEAR, GL_UNSIGNED_BYTE } from "./constants";
@@ -7,7 +8,7 @@ const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 export const RESIDENT_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_VERTICES = 512 * 1024;
 const MAX_GROUPS = 8192;
-export const GL_VBO_GPU_DRAW_WORDS = 56;
+export const GL_VBO_GPU_DRAW_WORDS = 68;
 
 export interface OpenGLVboGpuFrame {
     source: Uint8Array<ArrayBuffer>;
@@ -88,7 +89,6 @@ export class OpenGLVboGpuFrameBuilder {
         const end = first + count;
         const lastGroup = this.groups + Math.ceil(count / 64);
         if (end > MAX_VERTICES || lastGroup > MAX_GROUPS || ctx.normalArray.enabled
-            || ctx.currentNormal[0] !== 0 || ctx.currentNormal[1] !== 0 || ctx.currentNormal[2] !== 1
             || ctx.enableFlags.has(GL_FOG) || ctx.enableFlags.has(GL_LIGHTING)) return null;
 
         const position = ctx.vertexArray;
@@ -98,19 +98,23 @@ export class OpenGLVboGpuFrameBuilder {
         if (!position.enabled || position.type !== GL_FLOAT || (position.size !== 3 && position.size !== 4)
             || (color.enabled && (color.type !== GL_UNSIGNED_BYTE || color.size !== 4))) return null;
 
+        const sideband = needsTextureSideband(ctx);
         let flags = 0;
+        let projectiveMask = 0;
         for (let index = 0; index < 2; index++) {
             const array = ctx.texCoordArrays[index];
             const unit = ctx.textureUnits[index];
-            const current = ctx.currentTexCoord[index];
-            if (array.enabled && (array.type !== GL_FLOAT || (array.size !== 2 && array.size !== 3))) return null;
-            if (!array.enabled && (current[0] !== 0 || current[1] !== 0 || current[2] !== 0 || current[3] !== 1)) return null;
+            if (array.enabled && (array.type !== GL_FLOAT || array.size < 2 || array.size > 4)) return null;
             const matrix = textureStackForUnit(ctx, index);
             if (unit.enabledCube && !identity(matrix.stack[matrix.top])) return null;
             for (let lane = 0; lane < 4; lane++) {
                 if ((unit.texGenMask & (1 << lane)) && unit.texGen[lane].mode !== GL_OBJECT_LINEAR) return null;
             }
-            if (unit.enabled2d && !unit.enabledCube && (unit.texGenMask & 8)) flags |= index ? DF_PROJECTIVE1 : DF_PROJECTIVE0;
+            const arrayQ = array.enabled ? array.size === 4 : ctx.currentTexCoord[index][3] !== 1;
+            if (unit.enabled2d && !unit.enabledCube && ((unit.texGenMask & 8) || arrayQ)) {
+                projectiveMask |= 1 << index;
+                flags |= index ? DF_PROJECTIVE1 : DF_PROJECTIVE0;
+            }
         }
 
         const wordsNeeded = (this.draws + 1) * GL_VBO_GPU_DRAW_WORDS;
@@ -141,9 +145,19 @@ export class OpenGLVboGpuFrameBuilder {
         this.drawWords[base + 16] = first;
         this.drawWords[base + 17] = count;
         this.drawFloats.set(ctx.currentColor, base + 20);
+        this.drawFloats.set(ctx.currentNormal, base + 56);
         for (let index = 0; index < 2; index++) {
             const unit = ctx.textureUnits[index];
-            this.drawWords[base + 18 + index] = (unit.enabled2d ? 1 : 0) | (unit.enabledCube ? 2 : 0) | (unit.texGenMask << 2);
+            const active = unit.enabled2d || unit.enabledCube;
+            this.drawWords[base + 18 + index] = (unit.enabled2d ? 1 : 0) | (unit.enabledCube ? 2 : 0)
+                | (unit.texGenMask << 2) | (projectiveMask & (1 << index) ? 64 : 0);
+            const currentBase = base + 60 + index * 4;
+            if (sideband && active) {
+                this.drawFloats.set(ctx.currentTexCoord[index], currentBase);
+            } else {
+                this.drawFloats.fill(0, currentBase, currentBase + 3);
+                this.drawFloats[currentBase + 3] = 1;
+            }
             for (let lane = 0; lane < 4; lane++) {
                 this.drawFloats.set(unit.texGen[lane].objectPlane, base + 24 + index * 16 + lane * 4);
             }

@@ -23,7 +23,7 @@ window.compareGpuVboPixels = async () => {
     };
     globalThis.__openglVboEnabled = true;
 
-    async function render(slot, q, gpuVbo, residentGpuSource = false) {
+    async function render(slot, q, gpuVbo, residentGpuSource = false, generated = true) {
         const memory = new Uint8Array(65536);
         const floats = new Float32Array(memory.buffer);
         const floatWord = (value) => {
@@ -75,9 +75,14 @@ window.compareGpuVboPixels = async () => {
             call('glTexParameteri', GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
             memory.set([255,0,0,255, 0,255,0,255], 4096);
             call('glTexImage2D', GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, 2, 1, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, 4096);
-            plane(GL.GL_S, .75);
-            plane(GL.GL_T, .5);
-            plane(GL.GL_Q, q);
+            if (generated) {
+                plane(GL.GL_S, .75);
+                plane(GL.GL_T, .5);
+                plane(GL.GL_Q, q);
+            } else {
+                call('glTexCoord4f', ...[.75, .5, 0, q].map(floatWord));
+                call('glNormal3f', ...[.5, .5, 0].map(floatWord));
+            }
             glBuffers.glBindBuffer(null, memory, [0x8892, 1]);
             if (first) glBuffers.glBufferData(null, memory, [0x8892, 48, 1024, 0x88e4]);
             call('glVertexPointer', 3, GL.GL_FLOAT, 0, 0);
@@ -123,16 +128,21 @@ window.compareGpuVboPixels = async () => {
 
     function globals(deferred) { globalThis.__openglDeferredVboGeometry = deferred; }
     const results = [];
-    for (const [q, expected] of [[2,[255,0,0,255]], [1,[0,255,0,255]]]) {
-        const native = await render(q * 2, q, false);
-        const gpu = await render(q * 2 + 1, q, true);
-        const resident = await render(q + 5, q, true, true);
+    const cases = [
+        { q: 2, expected: [255, 0, 0, 255], generated: true },
+        { q: 1, expected: [0, 255, 0, 255], generated: true },
+        { q: 2, expected: [255, 0, 0, 255], generated: false },
+    ];
+    for (const [index, { q, expected, generated }] of cases.entries()) {
+        const native = await render(index * 3, q, false, false, generated);
+        const gpu = await render(index * 3 + 1, q, true, false, generated);
+        const resident = await render(index * 3 + 2, q, true, true, generated);
         const center = (width * (height / 2) + width / 2) * 4;
         const sample = Array.from(gpu.subarray(center, center + 4));
         if (sample.join() !== expected.join() || native.length !== gpu.length || native.length !== resident.length || native.some((value, i) => value !== gpu[i] || value !== resident[i])) {
             throw Error(JSON.stringify({ q, native: Array.from(native.subarray(center, center + 4)), sample, expected }));
         }
-        results.push({ q, sample, fullFramePixels: native.length / 4, residentSourceBytes: [48, 0] });
+        results.push({ q, generated, sample, fullFramePixels: native.length / 4, residentSourceBytes: [48, 0] });
     }
     device.destroy();
     return results;
