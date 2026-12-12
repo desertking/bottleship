@@ -1,4 +1,5 @@
 import { configureDeferredGeometryContext, disposeDeferredVboGeometry, getDeferredVboGeometryStats } from "./deferred-vbo-geometry";
+import { getSimdIndexWords } from "./client-arrays";
 import { readThirdTextureStats } from "./third-texture";
 import { registerFastPathGLFunctions } from "./fast-draw";
 import { IModule } from "../../core/module";
@@ -310,8 +311,8 @@ export class OpenGL32 implements IModule {
         return getBufferDiagnostics(this.context, this.wgl.contexts.size);
     }
 
-    getDeferredGeometryStats(): ReturnType<typeof getDeferredVboGeometryStats> | null {
-        return this.context ? getDeferredVboGeometryStats(this.context) : null;
+    getDeferredGeometryStats(): (ReturnType<typeof getDeferredVboGeometryStats> & { simdIndexWords: number }) | null {
+        return this.context ? { ...getDeferredVboGeometryStats(this.context), simdIndexWords: getSimdIndexWords() } : null;
     }
 
     getThirdTextureStats() {

@@ -5,7 +5,7 @@ import {
     bufferViews, getElementBuffer, hasArraySource,
 } from "./buffer-context";
 import {
-    decodeIndices, ensureGatherScratch, gatherTexCoordRQ, gatherVertices, guestViews,
+    decodeDrawIndicesSimd, decodeIndices, ensureGatherScratch, gatherTexCoordRQ, gatherVertices, guestViews,
     lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
 import {
@@ -74,6 +74,7 @@ export function decodeElementIndices(
     count: number,
     type: number,
     indicesPtr: number,
+    allowBorrow = false,
 ): { idx: Uint32Array | null; clientIndexBytes: number } {
     const elemBuf = getElementBuffer(ctx);
     if (elemBuf !== null) {
@@ -93,7 +94,10 @@ export function decodeElementIndices(
         return { idx: decodeIndices(bufferViews(elemBuf), indicesPtr, type, count), clientIndexBytes: 0 };
     }
     if (!indicesPtr) return { idx: null, clientIndexBytes: 0 };
-    const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
+    const views = guestViews(ctx);
+    const direct = allowBorrow && (globalThis as { __openglSimdDrawIndexRange?: boolean }).__openglSimdDrawIndexRange === true
+        ? decodeDrawIndicesSimd(ctx.process.v86?.cpu?.wasm_memory, views, indicesPtr, type, count) : null;
+    const idx = direct ?? decodeIndices(views, indicesPtr, type, count);
     if (!idx) {
         ctx.error = GL_INVALID_ENUM;
         return { idx: null, clientIndexBytes: 0 };
