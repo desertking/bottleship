@@ -371,10 +371,11 @@ export class DeferredVboReplaySession {
         nativeCubeQ?: Float32Array,
         gpuPreparation = false,
         residentGpuSource = false,
+        reuseGpuClip = false,
     ): DeferredMaterializeResult {
         const view = transfer ? createPersistentVboFrameView(transfer) : null;
-        if (gpuPreparation && this.gpuBuilder?.resident !== residentGpuSource) {
-            this.gpuBuilder = new OpenGLVboGpuFrameBuilder(residentGpuSource);
+        if (gpuPreparation && (this.gpuBuilder?.resident !== residentGpuSource || this.gpuBuilder.reuseClip !== reuseGpuClip)) {
+            this.gpuBuilder = new OpenGLVboGpuFrameBuilder(residentGpuSource, reuseGpuClip);
         }
         const gpuBuilder = gpuPreparation ? this.gpuBuilder : undefined;
         gpuBuilder?.reset();

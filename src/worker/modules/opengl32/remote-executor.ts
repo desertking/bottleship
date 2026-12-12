@@ -42,7 +42,7 @@ export class OpenGLRemoteExecutor {
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
-    private readonly gpuVbo = { draws: 0, vertices: 0, sourceBytes: 0 };
+    private readonly gpuVbo = { draws: 0, vertices: 0, sourceBytes: 0, clipBytes: 0, reusedClipVertices: 0 };
     /** @transient(worker-owned scratch storage until the packet reply returns it) */
     private spareVertexStorage?: Float32Array<ArrayBuffer>;
 
@@ -124,6 +124,7 @@ export class OpenGLRemoteExecutor {
         const deferredGeometry = input.deferredGeometry ?? undefined;
         if (deferredGeometry) transfer.push(deferredGeometry.buffer);
         const gpuVbo = !!deferredGeometry && (globalThis as { __openglVboGpuPrep?: boolean }).__openglVboGpuPrep === true;
+        const reuseGpuClip = gpuVbo && (globalThis as { __openglVboClipReuse?: boolean }).__openglVboClipReuse === true;
         const residentGpuSource = gpuVbo && (globalThis as { __openglVboResidentSource?: boolean }).__openglVboResidentSource === true;
         if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
         const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
@@ -156,12 +157,14 @@ export class OpenGLRemoteExecutor {
         transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
-            cubeDirections, cubeQ, deferredGeometry, deferredMode, gpuVbo, residentGpuSource, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            cubeDirections, cubeQ, deferredGeometry, deferredMode, gpuVbo, residentGpuSource, reuseGpuClip, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             if (reply.gpuVboReply) {
                 this.gpuVbo.draws += reply.gpuVboReply.draws;
                 this.gpuVbo.vertices += reply.gpuVboReply.vertices;
                 this.gpuVbo.sourceBytes += reply.gpuVboReply.sourceBytes;
+                this.gpuVbo.clipBytes += reply.gpuVboReply.clipBytes;
+                this.gpuVbo.reusedClipVertices += reply.gpuVboReply.reusedClipVertices;
             }
             if (deferredMode) {
                 this.deferredInFlight--;

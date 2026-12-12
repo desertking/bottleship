@@ -1,6 +1,6 @@
 import { needsTextureSideband } from "./cube-coordinates";
 import type { GLBufferBindings, GLBufferObject } from "./buffer-objects";
-import { PERSISTENT_VBO_MAX_OBJECTS } from "./deferred-vbo-frame";
+import { PERSISTENT_VBO_MAX_OBJECTS, VBO_MAX_DRAWS } from "./deferred-vbo-frame";
 import { GL_FLOAT, GL_FOG, GL_LIGHTING, GL_OBJECT_LINEAR, GL_UNSIGNED_BYTE } from "./constants";
 import { DF_PROJECTIVE0, DF_PROJECTIVE1, mat4Multiply, textureStackForUnit, type GLArrayPointer, type OpenGLContext } from "./context";
 
@@ -18,6 +18,7 @@ export interface OpenGLVboGpuFrame {
     draws: Uint32Array<ArrayBuffer>;
     groups: Uint32Array<ArrayBuffer>;
     vertexCount: number;
+    reusedClipVertices: number;
 }
 
 function identity(matrix: Float32Array): boolean {
@@ -31,6 +32,11 @@ interface SourceVersion { epoch: number; offset: number }
 export class OpenGLVboGpuFrameBuilder {
     private readonly versions = new Map<number, SourceVersion>();
     private readonly mvp = new Float32Array(16);
+    private readonly mvpWords = new Uint32Array(this.mvp.buffer);
+    private readonly clipLookup: Map<number, number> | undefined;
+    private readonly clipMatrices: Uint32Array | undefined;
+    private clipCount = 0;
+    private reusedClipVertices = 0;
     private source = new Uint8Array(0);
     private readonly floatViews = new WeakMap<Uint8Array, Float32Array>();
     private sourceWriteOffset = 0;
@@ -44,7 +50,12 @@ export class OpenGLVboGpuFrameBuilder {
     private groups = 0;
     private vertices = 0;
 
-    constructor(readonly resident: boolean) {}
+    constructor(readonly resident: boolean, readonly reuseClip = false) {
+        if (reuseClip) {
+            this.clipLookup = new Map();
+            this.clipMatrices = new Uint32Array(16 * VBO_MAX_DRAWS);
+        }
+    }
 
     reset(): void {
         const nextOffset = this.sourceWriteOffset + this.sourceUsed;
@@ -58,6 +69,8 @@ export class OpenGLVboGpuFrameBuilder {
             this.versions.clear();
         }
         this.sourceCommitted = false;
+        this.clipLookup?.clear();
+        this.clipCount = this.reusedClipVertices = 0;
         this.sourceUsed = this.draws = this.groups = this.vertices = 0;
     }
 
@@ -131,11 +144,6 @@ export class OpenGLVboGpuFrameBuilder {
             || !this.setSource(base + 8, tex0, bindings.getAttributeBinding(3))
             || !this.setSource(base + 12, tex1, bindings.getAttributeBinding(4))) return null;
 
-        if (this.clip.length < end * 4) {
-            const next = new Float32Array(Math.min(MAX_VERTICES * 4, Math.max(end * 4, this.clip.length * 2, 1024)));
-            next.set(this.clip.subarray(0, first * 4));
-            this.clip = next;
-        }
         if (this.groupWords.length < lastGroup * 2) {
             const next = new Uint32Array(Math.min(MAX_GROUPS * 2, Math.max(lastGroup * 2, this.groupWords.length * 2, 256)));
             next.set(this.groupWords.subarray(0, this.groups * 2));
@@ -163,12 +171,41 @@ export class OpenGLVboGpuFrameBuilder {
             }
         }
 
+        this.drawWords[base + 3] = this.prepareClip(ctx, position, positionObject.data, base, count);
+        for (let local = 0; local < count; local += 64) {
+            const group = this.groups++ * 2;
+            this.groupWords[group] = this.draws;
+            this.groupWords[group + 1] = local;
+        }
+        this.draws++;
+        this.vertices = end;
+        return { first, flags };
+    }
+
+    private prepareClip(ctx: OpenGLContext, position: GLArrayPointer, positionData: Uint8Array, base: number, count: number): number {
         // The CPU path's clip arithmetic is reproduced without an intermediate vertex expansion.
         // This keeps GL_EQUAL depth comparisons compatible with draws which remain on the CPU path.
         const mv = ctx.modelviewStack, projection = ctx.projectionStack;
         mat4Multiply(this.mvp, projection.stack[projection.top], mv.stack[mv.top]);
         const m = this.mvp;
-        const positionData = positionObject.data;
+        const clipMatrices = this.clipMatrices;
+        const source = this.drawWords[base];
+        if (this.clipLookup && clipMatrices) {
+            const old = this.clipLookup.get(source);
+            if (old !== undefined && this.sameClipDraw(old, base, count, clipMatrices)) {
+                this.reusedClipVertices += count;
+                return this.drawWords[old + 3];
+            }
+            this.clipLookup.set(source, base);
+            clipMatrices.set(this.mvpWords, (base / GL_VBO_GPU_DRAW_WORDS) * 16);
+        }
+        const first = this.clipCount;
+        const end = first + count;
+        if (this.clip.length < end * 4) {
+            const next = new Float32Array(Math.min(MAX_VERTICES * 4, Math.max(end * 4, this.clip.length * 2, 1024)));
+            next.set(this.clip.subarray(0, first * 4));
+            this.clip = next;
+        }
         let raw = this.floatViews.get(positionData);
         if (!raw) {
             raw = new Float32Array(positionData.buffer, positionData.byteOffset, Math.floor(positionData.byteLength / 4));
@@ -184,14 +221,16 @@ export class OpenGLVboGpuFrameBuilder {
             this.clip[out + 2] = m[2]*x + m[6]*y + m[10]*z + m[14]*w;
             this.clip[out + 3] = m[3]*x + m[7]*y + m[11]*z + m[15]*w;
         }
-        for (let local = 0; local < count; local += 64) {
-            const group = this.groups++ * 2;
-            this.groupWords[group] = this.draws;
-            this.groupWords[group + 1] = local;
-        }
-        this.draws++;
-        this.vertices = end;
-        return { first, flags };
+        this.clipCount = end;
+        return first;
+    }
+
+    private sameClipDraw(old: number, current: number, count: number, matrices: Uint32Array): boolean {
+        if (this.drawWords[old + 1] !== this.drawWords[current + 1] || this.drawWords[old + 2] !== this.drawWords[current + 2]
+            || this.drawWords[old + 17] !== count) return false;
+        const offset = (old / GL_VBO_GPU_DRAW_WORDS) * 16;
+        for (let lane = 0; lane < 16; lane++) if (matrices[offset + lane] !== this.mvpWords[lane]) return false;
+        return true;
     }
 
     private setSource(base: number, attribute: GLArrayPointer, object: GLBufferObject | null): boolean {
@@ -214,9 +253,9 @@ export class OpenGLVboGpuFrameBuilder {
         return {
             source: this.source.subarray(0, this.sourceUsed), sourceWriteOffset: this.sourceWriteOffset,
             sourceCapacity: this.resident ? RESIDENT_SOURCE_BYTES : 0,
-            clip: this.clip.subarray(0, this.vertices * 4),
+            clip: this.clip.subarray(0, this.clipCount * 4),
             draws: this.drawWords.subarray(0, this.draws * GL_VBO_GPU_DRAW_WORDS), groups: this.groupWords.subarray(0, this.groups * 2),
-            vertexCount: this.vertices,
+            vertexCount: this.vertices, reusedClipVertices: this.reusedClipVertices,
         };
     }
 }

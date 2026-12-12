@@ -23,7 +23,7 @@ window.compareGpuVboPixels = async () => {
     };
     globalThis.__openglVboEnabled = true;
 
-    async function render(slot, q, gpuVbo, residentGpuSource = false, generated = true) {
+    async function render(slot, q, gpuVbo, residentGpuSource = false, generated = true, reuseGpuClip = false) {
         const memory = new Uint8Array(65536);
         const floats = new Float32Array(memory.buffer);
         const floatWord = (value) => {
@@ -88,8 +88,10 @@ window.compareGpuVboPixels = async () => {
             call('glVertexPointer', 3, GL.GL_FLOAT, 0, 0);
             globals(gpuVbo);
             call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+            if (reuseGpuClip) call('glDrawElements', GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
         }
 
+        const gpuDrawCount = reuseGpuClip ? 2 : 1;
         device.pushErrorScope('validation');
         try {
             let pixels;
@@ -97,17 +99,20 @@ window.compareGpuVboPixels = async () => {
                 drawFrame(frame === 0);
                 const commands = ctx.commands;
                 const deferredGeometry = gpuVbo ? takeDeferredVboFrame(ctx) : undefined;
-                if (gpuVbo && deferredGeometry?.drawCount !== 1) throw Error('GPU fixture did not defer its VBO');
+                if (gpuVbo && deferredGeometry?.drawCount !== gpuDrawCount) throw Error('GPU fixture did not defer its VBO');
                 const reply = await replayOpenGLPacket(backend, null, slot, {
                     type: 'frame', width, height, present: true, audit: true, count: commands.count,
                     i32: commands.i32.slice(0, commands.count * CMD_I32), f32: commands.f32.slice(0, commands.count * CMD_F32),
                     vertices: ctx.vertArena.data.slice(0, ctx.vertArena.used), changed: [...ctx.textures.values()], removed: [],
                     indices: commands.indices.slice(0, commands.indexUsed), indexRanges: commands.indexRanges.slice(0, commands.count * 2),
                     cubeDirections: ctx.vertArena.cubeDirections ?? undefined, cubeQ: ctx.vertArena.cubeQ ?? undefined,
-                    deferredGeometry, deferredMode: gpuVbo, gpuVbo, residentGpuSource,
+                    deferredGeometry, deferredMode: gpuVbo, gpuVbo, residentGpuSource, reuseGpuClip,
                 });
-                if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== 2) throw Error('Missing draw commands');
-                if (gpuVbo && reply.value.gpuVboReply?.draws !== 1) throw Error('GPU VBO draw did not reach WebGPU');
+                if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== gpuDrawCount + 1) throw Error('Missing draw commands');
+                if (gpuVbo && reply.value.gpuVboReply?.draws !== gpuDrawCount) throw Error('GPU VBO draw did not reach WebGPU');
+                if (reuseGpuClip && (reply.value.gpuVboReply.clipBytes !== 64 || reply.value.gpuVboReply.reusedClipVertices !== 4)) {
+                    throw Error('Repeated GPU draw did not reuse the four clip positions');
+                }
                 const reading = await replayOpenGLPacket(backend, null, slot, { type: 'read', x: 0, y: 0, width, height });
                 if (residentGpuSource && reply.value.gpuVboReply.sourceBytes !== (frame === 0 ? 48 : 0)) {
                     throw Error(`Unexpected GPU source upload in frame ${frame}`);
@@ -136,7 +141,7 @@ window.compareGpuVboPixels = async () => {
     for (const [index, { q, expected, generated }] of cases.entries()) {
         const native = await render(index * 3, q, false, false, generated);
         const gpu = await render(index * 3 + 1, q, true, false, generated);
-        const resident = await render(index * 3 + 2, q, true, true, generated);
+        const resident = await render(index * 3 + 2, q, true, true, generated, true);
         const center = (width * (height / 2) + width / 2) * 4;
         const sample = Array.from(gpu.subarray(center, center + 4));
         if (sample.join() !== expected.join() || native.length !== gpu.length || native.length !== resident.length || native.some((value, i) => value !== gpu[i] || value !== resident[i])) {

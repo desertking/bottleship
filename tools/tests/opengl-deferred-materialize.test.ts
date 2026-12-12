@@ -114,6 +114,40 @@ test("resident GPU sources reuse only submitted versions and preserve earlier dr
     expect(resident.clip[0]).toBe(0.25);
 });
 
+test("GPU clip preparation shares exact source and transform without sharing draw state", () => {
+    const ctx = render(false, true);
+    const bindings = peekBufferBindings(ctx)!;
+    const builder = new OpenGLVboGpuFrameBuilder(true, true);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    ctx.currentColor.set([0, 0, 1, 1]);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const stride = GL_VBO_GPU_DRAW_WORDS;
+    const first = builder.frame()!;
+    expect(first.draws[3]).toBe(0);
+    expect(first.draws[stride + 3]).toBe(0);
+    expect(first.clip.length).toBe(64 * 4);
+    expect(first.reusedClipVertices).toBe(64);
+    ctx.projectionStack.stack[0][12] = 0.125;
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const changed = builder.frame()!;
+    expect(changed.draws[2 * stride + 3]).toBe(64);
+    expect(changed.clip.length).toBe(128 * 4);
+    expect(changed.clip[0]).toBe(0);
+    expect(changed.clip[64 * 4]).toBe(0.125);
+    const object = bindings.getAttributeBinding(0)!;
+    const updated = object.data.slice();
+    new Float32Array(updated.buffer)[0] = 0.25;
+    bindings.namespace.checkAndApplyData(object, updated.byteLength, object.usage, updated);
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    const revision = builder.frame()!;
+    expect(revision.draws[3 * stride + 3]).toBe(128);
+    expect(revision.clip[128 * 4]).toBe(0.375);
+    builder.commitSourceWrites();
+    builder.reset();
+    expect(builder.tryAdd(ctx, bindings, 64)).not.toBeNull();
+    expect(builder.frame()!.reusedClipVertices).toBe(0);
+});
+
 test("real array API skips Main prep and mixed Worker output matches native with Q and dedup", () => {
     const native = render(false), deferred = render(true);
     expect(getDeferredVboGeometryStats(deferred).acceptedDraws).toBe(2);

@@ -12,7 +12,7 @@ export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
         recycleVertexStorage?: boolean;
-        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array; gpuVbo?: boolean; residentGpuSource?: boolean;
+        deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array; gpuVbo?: boolean; residentGpuSource?: boolean; reuseGpuClip?: boolean;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -24,7 +24,7 @@ export interface OpenGLFrameReply {
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
     deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number };
-    gpuVboReply?: { draws: number; vertices: number; sourceBytes: number };
+    gpuVboReply?: { draws: number; vertices: number; sourceBytes: number; clipBytes: number; reusedClipVertices: number };
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
 }
@@ -77,7 +77,7 @@ export async function replayOpenGLPacket(
         const session = renderer.deferred ??= new DeferredVboReplaySession();
         const gpuEnabled = packet.gpuVbo === true && !!packet.deferredGeometry && await executor.enableGpuVboPreparation();
         const result = session.materializeFrame(commands, packet.deferredGeometry ?? null,
-            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ, gpuEnabled, packet.residentGpuSource === true);
+            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ, gpuEnabled, packet.residentGpuSource === true, packet.reuseGpuClip === true);
         if (result.errors) throw new Error(`OpenGL deferred geometry: ${result.errors} invalid events`);
         vertices = result.vertArena;
         directions = result.cubeDirections ?? undefined;
@@ -93,7 +93,8 @@ export async function replayOpenGLPacket(
     if (gpuVbo) {
         const draws = executor.getRenderedGpuVboDraws() - gpuDrawsBefore;
         if (submitted && draws > 0) renderer.deferred?.commitGpuSourceWrites();
-        value.gpuVboReply = { draws, vertices: gpuVbo.vertexCount, sourceBytes: gpuVbo.source.byteLength };
+        value.gpuVboReply = { draws, vertices: gpuVbo.vertexCount, sourceBytes: gpuVbo.source.byteLength,
+            clipBytes: gpuVbo.clip.byteLength, reusedClipVertices: gpuVbo.reusedClipVertices };
     }
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
     if (deferredReply?.buffer) transfer.push(deferredReply.buffer);

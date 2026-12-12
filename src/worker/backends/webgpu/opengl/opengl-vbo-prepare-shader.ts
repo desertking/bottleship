@@ -73,7 +73,7 @@ fn prepare(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invocatio
     let color = readColor(draws[draw].color, local, draws[draw].currentColor);
     let t0 = texGen(readTexCoord(draws[draw].tex0, local, draws[draw].currentTexCoord[0]), position, draw, 0u, range.z);
     let t1 = texGen(readTexCoord(draws[draw].tex1, local, draws[draw].currentTexCoord[1]), position, draw, 1u, range.w);
-    let clip = clipPositions[outputVertex];
+    let clip = clipPositions[draws[draw].position.w + local];
     vertices[base] = clip.x;
     vertices[base + 1u] = clip.y;
     vertices[base + 2u] = clip.z;
