@@ -12,6 +12,7 @@ export type OpenGLPacket =
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
         thirdTexCoords?: Float32Array; thirdTextures?: Array<[number, GLThirdTextureDraw]>;
         recycleVertexStorage?: boolean;
+        recycleThirdStorage?: boolean;
         deferredGeometry?: PersistentVboFrameTransfer; deferredMode?: boolean; cubeQ?: Float32Array;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
@@ -25,6 +26,7 @@ export interface OpenGLFrameReply {
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
+    recycledThirdStorage?: ArrayBuffer;
     deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number; workerDataBytes: number; workerSubDataBytes: number };
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
@@ -99,6 +101,10 @@ export async function replayOpenGLPacket(
     if (packet.recycleVertexStorage && packet.vertices.buffer instanceof ArrayBuffer) {
         value.recycledVertexStorage = packet.vertices.buffer;
         transfer.push(value.recycledVertexStorage);
+    }
+    if (packet.recycleThirdStorage && packet.thirdTexCoords?.buffer instanceof ArrayBuffer) {
+        value.recycledThirdStorage = packet.thirdTexCoords.buffer;
+        transfer.push(value.recycledThirdStorage);
     }
     return { value, transfer };
 }
