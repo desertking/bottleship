@@ -27,6 +27,11 @@ export interface DeferredGeometryStats {
     workerSubDataBytes: number;
     subDataHits: number;
     subDataFallbacks: number;
+    journalHeaderBytes: number;
+    journalSnapshots: number;
+    journalRevisions: number;
+    journalPayloadBytes: number;
+    journalFallbacks: number;
 }
 
 interface DeferredContextState {
@@ -95,6 +100,11 @@ function getOrCreateState(ctx: OpenGLContext): DeferredContextState {
                 workerSubDataBytes: 0,
                 subDataHits: 0,
                 subDataFallbacks: 0,
+                journalHeaderBytes: 0,
+                journalSnapshots: 0,
+                journalRevisions: 0,
+                journalPayloadBytes: 0,
+                journalFallbacks: 0,
             },
         };
         contextStates.set(ctx, state);
@@ -170,6 +180,11 @@ export function takeDeferredVboFrame(ctx: OpenGLContext): PersistentVboFrameTran
     state.stats.mainSubDataBytes += res.transfer.mainSubDataBytes;
     state.stats.subDataHits += res.transfer.subDataHits;
     state.stats.subDataFallbacks += res.transfer.subDataFallbacks;
+    state.stats.journalHeaderBytes += res.transfer.journalHeaderBytes;
+    state.stats.journalSnapshots += res.transfer.journalSnapshots;
+    state.stats.journalRevisions += res.transfer.journalRevisions;
+    state.stats.journalPayloadBytes += res.transfer.journalPayloadBytes;
+    state.stats.journalFallbacks += res.transfer.journalFallbacks;
     return res.transfer;
 }
 
@@ -256,6 +271,11 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
             workerSubDataBytes: 0,
             subDataHits: 0,
             subDataFallbacks: 0,
+            journalHeaderBytes: 0,
+            journalSnapshots: 0,
+            journalRevisions: 0,
+            journalPayloadBytes: 0,
+            journalFallbacks: 0,
         };
     }
     return { ...state.stats };

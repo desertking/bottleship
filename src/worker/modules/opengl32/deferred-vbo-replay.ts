@@ -1,3 +1,4 @@
+import { JOURNAL_RING_ENTRIES } from "./deferred-vbo-journal";
 import { createContextBufferExports, peekBufferBindings } from "./buffer-context";
 import type { GLBufferBindings, GLBufferObject } from "./buffer-objects";
 import {
@@ -35,6 +36,8 @@ import {
     EVENT_F64_STRIDE,
     EVENT_I32_STRIDE,
     EVENT_SUBDATA,
+    EVENT_SUBDATA_SNAPSHOT,
+    JOURNAL_HEADER_BYTES,
     unpackFlatCpuPrepState,
     VDF64_SLOTS_BASE,
     VDI_ARRAYS_BASE,
@@ -156,6 +159,25 @@ export class DeferredVboReplaySession {
         if (src.byteLength > 0) entry.obj.data.set(src, dstOffset);
         entry.epoch = epoch;
         entry.obj.contentEpoch = epoch;
+        return true;
+    }
+
+    /** One validated range contains the final values for every revision after predecessor. */
+    private applySubDataSnapshot(
+        serial: number, targetEpoch: number, dstOffset: number,
+        bytes: Uint8Array, header: DataView, srcOff: number, length: number,
+    ): boolean {
+        const predecessor = header.getFloat64(srcOff, true);
+        const logicalSize = header.getUint32(srcOff + 8, true);
+        const entry = this.entries.get(serial);
+        if (!entry || !Number.isSafeInteger(predecessor) || predecessor < 1
+            || !Number.isSafeInteger(targetEpoch) || targetEpoch <= predecessor || targetEpoch - predecessor > JOURNAL_RING_ENTRIES
+            || entry.epoch !== predecessor || entry.obj.contentEpoch !== predecessor
+            || entry.obj.mapped || logicalSize !== entry.byteLength || entry.obj.size !== logicalSize || entry.obj.data.byteLength !== logicalSize
+            || length <= 0 || dstOffset < 0 || dstOffset + length > logicalSize) return false;
+        entry.obj.data.set(bytes.subarray(srcOff + JOURNAL_HEADER_BYTES, srcOff + JOURNAL_HEADER_BYTES + length), dstOffset);
+        entry.epoch = targetEpoch;
+        entry.obj.contentEpoch = targetEpoch;
         return true;
     }
 
@@ -366,6 +388,7 @@ export class DeferredVboReplaySession {
         let completedDraws = 0;
         let errors = 0;
         let workerDataBytes = 0, workerSubDataBytes = 0;
+        let resourceDV: DataView | null = null;
 
         for (let e = 0; view && e < view.eventCount; e++) {
             const iBase = e * EVENT_I32_STRIDE;
@@ -391,6 +414,16 @@ export class DeferredVboReplaySession {
                     !this.applySubData(serial, epoch, dstOff, view.resourceU8.subarray(srcOff, srcOff + len))) {
                     errors++;
                 } else workerSubDataBytes += len;
+            } else if (kind === EVENT_SUBDATA_SNAPSHOT) {
+                const srcOff = view.eventI32[iBase + 1];
+                const length = view.eventI32[iBase + 2];
+                const dstOffset = view.eventI32[iBase + 3] >>> 0;
+                if (srcOff < 0 || length <= 0
+                    || srcOff + JOURNAL_HEADER_BYTES + length > view.resourceBytesUsed
+                    || !this.applySubDataSnapshot(view.eventF64[fBase], view.eventF64[fBase + 1], dstOffset,
+                        view.resourceU8, resourceDV ??= new DataView(view.resourceU8.buffer, view.resourceU8.byteOffset, view.resourceBytesUsed),
+                        srcOff, length)) errors++;
+                else workerSubDataBytes += length;
             } else if (kind === EVENT_DELETE) {
                 this.applyDelete(view.eventF64[fBase + 0]);
             } else if (kind === EVENT_DRAW) {
