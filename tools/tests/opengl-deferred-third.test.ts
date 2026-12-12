@@ -17,13 +17,14 @@ const flags = globalThis as {
     __openglDeferredVboGeometry?: boolean;
     __openglDeferredThirdTexture?: boolean;
     __openglVboEnabled?: boolean;
+    __openglDeferredVboSubDataJournal?: boolean;
 };
 
 function words(data: Float32Array): number[] {
     return Array.from(new Uint32Array(data.buffer, data.byteOffset, data.length));
 }
 
-function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1) {
+function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1, updateGeometry = false) {
     const old = {
         __openglThirdTextureUnit: flags.__openglThirdTextureUnit,
         __openglDeferredVboGeometry: flags.__openglDeferredVboGeometry,
@@ -72,6 +73,11 @@ function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1) {
             expect(ctx.vertArena.used).toBe(0);
             expect(ctx.vertArena.thirdTexCoordUsed).toBe(0);
             expect(ctx.vertArena.deferredThirdTexCoordUsed).toBe(58 * 3);
+        }
+        if (updateGeometry) {
+            new Float32Array(memory.buffer, 1024, 2).set([0.375, -0.5]);
+            buffers.glBufferSubData(null as never, memory, [0x8892, 5 * 16, 4, 1024]);
+            buffers.glBufferSubData(null as never, memory, [0x8892, 5 * 16 + 8, 4, 1028]);
         }
         // Force one otherwise eligible third draw through the ordinary native route.
         ctx.executor = { supportsDeferredVboGeometry: false } as never;
@@ -159,6 +165,24 @@ test("deferred third S/T/Q preserves mixed native offsets, call-time Object/Eye/
     const second = materialize(next, session);
     compare(native, next, second);
     expect(words(second.thirdTexCoords!)).toEqual(words(output.thirdTexCoords!));
+});
+
+test("a sparse VBO union preserves each third-coordinate draw around the changed revision", () => {
+    const previous = flags.__openglDeferredVboSubDataJournal;
+    flags.__openglDeferredVboSubDataJournal = true;
+    try {
+        const native = scene(false, false, 1, true).ctx;
+        const mixed = scene(true, true, 1, true).ctx;
+        const output = materialize(mixed);
+        compare(native, mixed, output);
+        expect(output.workerSubDataBytes).toBe(12);
+        expect(output.thirdGeometry.completedDraws).toBe(3);
+        expect(getDeferredVboGeometryStats(mixed)).toMatchObject({
+            journalSnapshots: 1, journalHeaderBytes: 12, journalPayloadBytes: 12, journalRevisions: 2,
+        });
+    } finally {
+        flags.__openglDeferredVboSubDataJournal = previous;
+    }
 });
 
 test("third deferred opt-in OFF preserves native third preparation and supports native-only replay", () => {
