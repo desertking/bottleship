@@ -531,3 +531,23 @@ test("metadata census enforces entry and modeled byte limits without touching so
         expect(getDenseBufferCensus(h.ctx)!.calls).toBe(4101);
     } finally { flags.__openglVboCensus = previous; }
 });
+
+test("private VBO replay getter requires explicit flag and one current context", () => {
+    const flags = globalThis as any;
+    const previous = flags.__openglVboReplayProbe;
+    try {
+        const h = createHarness();
+        h.call("glBindBuffer", GL_ARRAY_BUFFER, 1);
+        flags.__openglVboReplayProbe = false;
+        expect(h.glMod.getVboProbeBindings()).toBeNull();
+        flags.__openglVboReplayProbe = true;
+        expect(h.glMod.getVboProbeBindings()).toBeNull();
+        const wgl = (h.glMod as any).wgl;
+        wgl.contexts.set(1, {}); wgl.currentHglrc = 1;
+        expect(h.glMod.getVboProbeBindings()).toBe(peekBufferBindings(h.ctx));
+        wgl.contexts.set(2, {});
+        expect(h.glMod.getVboProbeBindings()).toBeNull();
+        wgl.contexts.delete(2); wgl.currentHglrc = 0;
+        expect(h.glMod.getVboProbeBindings()).toBeNull();
+    } finally { flags.__openglVboReplayProbe = previous; }
+});
