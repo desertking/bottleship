@@ -1,3 +1,4 @@
+import type { WriteBufHandler } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { recordDenseBufferCensus, getDenseBufferCensus } from "../../src/worker/modules/opengl32/buffer-census";
 import { describe, expect, test } from "bun:test";
 import { OpenGL32 } from "../../src/worker/modules/opengl32/index";
@@ -38,7 +39,9 @@ function f32Bits(v: number): number {
     return new Uint32Array(buf)[0] >>> 0;
 }
 
-function createHarness() {
+function createHarness(
+    registerWriteBufferFunction?: (dll: string, name: string, argCount: number, handler: WriteBufHandler) => void,
+) {
     const mem = new Uint8Array(256 * 1024);
     const dv = new DataView(mem.buffer);
     let nextAlloc = 0x1000;
@@ -54,6 +57,7 @@ function createHarness() {
             free() {},
         },
         dispatcher: {
+            registerWriteBufferFunction,
             registerWriteBufferThunk() {},
             registerFastPathThunk() {},
             registerPendingWriteBufferThunk() {},
@@ -78,6 +82,49 @@ function createHarness() {
     };
     return { glMod, ctx, mem, dv, call, writeF32, readU32, readF32, readF64, readCString, alloc: process.memory.alloc };
 }
+
+test("buffer bindings drain in order with array pointers and execute during list compilation", () => {
+    const flags = globalThis as { __openglVboEnabled?: boolean; __openglVboBindWbuf?: boolean };
+    const saved = [flags.__openglVboEnabled, flags.__openglVboBindWbuf] as const;
+    const ring = new Map<string, { size: number; handle: WriteBufHandler }>();
+    try {
+        flags.__openglVboEnabled = true;
+        flags.__openglVboBindWbuf = false;
+        const register = (_dll: string, name: string, size: number, handle: WriteBufHandler) =>
+            ring.set(name, { size, handle });
+        createHarness(register);
+        expect(ring.has("glBindBuffer")).toBe(false);
+        expect(ring.has("glBindBufferARB")).toBe(false);
+        flags.__openglVboBindWbuf = true;
+        const h = createHarness(register);
+        const words = new Uint32Array(h.mem.buffer);
+        const drain = (name: string, ...args: number[]) => {
+            const entry = ring.get(name)!;
+            expect(entry.size).toBe(args.length);
+            words.set(args);
+            entry.handle(h.mem, words, 0);
+        };
+
+        const list = h.call("glGenLists", 1);
+        h.call("glNewList", list, GL_COMPILE);
+        drain("glBindBufferARB", GL_ARRAY_BUFFER, 1);
+        drain("glVertexPointer", 3, GL_FLOAT, 0, 0);
+        drain("glBindBuffer", GL_ARRAY_BUFFER, 2);
+        drain("glBindBuffer", 0xFFFF, 3);
+        expect(h.call("glGetError")).toBe(GL_INVALID_ENUM);
+        expect(h.ctx.compilingCommands).toEqual([]);
+        h.call("glEndList");
+
+        const bindings = peekBufferBindings(h.ctx)!;
+        expect(bindings.getAttributeBinding(0)?.name).toBe(1);
+        expect(bindings.getBinding(GL_ARRAY_BUFFER)?.name).toBe(2);
+        h.call("glCallList", list);
+        expect(bindings.getAttributeBinding(0)?.name).toBe(1);
+        expect(bindings.getBinding(GL_ARRAY_BUFFER)?.name).toBe(2);
+    } finally {
+        [flags.__openglVboEnabled, flags.__openglVboBindWbuf] = saved;
+    }
+});
 
 describe("opengl32 Stage 2B client state, queries, and VBO list snapshots", () => {
     test("ClientAttribStack retains deleted buffer data, preserves identity on name reuse, and handles masks/errors", () => {
