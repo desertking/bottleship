@@ -1,4 +1,5 @@
 import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ } from "./cube-coordinates";
+import { captureThirdTexture } from "./third-texture";
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
@@ -11,7 +12,7 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_THIRD_TEXTURE, DF_STENCIL_TEST, DF_SCISSOR,
     DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1,
     writeTexEnvSlots, texEnvSlotsEqual, boundTextureStorageId, applyColorMaterial,
 } from "./context";
@@ -264,14 +265,14 @@ const texGenNormalMatrix = new Float64Array(9);
  * as the general TexGen path does. */
 function applyObjectLinearTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number,
     cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): boolean {
-    for (let unitIndex = 0; unitIndex < ctx.textureUnits.length; unitIndex++) {
+    for (let unitIndex = 0; unitIndex < 2; unitIndex++) {
         const unit = ctx.textureUnits[unitIndex];
         const mask = unit.texGenMask & (3 | (unit.enabledCube && cubeDirections ? 4 : 0) | (textureQ ? 8 : 0));
         for (let coord = 0; coord < 4; coord++) {
             if ((mask & (1 << coord)) && unit.texGen[coord].mode !== GL_OBJECT_LINEAR) return false;
         }
     }
-    for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
+    for (let unit = 0; unit < 2; unit++) {
         const state = ctx.textureUnits[unit];
         const mask = state.texGenMask & (3 | (state.enabledCube && cubeDirections ? 4 : 0) | (textureQ ? 8 : 0));
         for (let coord = 0; coord < 4; coord++) {
@@ -317,7 +318,7 @@ export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: n
             if (nlen) { enx /= nlen; eny /= nlen; enz /= nlen; }
         }
 
-        for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
+        for (let unit = 0; unit < 2; unit++) {
             const { texGenMask, texGen } = ctx.textureUnits[unit];
             for (let coord = 0; coord < 4; coord++) {
                 if (coord === 2 && !(ctx.textureUnits[unit].enabledCube && cubeDirections)) continue;
@@ -478,10 +479,10 @@ export function writeDrawRecord(ctx: OpenGLContext, I: Int32Array, F: Float32Arr
     F[f + CF_POLYGON_OFFSET_UNITS] = offsetFill ? ctx.polygonOffsetUnits : 0;
 }
 
-function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, extraFlags = 0, capture?: GLDrawEmissionCapture): void {
+function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, extraFlags = 0, capture?: GLDrawEmissionCapture, third?: ReturnType<typeof captureThirdTexture>): void {
     if (ctx.renderMode !== GL_RENDER) return;
 
-    const flags = drawFlags(ctx) | extraFlags;
+    const flags = drawFlags(ctx) | extraFlags | (third ? DF_THIRD_TEXTURE : 0);
     const stream = ctx.commands;
     const I = stream.i32, F = stream.f32;
 
@@ -489,7 +490,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
 
     const last = stream.count - 1;
     const hint = ctx.drawMergeHint;
-    if (!(flags & DF_ELEMENTS_INDEXED) && last >= 0 && isMergeableMode(mode) && stream.typeAt(last) === GLDrawCommandType.DRAW) {
+    if (!third && !(flags & DF_ELEMENTS_INDEXED) && last >= 0 && isMergeableMode(mode) && stream.typeAt(last) === GLDrawCommandType.DRAW) {
         const p = last * CMD_I32;
         if (I[p + CI_VERT_OFFSET] + I[p + CI_VERT_COUNT] * VERT_FLOATS === vertOffset &&
             I[p + CI_VERT_COUNT] % mergePrimStride(mode, flags) === 0 &&
@@ -505,6 +506,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     const idx = stream.alloc(GLDrawCommandType.DRAW);
     if (hint !== -2) ctx.drawMergeHint = idx;
     writeDrawRecord(ctx, stream.i32, stream.f32, idx * CMD_I32, idx * CMD_F32, mode, flags);
+    if (third) (stream.thirdTextures ??= new Map()).set(idx, third);
     stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = vertOffset;
     stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = vertCount;
     if (capture) capture.commandIndex = idx;
@@ -572,6 +574,7 @@ export function emitArenaDraw(
     const arena = ctx.vertArena;
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
+    const third = captureThirdTexture(ctx, mode, base, count, preTransformed);
 
     if (!preTransformed) {
         prepareGeneratedQ(ctx, base, count);
@@ -579,14 +582,14 @@ export function emitArenaDraw(
     }
     if (arena.cubeDirections && (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube)) applyCubeTextureMatrices(ctx, base, count);
     extraFlags |= publishProjectiveQ(ctx, base, count);
-    const gpuLighting = !(extraFlags & (DF_PROJECTIVE0 | DF_PROJECTIVE1)) && !preTransformed && ctx.renderMode === GL_RENDER &&
+    const gpuLighting = !third && !(extraFlags & (DF_PROJECTIVE0 | DF_PROJECTIVE1)) && !preTransformed && ctx.renderMode === GL_RENDER &&
         !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube && queueGpuLighting(ctx, arena.data, base, count, mode);
     if (!gpuLighting) {
         applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
         if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
     }
 
-    pushGLDrawCommand(ctx, mode, base, count, extraFlags | (gpuLighting ? DF_GPU_LIGHTING : 0), capture);
+    pushGLDrawCommand(ctx, mode, base, count, extraFlags | (gpuLighting ? DF_GPU_LIGHTING : 0), capture, third);
 }
 
 export function emitDrawCommandFromPrebaked(

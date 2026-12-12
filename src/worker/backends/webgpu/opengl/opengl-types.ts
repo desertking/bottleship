@@ -6,6 +6,7 @@ export interface OpenGLFrameInput {
     vertArena: Float32Array;
     /** Optional cube R / projective 2D Q, selected by command flags. */
     cubeDirections?: Float32Array | null;
+    thirdTexCoords?: Float32Array;
     /** Live prefix to transfer when the backing arena is reused by the front. */
     usedVertices?: number;
     /** A presenting caller may give the remote executor ownership of this arena's vertex storage. */

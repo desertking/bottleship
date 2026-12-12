@@ -1,3 +1,4 @@
+import { readThirdTextureStats } from "./third-texture";
 import { registerFastPathGLFunctions } from "./fast-draw";
 import { IModule } from "../../core/module";
 import { Process } from "../../core/process";
@@ -138,13 +139,18 @@ export class OpenGL32 implements IModule {
                 5: { schemaHash: 'bb8044ebb5fc4461', migrate: migrateOpenGLCubeData },
                 6: { schemaHash: '0c646ca0c8d420de', migrate: migrateOpenGLCubeMatrix },
             },
-            prepare: () => prepareOpenGL(this.context),
+            prepare: () => {
+                if (this.context && this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
+                return prepareOpenGL(this.context);
+            },
             capture: (io) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
+                if (this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 return captureOpenGL(this.context, this.wgl, io) as unknown as SaveValue;
             },
             restore: (saved, io) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
+                if (this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 restoreOpenGL(this.context, this.wgl, saved as unknown as OpenGLSavedState, io.blob, this.restoreDebt);
                 const glu = this.context.process?.getModule?.("glu32") as { dropCachedStrings?: () => void } | undefined;
                 glu?.dropCachedStrings?.();
@@ -232,6 +238,10 @@ export class OpenGL32 implements IModule {
     getDebugResourcesInfo(): OpenGLDebugInfo | null {
         if (!this.context) return null;
         return buildOpenGLDebugInfo(this.context);
+    }
+
+    getThirdTextureStats() {
+        return readThirdTextureStats(this.context);
     }
 
     getContext(): OpenGLContext | null {

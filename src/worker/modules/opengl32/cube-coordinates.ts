@@ -2,9 +2,9 @@ import { VERT_FLOATS, textureStackForUnit, type OpenGLContext, type GLVertexAren
 
 /** The optional stream carries cube R or projective 2D Q, selected per draw. */
 export function needsTextureSideband(ctx: OpenGLContext): boolean {
-    return ctx.textureUnits.some((unit, i) => unit.enabledCube || (unit.enabled2d &&
+    return ctx.textureUnits.some((unit, i) => i < 2 && (unit.enabledCube || (unit.enabled2d &&
         (!!(unit.texGenMask & 8) || ctx.currentTexCoord[i][3] !== 1 ||
-            (ctx.texCoordArrays[i].enabled && ctx.texCoordArrays[i].size === 4))));
+            (ctx.texCoordArrays[i].enabled && ctx.texCoordArrays[i].size === 4)))));
 }
 
 /** Capture only the missing R components; S/T retain the unchanged 18-float layout. */
@@ -113,7 +113,7 @@ export function applyCubeTextureMatrices(ctx: OpenGLContext, offset: number, cou
 
 /** TexGen Q must be retained until fragment interpolation, never divided at vertices. */
 export function prepareGeneratedQ(ctx: OpenGLContext, offset: number, count: number): void {
-    if (!ctx.textureUnits.some(unit => (unit.enabled2d || unit.enabledCube) && (unit.texGenMask & 8))) return;
+    if (!ctx.textureUnits.some((unit, i) => i < 2 && (unit.enabled2d || unit.enabledCube) && (unit.texGenMask & 8))) return;
     const arena = ctx.vertArena, needed = (offset / VERT_FLOATS + count) * 2;
     if (!arena.cubeQ || arena.cubeQ.length < needed) {
         const next = new Float32Array(Math.max(needed, arena.cubeQ ? arena.cubeQ.length * 2 : 256)).fill(1);

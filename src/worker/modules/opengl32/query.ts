@@ -170,7 +170,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_MAX_TEXTURE_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
             case 0x8514: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTextureCube ?? 0); break;
             case 0x8513: writeInt(+!!ctx.textureUnits[ctx.activeTextureUnit].enabledCube); break;
-            case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
+            case GL_MAX_TEXTURE_UNITS: writeInt(ctx.textureUnits.length); break;
             // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
             // that sizes a stack or a rasteriser tolerance from it gets a value no
             // conformant driver could return.

@@ -1,6 +1,6 @@
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
-import { GLCommandStream, type GLTextureObject } from "./context";
+import { GLCommandStream, type GLTextureObject, type GLThirdTextureDraw } from "./context";
 import type { GLWorkExecutorAudit } from "./work-digest";
 import type { RenderPacketReply } from "../../render/split/render-packets";
 import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu/shared/present-geometry";
@@ -8,6 +8,7 @@ import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array; cubeDirections?: Float32Array; indices?: Uint32Array; indexRanges?: Int32Array;
+        thirdTexCoords?: Float32Array; thirdTextures?: Array<[number, GLThirdTextureDraw]>;
         recycleVertexStorage?: boolean;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
@@ -60,11 +61,12 @@ export async function replayOpenGLPacket(
     for (const tex of packet.changed) textures.set(tex.id, tex);
     commands.restore(packet.count, packet.i32, packet.f32);
     commands.restoreIndices(packet.indices, packet.indexRanges);
+    commands.thirdTextures = packet.thirdTextures ? new Map(packet.thirdTextures) : undefined;
     executor.setDrawableSize(packet.width, packet.height);
     const audit: GLWorkExecutorAudit | undefined = packet.audit
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
-    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, cubeDirections: packet.cubeDirections, textures }, audit, packet.present);
+    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, cubeDirections: packet.cubeDirections, thirdTexCoords: packet.thirdTexCoords, textures }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
