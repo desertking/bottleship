@@ -1,7 +1,7 @@
 /**
- * OpenGL 1.3 API Descriptor (opengl32.dll)
+ * OpenGL 1.3 + ARB_vertex_buffer_object API Descriptor (opengl32.dll)
  *
- * 335 gl* functions + 24 wgl* functions = 359 total exports.
+ * Core OpenGL/WGL plus 22 buffer object entry points (11 core + 11 ARB).
  * All stdcall. GLdouble/GLclampd params use f64 (8 bytes on stack).
  * Signatures from the Khronos OpenGL 1.3 spec + the Win32 WGL ABI (opengl32.dll).
  */
@@ -429,6 +429,30 @@ export const opengl32Module: ModuleDescriptor = {
         gl("glMultiTexCoord2fvARB", [u("target"), p("v")]),
         gl("glMultiTexCoord4fARB", [u("target"), f("s"), f("t"), f("r"), f("q")]),
         gl("glMultiTexCoord4fvARB", [u("target"), p("v")]),
+
+        // ARB_vertex_buffer_object / GL 1.5 buffer objects
+        gl("glBindBuffer", [u("target"), u("buffer")]),
+        gl("glBindBufferARB", [u("target"), u("buffer")]),
+        gl("glGenBuffers", [i("n"), p("buffers")]),
+        gl("glGenBuffersARB", [i("n"), p("buffers")]),
+        gl("glDeleteBuffers", [i("n"), p("buffers")]),
+        gl("glDeleteBuffersARB", [i("n"), p("buffers")]),
+        gl("glIsBuffer", [u("buffer")], "u32"),
+        gl("glIsBufferARB", [u("buffer")], "u32"),
+        gl("glBufferData", [u("target"), i("size"), p("data"), u("usage")]),
+        gl("glBufferDataARB", [u("target"), i("size"), p("data"), u("usage")]),
+        gl("glBufferSubData", [u("target"), i("offset"), i("size"), p("data")]),
+        gl("glBufferSubDataARB", [u("target"), i("offset"), i("size"), p("data")]),
+        gl("glGetBufferSubData", [u("target"), i("offset"), i("size"), p("data")]),
+        gl("glGetBufferSubDataARB", [u("target"), i("offset"), i("size"), p("data")]),
+        gl("glMapBuffer", [u("target"), u("access")], "u32"),
+        gl("glMapBufferARB", [u("target"), u("access")], "u32"),
+        gl("glUnmapBuffer", [u("target")], "u32"),
+        gl("glUnmapBufferARB", [u("target")], "u32"),
+        gl("glGetBufferParameteriv", [u("target"), u("pname"), p("params")]),
+        gl("glGetBufferParameterivARB", [u("target"), u("pname"), p("params")]),
+        gl("glGetBufferPointerv", [u("target"), u("pname"), p("params")]),
+        gl("glGetBufferPointervARB", [u("target"), u("pname"), p("params")]),
 
         // ===================== WGL =====================
         gl("wglChoosePixelFormat", [u("hdc"), p("ppfd")], "u32"),
