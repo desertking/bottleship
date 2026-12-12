@@ -21,6 +21,7 @@ export type OpenGLPacket =
 export interface OpenGLFrameReply {
     submitted: boolean;
     thirdTextureDraws?: number;
+    thirdGeometry?: import("./deferred-vbo-replay").DeferredThirdReceipt;
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
@@ -72,22 +73,25 @@ export async function replayOpenGLPacket(
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
     const renderedThirdBefore = packet.thirdTextures?.length ? executor.getRenderedThirdTextureDraws() : undefined;
-    let vertices = packet.vertices, directions = packet.cubeDirections;
+    let vertices = packet.vertices, directions = packet.cubeDirections, thirdTexCoords = packet.thirdTexCoords;
     let deferredReply: OpenGLFrameReply["deferredReply"];
+    let thirdGeometry: OpenGLFrameReply["thirdGeometry"];
     if (packet.deferredMode) {
         const session = renderer.deferred ??= new DeferredVboReplaySession();
         const result = session.materializeFrame(commands, packet.deferredGeometry ?? null,
-            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ);
+            packet.vertices, packet.cubeDirections, packet.indices, packet.indexRanges, packet.cubeQ, packet.thirdTexCoords);
         if (result.errors) throw new Error(`OpenGL deferred geometry: ${result.errors} invalid events`);
         vertices = result.vertArena;
         directions = result.cubeDirections ?? undefined;
+        thirdTexCoords = result.thirdTexCoords ?? undefined;
+        thirdGeometry = result.thirdGeometry;
         deferredReply = { buffer: packet.deferredGeometry?.buffer, frameId: packet.deferredGeometry?.frameId,
             completedDraws: result.completedDraws, errors: 0 };
     }
     const submitted = executor.executeFrame({ commands, vertArena: vertices, cubeDirections: directions,
-        usedVertices: vertices.length, thirdTexCoords: packet.thirdTexCoords, textures }, audit, packet.present);
+        usedVertices: vertices.length, thirdTexCoords, textures }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
-    const value: OpenGLFrameReply = { submitted, bitmap, audit, deferredReply, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
+    const value: OpenGLFrameReply = { submitted, bitmap, audit, deferredReply, thirdGeometry, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
     if (renderedThirdBefore !== undefined) value.thirdTextureDraws = executor.getRenderedThirdTextureDraws() - renderedThirdBefore;
     const transfer: Transferable[] = bitmap ? [bitmap] : [];
     if (deferredReply?.buffer) transfer.push(deferredReply.buffer);

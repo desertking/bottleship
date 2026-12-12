@@ -4,7 +4,7 @@ import {
 } from "./context";
 import { GL_EYE_LINEAR, GL_FILL, GL_OBJECT_LINEAR, GL_TRIANGLES } from "./constants";
 
-const MAX_COORD_WORDS = 2 * 1024 * 1024;
+export const MAX_THIRD_COORD_WORDS = 2 * 1024 * 1024;
 
 function isIdentity(matrix: Float32Array): boolean {
     return matrix.every((value, i) => value === (i % 5 === 0 ? 1 : 0));
@@ -26,12 +26,22 @@ export function readThirdTextureStats(ctx: OpenGLContext | null): ThirdTextureSt
     return counters ? { ...counters } : null;
 }
 
-/** The private capability probe handles generated 2D coordinates on triangle draws. */
-export function captureThirdTexture(
-    ctx: OpenGLContext, mode: number, base: number, count: number, preTransformed: boolean,
-): GLThirdTextureDraw | undefined {
+/** Call-time GPU state; coordinates may be prepared later on the render worker. */
+export function captureThirdTextureMetadata(ctx: OpenGLContext): GLThirdTextureDraw | undefined {
     const unit = ctx.textureUnits[2];
     if (!unit || (!unit.enabled2d && !unit.enabledCube)) return;
+    return {
+        texture: boundTextureStorageId(unit), mode: unit.texEnvMode,
+        rgb: packCombinerRgb(unit), alpha: packCombinerAlpha(unit),
+        color: unit.envColor.slice(), coordOffset: 0,
+    };
+}
+
+/** The private capability probe handles generated 2D coordinates on triangle draws. */
+export function generateThirdTextureCoordinates(
+    ctx: OpenGLContext, mode: number, base: number, count: number, preTransformed: boolean,
+): number {
+    const unit = ctx.textureUnits[2];
     let stats = textureStats.get(ctx);
     if (!stats) {
         stats = { draws: 0, vertices: 0, frames: 0, lastFrame: -1, rejected: 0 };
@@ -51,14 +61,14 @@ export function captureThirdTexture(
     const arena = ctx.vertArena;
     const coordOffset = arena.thirdTexCoordUsed;
     const end = coordOffset + count * 3;
-    if (end > MAX_COORD_WORDS) {
+    if (end + arena.deferredThirdTexCoordUsed > MAX_THIRD_COORD_WORDS) {
         stats.rejected++;
         throw new Error("OpenGL third-texture probe: coordinate arena cap");
     }
     let output = arena.thirdTexCoords;
     if (!output || output.length < end) {
         const previous = output;
-        output = new Float32Array(Math.min(MAX_COORD_WORDS, Math.max(4096, end, (previous?.length ?? 0) * 2)));
+        output = new Float32Array(Math.min(MAX_THIRD_COORD_WORDS, Math.max(4096, end, (previous?.length ?? 0) * 2)));
         if (previous) output.set(previous.subarray(0, coordOffset));
         arena.thirdTexCoords = output;
     }
@@ -98,12 +108,16 @@ export function captureThirdTexture(
         stats.lastFrame = ctx.frameId;
         stats.frames++;
     }
-    return {
-        texture: boundTextureStorageId(unit),
-        mode: unit.texEnvMode,
-        rgb: packCombinerRgb(unit),
-        alpha: packCombinerAlpha(unit),
-        color: unit.envColor.slice(),
-        coordOffset,
-    };
+    return coordOffset;
+}
+
+export function captureThirdTexture(
+    ctx: OpenGLContext, mode: number, base: number, count: number, preTransformed: boolean,
+): GLThirdTextureDraw | undefined {
+    const unit = ctx.textureUnits[2];
+    if (!unit || (!unit.enabled2d && !unit.enabledCube)) return;
+    const coordOffset = generateThirdTextureCoordinates(ctx, mode, base, count, preTransformed);
+    const metadata = captureThirdTextureMetadata(ctx)!;
+    metadata.coordOffset = coordOffset;
+    return metadata;
 }

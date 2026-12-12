@@ -366,6 +366,8 @@ export class GLVertexArena {
     cubeQ: Float32Array | null = null;
     thirdTexCoords?: Float32Array;
     thirdTexCoordUsed = 0;
+    /** Reserved logical third-coordinate words whose preparation was deferred. */
+    deferredThirdTexCoordUsed = 0;
     /** Write cursor, in floats. */
     used = 0;
 
@@ -391,6 +393,7 @@ export class GLVertexArena {
         this.cubeDirections = null;
         this.cubeQ = null;
         this.thirdTexCoordUsed = 0;
+        this.deferredThirdTexCoordUsed = 0;
     }
 
     restore(data: Float32Array): void {

@@ -7,13 +7,15 @@ import {
     sequentialIndices,
     VertexSpace,
 } from "./client-arrays";
-import { GL_TRIANGLES } from "./constants";
+import { GL_EYE_LINEAR, GL_OBJECT_LINEAR, GL_TRIANGLES } from "./constants";
 import {
     CI_FLAGS,
     CI_VERT_COUNT,
     CI_VERT_OFFSET,
     CMD_I32,
     createOpenGLContext,
+    createTextureUnit,
+    DF_THIRD_TEXTURE,
     DF_ELEMENTS_INDEXED,
     DF_VERTEX_REUSED,
     GLDrawCommandType,
@@ -26,6 +28,7 @@ import {
 import { applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ, reserveCubeDirections } from "./cube-coordinates";
 import { applyTexGenFlat, transformFlatVerts } from "./immediate";
 import { applyLightingFlat } from "./lighting";
+import { generateThirdTextureCoordinates, MAX_THIRD_COORD_WORDS } from "./third-texture";
 import { dedupEmittedVertices } from "./vertex-dedup";
 import {
     createPersistentVboFrameView, PERSISTENT_VBO_MAX_BYTES, PERSISTENT_VBO_MAX_OBJECTS,
@@ -46,6 +49,7 @@ import {
     VDI_MIN,
     VDI_TEX0_BITS,
     VDI_TEX1_BITS,
+    VDI_TEX2_BITS,
     VDI_TEXGEN0_MODES,
     VDI_TEXGEN1_MODES,
     type PackedTextureUnitState,
@@ -65,12 +69,21 @@ interface WorkerVboEntry {
     obj: GLBufferObject;
 }
 
+export interface DeferredThirdReceipt {
+    completedDraws: number;
+    completedVertices: number;
+    nativeCopiedBytes: number;
+    nativeForwardedBytes: number;
+}
+
 export interface DeferredMaterializeResult {
     vertArena: Float32Array;
     cubeDirections: Float32Array | null;
+    thirdTexCoords: Float32Array | null;
     usedVertices: number;
     completedDraws: number;
     errors: number;
+    thirdGeometry: DeferredThirdReceipt;
 }
 
 function copyArrayDescriptor(dst: GLArrayPointer, src: GLArrayPointer): void {
@@ -93,6 +106,33 @@ function restoreTextureUnitForReplay(ctx: OpenGLContext, unitIndex: number, src:
     }
     const stack = textureStackForUnit(ctx, unitIndex);
     stack.stack[stack.top].set(src.textureMatrix);
+}
+
+function restoreThirdTexture(ctx: OpenGLContext, bits: number, data: Float32Array, base: number): void {
+    if (!(bits & 1)) {
+        if (ctx.textureUnits[2]) {
+            ctx.textureUnits[2].enabled2d = false;
+            ctx.textureUnits[2].enabledCube = false;
+            ctx.textureUnits[2].texGenMask = 0;
+        }
+        return;
+    }
+    if (!ctx.textureUnits[2]) {
+        ctx.textureUnits.push(createTextureUnit());
+        ctx.texCoordArrays.push({ enabled: false, size: 4, type: 0x1406, stride: 0, pointer: 0 });
+        ctx.currentTexCoord.push(new Float32Array([0, 0, 0, 1]));
+    }
+    const unit = ctx.textureUnits[2];
+    unit.enabled2d = true;
+    unit.enabledCube = false;
+    unit.texGenMask = (bits >>> 1) & 0xf;
+    ctx.currentTexCoord[2].set(data.subarray(base + 144, base + 148));
+    for (let lane = 0; lane < 3; lane++) {
+        const coord = lane === 2 ? 3 : lane;
+        unit.texGen[coord].mode = bits & (1 << (5 + lane)) ? GL_EYE_LINEAR : GL_OBJECT_LINEAR;
+        unit.texGen[coord].objectPlane.set(data.subarray(base + 148 + lane * 8, base + 152 + lane * 8));
+        unit.texGen[coord].eyePlane.set(data.subarray(base + 152 + lane * 8, base + 156 + lane * 8));
+    }
 }
 
 export class DeferredVboReplaySession {
@@ -297,6 +337,8 @@ export class DeferredVboReplaySession {
         ctx.currentTexCoord[1].set(state.currentTexCoord[1]);
         restoreTextureUnitForReplay(ctx, 0, state.textureUnits[0]);
         restoreTextureUnitForReplay(ctx, 1, state.textureUnits[1]);
+        const thirdBits = descI32[dBase + VDI_TEX2_BITS];
+        restoreThirdTexture(ctx, thirdBits, stateF32, drawIndex * layout.stateF32Stride);
 
         copyArrayDescriptor(ctx.vertexArray, ptrs[0]);
         copyArrayDescriptor(ctx.colorArray, ptrs[1]);
@@ -313,6 +355,13 @@ export class DeferredVboReplaySession {
         gatherArenaTextureSideband(ctx, seqIdx, denseCount, base);
         arena.used = base + denseCount * VERT_FLOATS;
 
+        if (thirdBits & 1) {
+            const metadata = commands.thirdTextures?.get(cmdIdx);
+            if (!view.thirdDrawCount || !metadata || vertexSpace === VertexSpace.CLIP || !(commands.i32[cmdIdx * CMD_I32 + CI_FLAGS] & DF_THIRD_TEXTURE)) {
+                return false;
+            }
+            metadata.coordOffset = generateThirdTextureCoordinates(ctx, GL_TRIANGLES, base, denseCount, false);
+        }
         prepareGeneratedQ(ctx, base, denseCount);
         applyTexGenFlat(ctx, arena.data, base, denseCount, arena.cubeDirections, arena.cubeQ);
         if (arena.cubeDirections && (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube)) {
@@ -349,9 +398,27 @@ export class DeferredVboReplaySession {
         nativeIndices: Uint32Array | undefined,
         nativeIndexRanges: Int32Array | undefined,
         nativeCubeQ?: Float32Array,
+        nativeThirdTexCoords?: Float32Array,
     ): DeferredMaterializeResult {
         const view = transfer ? createPersistentVboFrameView(transfer) : null;
         this.ctx.vertArena.reset();
+        const arena = this.ctx.vertArena;
+        const hasDeferredThird = (view?.thirdDrawCount ?? 0) > 0;
+        const nativeThirdBytes = nativeThirdTexCoords?.byteLength ?? 0;
+        const thirdGeometry: DeferredThirdReceipt = {
+            completedDraws: 0, completedVertices: 0,
+            nativeCopiedBytes: hasDeferredThird ? nativeThirdBytes : 0,
+            nativeForwardedBytes: hasDeferredThird ? 0 : nativeThirdBytes,
+        };
+        if (hasDeferredThird && nativeThirdTexCoords?.length) {
+            if (nativeThirdTexCoords.length > MAX_THIRD_COORD_WORDS) throw new Error("Invalid native third-coordinate prefix");
+            if (!arena.thirdTexCoords || arena.thirdTexCoords.length < nativeThirdTexCoords.length) {
+                arena.thirdTexCoords = new Float32Array(Math.min(MAX_THIRD_COORD_WORDS,
+                    Math.max(4096, nativeThirdTexCoords.length, (arena.thirdTexCoords?.length ?? 0) * 2)));
+            }
+            arena.thirdTexCoords.set(nativeThirdTexCoords);
+            arena.thirdTexCoordUsed = nativeThirdTexCoords.length;
+        }
         this.ctx.commands = commands;
         commands.indices = this.outputIndices;
         commands.indexUsed = 0;
@@ -406,6 +473,10 @@ export class DeferredVboReplaySession {
                 }
                 if (this.materializeDeferredDraw(view, commands, drawIndex, targetCmd)) {
                     completedDraws++;
+                    if (hasDeferredThird && (view.descI32[drawIndex * view.layout.descWordsStride + VDI_TEX2_BITS] & 1)) {
+                        thirdGeometry.completedDraws++;
+                        thirdGeometry.completedVertices += view.descI32[drawIndex * view.layout.descWordsStride + VDI_DENSE_COUNT];
+                    }
                 } else {
                     errors++;
                 }
@@ -421,12 +492,16 @@ export class DeferredVboReplaySession {
             );
         }
 
-        const arena = this.ctx.vertArena;
+        if (thirdGeometry.completedDraws !== (view?.thirdDrawCount ?? 0)) errors++;
         this.outputIndices = commands.indices;
         this.outputIndexRanges = commands.indexRanges;
         return {
             vertArena: arena.data.subarray(0, arena.used),
             cubeDirections: arena.cubeDirections?.subarray(0, arena.used / VERT_FLOATS * 2) ?? null,
+            thirdTexCoords: hasDeferredThird
+                ? arena.thirdTexCoordUsed ? arena.thirdTexCoords!.subarray(0, arena.thirdTexCoordUsed) : null
+                : nativeThirdTexCoords ?? null,
+            thirdGeometry,
             usedVertices: arena.used,
             completedDraws,
             errors,

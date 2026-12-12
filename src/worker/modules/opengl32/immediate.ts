@@ -1,6 +1,6 @@
 import { isDeferredGeometryEnabled } from "./deferred-vbo-geometry";
 import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ } from "./cube-coordinates";
-import { captureThirdTexture } from "./third-texture";
+import { captureThirdTexture, captureThirdTextureMetadata } from "./third-texture";
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
@@ -517,12 +517,17 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
 
 export function emitDeferredIndexedDrawCommand(ctx: OpenGLContext, mode: number, denseCount: number): number {
     if (ctx.renderMode !== GL_RENDER) return -1;
-    const flags = drawFlags(ctx) | DF_ELEMENTS_INDEXED;
+    const third = captureThirdTextureMetadata(ctx);
+    const flags = drawFlags(ctx) | DF_ELEMENTS_INDEXED | (third ? DF_THIRD_TEXTURE : 0);
     const stream = ctx.commands;
     ctx.frameSnapshot.vertexCount += denseCount;
     const idx = stream.alloc(GLDrawCommandType.DRAW);
     if (ctx.drawMergeHint !== -2) ctx.drawMergeHint = idx;
     writeDrawRecord(ctx, stream.i32, stream.f32, idx * CMD_I32, idx * CMD_F32, mode, flags);
+    if (third) {
+        (stream.thirdTextures ??= new Map()).set(idx, third);
+        ctx.vertArena.deferredThirdTexCoordUsed += denseCount * 3;
+    }
     stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = 0;
     stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = denseCount;
     ctx.frameSnapshot.drawCalls++;

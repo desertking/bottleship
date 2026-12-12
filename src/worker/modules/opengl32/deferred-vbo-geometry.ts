@@ -1,3 +1,4 @@
+import type { DeferredThirdReceipt } from "./deferred-vbo-replay";
 import { isGLFrameCaptureArmed } from "./frame-capture";
 import { isGLWorkDigestArmed } from "./work-digest";
 import type { OpenGLContext } from "./context";
@@ -12,6 +13,12 @@ import {
 
 export interface DeferredGeometryStats {
     acceptedDraws: number;
+    acceptedThirdDraws: number;
+    acceptedThirdVertices: number;
+    completedThirdDraws: number;
+    completedThirdVertices: number;
+    nativeThirdCopiedBytes: number;
+    nativeThirdForwardedBytes: number;
     completedDraws: number;
     deferredFrames: number;
     fallbackDraws: number;
@@ -74,6 +81,12 @@ function getOrCreateState(ctx: OpenGLContext): DeferredContextState {
             disabled: false,
             stats: {
                 acceptedDraws: 0,
+                acceptedThirdDraws: 0,
+                acceptedThirdVertices: 0,
+                completedThirdDraws: 0,
+                completedThirdVertices: 0,
+                nativeThirdCopiedBytes: 0,
+                nativeThirdForwardedBytes: 0,
                 completedDraws: 0,
                 deferredFrames: 0,
                 fallbackDraws: 0,
@@ -137,6 +150,10 @@ export function tryEnqueueDeferredVboDraw(
     state.collector.setDrawCommandIndex(res.index, cmdIdx);
     if (countedAttempt) state.stats.fallbackDraws--;
     state.stats.acceptedDraws++;
+    if (ctx.textureUnits[2]?.enabled2d) {
+        state.stats.acceptedThirdDraws++;
+        state.stats.acceptedThirdVertices += denseCount;
+    }
     pendingContexts.add(ctx);
     return true;
 }
@@ -222,6 +239,12 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
     if (!state) {
         return {
             acceptedDraws: 0,
+            acceptedThirdDraws: 0,
+            acceptedThirdVertices: 0,
+            completedThirdDraws: 0,
+            completedThirdVertices: 0,
+            nativeThirdCopiedBytes: 0,
+            nativeThirdForwardedBytes: 0,
             completedDraws: 0,
             deferredFrames: 0,
             fallbackDraws: 0,
@@ -234,4 +257,15 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
         };
     }
     return { ...state.stats };
+}
+
+/** Completed render-worker receipts; counters do not time the measured path. */
+export function recordDeferredThirdReceipt(ctx: OpenGLContext | undefined, receipt?: DeferredThirdReceipt): void {
+    if (!ctx || !receipt) return;
+    const state = contextStates.get(ctx);
+    if (!state) return;
+    state.stats.completedThirdDraws += receipt.completedDraws;
+    state.stats.completedThirdVertices += receipt.completedVertices;
+    state.stats.nativeThirdCopiedBytes += receipt.nativeCopiedBytes;
+    state.stats.nativeThirdForwardedBytes += receipt.nativeForwardedBytes;
 }
