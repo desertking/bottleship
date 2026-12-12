@@ -9,6 +9,7 @@ export interface OpenGLFrameInput {
     cubeDirections?: Float32Array | null;
     /** Intermediate Q retained only for exact Worker output dedup. */
     cubeQ?: Float32Array | null;
+    thirdTexCoords?: Float32Array;
     /** Live prefix to transfer when the backing arena is reused by the front. */
     usedVertices?: number;
     /** A presenting caller may give the remote executor ownership of this arena's vertex storage. */

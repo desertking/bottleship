@@ -120,6 +120,10 @@ export class OpenGLRemoteExecutor {
         const deferredGeometry = input.deferredGeometry ?? undefined;
         if (deferredGeometry) transfer.push(deferredGeometry.buffer);
         if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
+        const thirdTexCoords = input.thirdTexCoords?.slice();
+        const thirdTextures = commands.thirdTextures?.size ? [...commands.thirdTextures] : undefined;
+        if (thirdTexCoords) transfer.push(thirdTexCoords.buffer);
+        if (thirdTextures) for (const [, draw] of thirdTextures) transfer.push(draw.color.buffer as ArrayBuffer);
         const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
         const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
         if (indices && indexRanges) transfer.push(indices.buffer, indexRanges.buffer);
@@ -150,7 +154,7 @@ export class OpenGLRemoteExecutor {
         transfer.push(vertices.buffer);
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
-            cubeDirections, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
+            cubeDirections, thirdTexCoords, thirdTextures, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             if (deferredMode) {
                 this.deferredInFlight--;
