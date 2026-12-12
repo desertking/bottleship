@@ -17,7 +17,6 @@ import {
     DF_ELEMENTS_INDEXED,
     DF_VERTEX_REUSED,
     GLDrawCommandType,
-    textureStackForUnit,
     VERT_FLOATS,
     type GLArrayPointer,
     type GLCommandStream,
@@ -29,26 +28,20 @@ import { applyLightingFlat } from "./lighting";
 import { dedupEmittedVertices } from "./vertex-dedup";
 import {
     createPersistentVboFrameView, PERSISTENT_VBO_MAX_BYTES, PERSISTENT_VBO_MAX_OBJECTS,
+    createVboReplayStateReader,
     EVENT_DATA,
     EVENT_DELETE,
     EVENT_DRAW,
     EVENT_F64_STRIDE,
     EVENT_I32_STRIDE,
     EVENT_SUBDATA,
-    unpackFlatCpuPrepState,
     VDF64_SLOTS_BASE,
     VDI_ARRAYS_BASE,
     VDI_COMMAND_INDEX,
     VDI_DENSE_COUNT,
-    VDI_ENABLE_BITS,
     VDI_INDEX_COUNT,
     VDI_INDEX_OFFSET_WORDS,
     VDI_MIN,
-    VDI_TEX0_BITS,
-    VDI_TEX1_BITS,
-    VDI_TEXGEN0_MODES,
-    VDI_TEXGEN1_MODES,
-    type PackedTextureUnitState,
     type PersistentVboFrameTransfer,
     type PersistentVboFrameView,
 } from "./deferred-vbo-frame";
@@ -73,28 +66,6 @@ export interface DeferredMaterializeResult {
     errors: number;
 }
 
-function copyArrayDescriptor(dst: GLArrayPointer, src: GLArrayPointer): void {
-    dst.size = src.size;
-    dst.type = src.type;
-    dst.stride = src.stride;
-    dst.pointer = src.pointer;
-    dst.enabled = src.enabled;
-}
-
-function restoreTextureUnitForReplay(ctx: OpenGLContext, unitIndex: number, src: PackedTextureUnitState): void {
-    const unit = ctx.textureUnits[unitIndex];
-    unit.enabled2d = src.enabled2d;
-    unit.enabledCube = src.enabledCube;
-    unit.texGenMask = src.texGenMask;
-    for (let c = 0; c < 4; c++) {
-        unit.texGen[c].mode = src.texGen[c].mode;
-        unit.texGen[c].objectPlane.set(src.texGen[c].objectPlane);
-        unit.texGen[c].eyePlane.set(src.texGen[c].eyePlane);
-    }
-    const stack = textureStackForUnit(ctx, unitIndex);
-    stack.stack[stack.top].set(src.textureMatrix);
-}
-
 export class DeferredVboReplaySession {
     readonly ctx: OpenGLContext;
     readonly bindings: GLBufferBindings;
@@ -104,7 +75,8 @@ export class DeferredVboReplaySession {
     private outputIndices: Uint32Array = new Uint32Array(4096);
     private outputIndexRanges: Int32Array = new Int32Array(0);
     private liveBytes = 0;
-    private indexScratch = new Uint32Array(0);
+    private readonly arrays: GLArrayPointer[];
+    private readonly restoreDrawState: ReturnType<typeof createVboReplayStateReader>;
 
     constructor(maxBytes = DEFAULT_WORKER_VBO_MAX_BYTES, maxObjects = DEFAULT_WORKER_VBO_MAX_OBJECTS) {
         this.maxBytes = maxBytes;
@@ -112,6 +84,9 @@ export class DeferredVboReplaySession {
         type MockProcess = Parameters<typeof createOpenGLContext>[0];
         const mockProcess = { getCurrentMemory: () => EMPTY_MEMORY } as unknown as MockProcess;
         this.ctx = createOpenGLContext(mockProcess);
+        const ctx = this.ctx;
+        this.arrays = [ctx.vertexArray, ctx.colorArray, ctx.normalArray, ctx.texCoordArrays[0], ctx.texCoordArrays[1]];
+        this.restoreDrawState = createVboReplayStateReader(ctx);
 
         const dummyMem = new Uint8Array(8);
         const exports = createContextBufferExports(this.ctx);
@@ -135,15 +110,20 @@ export class DeferredVboReplaySession {
         const nextLiveBytes = this.liveBytes - prevBytes + src.byteLength;
         if (nextLiveBytes > this.maxBytes) return false;
 
-        const ownedCopy = new Uint8Array(src.byteLength);
-        if (src.byteLength > 0) ownedCopy.set(src);
-
         const obj = existing?.obj ?? this.bindings.namespace.getOrCreateOnBind(serial);
-        this.bindings.namespace.checkAndApplyData(obj, ownedCopy.byteLength, obj.usage, ownedCopy);
+        // Earlier draws have already materialized, and the incoming frame buffer is recyclable.
+        const data = prevBytes === src.byteLength ? obj.data : new Uint8Array(src.byteLength);
+        data.set(src);
+        this.bindings.namespace.checkAndApplyData(obj, data.byteLength, obj.usage, data);
         obj.contentEpoch = epoch;
 
         this.liveBytes = nextLiveBytes;
-        this.entries.set(serial, { serial, epoch, byteLength: ownedCopy.byteLength, obj });
+        if (existing) {
+            existing.epoch = epoch;
+            existing.byteLength = data.byteLength;
+        } else {
+            this.entries.set(serial, { serial, epoch, byteLength: data.byteLength, obj });
+        }
         return true;
     }
 
@@ -163,17 +143,6 @@ export class DeferredVboReplaySession {
         this.liveBytes -= entry.byteLength;
         this.entries.delete(serial);
         this.bindings.namespace.deleteName(serial, this.bindings);
-    }
-
-    private getNormalizedIndices(src: Uint32Array, min: number): Uint32Array {
-        if (this.indexScratch.length < src.length) {
-            this.indexScratch = new Uint32Array(src.length);
-        }
-        const out = this.indexScratch.subarray(0, src.length);
-        for (let i = 0; i < src.length; i++) {
-            out[i] = src[i] - min;
-        }
-        return out;
     }
 
     private materializeNativeCommand(
@@ -235,7 +204,7 @@ export class DeferredVboReplaySession {
         if (drawIndex < 0 || drawIndex >= view.drawCount || cmdIdx < 0 || cmdIdx >= commands.count) {
             return false;
         }
-        const { layout, descI32, descU32, descF64, indexU32, stateF32 } = view;
+        const { layout, descI32, descU32, descF64, indexU32 } = view;
         const dBase = drawIndex * layout.descWordsStride;
         const f64Base = drawIndex * (layout.descWordsStride >>> 1) + VDF64_SLOTS_BASE;
 
@@ -247,8 +216,7 @@ export class DeferredVboReplaySession {
             return false;
         }
 
-        const ptrs: GLArrayPointer[] = new Array(5);
-        for (let slot = 0; slot < 5; slot++) {
+        for (let slot = 0; slot < this.arrays.length; slot++) {
             const off = dBase + VDI_ARRAYS_BASE + slot * 5;
             const enabled = descI32[off + 0] !== 0;
             const size = descI32[off + 1];
@@ -257,10 +225,15 @@ export class DeferredVboReplaySession {
             const rawPtr = descU32[off + 4];
             const serial = descF64[f64Base + slot * 2];
             const expectedEpoch = descF64[f64Base + slot * 2 + 1];
+            const array = this.arrays[slot];
+            array.enabled = enabled;
+            array.size = size;
+            array.type = type;
+            array.stride = stride;
 
             if (!enabled) {
                 this.bindings.setAttributeBinding(slot, null);
-                ptrs[slot] = { enabled: false, size, type, stride, pointer: 0 };
+                array.pointer = 0;
                 continue;
             }
             const entry = this.entries.get(serial);
@@ -272,37 +245,11 @@ export class DeferredVboReplaySession {
                 return false;
             }
             this.bindings.setAttributeBinding(slot, entry.obj);
-            ptrs[slot] = { enabled: true, size, type, stride, pointer: adjustedPtr };
+            array.pointer = adjustedPtr;
         }
 
-        const state = unpackFlatCpuPrepState(
-            descI32,
-            dBase + VDI_ENABLE_BITS,
-            dBase + VDI_TEX0_BITS,
-            dBase + VDI_TEX1_BITS,
-            dBase + VDI_TEXGEN0_MODES,
-            dBase + VDI_TEXGEN1_MODES,
-            stateF32,
-            drawIndex * layout.stateF32Stride,
-        );
-
         const ctx = this.ctx;
-        ctx.enableFlags.clear();
-        for (const cap of state.enableFlags) ctx.enableFlags.add(cap);
-        ctx.modelviewStack.stack[ctx.modelviewStack.top].set(state.modelview);
-        ctx.projectionStack.stack[ctx.projectionStack.top].set(state.projection);
-        ctx.currentColor.set(state.currentColor);
-        ctx.currentNormal.set(state.currentNormal);
-        ctx.currentTexCoord[0].set(state.currentTexCoord[0]);
-        ctx.currentTexCoord[1].set(state.currentTexCoord[1]);
-        restoreTextureUnitForReplay(ctx, 0, state.textureUnits[0]);
-        restoreTextureUnitForReplay(ctx, 1, state.textureUnits[1]);
-
-        copyArrayDescriptor(ctx.vertexArray, ptrs[0]);
-        copyArrayDescriptor(ctx.colorArray, ptrs[1]);
-        copyArrayDescriptor(ctx.normalArray, ptrs[2]);
-        copyArrayDescriptor(ctx.texCoordArrays[0], ptrs[3]);
-        copyArrayDescriptor(ctx.texCoordArrays[1], ptrs[4]);
+        this.restoreDrawState(view, drawIndex);
 
         const seqIdx = sequentialIndices(0, denseCount);
         const arena = ctx.vertArena;
@@ -330,11 +277,8 @@ export class DeferredVboReplaySession {
         I[at + CI_VERT_COUNT] = denseCount;
         I[at + CI_FLAGS] |= extraFlags;
 
-        const normIdx = this.getNormalizedIndices(
-            indexU32.subarray(indexOffsetWords, indexOffsetWords + indexCount),
-            min,
-        );
-        const newIdxOff = commands.appendIndices(normIdx, indexCount, 0);
+        const indices = indexU32.subarray(indexOffsetWords, indexOffsetWords + indexCount);
+        const newIdxOff = commands.appendIndices(indices, indexCount, min);
         commands.setIndexRange(cmdIdx, newIdxOff, indexCount);
 
         dedupEmittedVertices(ctx, cmdIdx);

@@ -143,31 +143,7 @@ export interface PersistentVboFrameView {
     descI32: Int32Array;
     descU32: Uint32Array;
     descF64: Float64Array;
-    stateF32: Float32Array;
-}
-
-export interface PackedTexGenState {
-    mode: number;
-    objectPlane: Float32Array;
-    eyePlane: Float32Array;
-}
-
-export interface PackedTextureUnitState {
-    enabled2d: boolean;
-    enabledCube: boolean;
-    texGenMask: number;
-    texGen: PackedTexGenState[];
-    textureMatrix: Float32Array;
-}
-
-export interface PackedCpuPrepState {
-    modelview: Float32Array;
-    projection: Float32Array;
-    currentColor: Float32Array;
-    currentNormal: Float32Array;
-    currentTexCoord: [Float32Array, Float32Array];
-    enableFlags: number[];
-    textureUnits: [PackedTextureUnitState, PackedTextureUnitState];
+    stateWords: Uint32Array;
 }
 
 export type FrameOpResult =
@@ -269,59 +245,53 @@ export function packFlatCpuPrepState(
     }
 }
 
-export function unpackFlatCpuPrepState(
-    descI32: Int32Array,
-    enableWordIdx: number,
-    tex0WordIdx: number,
-    tex1WordIdx: number,
-    texGen0BaseIdx: number,
-    texGen1BaseIdx: number,
-    stateF32: Float32Array,
-    fBase: number,
-): PackedCpuPrepState {
-    const enBits = descI32[enableWordIdx];
-    const enableFlags: number[] = [];
-    if (enBits & EN_BIT_LIGHTING) enableFlags.push(GL_LIGHTING);
-    if (enBits & EN_BIT_NORMALIZE) enableFlags.push(GL_NORMALIZE);
-    if (enBits & EN_BIT_RESCALE_NORMAL) enableFlags.push(GL_RESCALE_NORMAL);
-    if (enBits & EN_BIT_FOG) enableFlags.push(GL_FOG);
-
-    const t0 = descI32[tex0WordIdx];
-    const t1 = descI32[tex1WordIdx];
-
-    const makeUnit = (bits: number, genBase: number, matOff: number, planeBase: number): PackedTextureUnitState => {
-        const texGen: PackedTexGenState[] = new Array(4);
-        for (let c = 0; c < 4; c++) {
-            const pOff = planeBase + c * 8;
-            texGen[c] = {
-                mode: descI32[genBase + c],
-                objectPlane: stateF32.subarray(pOff, pOff + 4),
-                eyePlane: stateF32.subarray(pOff + 4, pOff + 8),
-            };
-        }
-        return {
-            enabled2d: (bits & 1) !== 0,
-            enabledCube: (bits & 2) !== 0,
-            texGenMask: (bits >>> 2) & 0xf,
-            texGen,
-            textureMatrix: stateF32.subarray(matOff, matOff + 16),
-        };
+/** Restore state in a worker-only context whose matrices are never pushed or replaced. */
+export function createVboReplayStateReader(ctx: OpenGLContext) {
+    const destinations: { offset: number; words: Uint32Array }[] = [];
+    const add = (offset: number, data: Float32Array): void => {
+        // Integer views preserve NaN payloads and signed zero across the copy.
+        destinations.push({ offset, words: new Uint32Array(data.buffer, data.byteOffset, data.length) });
     };
+    add(0, ctx.modelviewStack.stack[ctx.modelviewStack.top]);
+    add(16, ctx.projectionStack.stack[ctx.projectionStack.top]);
+    add(64, ctx.currentColor);
+    add(68, ctx.currentNormal);
+    add(72, ctx.currentTexCoord[0]);
+    add(76, ctx.currentTexCoord[1]);
+    for (let unitIndex = 0; unitIndex < 2; unitIndex++) {
+        const unit = ctx.textureUnits[unitIndex];
+        const matrix = textureStackForUnit(ctx, unitIndex);
+        add(32 + unitIndex * 16, matrix.stack[matrix.top]);
+        for (let coord = 0; coord < 4; coord++) {
+            const offset = 80 + unitIndex * 32 + coord * 8;
+            add(offset, unit.texGen[coord].objectPlane);
+            add(offset + 4, unit.texGen[coord].eyePlane);
+        }
+    }
 
-    return {
-        modelview: stateF32.subarray(fBase, fBase + 16),
-        projection: stateF32.subarray(fBase + 16, fBase + 32),
-        currentColor: stateF32.subarray(fBase + 64, fBase + 68),
-        currentNormal: stateF32.subarray(fBase + 68, fBase + 71),
-        currentTexCoord: [
-            stateF32.subarray(fBase + 72, fBase + 76),
-            stateF32.subarray(fBase + 76, fBase + 80),
-        ],
-        enableFlags,
-        textureUnits: [
-            makeUnit(t0, texGen0BaseIdx, fBase + 32, fBase + 80),
-            makeUnit(t1, texGen1BaseIdx, fBase + 48, fBase + 112),
-        ],
+    return (view: PersistentVboFrameView, draw: number): void => {
+        const descriptor = draw * view.layout.descWordsStride;
+        const state = draw * view.layout.stateF32Stride;
+        const bits = view.descI32[descriptor + VDI_ENABLE_BITS];
+        ctx.enableFlags.clear();
+        if (bits & EN_BIT_LIGHTING) ctx.enableFlags.add(GL_LIGHTING);
+        if (bits & EN_BIT_NORMALIZE) ctx.enableFlags.add(GL_NORMALIZE);
+        if (bits & EN_BIT_RESCALE_NORMAL) ctx.enableFlags.add(GL_RESCALE_NORMAL);
+        if (bits & EN_BIT_FOG) ctx.enableFlags.add(GL_FOG);
+
+        for (let unitIndex = 0; unitIndex < 2; unitIndex++) {
+            const unit = ctx.textureUnits[unitIndex];
+            const textureBits = view.descI32[descriptor + VDI_TEX0_BITS + unitIndex];
+            unit.enabled2d = (textureBits & 1) !== 0;
+            unit.enabledCube = (textureBits & 2) !== 0;
+            unit.texGenMask = (textureBits >>> 2) & 0xf;
+            const modes = descriptor + VDI_TEXGEN0_MODES + unitIndex * 4;
+            for (let coord = 0; coord < 4; coord++) unit.texGen[coord].mode = view.descI32[modes + coord];
+        }
+        for (const { offset, words } of destinations) {
+            const source = state + offset;
+            for (let lane = 0; lane < words.length; lane++) words[lane] = view.stateWords[source + lane];
+        }
     };
 }
 
@@ -690,6 +660,6 @@ export function createPersistentVboFrameView(transfer: PersistentVboFrameTransfe
         descI32: new Int32Array(buffer, layout.descByteOffset, layout.maxDraws * layout.descWordsStride),
         descU32: new Uint32Array(buffer, layout.descByteOffset, layout.maxDraws * layout.descWordsStride),
         descF64: new Float64Array(buffer, layout.descByteOffset, (layout.maxDraws * layout.descWordsStride) >>> 1),
-        stateF32: new Float32Array(buffer, layout.stateByteOffset, layout.maxDraws * layout.stateF32Stride),
+        stateWords: new Uint32Array(buffer, layout.stateByteOffset, layout.maxDraws * layout.stateF32Stride),
     };
 }
