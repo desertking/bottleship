@@ -124,6 +124,10 @@ export class WwtCompiler {
     private wasm: TranslatorExports;
     private heapMark = Infinity;
     private x87Functions?: WebAssembly.Table;
+    // Diagnostic providers retain the pinned reference's exact numeric x87 functions.
+    private diagnosticReferenceChecked = false;
+    private diagnosticReferenceModule?: WebAssembly.Module;
+    private diagnosticX87?: TranslatorExports;
 
     get supportsGuestOffset(): boolean {
         return this.abi.version === 12 && this.wasm.wwt_guest_offset_version?.() === 1;
@@ -188,7 +192,7 @@ export class WwtCompiler {
     }
 
     private bindX87Functions(exports: TranslatorExports, functions: WebAssembly.Table): void {
-        const { wwt_x87_eval, wwt_x87_result } = exports;
+        const { wwt_x87_eval, wwt_x87_result } = this.diagnosticX87 ?? exports;
         if (!wwt_x87_eval || !wwt_x87_result) throw new Error("WWT compiler lacks extended x87 arithmetic");
         functions.set(0, wwt_x87_eval);
         functions.set(1, wwt_x87_result);
@@ -343,7 +347,22 @@ export class WwtCompiler {
         const imports = { bottleship: { pe_progress: progress
             ? (phase: number, completed: number, total: number) => { this.growHeap(); progress(phase, completed, total); }
             : () => {} } };
-        const exports = new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
+        if (!this.diagnosticReferenceChecked) {
+            this.diagnosticReferenceChecked = true;
+            const references = WebAssembly.Module.customSections(this.module, "wwt.diag.x87.reference");
+            if (references.length > 1) throw new Error("Duplicate diagnostic x87 reference");
+            if (references.length) this.diagnosticReferenceModule = new WebAssembly.Module(references[0]);
+        }
+        this.diagnosticX87 = this.diagnosticReferenceModule
+            ? new WebAssembly.Instance(this.diagnosticReferenceModule, { bottleship: { pe_progress: () => {} } }).exports as unknown as TranslatorExports
+            : undefined;
+        const x87 = this.diagnosticX87;
+        if (x87 && (!x87.wwt_x87_eval || !x87.wwt_x87_result)) throw new Error("Incomplete diagnostic x87 reference");
+        const linkedImports = x87 ? {
+            ...imports,
+            env: { x87_eval: x87.wwt_x87_eval!, x87_result: x87.wwt_x87_result! },
+        } : imports;
+        const exports = new WebAssembly.Instance(this.module, linkedImports).exports as unknown as TranslatorExports;
         if (this.x87Functions) this.bindX87Functions(exports, this.x87Functions);
         return exports;
     }

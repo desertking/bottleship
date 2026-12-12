@@ -1,0 +1,270 @@
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -69,7 +69,21 @@
+     pub const FPU_EXT_LO: u32 = 832;
+     pub const FPU_EXT_HI: u32 = 896;
+     pub const FPU_EXT_RESULT: u32 = 928;
+-    pub const SIZE: u32 = 960;
++    /// Diagnostic counters (`i64` each, 8-byte aligned tail after `cpu64` fields).
++    /// Layout:
++    ///  0: call_direct_internal,      1: call_direct_internal_ops
++    ///  2: call_direct_cross,         3: call_direct_cross_ops
++    ///  4: call_indirect,             5: call_indirect_ops
++    ///  6: call_ret_cont,             7: call_ret_mismatch
++    ///  8: call_depth_cap
++    ///  9: ret,                      10: ret_ops
++    /// 11: jmp_ind,                  12: jmp_ind_ops
++    /// 13: exit,                     14: exit_ops
++    /// 15: sync_stores,              16: sync_bytes
++    /// 17: reload_loads,             18: reload_bytes
++    pub const DIAG: u32 = 960;
++    pub const DIAG_SLOTS: u32 = 19;
++    pub const SIZE: u32 = 1120;
+ 
+     pub const fn gpr(i: u32) -> u32 {
+         GPR + i * 4
+@@ -370,6 +384,8 @@
+         ("FPU_EXT_RESULT", FPU_EXT_RESULT),
+         ("FPU_I64", FPU_I64),
+         ("FPU_I64_VALID", FPU_I64_VALID),
++        ("DIAG", DIAG),
++        ("DIAG_SLOTS", DIAG_SLOTS),
+         ("SIZE", SIZE),
+     ]
+     .into_iter()
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -138,6 +138,11 @@
+ const CHECK_WINDOW: u32 = 0x8000 - 16;
+ /// Largest index range `root + [0, r]` tracked for check elimination.
+ const MAX_INDEX: u32 = CHECK_WINDOW / 2;
++
++/// Compile-time toggle for diagnostic call/sync/reload counters in the
++/// `cpu::DIAG` tail. Set to `false` to build a non-instrumented variant
++/// with the same `cpu::SIZE` layout.
++const DIAG_CALL_COUNTERS: bool = true;
+ 
+ fn val_type(t: Ty) -> ValType {
+     match t {
+@@ -987,6 +992,9 @@
+     /// Upper bound of single-definition temporaries' values, where known
+     /// (masks, shifts, zero-extending loads): u32::MAX otherwise.
+     max_of: Vec<u32>,
++    /// Number of inline diagnostic instructions emitted in `out` so far,
++    /// subtracted when measuring original static op counts.
++    diag_ops: usize,
+ }
+ 
+ const UNASSIGNED: u32 = u32::MAX;
+@@ -1053,6 +1061,7 @@
+             alias_tree: vec![],
+             const_of: vec![],
+             max_of: vec![],
++            diag_ops: 0,
+         };
+         g.local_of[CPU as usize] = 0;
+         if unit_type.is_some() {
+@@ -1503,6 +1512,7 @@
+         self.emit(W::I32Const(MAX_CALL_DEPTH as i32));
+         self.emit(W::I32GeU);
+         self.emit(W::If(BlockType::Empty));
++        self.diag_emit(8, 1);
+         match target {
+             CallTarget::Direct(addr) => self.code_const(addr),
+             CallTarget::Indirect(v) => self.get_code(v),
+@@ -1514,6 +1524,95 @@
+         self.emit(W::I32Const(1));
+         self.emit(W::I32Add);
+         self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
++    }
++
++    fn diag_enabled(&self) -> bool {
++        DIAG_CALL_COUNTERS
++            && !self.code64()
++            && self.f.mode != Mode::X64
++            && self.unit_type.is_none()
++    }
++
++    fn diag_counter_code(slot: u32, add: i64) -> Vec<W<'static>> {
++        debug_assert!(slot < cpu::DIAG_SLOTS);
++        let off = cpu::DIAG + slot * 8;
++        vec![
++            W::LocalGet(0),
++            W::LocalGet(0),
++            W::I64Load(memarg(off, 3)),
++            W::I64Const(add),
++            W::I64Add,
++            W::I64Store(memarg(off, 3)),
++        ]
++    }
++
++    fn diag_emit(&mut self, slot: u32, add: i64) {
++        if !self.diag_enabled() || add == 0 {
++            return;
++        }
++        let code = Self::diag_counter_code(slot, add);
++        self.diag_ops += code.len();
++        for inst in code {
++            self.emit(inst);
++        }
++    }
++
++    /// Diagnostic: before the sequence emitted since `start`, count one
++    /// execution in counter `slot` and its original static operator count in
++    /// `slot + 1` (excluding inline diagnostic ops emitted since `diag_ops_before`).
++    fn diag_insert(&mut self, start: usize, diag_ops_before: usize, slot: u32) {
++        if !self.diag_enabled() {
++            return;
++        }
++        let inline_diag_ops = self.diag_ops - diag_ops_before;
++        let ops = (self.out.len() - start - inline_diag_ops) as i64;
++        let mut code = Self::diag_counter_code(slot, 1);
++        code.extend(Self::diag_counter_code(slot + 1, ops));
++        let inserted = code.len();
++        self.out.splice(start..start, code);
++        for s in &mut self.trap_sites {
++            if s.0 >= start {
++                s.0 += inserted;
++            }
++        }
++    }
++
++    fn state_mask_stats(&self, mask: StateMask) -> (i64, i64) {
++        let mut count = 0i64;
++        let mut bytes = 0i64;
++        for v in 0..NUM_STATE {
++            if mask >> v & 1 == 0 || v == CPU || self.local_of[v as usize] == UNASSIGNED {
++                continue;
++            }
++            let (_, ty) = self.f.state_home(v).unwrap();
++            let sz = match (ty, state_home_size(v, self.f.mode)) {
++                (Ty::V128, _) => 16,
++                (Ty::I64, _) => 8,
++                (_, 2) => 2,
++                _ => 4,
++            };
++            count += 1;
++            bytes += sz;
++        }
++        (count, bytes)
++    }
++
++    fn diag_sync_stats(&mut self, mask: StateMask) {
++        if !self.diag_enabled() {
++            return;
++        }
++        let (count, bytes) = self.state_mask_stats(mask);
++        self.diag_emit(15, count);
++        self.diag_emit(16, bytes);
++    }
++
++    fn diag_reload_stats(&mut self, mask: StateMask) {
++        if !self.diag_enabled() {
++            return;
++        }
++        let (count, bytes) = self.state_mask_stats(mask);
++        self.diag_emit(17, count);
++        self.diag_emit(18, bytes);
+     }
+ 
+     /// After the call: the depth from before it (also right when frames
+@@ -1991,18 +2090,31 @@
+                     self.unit_tail_indirect(fallback, blk.addr, dirty);
+                     return;
+                 }
++                let diag_start = self.out.len();
++                let diag_ops_before = self.diag_ops;
+                 self.sync(dirty);
++                self.diag_sync_stats(dirty);
+                 self.get_code(fallback);
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+                 self.call_lookup(t, true, Some(blk.addr));
++                self.diag_insert(diag_start, diag_ops_before, 11);
+             }
+             Term::Call { target, ret, cont } => {
+                 if self.unit_type.is_some() {
+                     self.unit_call(target, ret, cont, x, dirty);
+                     return;
+                 }
++                let diag_start = self.out.len();
++                let diag_ops_before = self.diag_ops;
++                let diag_slot = match &target {
++                    CallTarget::Direct(addr) => {
++                        if self.m.direct_target(*addr).is_some() { 0 } else { 2 }
++                    }
++                    CallTarget::Indirect(_) => 4,
++                };
+                 self.sync(dirty);
++                self.diag_sync_stats(dirty);
+                 self.call_depth_enter(target.clone());
+                 match target {
+                     CallTarget::Direct(addr) => match self.m.direct_target(addr) {
+@@ -2033,11 +2145,15 @@
+                 self.code_const(ret);
+                 self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
+                 self.emit(W::If(BlockType::Empty));
++                self.diag_emit(7, 1);
+                 self.emit(W::LocalGet(t));
+                 self.emit(W::Return);
+                 self.emit(W::End);
++                self.diag_emit(6, 1);
+                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
+                 self.reload(live);
++                self.diag_reload_stats(live);
++                self.diag_insert(diag_start, diag_ops_before, diag_slot);
+                 self.do_branch(x, cont);
+             }
+             Term::Exit(addr) => {
+@@ -2046,12 +2162,15 @@
+                 if addr <= blk.addr {
+                     self.preempt_at(addr, dirty);
+                 }
++                let diag_start = self.out.len();
++                let diag_ops_before = self.diag_ops;
+                 self.sync(dirty);
+                 if self.unit_type.is_some() {
+                     self.code_const(addr);
+                     self.emit(W::Return);
+                     return;
+                 }
++                self.diag_sync_stats(dirty);
+                 match self.m.direct_target(addr) {
+                     Some(fi) => {
+                         self.emit(W::LocalGet(0));
+@@ -2068,26 +2187,35 @@
+                         self.emit(W::Return);
+                     }
+                 }
++                self.diag_insert(diag_start, diag_ops_before, 13);
+             }
+             Term::Ret(v) => {
+                 if self.unit_type.is_some() {
+                     self.unit_ret(v, dirty);
+                     return;
+                 }
++                let diag_start = self.out.len();
++                let diag_ops_before = self.diag_ops;
+                 self.sync(dirty);
++                self.diag_sync_stats(dirty);
+                 self.get_code(v);
+                 self.emit(W::Return);
++                self.diag_insert(diag_start, diag_ops_before, 9);
+             }
+             Term::JmpInd(v) => {
+                 if self.unit_type.is_some() {
+                     self.unit_tail_indirect(v, blk.addr, dirty);
+                     return;
+                 }
++                let diag_start = self.out.len();
++                let diag_ops_before = self.diag_ops;
+                 self.sync(dirty);
++                self.diag_sync_stats(dirty);
+                 self.get_code(v);
+                 let t = self.tmp_code();
+                 self.emit(W::LocalSet(t));
+                 self.call_lookup(t, true, Some(blk.addr));
++                self.diag_insert(diag_start, diag_ops_before, 11);
+             }
+             Term::Fault { code, eip } => {
+                 self.emit(W::I32Const(0));
