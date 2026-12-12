@@ -235,6 +235,11 @@ export class OpenGLBackendExecutor {
     private cubeVertexBuffer: GPUBuffer | null = null;
     private cubeVertexBufferSize = 0;
     private thirdTexCoordBuffer?: GPUBuffer;
+    private renderedThirdTextureDraws = 0;
+
+    getRenderedThirdTextureDraws(): number {
+        return this.renderedThirdTextureDraws;
+    }
     private shaderModule: GPUShaderModule | null = null;
     private bindGroupLayout: GPUBindGroupLayout | null = null;
     private pipelineLayout: GPUPipelineLayout | null = null;
@@ -773,6 +778,7 @@ export class OpenGLBackendExecutor {
                         }
                     }
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += ((flags & DF_ELEMENTS_INDEXED) ? stream.indexRanges[c * 2 + 1] : vertexCount) * (list?.instances ?? 1); }
+                    if (tex2) this.renderedThirdTextureDraws++;
                     drawsIssued++;
                     break;
                 }

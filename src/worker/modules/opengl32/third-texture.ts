@@ -15,6 +15,7 @@ interface ThirdTextureStats {
     vertices: number;
     frames: number;
     lastFrame: number;
+    rejected: number;
 }
 
 const textureStats = new WeakMap<OpenGLContext, ThirdTextureStats>();
@@ -31,19 +32,29 @@ export function captureThirdTexture(
 ): GLThirdTextureDraw | undefined {
     const unit = ctx.textureUnits[2];
     if (!unit || (!unit.enabled2d && !unit.enabledCube)) return;
+    let stats = textureStats.get(ctx);
+    if (!stats) {
+        stats = { draws: 0, vertices: 0, frames: 0, lastFrame: -1, rejected: 0 };
+        textureStats.set(ctx, stats);
+    }
     if (unit.enabledCube || ctx.texCoordArrays[2].enabled || preTransformed || mode !== GL_TRIANGLES
         || ctx.polygonModeFront !== GL_FILL || ctx.polygonModeBack !== GL_FILL) {
-        throw new Error("OpenGL third-texture probe: unsupported source or raster state");
+        stats.rejected++;
+        throw new Error(`OpenGL third-texture probe: unsupported source or raster state (mode ${mode}, cube ${unit.enabledCube}, array ${ctx.texCoordArrays[2].enabled}, transformed ${preTransformed})`);
     }
     const textureMatrix = textureStackForUnit(ctx, 2);
     if (!isIdentity(textureMatrix.stack[textureMatrix.top])) {
+        stats.rejected++;
         throw new Error("OpenGL third-texture probe: unsupported texture matrix");
     }
 
     const arena = ctx.vertArena;
     const coordOffset = arena.thirdTexCoordUsed;
     const end = coordOffset + count * 3;
-    if (end > MAX_COORD_WORDS) throw new Error("OpenGL third-texture probe: coordinate arena cap");
+    if (end > MAX_COORD_WORDS) {
+        stats.rejected++;
+        throw new Error("OpenGL third-texture probe: coordinate arena cap");
+    }
     let output = arena.thirdTexCoords;
     if (!output || output.length < end) {
         const previous = output;
@@ -69,7 +80,10 @@ export function captureThirdTexture(
                 b = p[0] * modelview[4] + p[1] * modelview[5] + p[2] * modelview[6] + p[3] * modelview[7];
                 c = p[0] * modelview[8] + p[1] * modelview[9] + p[2] * modelview[10] + p[3] * modelview[11];
                 d = p[0] * modelview[12] + p[1] * modelview[13] + p[2] * modelview[14] + p[3] * modelview[15];
-            } else throw new Error("OpenGL third-texture probe: unsupported texture coordinate generation");
+            } else {
+                stats.rejected++;
+                throw new Error("OpenGL third-texture probe: unsupported texture coordinate generation");
+            }
         }
         let source = base, destination = coordOffset + lane;
         for (let vertex = 0; vertex < count; vertex++, source += VERT_FLOATS, destination += 3) {
@@ -78,11 +92,6 @@ export function captureThirdTexture(
         }
     }
     arena.thirdTexCoordUsed = end;
-    let stats = textureStats.get(ctx);
-    if (!stats) {
-        stats = { draws: 0, vertices: 0, frames: 0, lastFrame: -1 };
-        textureStats.set(ctx, stats);
-    }
     stats.draws++;
     stats.vertices += count;
     if (stats.lastFrame !== ctx.frameId) {
