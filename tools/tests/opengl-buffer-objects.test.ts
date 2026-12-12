@@ -1,3 +1,4 @@
+import { bufferViews } from "../../src/worker/modules/opengl32/buffer-context";
 import { describe, expect, it } from "bun:test";
 import {
   type BufferMemoryAdapter,
@@ -65,6 +66,19 @@ function readI32(mem: MockGuestMemory, ptr: number): number {
 
 function readU32(mem: MockGuestMemory, ptr: number): number {
   return mem.dv.getUint32(ptr, true);
+}
+
+function withVboReuseFlag(enabled: boolean, fn: () => void): void {
+  const g = globalThis as { __openglVboReuseDataStore?: boolean };
+  const hadOwn = Object.prototype.hasOwnProperty.call(g, "__openglVboReuseDataStore");
+  const prev = g.__openglVboReuseDataStore;
+  g.__openglVboReuseDataStore = enabled;
+  try {
+    fn();
+  } finally {
+    if (hadOwn) g.__openglVboReuseDataStore = prev;
+    else delete g.__openglVboReuseDataStore;
+  }
 }
 
 describe("OpenGL Buffer Objects (ARB_vertex_buffer_object)", () => {
@@ -385,5 +399,159 @@ describe("OpenGL Buffer Objects (ARB_vertex_buffer_object)", () => {
     expect(mem.freed).toContain(ptr);
     expect(ns.liveBytes).toBe(0);
     expect(ns.counters.reclaims).toBe(1);
+  });
+
+  it("allocates a new store on equal-size BufferData when __openglVboReuseDataStore is false", () => {
+    withVboReuseFlag(false, () => {
+      const { ns, mem, ctx, bindings, api } = makeHarness();
+      api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 30]);
+      mem.ram.set([1, 2, 3, 4], 0x200);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x200, GL.STATIC_DRAW]);
+      const oldBacking = bindings.arrayBinding!.data;
+
+      mem.ram.set([5, 6, 7, 8], 0x210);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x210, GL.DYNAMIC_DRAW]);
+      expect(bindings.arrayBinding!.data).not.toBe(oldBacking);
+      expect(Array.from(oldBacking)).toEqual([1, 2, 3, 4]);
+      expect(Array.from(bindings.arrayBinding!.data)).toEqual([5, 6, 7, 8]);
+      expect(ns.counters.sameSizeUploads).toBe(1);
+      expect(ns.counters.sameSizeBytes).toBe(4);
+      expect(ns.counters.reusedUploads).toBe(0);
+      expect(ns.counters.reusedBytes).toBe(0);
+    });
+  });
+
+  it("reuses equal-size CPU shadow when __openglVboReuseDataStore is true with exact semantics", () => {
+    withVboReuseFlag(true, () => {
+      const { ns, mem, ctx, bindings, api } = makeHarness();
+      api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 42]);
+      mem.ram.set([1, 2, 3, 4], 0x200);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x200, GL.STATIC_DRAW]);
+      const obj = bindings.arrayBinding!;
+      const backing = obj.data;
+      const serial = obj.serial;
+      const epoch0 = obj.contentEpoch;
+
+      mem.ram.set([10, 20, 30, 40], 0x220);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x220, GL.DYNAMIC_DRAW]);
+      mem.ram.set([0, 0, 0, 0], 0x220);
+      expect(obj.data).toBe(backing);
+      expect(obj.name).toBe(42);
+      expect(obj.serial).toBe(serial);
+      expect(Array.from(backing)).toEqual([10, 20, 30, 40]);
+      expect(obj.contentEpoch).toBe(epoch0 + 1);
+      expect(obj.usage).toBe(GL.DYNAMIC_DRAW);
+      expect(obj.access).toBe(GL.READ_WRITE);
+      expect(ns.liveBytes).toBe(4);
+      expect(ns.counters.sameSizeUploads).toBe(1);
+      expect(ns.counters.sameSizeBytes).toBe(4);
+      expect(ns.counters.reusedUploads).toBe(1);
+      expect(ns.counters.reusedBytes).toBe(4);
+      expect(ns.counters.oom).toBe(0);
+
+      mem.ram.set([77, 88], 0x230);
+      api.glBufferSubData(ctx, mem.ram, [GL.ARRAY_BUFFER, 1, 2, 0x230]);
+      expect(obj.data).toBe(backing);
+      expect(Array.from(backing)).toEqual([10, 77, 88, 40]);
+      expect(obj.contentEpoch).toBe(epoch0 + 2);
+
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0, GL.STREAM_DRAW]);
+      expect(obj.data).toBe(backing);
+      expect(Array.from(backing)).toEqual([0, 0, 0, 0]);
+      expect(obj.contentEpoch).toBe(epoch0 + 3);
+      expect(obj.usage).toBe(GL.STREAM_DRAW);
+      expect(ns.counters.nullDataUploads).toBe(1);
+      expect(ns.counters.reusedUploads).toBe(2);
+      expect(ns.counters.reusedBytes).toBe(8);
+
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 0, 0, GL.STATIC_DRAW]);
+      expect(obj.data).not.toBe(backing);
+      expect(obj.size).toBe(0);
+      expect(ns.liveBytes).toBe(0);
+      const zeroBacking = obj.data;
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 0, 0, GL.DYNAMIC_DRAW]);
+      expect(obj.data).toBe(zeroBacking);
+      expect(ns.counters.sameSizeUploads).toBe(3);
+      expect(ns.counters.reusedUploads).toBe(3);
+      expect(ns.counters.oom).toBe(0);
+    });
+  });
+
+  it("falls back on size change, mapped store (including MapBuffer source), and preserves state on guest fault", () => {
+    withVboReuseFlag(true, () => {
+      const { ns, mem, ctx, bindings, api } = makeHarness();
+      api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 43]);
+      mem.ram.set([1, 2, 3, 4], 0x200);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x200, GL.STATIC_DRAW]);
+      const backing4 = bindings.arrayBinding!.data;
+
+      mem.ram.set([5, 6, 7, 8, 9, 10], 0x210);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 6, 0x210, GL.STATIC_DRAW]);
+      expect(bindings.arrayBinding!.data).not.toBe(backing4);
+      expect(ns.liveBytes).toBe(6);
+
+      const backing6 = bindings.arrayBinding!.data;
+      const mapPtr = api.glMapBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, GL.READ_WRITE]);
+      mem.ram.set([11, 12, 13, 14, 15, 16], mapPtr);
+      api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 6, mapPtr, GL.DYNAMIC_DRAW]);
+      expect(ctx.error).toBe(GL.NO_ERROR);
+      expect(bindings.arrayBinding!.data).not.toBe(backing6);
+      expect(bindings.arrayBinding!.mapped).toBe(false);
+      expect(mem.freed).toContain(mapPtr);
+      expect(Array.from(bindings.arrayBinding!.data)).toEqual([11, 12, 13, 14, 15, 16]);
+      expect(ns.counters.sameSizeUploads).toBe(0);
+      expect(ns.counters.reusedUploads).toBe(0);
+
+      const beforeFaultBacking = bindings.arrayBinding!.data;
+      const epochBefore = bindings.arrayBinding!.contentEpoch;
+      const uploadsBefore = ns.counters.uploads;
+      mem.faultPtrs.add(0x5000);
+      expect(() => api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 6, 0x5000, GL.STATIC_DRAW])).toThrow(GuestFaultError);
+      expect(ctx.error).toBe(GL.NO_ERROR);
+      expect(bindings.arrayBinding!.data).toBe(beforeFaultBacking);
+      expect(Array.from(beforeFaultBacking)).toEqual([11, 12, 13, 14, 15, 16]);
+      expect(bindings.arrayBinding!.contentEpoch).toBe(epochBefore);
+      expect(ns.counters.uploads).toBe(uploadsBefore);
+      expect(ns.counters.sameSizeUploads).toBe(0);
+      expect(ns.counters.reusedUploads).toBe(0);
+      expect(ns.counters.oom).toBe(0);
+    });
+  });
+
+  it("tracks bindCalls and redundantBindCalls for successful glBindBuffer aliases", () => {
+    const { ns, mem, ctx, api } = makeHarness();
+    api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 0]);
+    api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 5]);
+    api.glBindBufferARB(ctx, mem.ram, [GL.ARRAY_BUFFER, 5]);
+    api.glBindBuffer(ctx, mem.ram, [GL.ELEMENT_ARRAY_BUFFER, 5]);
+    api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 0]);
+    api.glBindBufferARB(ctx, mem.ram, [GL.ARRAY_BUFFER, 0]);
+    api.glBindBuffer(ctx, mem.ram, [0xdead, 5]);
+    expect(ctx.error).toBe(GL.INVALID_ENUM);
+    expect(ns.counters.bindCalls).toBe(6);
+    expect(ns.counters.redundantBindCalls).toBe(3);
+  });
+});
+
+it("equal-size reuse keeps typed shadow views live and isolates later guest writes", () => {
+  withVboReuseFlag(true, () => {
+    const { ns, mem, ctx, bindings, api } = makeHarness();
+    api.glBindBuffer(ctx, mem.ram, [GL.ARRAY_BUFFER, 99]);
+    mem.ram.set([1, 2, 3, 4], 0x200);
+    api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x200, GL.STATIC_DRAW]);
+    const object = bindings.arrayBinding!;
+    const firstViews = bufferViews(object);
+    mem.ram.set([0, 0, 0, 0x80], 0x200); // -0, preserve exact bits
+    api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 4, 0x200, GL.STREAM_DRAW]);
+    expect(bufferViews(object)).toBe(firstViews);
+    expect(firstViews.u32![0]).toBe(0x80000000);
+    mem.ram.fill(0, 0x200, 0x204);
+    expect(firstViews.u32![0]).toBe(0x80000000);
+    api.glBufferSubData(ctx, mem.ram, [GL.ARRAY_BUFFER, 0, 4, 0x200]);
+    expect(bufferViews(object)).toBe(firstViews);
+    expect(firstViews.u32![0]).toBe(0);
+    api.glBufferData(ctx, mem.ram, [GL.ARRAY_BUFFER, 8, 0, GL.STATIC_DRAW]);
+    expect(bufferViews(object)).not.toBe(firstViews);
+    expect(ns.counters.reusedUploads).toBe(1);
   });
 });

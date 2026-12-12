@@ -104,6 +104,12 @@ export interface GLBufferCounters {
   contentEpochs: number;
   reclaims: number;
   oom: number;
+  sameSizeUploads: number;
+  sameSizeBytes: number;
+  reusedUploads: number;
+  reusedBytes: number;
+  bindCalls: number;
+  redundantBindCalls: number;
 }
 
 /** Owned CPU shadow buffer object with monotonic identity and content epoch. */
@@ -148,6 +154,12 @@ export class GLBufferNamespace {
     contentEpochs: 0,
     reclaims: 0,
     oom: 0,
+    sameSizeUploads: 0,
+    sameSizeBytes: 0,
+    reusedUploads: 0,
+    reusedBytes: 0,
+    bindCalls: 0,
+    redundantBindCalls: 0,
   };
 
   private nextSerial = 1;
@@ -475,6 +487,10 @@ function asDataView(view: Uint8Array): DataView {
   return new DataView(view.buffer, view.byteOffset, view.byteLength);
 }
 
+function isVboDataStoreReuseEnabled(): boolean {
+  return (globalThis as { __openglVboReuseDataStore?: boolean }).__openglVboReuseDataStore === true;
+}
+
 export interface GLBufferExports {
   glBindBuffer: Thunk;
   glBindBufferARB: Thunk;
@@ -514,12 +530,21 @@ export function createBufferExports(
       const target = args[0] >>> 0;
       const name = args[1] >>> 0;
       assertTarget(target);
+      const prev = state.getBinding(target);
       if (name === 0) {
         state.setBinding(target, null, memory.free);
+        ns.counters.bindCalls++;
+        if (prev === null) {
+          ns.counters.redundantBindCalls++;
+        }
         return 0;
       }
       const obj = ns.getOrCreateOnBind(name);
       state.setBinding(target, obj, memory.free);
+      ns.counters.bindCalls++;
+      if (prev === obj) {
+        ns.counters.redundantBindCalls++;
+      }
       return 0;
     });
 
@@ -583,17 +608,33 @@ export function createBufferExports(
       const obj = requireBound(state, target);
       ns.assertBudgetForSize(obj.size, size);
       const guestView = dataPtr !== 0 && size > 0 ? memory.view(dataPtr, size) : null;
+      const canReuseSameSize = size === obj.size && obj.data.byteLength === size && !obj.mapped;
+      const reuseStore = canReuseSameSize && isVboDataStoreReuseEnabled();
       let newData: Uint8Array;
-      try {
-        newData = new Uint8Array(size);
-      } catch {
-        ns.counters.oom++;
-        throw new GLBufferError(GL_BUFFER_CONSTANTS.OUT_OF_MEMORY);
+      if (reuseStore) {
+        newData = obj.data;
+      } else {
+        try {
+          newData = new Uint8Array(size);
+        } catch {
+          ns.counters.oom++;
+          throw new GLBufferError(GL_BUFFER_CONSTANTS.OUT_OF_MEMORY);
+        }
       }
       if (guestView) {
         newData.set(guestView);
+      } else if (reuseStore && size > 0) {
+        newData.fill(0);
       }
       ns.checkAndApplyData(obj, size, usage, newData, memory.free);
+      if (canReuseSameSize) {
+        ns.counters.sameSizeUploads++;
+        ns.counters.sameSizeBytes += size;
+        if (reuseStore) {
+          ns.counters.reusedUploads++;
+          ns.counters.reusedBytes += size;
+        }
+      }
       if (guestView) ns.counters.bytesSourceCopied += size;
       else ns.counters.nullDataUploads++;
       return 0;

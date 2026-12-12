@@ -1,3 +1,4 @@
+import { peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { OpenGL32 } from "../../src/worker/modules/opengl32/index";
@@ -384,4 +385,40 @@ describe("Stage 2A VBO -> CPU gather integration", () => {
         const ctx = h.gl.getContext()!;
         assert.equal(ctx.displayLists.get(1)?.commands.length ?? 0, 0);
     });
+});
+
+
+it("equal-size BufferData reuse invalidates raw cache while preserving queued converted vertices", () => {
+    const flags = globalThis as any;
+    const previousReuse = flags.__openglVboReuseDataStore;
+    const previousCache = flags.__openglVboGatherCache;
+    try {
+        flags.__openglVboReuseDataStore = true;
+        flags.__openglVboGatherCache = true;
+        const h = createHarness();
+        h.writeF32(0x2000, [0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]);
+        h.writeU16(0x3000, [0, 1, 2, 2, 1, 3]);
+        h.call("glBindBuffer", GL_BUFFER_CONSTANTS.ARRAY_BUFFER, 11);
+        h.call("glBufferData", GL_BUFFER_CONSTANTS.ARRAY_BUFFER, 48, 0x2000, GL_BUFFER_CONSTANTS.STATIC_DRAW);
+        h.call("glVertexPointer", 3, GL_FLOAT, 0, 0);
+        h.call("glEnableClientState", GL_VERTEX_ARRAY);
+        const ctx = h.gl.getContext()!;
+        h.call("glDrawElements", GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0x3000);
+        h.call("glDrawElements", GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0x3000);
+        assert.equal(h.gl.getBufferDiagnostics()!.gatherCache!.hits, 1);
+        const object = peekBufferBindings(ctx)!.getAttributeBinding(0)!;
+        const data = object.data;
+        h.writeF32(0x2000, [3, 0, 0]);
+        h.call("glBufferData", GL_BUFFER_CONSTANTS.ARRAY_BUFFER, 48, 0x2000, GL_BUFFER_CONSTANTS.DYNAMIC_DRAW);
+        assert.equal(object.data, data);
+        assert.equal(ctx.vertArena.data[0], 0); // previous draw owns its converted values
+        ctx.commands.reset(); ctx.vertArena.reset();
+        h.call("glDrawElements", GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0x3000);
+        assert.equal(ctx.vertArena.data[0], 3);
+        assert.equal(h.gl.getBufferDiagnostics()!.gatherCache!.misses, 2);
+        assert.equal(h.gl.getBufferDiagnostics()!.counters.reusedUploads, 1);
+    } finally {
+        flags.__openglVboReuseDataStore = previousReuse;
+        flags.__openglVboGatherCache = previousCache;
+    }
 });
