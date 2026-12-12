@@ -73,11 +73,10 @@ export function disposeDeferredVboGeometry(ctx: OpenGLContext): void {
     contextStates.delete(ctx);
     contextGuards.delete(ctx);
 }
-export function recordDeferredDrawAttempt(ctx: OpenGLContext): boolean {
+export function recordDeferredDrawFallback(ctx: OpenGLContext): void {
     if ((globalThis as { __openglDeferredVboGeometry?: boolean }).__openglDeferredVboGeometry !== true ||
-        !executorSupportsDeferredVboGeometry(ctx.executor)) return false;
+        !executorSupportsDeferredVboGeometry(ctx.executor)) return;
     getOrCreateState(ctx).stats.fallbackDraws++;
-    return true;
 }
 export function completeDeferredNativeFrame(ctx: OpenGLContext): void {
     const state = contextStates.get(ctx);
@@ -144,7 +143,7 @@ export function tryEnqueueDeferredVboDraw(
     indexCount: number,
     min: number,
     max: number,
-    countedAttempt = false,
+    recordFallback = true,
     sparse = false,
     expand = false,
 ): boolean {
@@ -153,7 +152,7 @@ export function tryEnqueueDeferredVboDraw(
     }
     const state = getOrCreateState(ctx);
     if (state.disabled) {
-        if (!countedAttempt) state.stats.fallbackDraws++;
+        if (recordFallback) state.stats.fallbackDraws++;
         return false;
     }
     if (!state.collector.canWrite()) {
@@ -163,25 +162,24 @@ export function tryEnqueueDeferredVboDraw(
             catch { /* Native fallback keeps the call synchronous if allocation fails. */ }
         }
         if (!available) {
-            if (!countedAttempt) state.stats.fallbackDraws++;
+            if (recordFallback) state.stats.fallbackDraws++;
             return false;
         }
         state.collector = available;
     }
     const res = state.collector.addDrawAtomic(ctx, idx, indexCount, min, max, state.knownEpochs, state.ledger, expand);
     if (!res.ok) {
-        if (!countedAttempt) state.stats.fallbackDraws++;
+        if (recordFallback) state.stats.fallbackDraws++;
         return false;
     }
     const denseCount = max - min + 1;
     const outputCount = expand ? indexCount : denseCount;
     const cmdIdx = emitDeferredIndexedDrawCommand(ctx, mode, outputCount);
     if (cmdIdx < 0) {
-        if (!countedAttempt) state.stats.fallbackDraws++;
+        if (recordFallback) state.stats.fallbackDraws++;
         return false;
     }
     state.collector.setDrawCommandIndex(res.index, cmdIdx);
-    if (countedAttempt) state.stats.fallbackDraws--;
     state.stats.acceptedDraws++;
     if (sparse) {
         state.stats.acceptedSparseDraws++;

@@ -85,6 +85,20 @@ describe("PersistentVboFrame ledger & deferred error latch", () => {
         }
     });
 
+    it("rejects indices beyond the logical VBO size even when shadow bytes are available", () => {
+        const { ctx } = setupContextWithVbo(64);
+        const object = peekBufferBindings(ctx)!.getAttributeBinding(0)!;
+        object.size = 24;
+        const frame = new PersistentVboFrame(smallLayout);
+        const known = new Map<number, number>();
+        const ledger = createPersistentVboLedger(128, 1);
+
+        expect(frame.addDrawAtomic(ctx, idx, 3, 0, 2, known, ledger).ok).toBe(false);
+        expect(frame.hasPendingDraws()).toBe(false);
+        expect(known.size).toBe(0);
+        expect(ledger.totalBytes).toBe(0);
+    });
+
     it("tracks changed-size delta and rejects when updated size exceeds persistent budget", () => {
         const { ctx, updateSize } = setupContextWithVbo(64, 30);
         const frame = new PersistentVboFrame(smallLayout);
