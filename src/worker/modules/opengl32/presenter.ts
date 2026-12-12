@@ -33,6 +33,8 @@ export class OpenGLPresenter implements RenderActive {
             commands: ctx.commands,
             vertArena: ctx.vertArena.data,
             cubeDirections: ctx.vertArena.cubeDirections,
+            thirdTexCoords: ctx.vertArena.thirdTexCoordUsed
+                ? ctx.vertArena.thirdTexCoords?.subarray(0, ctx.vertArena.thirdTexCoordUsed) : undefined,
             usedVertices: ctx.vertArena.used,
             textures: ctx.textures,
             deferredGeometry,
@@ -97,6 +99,8 @@ export class OpenGLPresenter implements RenderActive {
                     vertArena: ctx.vertArena.data,
                     vertexArenaOwner: ctx.vertArena,
                     cubeDirections: ctx.vertArena.cubeDirections,
+                    thirdTexCoords: ctx.vertArena.thirdTexCoordUsed
+                        ? ctx.vertArena.thirdTexCoords?.subarray(0, ctx.vertArena.thirdTexCoordUsed) : undefined,
                     usedVertices: ctx.vertArena.used,
                     textures: ctx.textures,
                     deferredGeometry,

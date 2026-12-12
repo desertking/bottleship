@@ -1,4 +1,5 @@
 import { configureDeferredGeometryContext, disposeDeferredVboGeometry, getDeferredVboGeometryStats } from "./deferred-vbo-geometry";
+import { readThirdTextureStats } from "./third-texture";
 import { registerFastPathGLFunctions } from "./fast-draw";
 import { IModule } from "../../core/module";
 import { Process } from "../../core/process";
@@ -175,16 +176,19 @@ export class OpenGL32 implements IModule {
             },
             prepare: () => {
                 if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot be saved as AB2");
+                if (this.context && this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 return prepareOpenGL(this.context);
             },
             capture: (io) => {
                 if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot be captured as AB2");
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
+                if (this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 return captureOpenGL(this.context, this.wgl, io) as unknown as SaveValue;
             },
             restore: (saved, io) => {
                 if ((globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true || (this.context && peekBufferBindings(this.context))) throw new Error("opengl32: diagnostic VBO mode cannot restore AB2");
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
+                if (this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 restoreOpenGL(this.context, this.wgl, saved as unknown as OpenGLSavedState, io.blob, this.restoreDebt);
                 const glu = this.context.process?.getModule?.("glu32") as { dropCachedStrings?: () => void } | undefined;
                 glu?.dropCachedStrings?.();
@@ -308,6 +312,10 @@ export class OpenGL32 implements IModule {
 
     getDeferredGeometryStats(): ReturnType<typeof getDeferredVboGeometryStats> | null {
         return this.context ? getDeferredVboGeometryStats(this.context) : null;
+    }
+
+    getThirdTextureStats() {
+        return readThirdTextureStats(this.context);
     }
 
     getContext(): OpenGLContext | null {

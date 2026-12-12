@@ -139,6 +139,7 @@ export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
 export const DF_ELEMENTS_INDEXED = 1 << 19;
 export const DF_VERTEX_REUSED = 1 << 20;
+export const DF_THIRD_TEXTURE = 1 << 21;
 export const MAX_VERTEX_REUSE_RANGES = 512;
 export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;
@@ -214,6 +215,15 @@ export class GLCapSet extends Set<number> {
     }
 }
 
+export interface GLThirdTextureDraw {
+    texture: number;
+    mode: number;
+    rgb: number;
+    alpha: number;
+    color: Float32Array;
+    coordOffset: number;
+}
+
 export class GLCommandStream {
     count = 0;
     i32: Int32Array;
@@ -222,6 +232,7 @@ export class GLCommandStream {
     lightingData = new Float32Array(0);
     lightingUsed = 0;
     lightingScratch?: Float32Array;
+    thirdTextures?: Map<number, GLThirdTextureDraw>;
     readonly listMeshes = new Map<number, ListMeshDraw>();
     listInstances = new Uint32Array(0);
     listInstanceCount = 0;
@@ -288,7 +299,8 @@ export class GLCommandStream {
 
     /** Drop the most recently allocated record (used when a draw merges backwards). */
     pop(): void {
-        if (this.count > 0) this.count--;
+        if (this.count === 0) return;
+        this.thirdTextures?.delete(--this.count);
     }
 
     typeAt(idx: number): number {
@@ -315,6 +327,7 @@ export class GLCommandStream {
         this.lightingUsed = 0;
         this.indexUsed = 0;
         this.listMeshes.clear();
+        this.thirdTextures?.clear();
         this.listInstanceCount = 0;
     }
 
@@ -351,6 +364,8 @@ export class GLVertexArena {
     /** Optional cube R / projective 2D Q per unit and vertex, selected by DRAW flags. */
     cubeDirections: Float32Array | null = null;
     cubeQ: Float32Array | null = null;
+    thirdTexCoords?: Float32Array;
+    thirdTexCoordUsed = 0;
     /** Write cursor, in floats. */
     used = 0;
 
@@ -375,6 +390,7 @@ export class GLVertexArena {
         this.used = 0;
         this.cubeDirections = null;
         this.cubeQ = null;
+        this.thirdTexCoordUsed = 0;
     }
 
     restore(data: Float32Array): void {
@@ -449,7 +465,8 @@ export interface GLTextureUnit {
 /** Generated Q also requires object-space vertices for projective 2D sampling. */
 export function hasTexGen(ctx: OpenGLContext): boolean {
     const a = ctx.textureUnits[0], b = ctx.textureUnits[1];
-    return ((a.texGenMask | b.texGenMask) & 11) !== 0
+    return !!ctx.textureUnits[2]?.enabled2d || !!ctx.textureUnits[2]?.enabledCube
+        || ((a.texGenMask | b.texGenMask) & 11) !== 0
         || !!(a.enabledCube && (a.texGenMask & 4)) || !!(b.enabledCube && (b.texGenMask & 4));
 }
 
@@ -1196,6 +1213,11 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonOffsetUnits: 0,
     };
 
+    if ((globalThis as { __openglThirdTextureUnit?: boolean }).__openglThirdTextureUnit === true) {
+        ctx.textureUnits.push(createTextureUnit());
+        ctx.texCoordArrays.push(defaultArrayPointer());
+        ctx.currentTexCoord.push(new Float32Array([0, 0, 0, 1]));
+    }
     return ctx;
 }
 
