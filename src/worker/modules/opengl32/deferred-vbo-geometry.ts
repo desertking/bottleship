@@ -15,6 +15,8 @@ export interface DeferredGeometryStats {
     acceptedDraws: number;
     acceptedSparseDraws: number;
     acceptedSparseVertices: number;
+    acceptedExpandedDraws: number;
+    acceptedExpandedVertices: number;
     acceptedThirdDraws: number;
     acceptedThirdVertices: number;
     completedThirdDraws: number;
@@ -96,6 +98,8 @@ function getOrCreateState(ctx: OpenGLContext): DeferredContextState {
                 acceptedDraws: 0,
                 acceptedSparseDraws: 0,
                 acceptedSparseVertices: 0,
+                acceptedExpandedDraws: 0,
+                acceptedExpandedVertices: 0,
                 acceptedThirdDraws: 0,
                 acceptedThirdVertices: 0,
                 completedThirdDraws: 0,
@@ -142,6 +146,7 @@ export function tryEnqueueDeferredVboDraw(
     max: number,
     countedAttempt = false,
     sparse = false,
+    expand = false,
 ): boolean {
     if (!isBufferFeatureActive(ctx) || !executorSupportsDeferredVboGeometry(ctx.executor)) {
         return false;
@@ -163,13 +168,14 @@ export function tryEnqueueDeferredVboDraw(
         }
         state.collector = available;
     }
-    const res = state.collector.addDrawAtomic(ctx, idx, indexCount, min, max, state.knownEpochs, state.ledger);
+    const res = state.collector.addDrawAtomic(ctx, idx, indexCount, min, max, state.knownEpochs, state.ledger, expand);
     if (!res.ok) {
         if (!countedAttempt) state.stats.fallbackDraws++;
         return false;
     }
     const denseCount = max - min + 1;
-    const cmdIdx = emitDeferredIndexedDrawCommand(ctx, mode, denseCount);
+    const outputCount = expand ? indexCount : denseCount;
+    const cmdIdx = emitDeferredIndexedDrawCommand(ctx, mode, outputCount);
     if (cmdIdx < 0) {
         if (!countedAttempt) state.stats.fallbackDraws++;
         return false;
@@ -181,9 +187,13 @@ export function tryEnqueueDeferredVboDraw(
         state.stats.acceptedSparseDraws++;
         state.stats.acceptedSparseVertices += denseCount;
     }
+    if (expand) {
+        state.stats.acceptedExpandedDraws++;
+        state.stats.acceptedExpandedVertices += outputCount;
+    }
     if (ctx.textureUnits[2]?.enabled2d) {
         state.stats.acceptedThirdDraws++;
-        state.stats.acceptedThirdVertices += denseCount;
+        state.stats.acceptedThirdVertices += outputCount;
     }
     pendingContexts.add(ctx);
     return true;
@@ -284,6 +294,8 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
             acceptedDraws: 0,
             acceptedSparseDraws: 0,
             acceptedSparseVertices: 0,
+            acceptedExpandedDraws: 0,
+            acceptedExpandedVertices: 0,
             acceptedThirdDraws: 0,
             acceptedThirdVertices: 0,
             completedThirdDraws: 0,

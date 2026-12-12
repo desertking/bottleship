@@ -121,8 +121,10 @@ export function createArrayExports(
         if (preferIndexed) recordDenseBufferCensus(ctx, min, denseCount, indexCount);
         const allowSparseWorker = !preferIndexed && supportsIndexed && denseCount * 10 <= indexCount * 11 &&
             (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles === true;
-        if ((preferIndexed || allowSparseWorker) && isDeferredGeometryEnabled(ctx) &&
-            tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt, allowSparseWorker)) {
+        const expandOnWorker = !preferIndexed && !allowSparseWorker && supportsIndexed &&
+            (globalThis as { __openglExpandVboTrianglesOnWorker?: boolean }).__openglExpandVboTrianglesOnWorker === true;
+        if ((preferIndexed || allowSparseWorker || expandOnWorker) && isDeferredGeometryEnabled(ctx) &&
+            tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt, allowSparseWorker, expandOnWorker)) {
             return;
         }
         if (preferIndexed) {

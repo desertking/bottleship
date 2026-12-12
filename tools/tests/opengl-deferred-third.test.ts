@@ -19,6 +19,7 @@ const flags = globalThis as {
     __openglVboEnabled?: boolean;
     __openglDeferredVboSubDataJournal?: boolean;
     __openglDeferSparseVboTriangles?: boolean;
+    __openglExpandVboTrianglesOnWorker?: boolean;
 };
 
 function words(data: Float32Array): number[] {
@@ -75,7 +76,8 @@ function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1, updateGeome
         if (deferred && thirdDeferred) {
             expect(ctx.vertArena.used).toBe(0);
             expect(ctx.vertArena.thirdTexCoordUsed).toBe(0);
-            expect(ctx.vertArena.deferredThirdTexCoordUsed).toBe(58 * 3);
+            const expanded = sparser && flags.__openglExpandVboTrianglesOnWorker && !flags.__openglDeferSparseVboTriangles;
+            expect(ctx.vertArena.deferredThirdTexCoordUsed).toBe((expanded ? index.length : 58) * 3);
         }
         if (updateGeometry) {
             new Float32Array(memory.buffer, 1024, 2).set([0.375, -0.5]);
@@ -223,6 +225,24 @@ test("the looser worker threshold preserves referenced triangles while the nativ
         }
     } finally {
         flags.__openglDeferSparseVboTriangles = previous;
+    }
+});
+
+test("the render worker can expand sparse triangles with the native output order and coordinates", () => {
+    const previous = flags.__openglExpandVboTrianglesOnWorker;
+    flags.__openglExpandVboTrianglesOnWorker = true;
+    try {
+        const native = scene(false, false, 1, false, true).ctx;
+        const mixed = scene(true, true, 1, false, true).ctx;
+        const output = materialize(mixed);
+        expect(output.completedDraws).toBe(4);
+        expect(output.thirdGeometry.completedVertices).toBe(3 * 63);
+        expect(getDeferredVboGeometryStats(mixed)).toMatchObject({
+            acceptedExpandedDraws: 4, acceptedExpandedVertices: 4 * 63,
+        });
+        compare(native, mixed, output);
+    } finally {
+        flags.__openglExpandVboTrianglesOnWorker = previous;
     }
 });
 
