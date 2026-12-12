@@ -18,7 +18,7 @@ import {
     BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
     captureArrayBuffer, isBufferFeatureActive, recordBufferDrawStats,
 } from "./buffer-context";
-import { isDeferredGeometryEnabled, recordDeferredDrawAttempt, tryEnqueueDeferredVboDraw } from "./deferred-vbo-geometry";
+import { isDeferredGeometryEnabled, recordDeferredDrawFallback, tryEnqueueDeferredVboDraw } from "./deferred-vbo-geometry";
 import {
     ArrayImmediateHandlers, decodeElementIndices, executeVboArrayElement, indexElemSize,
 } from "./array-list-recording";
@@ -93,12 +93,31 @@ export function createArrayExports(
 
     // idx must come from the index scratch so that [min,max] describes it.
     function draw(mode: number, idx: Uint32Array, count: number, args: number[], elements = false, clientIndexBytes = 0): void {
-        if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
+        // Preserve topology only where vertex processing is independent of
+        // primitive/provoking order. Native gathering still requires substantial
+        // byte savings; the worker may accept a bounded amount of extra gathering.
+        const min = lastIndexMin(), max = lastIndexMax(), denseCount = max - min + 1;
+        const indexCount = count - count % 3;
+        const supportsIndexed = !(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
+            ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
+            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0;
+        const preferIndexed = supportsIndexed && denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75;
+        const allowSparseWorker = !preferIndexed && supportsIndexed && denseCount * 10 <= indexCount * 11 &&
+            (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles === true;
+        const expandOnWorker = !preferIndexed && !allowSparseWorker && supportsIndexed &&
+            (globalThis as { __openglExpandVboTrianglesOnWorker?: boolean }).__openglExpandVboTrianglesOnWorker === true;
+        // Packet admission validates every enabled array against its owned VBO.
+        // Client memory and rejected packets still need the native range check.
+        const enqueued = (preferIndexed || allowSparseWorker || expandOnWorker) && isDeferredGeometryEnabled(ctx) &&
+            tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, max, false, allowSparseWorker, expandOnWorker);
+        if (!enqueued && !validateClientArrayRange(ctx, min, max)) {
             ctx.error = GL_INVALID_OPERATION;
             return;
         }
         recordBufferDrawStats(ctx, count, clientIndexBytes, elements);
-        const countedDeferredAttempt = recordDeferredDrawAttempt(ctx);
+        if (preferIndexed) recordDenseBufferCensus(ctx, min, denseCount, indexCount);
+        if (enqueued) return;
+        recordDeferredDrawFallback(ctx);
 
         const selecting = ctx.renderMode === GL_SELECT;
         if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
@@ -106,25 +125,6 @@ export function createArrayExports(
             if (!ctx.replayingList || !selectionListsEnabled() || !selectListArray(ctx, args, positions, count)) {
                 selectDraw(ctx, mode, positions, 0, count, 4);
             }
-            return;
-        }
-
-        // Preserve topology only where vertex processing is independent of
-        // primitive/provoking order. Native gathering still requires substantial
-        // byte savings; the worker may accept a bounded amount of extra gathering.
-        const min = lastIndexMin(), denseCount = lastIndexMax() - min + 1;
-        const indexCount = count - count % 3;
-        const supportsIndexed = !(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
-            ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
-            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0;
-        const preferIndexed = supportsIndexed && denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75;
-        if (preferIndexed) recordDenseBufferCensus(ctx, min, denseCount, indexCount);
-        const allowSparseWorker = !preferIndexed && supportsIndexed && denseCount * 10 <= indexCount * 11 &&
-            (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles === true;
-        const expandOnWorker = !preferIndexed && !allowSparseWorker && supportsIndexed &&
-            (globalThis as { __openglExpandVboTrianglesOnWorker?: boolean }).__openglExpandVboTrianglesOnWorker === true;
-        if ((preferIndexed || allowSparseWorker || expandOnWorker) && isDeferredGeometryEnabled(ctx) &&
-            tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt, allowSparseWorker, expandOnWorker)) {
             return;
         }
         if (preferIndexed) {

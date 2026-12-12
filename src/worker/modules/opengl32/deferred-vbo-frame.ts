@@ -631,7 +631,7 @@ export class PersistentVboFrame {
             const es = elemSize(arr.type);
             const effStride = arr.stride > 0 ? arr.stride : comps * es;
             const end = arr.pointer + max * effStride + comps * es;
-            if (!Number.isSafeInteger(end) || end > obj.data.byteLength || !isNonNegativeU32(obj.data.byteLength)) {
+            if (!Number.isSafeInteger(end) || end > obj.size || end > obj.data.byteLength || !isNonNegativeU32(obj.data.byteLength)) {
                 return { ok: false, reason: `slot ${slot} out of VBO bounds` };
             }
 
