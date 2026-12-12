@@ -259,6 +259,8 @@ export const opengl32Module: ModuleDescriptor = {
         gl("glStencilFunc", [u("func"), i("ref"), u("mask")]),
         gl("glStencilMask", [u("mask")]),
         gl("glStencilOp", [u("fail"), u("zfail"), u("zpass")]),
+        gl("glStencilFuncSeparateATI", [u("front"), u("back"), i("ref"), u("mask")]),
+        gl("glStencilOpSeparateATI", [u("face"), u("fail"), u("zfail"), u("zpass")]),
         gl("glTexCoord1d", [d("s")]),
         gl("glTexCoord1dv", [p("v")]),
         gl("glTexCoord1f", [f("s")]),

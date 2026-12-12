@@ -28,7 +28,7 @@ import {
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
     CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK, CI_STENCIL_FAIL,
     CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, CF_ALPHA_REF,
-    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING, DF_ELEMENTS_INDEXED,
+    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_STENCIL_SEPARATE, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING, DF_ELEMENTS_INDEXED,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
 } from "../../modules/opengl32/context";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
@@ -93,16 +93,24 @@ function decodeTexEnv(
 /** Decode completed per-draw packet state; never consult the current UI context. */
 export function describeGLDrawPacket(I: Int32Array, F: Float32Array, i: number, f: number) {
     const flags = I[i + CI_FLAGS]!;
+    const separateStencil = (flags & DF_STENCIL_SEPARATE) !== 0;
+    const frontStencilMask = separateStencil ? 0xFFFF : 0xFFFFFFFF;
     return {
         blend: { enabled: !!(flags & DF_BLEND), src: I[i + CI_BLEND_SRC], dst: I[i + CI_BLEND_DST] },
         alphaTest: { enabled: !!(flags & DF_ALPHA_TEST), func: I[i + CI_ALPHA_FUNC], ref: F[f + CF_ALPHA_REF] },
         depthFunc: I[i + CI_DEPTH_FUNC],
         depthTest: !!(flags & DF_DEPTH_TEST), depthWrite: !!(flags & DF_DEPTH_MASK),
         stencil: {
-            enabled: !!(flags & DF_STENCIL_TEST), func: I[i + CI_STENCIL_FUNC], ref: I[i + CI_STENCIL_REF],
-            mask: I[i + CI_STENCIL_MASK] >>> 0, fail: I[i + CI_STENCIL_FAIL],
-            zfail: I[i + CI_STENCIL_ZFAIL], zpass: I[i + CI_STENCIL_ZPASS],
+            enabled: !!(flags & DF_STENCIL_TEST), func: I[i + CI_STENCIL_FUNC] & frontStencilMask, ref: I[i + CI_STENCIL_REF],
+            mask: I[i + CI_STENCIL_MASK] >>> 0, fail: I[i + CI_STENCIL_FAIL] & frontStencilMask,
+            zfail: I[i + CI_STENCIL_ZFAIL] & frontStencilMask, zpass: I[i + CI_STENCIL_ZPASS] & frontStencilMask,
             writeMask: I[i + CI_STENCIL_WRITE_MASK] >>> 0,
+            ...(separateStencil && { back: {
+                func: I[i + CI_STENCIL_FUNC] >>> 16,
+                fail: I[i + CI_STENCIL_FAIL] >>> 16,
+                zfail: I[i + CI_STENCIL_ZFAIL] >>> 16,
+                zpass: I[i + CI_STENCIL_ZPASS] >>> 16,
+            } }),
         },
         colorMask: { r: !!(flags & DF_COLOR_MASK_R), g: !!(flags & DF_COLOR_MASK_G),
             b: !!(flags & DF_COLOR_MASK_B), a: !!(flags & DF_COLOR_MASK_A) },

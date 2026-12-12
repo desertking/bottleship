@@ -3,6 +3,7 @@ import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/saves
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph, type ObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
+import * as GL from "../../src/worker/modules/opengl32/constants";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
@@ -205,7 +206,7 @@ describe("texture coordinate generation", () => {
             delete unit.texGenMask;
         }
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 4, 7, "ca0bccc7148e42a1")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 4, 8, "ca0bccc7148e42a1")).toBe(true);
         restoreInto(b, savestateParticipants.migrate("opengl32", 4, saved), graph);
         expect(b.call("glIsEnabled", genT)).toBe(1);
         b.call("glActiveTexture", texture1);
@@ -630,8 +631,8 @@ describe("opengl32 savestate participant", () => {
         }
         const vertices = bytes(context.vertArena), commands = bytes(context.commands);
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 5, 7, "bb8044ebb5fc4461")).toBe(true);
-        expect(savestateParticipants.canMigrate("opengl32", 5, 7, "wrong")).toBe(false);
+        expect(savestateParticipants.canMigrate("opengl32", 5, 8, "bb8044ebb5fc4461")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 5, 8, "wrong")).toBe(false);
         const migrated = savestateParticipants.migrate("opengl32", 5, saved);
         const next = (migrated as { context: Record<string, SaveValue> }).context;
         expect(bytes(next.vertArena)).toBe(vertices); expect(bytes(next.commands)).toBe(commands);
@@ -644,10 +645,42 @@ describe("opengl32 savestate participant", () => {
         expect(b.ctx.textures.get(1)!.target).toBe(GL_TEXTURE_2D);
     });
 
-    test("the schema is version 7 with a pinned hash", () => {
+    test("separate stencil state round-trips and v7 state inherits the front face", () => {
+        const a = makeRig();
+        a.call("glStencilFuncSeparateATI", GL.GL_EQUAL, GL.GL_LESS, 42, 0xFF);
+        a.call("glStencilOpSeparateATI", GL.GL_BACK, GL.GL_ZERO, GL.GL_INCR_WRAP, GL.GL_INVERT);
+        const { saved, graph } = capture(a);
+        const b = makeRig();
+        restoreInto(b, throughCodec(saved), graph);
+        const queries = [
+            [GL.GL_STENCIL_BACK_FUNC_ATI, GL.GL_LESS],
+            [GL.GL_STENCIL_BACK_FAIL_ATI, GL.GL_ZERO],
+            [GL.GL_STENCIL_BACK_PASS_DEPTH_FAIL_ATI, GL.GL_INCR_WRAP],
+            [GL.GL_STENCIL_BACK_PASS_DEPTH_PASS_ATI, GL.GL_INVERT],
+        ] as const;
+        const read = new DataView(b.mem.buffer);
+        for (const [query, value] of queries) {
+            b.call("glGetIntegerv", query, OUT);
+            expect(read.getUint32(OUT, true)).toBe(value);
+        }
+
+        const { context } = saved as { context: Record<string, SaveValue> };
+        delete context.stencilBackFunc;
+        delete context.stencilBackFail;
+        delete context.stencilBackZFail;
+        delete context.stencilBackZPass;
+        expect(savestateParticipants.canMigrate("opengl32", 7, 8, "3e13d27a9cf9f9da")).toBe(true);
+        restoreInto(b, savestateParticipants.migrate("opengl32", 7, saved), graph);
+        b.call("glGetIntegerv", GL.GL_STENCIL_BACK_FUNC_ATI, OUT);
+        expect(read.getUint32(OUT, true)).toBe(GL.GL_EQUAL);
+        b.call("glGetIntegerv", GL.GL_STENCIL_BACK_PASS_DEPTH_PASS_ATI, OUT);
+        expect(read.getUint32(OUT, true)).toBe(GL.GL_KEEP);
+    });
+
+    test("the schema is version 8 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(7);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 7, schemaHash: "3e13d27a9cf9f9da" });
+        expect(r.participant.version).toBe(8);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 8, schemaHash: "8eadc167b5bdc081" });
     });
 });
 

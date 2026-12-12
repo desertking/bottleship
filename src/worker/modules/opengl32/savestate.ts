@@ -150,6 +150,10 @@ export const OPENGL_CONTEXT_FIELDS = {
     stencilZFail: "save",
     stencilZPass: "save",
     stencilWriteMask: "save",
+    stencilBackFunc: "save",
+    stencilBackFail: "save",
+    stencilBackZFail: "save",
+    stencilBackZPass: "save",
     rasterPosX: "save",
     rasterPosY: "save",
     rasterPosZ: "save",
@@ -658,7 +662,10 @@ export function restoreOpenGL(
     for (const key of Object.keys(OPENGL_CONTEXT_FIELDS) as (keyof typeof OPENGL_CONTEXT_FIELDS)[]) {
         if (OPENGL_CONTEXT_FIELDS[key] !== "save") continue;
         const saved = state.context[key];
-        if (saved === undefined && (key === "immediateCubeDirections" || key === "immediateCubeQ")) { target[key] = null; continue; }
+        if (saved === undefined && (key === "immediateCubeDirections" || key === "immediateCubeQ"
+            || key === "stencilBackFunc" || key === "stencilBackFail" || key === "stencilBackZFail" || key === "stencilBackZPass")) {
+            continue; // resetOpenGLContext supplied the defaults for fields absent from older saves.
+        }
         if (saved === undefined) throw new Error(`opengl32: the saved state has no ${key}`);
         switch (key) {
             case "immediateCubeDirections": case "immediateCubeQ": target[key] = saved ? new Float32Array(blob(saved as string).slice().buffer) : null; break;

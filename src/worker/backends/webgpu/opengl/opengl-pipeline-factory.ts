@@ -25,6 +25,7 @@ export interface OpenGLPipelineConfig {
     colorMaskB: boolean;
     colorMaskA: boolean;
     stencilTest: boolean;
+    stencilSeparate?: boolean;
     stencilFunc: number;
     stencilMask: number;
     stencilWriteMask: number;
@@ -34,5 +35,5 @@ export interface OpenGLPipelineConfig {
 }
 
 export function pipelineConfigKey(cfg: OpenGLPipelineConfig): string {
-    return `${cfg.cubeMask ?? 0}|${+!!cfg.gpuLighting}|${+!!cfg.listMesh}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
+    return `${cfg.cubeMask ?? 0}|${+!!cfg.gpuLighting}|${+!!cfg.listMesh}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${+!!cfg.stencilSeparate}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
 }

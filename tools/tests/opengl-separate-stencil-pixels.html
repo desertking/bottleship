@@ -1,0 +1,104 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OpenGL separate stencil WebGPU pixels</title>
+<script type="module">
+import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
+import * as GL from "../../src/worker/modules/opengl32/constants.ts";
+import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor.ts";
+
+window.compareStencilPixels = async () => {
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+    const width = 32, height = 32;
+    const gpu = new OffscreenCanvas(width, height).getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    gpu.configure({ device, format });
+    const mem = new Uint8Array(65536);
+    const float = new Float32Array(1);
+    const words = new Uint32Array(float.buffer);
+    const bits = value => { float[0] = value; return words[0]; };
+
+    async function render(separate, frontFace) {
+        const gl = new OpenGL32();
+        gl.initialize({ getCurrentMemory: () => mem, dispatcher: {}, getModule: () => gl });
+        const ctx = gl.getContext();
+        const executor = new OpenGLBackendExecutor({
+            getDevice: () => device, getQueue: () => device.queue, getContext: () => gpu,
+            getFormat: () => format, drawTexture: () => {},
+        });
+        ctx.executor = executor;
+        executor.setDrawableSize(width, height);
+        const call = (name, ...args) => gl.exports[name](null, mem, args);
+        const floats = (name, ...args) => call(name, ...args.map(bits));
+        function geometry() {
+            call("glBegin", GL.GL_QUADS);
+            // Counter-clockwise on the left, clockwise on the right.
+            for (const [x, y] of [[-.8, -.8], [-.1, -.8], [-.1, .8], [-.8, .8],
+                [.1, -.8], [.1, .8], [.8, .8], [.8, -.8]]) {
+                floats("glVertex3f", x, y, 0);
+            }
+            call("glEnd");
+        }
+        try {
+            call("glViewport", 0, 0, width, height);
+            floats("glClearColor", 0, 0, 0, 1);
+            call("glClearStencil", 255);
+            call("glClear", GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT | GL.GL_STENCIL_BUFFER_BIT);
+            call("glEnable", GL.GL_STENCIL_TEST);
+            call("glFrontFace", frontFace);
+            call("glColorMask", 0, 0, 0, 0);
+            if (separate) {
+                // Both faces modify stencil in one draw. The back face takes the fail op.
+                call("glStencilFuncSeparateATI", GL.GL_ALWAYS, GL.GL_NEVER, 0, 0xFF);
+                call("glStencilOpSeparateATI", GL.GL_FRONT, GL.GL_KEEP, GL.GL_KEEP, GL.GL_INCR_WRAP);
+                call("glStencilOpSeparateATI", GL.GL_BACK, GL.GL_DECR_WRAP, GL.GL_KEEP, GL.GL_KEEP);
+                geometry();
+            } else {
+                call("glEnable", GL.GL_CULL_FACE);
+                call("glCullFace", GL.GL_BACK);
+                call("glStencilFunc", GL.GL_ALWAYS, 0, 0xFF);
+                call("glStencilOp", GL.GL_KEEP, GL.GL_KEEP, GL.GL_INCR_WRAP);
+                geometry();
+                call("glCullFace", GL.GL_FRONT);
+                call("glStencilFunc", GL.GL_NEVER, 0, 0xFF);
+                call("glStencilOp", GL.GL_DECR_WRAP, GL.GL_KEEP, GL.GL_KEEP);
+                geometry();
+                call("glDisable", GL.GL_CULL_FACE);
+            }
+            call("glColorMask", 1, 1, 1, 1);
+            call("glStencilOp", GL.GL_KEEP, GL.GL_KEEP, GL.GL_KEEP);
+            call("glStencilFunc", GL.GL_EQUAL, 0, 0xFF);
+            floats("glColor4f", 0, 1, 0, 1);
+            geometry();
+            call("glStencilFunc", GL.GL_EQUAL, 254, 0xFF);
+            floats("glColor4f", 1, 0, 0, 1);
+            geometry();
+
+            const audit = { encodedDraws: 0, encodedVertices: 0, submissions: 0 };
+            device.pushErrorScope("validation");
+            executor.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, textures: ctx.textures }, audit);
+            const error = await device.popErrorScope();
+            if (error) throw new Error(error.message);
+            const pixels = await executor.readPixels(0, 0, width, height);
+            const pixel = x => [...pixels.slice((width * 16 + x) * 4, (width * 16 + x + 1) * 4)];
+            return { pixels, left: pixel(8), right: pixel(24), audit };
+        } finally {
+            executor.destroy();
+        }
+    }
+
+    const output = [];
+    for (const frontFace of [GL.GL_CCW, GL.GL_CW]) {
+        const legacy = await render(false, frontFace);
+        const separate = await render(true, frontFace);
+        const different = separate.pixels.reduce((sum, value, i) => sum + +(value !== legacy.pixels[i]), 0);
+        const front = frontFace === GL.GL_CCW ? separate.left : separate.right;
+        const back = frontFace === GL.GL_CCW ? separate.right : separate.left;
+        if (different || front.join() !== "0,255,0,255" || back.join() !== "255,0,0,255"
+            || separate.audit.encodedDraws + 1 !== legacy.audit.encodedDraws) {
+            throw new Error(JSON.stringify({ frontFace, different, front, back, legacy: legacy.audit, separate: separate.audit }));
+        }
+        output.push({ frontFace, different, front, back, legacy: legacy.audit, separate: separate.audit });
+    }
+    return output;
+};
+</script>

@@ -19,7 +19,7 @@ import {
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1, COMBINER_WORD_DEFAULT,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
-    DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR,
+    DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
 } from "./context";
 import {
     GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
@@ -38,7 +38,8 @@ import {
     GL_SPOT_DIRECTION, GL_SPOT_EXPONENT, GL_SPOT_CUTOFF,
     GL_CONSTANT_ATTENUATION, GL_LINEAR_ATTENUATION, GL_QUADRATIC_ATTENUATION,
     GL_SHININESS, GL_EMISSION, GL_AMBIENT_AND_DIFFUSE,
-    GL_FRONT, GL_BACK, GL_FRONT_AND_BACK,
+    GL_FRONT, GL_BACK, GL_FRONT_AND_BACK, GL_NEVER, GL_ALWAYS, GL_ZERO, GL_KEEP, GL_DECR,
+    GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP,
     GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR,
     GL_COMBINE_RGB, GL_COMBINE_ALPHA, GL_RGB_SCALE, GL_ALPHA_SCALE,
     GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SOURCE2_RGB,
@@ -351,6 +352,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (!ctx.immediateMode) return true;
         ctx.error = GL_INVALID_OPERATION;
         return false;
+    }
+
+    function validStencilOp(op: number): boolean {
+        return op === GL_ZERO || op === GL_INVERT || (op >= GL_KEEP && op <= GL_DECR)
+            || op === GL_INCR_WRAP || op === GL_DECR_WRAP;
     }
 
     // Integer colour components use the signed normalized range; positions and
@@ -832,6 +838,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         // Stencil
         glStencilFunc: (_c, _m, args) => {
             ctx.stencilFunc = args[0] >>> 0;
+            ctx.stencilBackFunc = null;
             ctx.stencilRef = args[1] | 0;
             ctx.stencilMask = args[2] >>> 0;
             return 0;
@@ -843,6 +850,49 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.stencilFail = args[0] >>> 0;
             ctx.stencilZFail = args[1] >>> 0;
             ctx.stencilZPass = args[2] >>> 0;
+            ctx.stencilBackFail = null;
+            ctx.stencilBackZFail = null;
+            ctx.stencilBackZPass = null;
+            return 0;
+        },
+
+        glStencilFuncSeparateATI: (_c, _m, args) => {
+            if (!outsidePrimitive()) return 0;
+            const front = args[0] >>> 0;
+            const back = args[1] >>> 0;
+            if (front < GL_NEVER || front > GL_ALWAYS || back < GL_NEVER || back > GL_ALWAYS) {
+                ctx.error = GL_INVALID_ENUM;
+                return 0;
+            }
+            ctx.stencilFunc = front;
+            ctx.stencilBackFunc = back === front ? null : back;
+            ctx.stencilRef = Math.max(0, Math.min(255, args[2] | 0));
+            ctx.stencilMask = args[3] >>> 0;
+            return 0;
+        },
+
+        glStencilOpSeparateATI: (_c, _m, args) => {
+            if (!outsidePrimitive()) return 0;
+            const face = args[0] >>> 0;
+            const fail = args[1] >>> 0;
+            const zfail = args[2] >>> 0;
+            const zpass = args[3] >>> 0;
+            if ((face !== GL_FRONT && face !== GL_BACK && face !== GL_FRONT_AND_BACK)
+                || !validStencilOp(fail) || !validStencilOp(zfail) || !validStencilOp(zpass)) {
+                ctx.error = GL_INVALID_ENUM;
+                return 0;
+            }
+            const backFail = face === GL_FRONT ? ctx.stencilBackFail ?? ctx.stencilFail : fail;
+            const backZFail = face === GL_FRONT ? ctx.stencilBackZFail ?? ctx.stencilZFail : zfail;
+            const backZPass = face === GL_FRONT ? ctx.stencilBackZPass ?? ctx.stencilZPass : zpass;
+            if (face !== GL_BACK) {
+                ctx.stencilFail = fail;
+                ctx.stencilZFail = zfail;
+                ctx.stencilZPass = zpass;
+            }
+            ctx.stencilBackFail = backFail === ctx.stencilFail ? null : backFail;
+            ctx.stencilBackZFail = backZFail === ctx.stencilZFail ? null : backZFail;
+            ctx.stencilBackZPass = backZPass === ctx.stencilZPass ? null : backZPass;
             return 0;
         },
 
@@ -1053,6 +1103,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
             if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
             if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
+            if (ctx.enableFlags.has(GL_STENCIL_TEST)) flags |= DF_STENCIL_TEST;
 
             const stream = ctx.commands;
             const cmdIdx = stream.alloc(GLDrawCommandType.DRAW);

@@ -135,6 +135,8 @@ export const DF_COLOR_MASK_G = 1 << 7;
 export const DF_COLOR_MASK_B = 1 << 8;
 export const DF_COLOR_MASK_A = 1 << 9;
 export const DF_STENCIL_TEST = 1 << 10;
+// Separate state packs the back-face GLenum into the high 16 bits of each stencil state word.
+export const DF_STENCIL_SEPARATE = 1 << 24;
 export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
 export const DF_ELEMENTS_INDEXED = 1 << 19;
@@ -888,6 +890,11 @@ export interface OpenGLContext {
     stencilZFail: number;
     stencilZPass: number;
     stencilWriteMask: number;
+    // A null back-face value inherits the front-face state.
+    stencilBackFunc: number | null;
+    stencilBackFail: number | null;
+    stencilBackZFail: number | null;
+    stencilBackZPass: number | null;
 
     // Raster position (window coordinates after MVP transform)
     rasterPosX: number;
@@ -1177,6 +1184,10 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         stencilZFail: 0x1E00,
         stencilZPass: 0x1E00,
         stencilWriteMask: 0xFFFFFFFF,
+        stencilBackFunc: null,
+        stencilBackFail: null,
+        stencilBackZFail: null,
+        stencilBackZPass: null,
 
         rasterPosX: 0,
         rasterPosY: 0,

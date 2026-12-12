@@ -41,7 +41,7 @@ import {
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_STENCIL_SEPARATE, DF_SCISSOR,
     MAX_VERTEX_REUSE_RANGES, DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
 } from "../../../modules/opengl32/context";
 import {
@@ -55,6 +55,7 @@ import {
     GL_COMBINE,
     GL_DECAL,
     GL_DECR,
+    GL_DECR_WRAP,
     GL_DEPTH_BUFFER_BIT,
     GL_DST_ALPHA,
     GL_DST_COLOR,
@@ -67,6 +68,8 @@ import {
     GL_GEQUAL,
     GL_GREATER,
     GL_INCR,
+    GL_INCR_WRAP,
+    GL_INVERT,
     GL_KEEP,
     GL_LEQUAL,
     GL_LESS,
@@ -624,7 +627,7 @@ export class OpenGLBackendExecutor {
                     const depthBiasSlopeScale = offsetFill && Number.isFinite(slope) ? slope : 0;
                     const pw = this.pipelineWords;
                     pw[0] = flags & (DF_BLEND | DF_DEPTH_TEST | DF_DEPTH_MASK | DF_COLOR_MASK_R | DF_COLOR_MASK_G
-                        | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_GPU_LIGHTING | DF_LIST_MESH);
+                        | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_STENCIL_SEPARATE | DF_GPU_LIGHTING | DF_LIST_MESH);
                     pw[0] += cubeMask * 1048576;
                     pw[1] = I[i + CI_BLEND_SRC]; pw[2] = I[i + CI_BLEND_DST]; pw[3] = I[i + CI_DEPTH_FUNC];
                     pw[4] = cullEnabled ? 1 : 0; pw[5] = cullFace; pw[6] = I[i + CI_FRONT_FACE];
@@ -658,6 +661,7 @@ export class OpenGLBackendExecutor {
                         colorMaskB: (flags & DF_COLOR_MASK_B) !== 0,
                         colorMaskA: (flags & DF_COLOR_MASK_A) !== 0,
                         stencilTest,
+                        stencilSeparate: (flags & DF_STENCIL_SEPARATE) !== 0,
                         stencilFunc: I[i + CI_STENCIL_FUNC] >>> 0,
                         stencilMask: I[i + CI_STENCIL_MASK] >>> 0,
                         stencilWriteMask: I[i + CI_STENCIL_WRITE_MASK] >>> 0,
@@ -1723,13 +1727,22 @@ export class OpenGLBackendExecutor {
             : undefined;
 
         const depthCompare = cfg.depthTest ? this.mapCompareFunc(cfg.depthFunc) : "always";
-        const stencilCompare = cfg.stencilTest ? this.mapCompareFunc(cfg.stencilFunc) : "always";
+        const frontStencilMask = cfg.stencilSeparate ? 0xFFFF : 0xFFFFFFFF;
         const stencilFront: GPUStencilFaceState = {
-            compare: stencilCompare,
-            failOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilFail) : "keep",
-            depthFailOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZFail) : "keep",
-            passOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZPass) : "keep",
+            compare: cfg.stencilTest ? this.mapCompareFunc(cfg.stencilFunc & frontStencilMask) : "always",
+            failOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilFail & frontStencilMask) : "keep",
+            depthFailOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZFail & frontStencilMask) : "keep",
+            passOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZPass & frontStencilMask) : "keep",
         };
+        // OpenGL assigns points and lines to the front face.
+        const stencilBack: GPUStencilFaceState = cfg.stencilTest && cfg.stencilSeparate && cfg.topology === "triangle-list"
+            ? {
+                compare: this.mapCompareFunc(cfg.stencilFunc >>> 16),
+                failOp: this.mapStencilOp(cfg.stencilFail >>> 16),
+                depthFailOp: this.mapStencilOp(cfg.stencilZFail >>> 16),
+                passOp: this.mapStencilOp(cfg.stencilZPass >>> 16),
+            }
+            : stencilFront;
 
         const variant = cfg.cubeMask ? this.cubePipeline(device, cfg.cubeMask) : null;
         const module = variant?.shader ?? this.shaderModule!;
@@ -1775,7 +1788,7 @@ export class OpenGLBackendExecutor {
                 depthBias: cfg.depthBias ?? 0,
                 depthBiasSlopeScale: cfg.depthBiasSlopeScale ?? 0,
                 stencilFront,
-                stencilBack: stencilFront,
+                stencilBack,
                 stencilReadMask: cfg.stencilMask >>> 0,
                 stencilWriteMask: cfg.stencilTest ? (cfg.stencilWriteMask >>> 0) : 0,
             },
@@ -2003,6 +2016,9 @@ export class OpenGLBackendExecutor {
             case GL_REPLACE: return "replace";
             case GL_INCR: return "increment-clamp";
             case GL_DECR: return "decrement-clamp";
+            case GL_INVERT: return "invert";
+            case GL_INCR_WRAP: return "increment-wrap";
+            case GL_DECR_WRAP: return "decrement-wrap";
             default: return "keep";
         }
     }

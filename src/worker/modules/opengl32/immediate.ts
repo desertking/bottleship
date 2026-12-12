@@ -11,7 +11,7 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_STENCIL_SEPARATE, DF_SCISSOR,
     DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1,
     writeTexEnvSlots, texEnvSlotsEqual, boundTextureStorageId, applyColorMaterial,
 } from "./context";
@@ -371,9 +371,19 @@ export function drawFlags(ctx: OpenGLContext): number {
     if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
     if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
     if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
-    if (en.has(GL_STENCIL_TEST)) flags |= DF_STENCIL_TEST;
+    if (en.has(GL_STENCIL_TEST)) {
+        flags |= DF_STENCIL_TEST;
+        if (ctx.stencilBackFunc !== null || ctx.stencilBackFail !== null
+            || ctx.stencilBackZFail !== null || ctx.stencilBackZPass !== null) {
+            flags |= DF_STENCIL_SEPARATE;
+        }
+    }
     if (en.has(0x0C11)) flags |= DF_SCISSOR;
     return flags;
+}
+
+function stencilWord(front: number, back: number | null): number {
+    return (front & 0xFFFF) | ((back ?? front) << 16);
 }
 
 export function drawRecordMatches(ctx: OpenGLContext, I: Int32Array, F: Float32Array, p: number, pf: number, mode: number, flags: number): boolean {
@@ -396,12 +406,17 @@ export function drawRecordMatches(ctx: OpenGLContext, I: Int32Array, F: Float32A
         && I[p + CI_SHADE_MODEL] === (ctx.shadeModel | 0)
         && I[p + CI_FOG_MODE] === (ctx.fogMode | 0)
         && I[p + CI_POLYGON_MODE] === (ctx.polygonModeFront | 0)
-        && I[p + CI_STENCIL_FUNC] === (ctx.stencilFunc | 0)
+        && ((flags & DF_STENCIL_SEPARATE) !== 0
+            ? I[p + CI_STENCIL_FUNC] === stencilWord(ctx.stencilFunc, ctx.stencilBackFunc)
+                && I[p + CI_STENCIL_FAIL] === stencilWord(ctx.stencilFail, ctx.stencilBackFail)
+                && I[p + CI_STENCIL_ZFAIL] === stencilWord(ctx.stencilZFail, ctx.stencilBackZFail)
+                && I[p + CI_STENCIL_ZPASS] === stencilWord(ctx.stencilZPass, ctx.stencilBackZPass)
+            : I[p + CI_STENCIL_FUNC] === (ctx.stencilFunc | 0)
+                && I[p + CI_STENCIL_FAIL] === (ctx.stencilFail | 0)
+                && I[p + CI_STENCIL_ZFAIL] === (ctx.stencilZFail | 0)
+                && I[p + CI_STENCIL_ZPASS] === (ctx.stencilZPass | 0))
         && I[p + CI_STENCIL_REF] === (ctx.stencilRef | 0)
         && I[p + CI_STENCIL_MASK] === (ctx.stencilMask | 0)
-        && I[p + CI_STENCIL_FAIL] === (ctx.stencilFail | 0)
-        && I[p + CI_STENCIL_ZFAIL] === (ctx.stencilZFail | 0)
-        && I[p + CI_STENCIL_ZPASS] === (ctx.stencilZPass | 0)
         && I[p + CI_STENCIL_WRITE_MASK] === (ctx.stencilWriteMask | 0)
         && I[p + CI_SCISSOR_X] === (ctx.scissorX | 0)
         && I[p + CI_SCISSOR_Y] === (ctx.scissorY | 0)
@@ -447,12 +462,19 @@ export function writeDrawRecord(ctx: OpenGLContext, I: Int32Array, F: Float32Arr
     I[i + CI_SHADE_MODEL] = ctx.shadeModel;
     I[i + CI_FOG_MODE] = ctx.fogMode;
     I[i + CI_POLYGON_MODE] = ctx.polygonModeFront;
-    I[i + CI_STENCIL_FUNC] = ctx.stencilFunc;
+    if ((flags & DF_STENCIL_SEPARATE) !== 0) {
+        I[i + CI_STENCIL_FUNC] = stencilWord(ctx.stencilFunc, ctx.stencilBackFunc);
+        I[i + CI_STENCIL_FAIL] = stencilWord(ctx.stencilFail, ctx.stencilBackFail);
+        I[i + CI_STENCIL_ZFAIL] = stencilWord(ctx.stencilZFail, ctx.stencilBackZFail);
+        I[i + CI_STENCIL_ZPASS] = stencilWord(ctx.stencilZPass, ctx.stencilBackZPass);
+    } else {
+        I[i + CI_STENCIL_FUNC] = ctx.stencilFunc;
+        I[i + CI_STENCIL_FAIL] = ctx.stencilFail;
+        I[i + CI_STENCIL_ZFAIL] = ctx.stencilZFail;
+        I[i + CI_STENCIL_ZPASS] = ctx.stencilZPass;
+    }
     I[i + CI_STENCIL_REF] = ctx.stencilRef;
     I[i + CI_STENCIL_MASK] = ctx.stencilMask;
-    I[i + CI_STENCIL_FAIL] = ctx.stencilFail;
-    I[i + CI_STENCIL_ZFAIL] = ctx.stencilZFail;
-    I[i + CI_STENCIL_ZPASS] = ctx.stencilZPass;
     I[i + CI_STENCIL_WRITE_MASK] = ctx.stencilWriteMask;
     I[i + CI_SCISSOR_X] = ctx.scissorX;
     I[i + CI_SCISSOR_Y] = ctx.scissorY;

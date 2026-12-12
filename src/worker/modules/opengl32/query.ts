@@ -10,6 +10,9 @@ import {
     GL_MAX_CLIP_PLANES, GL_MAX_VIEWPORT_DIMS, GL_MAX_ATTRIB_STACK_DEPTH,
     GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_ELEMENTS_VERTICES, GL_MAX_ELEMENTS_INDICES,
     GL_VIEWPORT, GL_DEPTH_BITS, GL_STENCIL_BITS,
+    GL_STENCIL_FUNC, GL_STENCIL_VALUE_MASK, GL_STENCIL_FAIL, GL_STENCIL_PASS_DEPTH_FAIL, GL_STENCIL_PASS_DEPTH_PASS,
+    GL_STENCIL_REF, GL_STENCIL_WRITEMASK, GL_STENCIL_CLEAR_VALUE,
+    GL_STENCIL_BACK_FUNC_ATI, GL_STENCIL_BACK_FAIL_ATI, GL_STENCIL_BACK_PASS_DEPTH_FAIL_ATI, GL_STENCIL_BACK_PASS_DEPTH_PASS_ATI,
     GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE,
     GL_DEPTH_FUNC, GL_DEPTH_WRITEMASK, GL_BLEND_SRC, GL_BLEND_DST, GL_ALPHA_TEST_FUNC,
     GL_ALPHA_TEST_REF, GL_CULL_FACE_MODE, GL_FRONT_FACE, GL_SHADE_MODEL,
@@ -143,6 +146,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     "GL_ARB_texture_compression_rgtc",
                     "GL_EXT_texture_compression_latc",
                 ].join(" ");
+                if ((globalThis as { __openglSeparateStencil?: boolean }).__openglSeparateStencil === true) {
+                    str += " GL_EXT_stencil_wrap GL_ATI_separate_stencil";
+                }
                 break;
             default: return 0;
         }
@@ -198,6 +204,18 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_SCISSOR_BOX: writeInts([ctx.scissorX, ctx.scissorY, ctx.scissorW, ctx.scissorH]); break;
             case GL_DEPTH_BITS: writeInt(24); break;
             case GL_STENCIL_BITS: writeInt(8); break;
+            case GL_STENCIL_FUNC: writeInt(ctx.stencilFunc); break;
+            case GL_STENCIL_VALUE_MASK: writeInt(ctx.stencilMask); break;
+            case GL_STENCIL_FAIL: writeInt(ctx.stencilFail); break;
+            case GL_STENCIL_PASS_DEPTH_FAIL: writeInt(ctx.stencilZFail); break;
+            case GL_STENCIL_PASS_DEPTH_PASS: writeInt(ctx.stencilZPass); break;
+            case GL_STENCIL_REF: writeInt(ctx.stencilRef); break;
+            case GL_STENCIL_WRITEMASK: writeInt(ctx.stencilWriteMask); break;
+            case GL_STENCIL_CLEAR_VALUE: writeInt(ctx.clearStencil); break;
+            case GL_STENCIL_BACK_FUNC_ATI: writeInt(ctx.stencilBackFunc ?? ctx.stencilFunc); break;
+            case GL_STENCIL_BACK_FAIL_ATI: writeInt(ctx.stencilBackFail ?? ctx.stencilFail); break;
+            case GL_STENCIL_BACK_PASS_DEPTH_FAIL_ATI: writeInt(ctx.stencilBackZFail ?? ctx.stencilZFail); break;
+            case GL_STENCIL_BACK_PASS_DEPTH_PASS_ATI: writeInt(ctx.stencilBackZPass ?? ctx.stencilZPass); break;
             case GL_RED_BITS: writeInt(8); break;
             case GL_GREEN_BITS: writeInt(8); break;
             case GL_BLUE_BITS: writeInt(8); break;

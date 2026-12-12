@@ -63,6 +63,7 @@ const RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
     ["glTexParameteri", 3], ["glTexParameterf", 3],
 
     ["glColorMask", 4], ["glScissor", 4], ["glClearColor", 4], ["glDepthRange", 4],
+    ["glStencilFuncSeparateATI", 4], ["glStencilOpSeparateATI", 4],
 
     // --- binds and client-array specification ---
     ["glBindTexture", 2],

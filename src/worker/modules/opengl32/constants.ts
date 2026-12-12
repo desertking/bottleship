@@ -241,6 +241,13 @@ export const GL_KEEP = 0x1E00;
 export const GL_REPLACE = 0x1E01;
 export const GL_INCR = 0x1E02;
 export const GL_DECR = 0x1E03;
+export const GL_INVERT = 0x150A;
+export const GL_INCR_WRAP = 0x8507;
+export const GL_DECR_WRAP = 0x8508;
+export const GL_STENCIL_BACK_FUNC_ATI = 0x8800;
+export const GL_STENCIL_BACK_FAIL_ATI = 0x8801;
+export const GL_STENCIL_BACK_PASS_DEPTH_FAIL_ATI = 0x8802;
+export const GL_STENCIL_BACK_PASS_DEPTH_PASS_ATI = 0x8803;
 
 // Buffers, Pixel Drawing/Reading
 export const GL_NONE = 0x0;
