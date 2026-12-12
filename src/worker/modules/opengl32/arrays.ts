@@ -18,7 +18,7 @@ import {
     BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
     captureArrayBuffer, isBufferFeatureActive, recordBufferDrawStats,
 } from "./buffer-context";
-import { isDeferredGeometryEnabled, recordDeferredDrawAttempt, tryEnqueueDeferredVboDraw } from "./deferred-vbo-geometry";
+import { isDeferredGeometryEnabled, recordDeferredDrawAttempt, recordDeferredFallbackReason, tryEnqueueDeferredVboDraw } from "./deferred-vbo-geometry";
 import {
     ArrayImmediateHandlers, decodeElementIndices, executeVboArrayElement, indexElemSize,
 } from "./array-list-recording";
@@ -102,6 +102,7 @@ export function createArrayExports(
 
         const selecting = ctx.renderMode === GL_SELECT;
         if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
+            if (countedDeferredAttempt) recordDeferredFallbackReason(ctx, "selection", count);
             const positions = gatherSelectionPositions(ctx, idx, count);
             if (!ctx.replayingList || !selectionListsEnabled() || !selectListArray(ctx, args, positions, count)) {
                 selectDraw(ctx, mode, positions, 0, count, 4);
@@ -114,14 +115,15 @@ export function createArrayExports(
         // adding an index upload. Sparse ranges retain the existing expansion.
         const min = lastIndexMin(), denseCount = lastIndexMax() - min + 1;
         const indexCount = count - count % 3;
-        if (!(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
+        const supportsIndexed = !(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
             ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
-            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0 &&
-            denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75) {
+            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0;
+        if (supportsIndexed && denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75) {
             recordDenseBufferCensus(ctx, min, denseCount, indexCount);
-            if (isDeferredGeometryEnabled(ctx) &&
-                tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt)) {
-                return;
+            if (isDeferredGeometryEnabled(ctx)) {
+                if (tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, lastIndexMax(), countedDeferredAttempt)) return;
+            } else if (countedDeferredAttempt) {
+                recordDeferredFallbackReason(ctx, "deferred path disabled", denseCount);
             }
             if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
             for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
@@ -143,6 +145,13 @@ export function createArrayExports(
         }
 
         const direct = passThroughCount(mode, count);
+        if (countedDeferredAttempt) {
+            const reason = supportsIndexed ? denseCount <= indexCount * 0.9 ? "sparse indexed triangle range up to 90%"
+                : denseCount <= indexCount * 1.1 ? "sparse indexed triangle range up to 110%"
+                : denseCount <= indexCount * 1.35 ? "sparse indexed triangle range up to 135%" : "sparse indexed triangle range above 135%"
+                : !elements ? "non-indexed draw" : mode !== GL_TRIANGLES ? "other indexed primitive" : "other indexed state";
+            recordDeferredFallbackReason(ctx, reason, direct < 0 ? count : direct);
+        }
         if (direct >= 0) {
             if (direct === 0) return;
             const base = arenaReserve(ctx, direct);

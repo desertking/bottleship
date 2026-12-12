@@ -12,6 +12,7 @@ import {
 } from "./deferred-vbo-frame";
 
 export interface DeferredGeometryStats {
+    fallbackReasons?: Record<string, { draws: number; vertices: number; thirdVertices: number }>;
     acceptedDraws: number;
     acceptedThirdDraws: number;
     acceptedThirdVertices: number;
@@ -74,6 +75,15 @@ export function recordDeferredDrawAttempt(ctx: OpenGLContext): boolean {
         !executorSupportsDeferredVboGeometry(ctx.executor)) return false;
     getOrCreateState(ctx).stats.fallbackDraws++;
     return true;
+}
+export function recordDeferredFallbackReason(ctx: OpenGLContext, reason: string, vertices: number): void {
+    if ((globalThis as { __openglDeferredFallbackCensus?: boolean }).__openglDeferredFallbackCensus !== true) return;
+    const stats = getOrCreateState(ctx).stats;
+    const reasons = stats.fallbackReasons ??= Object.create(null);
+    const row = reasons[reason] ??= { draws: 0, vertices: 0, thirdVertices: 0 };
+    row.draws++;
+    row.vertices += vertices;
+    if (ctx.textureUnits[2]?.enabled2d) row.thirdVertices += vertices;
 }
 export function completeDeferredNativeFrame(ctx: OpenGLContext): void {
     const state = contextStates.get(ctx);
@@ -139,10 +149,12 @@ export function tryEnqueueDeferredVboDraw(
     countedAttempt = false,
 ): boolean {
     if (!isBufferFeatureActive(ctx) || !executorSupportsDeferredVboGeometry(ctx.executor)) {
+        recordDeferredFallbackReason(ctx, "backend unavailable", max - min + 1);
         return false;
     }
     const state = getOrCreateState(ctx);
     if (state.disabled) {
+        recordDeferredFallbackReason(ctx, "context disabled", max - min + 1);
         if (!countedAttempt) state.stats.fallbackDraws++;
         return false;
     }
@@ -153,6 +165,7 @@ export function tryEnqueueDeferredVboDraw(
             catch { /* Native fallback keeps the call synchronous if allocation fails. */ }
         }
         if (!available) {
+            recordDeferredFallbackReason(ctx, "pool exhausted", max - min + 1);
             if (!countedAttempt) state.stats.fallbackDraws++;
             return false;
         }
@@ -160,12 +173,14 @@ export function tryEnqueueDeferredVboDraw(
     }
     const res = state.collector.addDrawAtomic(ctx, idx, indexCount, min, max, state.knownEpochs, state.ledger);
     if (!res.ok) {
+        recordDeferredFallbackReason(ctx, res.reason, max - min + 1);
         if (!countedAttempt) state.stats.fallbackDraws++;
         return false;
     }
     const denseCount = max - min + 1;
     const cmdIdx = emitDeferredIndexedDrawCommand(ctx, mode, denseCount);
     if (cmdIdx < 0) {
+        recordDeferredFallbackReason(ctx, "command rejected", max - min + 1);
         if (!countedAttempt) state.stats.fallbackDraws++;
         return false;
     }
@@ -301,7 +316,9 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
             journalFallbacks: 0,
         };
     }
-    return { ...state.stats };
+    const reasons = state.stats.fallbackReasons;
+    return { ...state.stats, fallbackReasons: reasons && Object.fromEntries(
+        Object.entries(reasons).map(([reason, counts]) => [reason, { ...counts }])) };
 }
 
 /** Completed render-worker receipts; counters do not time the measured path. */
