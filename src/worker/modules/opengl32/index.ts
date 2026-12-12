@@ -303,6 +303,10 @@ export class OpenGL32 implements IModule {
         return getBufferDiagnostics(this.context, this.wgl.contexts.size);
     }
 
+    getVboMutationProbeVersion(): number {
+        return (globalThis as { __openglVboReplayProbe?: boolean }).__openglVboReplayProbe === true ? 1 : 0;
+    }
+
     /** Private local replay diagnostics only; never serializes buffers or guest memory. */
     getVboProbeBindings(): ReturnType<typeof peekBufferBindings> {
         if ((globalThis as { __openglVboReplayProbe?: boolean }).__openglVboReplayProbe !== true

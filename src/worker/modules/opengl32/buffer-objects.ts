@@ -487,6 +487,20 @@ function asDataView(view: Uint8Array): DataView {
   return new DataView(view.buffer, view.byteOffset, view.byteLength);
 }
 
+/** Local diagnostic observer runs after successful API mutation, independently of dispatch route. */
+function notifyBufferMutation(kind: "data" | "subdata", namespace: GLBufferNamespace,
+  object: GLBufferObject, offset: number, size: number): void {
+  const flags = globalThis as {
+    __openglVboReplayProbe?: boolean;
+    __openglVboMutationObserver?: (kind: "data" | "subdata", namespace: GLBufferNamespace,
+      object: GLBufferObject, offset: number, size: number) => void;
+    __openglVboMutationObserverError?: string;
+  };
+  if (flags.__openglVboReplayProbe !== true || typeof flags.__openglVboMutationObserver !== "function") return;
+  try { flags.__openglVboMutationObserver(kind, namespace, object, offset, size); }
+  catch (error) { flags.__openglVboMutationObserverError = String(error); }
+}
+
 function isVboDataStoreReuseEnabled(): boolean {
   return (globalThis as { __openglVboReuseDataStore?: boolean }).__openglVboReuseDataStore === true;
 }
@@ -637,6 +651,7 @@ export function createBufferExports(
       }
       if (guestView) ns.counters.bytesSourceCopied += size;
       else ns.counters.nullDataUploads++;
+      notifyBufferMutation("data", ns, obj, 0, size);
       return 0;
     });
 
@@ -666,6 +681,7 @@ export function createBufferExports(
       ns.counters.subUpdates++;
       ns.counters.bytesSubUpdated += size;
       ns.counters.contentEpochs++;
+      notifyBufferMutation("subdata", ns, obj, offset, size);
       return 0;
     });
 

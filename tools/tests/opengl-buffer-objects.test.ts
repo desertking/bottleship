@@ -555,3 +555,32 @@ it("equal-size reuse keeps typed shadow views live and isolates later guest writ
     expect(ns.counters.reusedUploads).toBe(1);
   });
 });
+
+it("optional mutation observer reports only successful writes and cannot change guest errors", () => {
+  const flags = globalThis as any;
+  const before = {enabled:flags.__openglVboReplayProbe,observer:flags.__openglVboMutationObserver,error:flags.__openglVboMutationObserverError};
+  try {
+    const h = makeHarness();
+    const events: any[] = [];
+    flags.__openglVboMutationObserver = (kind:any,ns:any,obj:any,offset:any,size:any) => events.push({kind,ns,obj,offset,size,epoch:obj.contentEpoch});
+    flags.__openglVboReplayProbe = false;
+    h.api.glBindBuffer(h.ctx,h.mem.ram,[GL.ARRAY_BUFFER,5]);
+    h.api.glBufferData(h.ctx,h.mem.ram,[GL.ARRAY_BUFFER,4,0,GL.STATIC_DRAW]);
+    expect(events.length).toBe(0);
+    flags.__openglVboReplayProbe = true;
+    h.api.glBufferDataARB(h.ctx,h.mem.ram,[GL.ARRAY_BUFFER,4,0,GL.STATIC_DRAW]);
+    h.api.glBufferSubDataARB(h.ctx,h.mem.ram,[GL.ARRAY_BUFFER,0,4,0x200]);
+    expect(events.map(e=>e.kind)).toEqual(["data","subdata"]);
+    expect(events.map(e=>e.epoch)).toEqual([2,3]);
+    expect(events[0].ns).toBe(h.ns);
+    h.mem.faultPtrs.add(0x5000);
+    expect(()=>h.api.glBufferData(h.ctx,h.mem.ram,[GL.ARRAY_BUFFER,4,0x5000,GL.STATIC_DRAW])).toThrow(GuestFaultError);
+    expect(events.length).toBe(2);
+    flags.__openglVboMutationObserver = ()=>{throw Error("diagnostic observer failure")};
+    expect(()=>h.api.glBufferData(h.ctx,h.mem.ram,[GL.ARRAY_BUFFER,4,0,GL.STATIC_DRAW])).not.toThrow();
+    expect(h.ctx.error).toBe(GL.NO_ERROR);
+    expect(flags.__openglVboMutationObserverError).toContain("diagnostic observer failure");
+  } finally {
+    flags.__openglVboReplayProbe=before.enabled;flags.__openglVboMutationObserver=before.observer;flags.__openglVboMutationObserverError=before.error;
+  }
+});
