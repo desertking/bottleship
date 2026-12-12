@@ -29,6 +29,7 @@ export const PERSISTENT_VBO_MAX_BYTES = 64 * 1024 * 1024;
 export const PERSISTENT_VBO_MAX_OBJECTS = 16384;
 export const VBO_DRAW_DESC_WORDS = 64;
 export const DRAW_STATE_F32_STRIDE = 172;
+export const MAX_EXPANDED_VBO_VERTICES_PER_FRAME = 65536;
 
 export const EVENT_I32_STRIDE = 4;
 export const EVENT_F64_STRIDE = 2;
@@ -52,6 +53,7 @@ export const VDI_TEXGEN0_MODES = 7; // 7..10
 export const VDI_TEXGEN1_MODES = 11; // 11..14
 export const VDI_COMMAND_INDEX = 15;
 export const VDI_TEX2_BITS = 62; // after the five Float64 serial/epoch pairs
+export const VDI_EXPANDED = 63;
 export const VDI_ARRAYS_BASE = 16; // 5 * 5 words = 25 words -> 16..40
 // 41 reserved for 8-byte alignment
 export const VDF64_SLOTS_BASE = 21; // Float64 index (= word 42 / 2), 5 * 2 F64s -> 21..30
@@ -379,6 +381,7 @@ export class PersistentVboFrame {
     private eventCount = 0;
     private drawCount = 0;
     private thirdDrawCount = 0;
+    private expandedVertexCount = 0;
     private resourceByteCursor = 0;
     private indexWordCursor = 0;
     private mainDataBytes = 0;
@@ -445,6 +448,7 @@ export class PersistentVboFrame {
         this.eventCount = 0;
         this.drawCount = 0;
         this.thirdDrawCount = 0;
+        this.expandedVertexCount = 0;
         this.resourceByteCursor = 0;
         this.indexWordCursor = 0;
         this.mainDataBytes = 0;
@@ -534,6 +538,7 @@ export class PersistentVboFrame {
         max: number,
         knownEpochs: Map<number, number>,
         ledger?: PersistentVboLedger,
+        expand = false,
     ): FrameOpResult {
         if (!this.isUsable()) {
             return { ok: false, reason: "frame buffer not owned" };
@@ -572,9 +577,13 @@ export class PersistentVboFrame {
         if (!Number.isSafeInteger(denseCount) || denseCount <= 0) {
             return { ok: false, reason: "invalid dense vertex count" };
         }
+        const outputCount = expand ? indexCount : denseCount;
+        if (expand && this.expandedVertexCount + outputCount > MAX_EXPANDED_VBO_VERTICES_PER_FRAME) {
+            return { ok: false, reason: "expanded vertex cap exceeded" };
+        }
 
         if (third?.enabled2d && ctx.vertArena.thirdTexCoordUsed + ctx.vertArena.deferredThirdTexCoordUsed
-            + denseCount * 3 > MAX_THIRD_COORD_WORDS) {
+            + outputCount * 3 > MAX_THIRD_COORD_WORDS) {
             return { ok: false, reason: "third coordinate arena cap" };
         }
 
@@ -773,6 +782,7 @@ export class PersistentVboFrame {
         this.indexWordCursor = nextIndexCursor;
 
         const drawIndex = this.drawCount++;
+        if (expand) this.expandedVertexCount += outputCount;
         if (third?.enabled2d) this.thirdDrawCount++;
         const dBase = drawIndex * this.layout.descWordsStride;
         const descI32 = this.descI32;
@@ -784,6 +794,7 @@ export class PersistentVboFrame {
         descI32[dBase + VDI_INDEX_OFFSET_WORDS] = indexBase;
         descI32[dBase + VDI_INDEX_COUNT] = indexCount;
         descI32[dBase + VDI_COMMAND_INDEX] = -1;
+        descI32[dBase + VDI_EXPANDED] = expand ? 1 : 0;
 
         const f64Base = drawIndex * (this.layout.descWordsStride >>> 1) + VDF64_SLOTS_BASE;
         for (let slot = 0; slot < 5; slot++) {

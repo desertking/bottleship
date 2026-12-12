@@ -32,7 +32,7 @@ import { applyLightingFlat } from "./lighting";
 import { generateThirdTextureCoordinates, MAX_THIRD_COORD_WORDS } from "./third-texture";
 import { dedupEmittedVertices } from "./vertex-dedup";
 import {
-    createPersistentVboFrameView, PERSISTENT_VBO_MAX_BYTES, PERSISTENT_VBO_MAX_OBJECTS,
+    createPersistentVboFrameView, MAX_EXPANDED_VBO_VERTICES_PER_FRAME, PERSISTENT_VBO_MAX_BYTES, PERSISTENT_VBO_MAX_OBJECTS,
     EVENT_DATA,
     EVENT_DELETE,
     EVENT_DRAW,
@@ -47,6 +47,7 @@ import {
     VDI_COMMAND_INDEX,
     VDI_DENSE_COUNT,
     VDI_ENABLE_BITS,
+    VDI_EXPANDED,
     VDI_INDEX_COUNT,
     VDI_INDEX_OFFSET_WORDS,
     VDI_MIN,
@@ -307,8 +308,20 @@ export class DeferredVboReplaySession {
         const denseCount = descI32[dBase + VDI_DENSE_COUNT];
         const indexOffsetWords = descI32[dBase + VDI_INDEX_OFFSET_WORDS];
         const indexCount = descI32[dBase + VDI_INDEX_COUNT];
+        const expandWord = descI32[dBase + VDI_EXPANDED];
         if (denseCount <= 0 || indexOffsetWords < 0 || indexCount <= 0 || indexOffsetWords + indexCount > view.indexWordsUsed) {
             return false;
+        }
+        if (expandWord !== 0 && expandWord !== 1) return false;
+        const expand = expandWord === 1;
+        const indices = indexU32.subarray(indexOffsetWords, indexOffsetWords + indexCount);
+        const outputCount = expand ? indexCount : denseCount;
+        if (expand) {
+            if (min < 0 || indexCount > MAX_EXPANDED_VBO_VERTICES_PER_FRAME) return false;
+            const end = min + denseCount;
+            for (let i = 0; i < indexCount; i++) {
+                if (indices[i] < min || indices[i] >= end) return false;
+            }
         }
 
         const ptrs: GLArrayPointer[] = new Array(5);
@@ -336,7 +349,7 @@ export class DeferredVboReplaySession {
                 return false;
             }
             this.bindings.setAttributeBinding(slot, entry.obj);
-            ptrs[slot] = { enabled: true, size, type, stride, pointer: adjustedPtr };
+            ptrs[slot] = { enabled: true, size, type, stride, pointer: expand ? rawPtr : adjustedPtr };
         }
 
         const state = unpackFlatCpuPrepState(
@@ -370,45 +383,46 @@ export class DeferredVboReplaySession {
         copyArrayDescriptor(ctx.texCoordArrays[0], ptrs[3]);
         copyArrayDescriptor(ctx.texCoordArrays[1], ptrs[4]);
 
-        const seqIdx = sequentialIndices(0, denseCount);
+        const gatherIndices = expand ? indices : sequentialIndices(0, denseCount);
         const arena = ctx.vertArena;
         const base = arena.used;
-        arena.reserve(denseCount);
+        arena.reserve(outputCount);
 
-        const vertexSpace = gatherVertices(ctx, seqIdx, denseCount, arena.data, base, false);
-        gatherArenaTextureSideband(ctx, seqIdx, denseCount, base);
-        arena.used = base + denseCount * VERT_FLOATS;
+        const vertexSpace = gatherVertices(ctx, gatherIndices, outputCount, arena.data, base, false);
+        gatherArenaTextureSideband(ctx, gatherIndices, outputCount, base);
+        arena.used = base + outputCount * VERT_FLOATS;
 
         if (thirdBits & 1) {
             const metadata = commands.thirdTextures?.get(cmdIdx);
             if (!view.thirdDrawCount || !metadata || vertexSpace === VertexSpace.CLIP || !(commands.i32[cmdIdx * CMD_I32 + CI_FLAGS] & DF_THIRD_TEXTURE)) {
                 return false;
             }
-            metadata.coordOffset = generateThirdTextureCoordinates(ctx, GL_TRIANGLES, base, denseCount, false);
+            metadata.coordOffset = generateThirdTextureCoordinates(ctx, GL_TRIANGLES, base, outputCount, false);
         }
-        prepareGeneratedQ(ctx, base, denseCount);
-        applyTexGenFlat(ctx, arena.data, base, denseCount, arena.cubeDirections, arena.cubeQ);
+        prepareGeneratedQ(ctx, base, outputCount);
+        applyTexGenFlat(ctx, arena.data, base, outputCount, arena.cubeDirections, arena.cubeQ);
         if (arena.cubeDirections && (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube)) {
-            applyCubeTextureMatrices(ctx, base, denseCount);
+            applyCubeTextureMatrices(ctx, base, outputCount);
         }
-        const extraFlags = publishProjectiveQ(ctx, base, denseCount);
-        applyLightingFlat(ctx, arena.data, base, denseCount, GL_TRIANGLES, false);
+        const extraFlags = publishProjectiveQ(ctx, base, outputCount);
+        applyLightingFlat(ctx, arena.data, base, outputCount, GL_TRIANGLES, false);
         if (vertexSpace !== VertexSpace.CLIP) {
-            transformFlatVerts(ctx, arena.data, base, denseCount);
+            transformFlatVerts(ctx, arena.data, base, outputCount);
         }
 
         const I = commands.i32;
         const at = cmdIdx * CMD_I32;
         I[at + CI_VERT_OFFSET] = base;
-        I[at + CI_VERT_COUNT] = denseCount;
+        I[at + CI_VERT_COUNT] = outputCount;
         I[at + CI_FLAGS] |= extraFlags;
 
-        const normIdx = this.getNormalizedIndices(
-            indexU32.subarray(indexOffsetWords, indexOffsetWords + indexCount),
-            min,
-        );
-        const newIdxOff = commands.appendIndices(normIdx, indexCount, 0);
-        commands.setIndexRange(cmdIdx, newIdxOff, indexCount);
+        if (expand) {
+            I[at + CI_FLAGS] &= ~DF_ELEMENTS_INDEXED;
+        } else {
+            const normIdx = this.getNormalizedIndices(indices, min);
+            const newIdxOff = commands.appendIndices(normIdx, indexCount, 0);
+            commands.setIndexRange(cmdIdx, newIdxOff, indexCount);
+        }
 
         dedupEmittedVertices(ctx, cmdIdx);
         return true;
@@ -511,7 +525,9 @@ export class DeferredVboReplaySession {
                     completedDraws++;
                     if (hasDeferredThird && (view.descI32[drawIndex * view.layout.descWordsStride + VDI_TEX2_BITS] & 1)) {
                         thirdGeometry.completedDraws++;
-                        thirdGeometry.completedVertices += view.descI32[drawIndex * view.layout.descWordsStride + VDI_DENSE_COUNT];
+                        const base = drawIndex * view.layout.descWordsStride;
+                        const countWord = view.descI32[base + VDI_EXPANDED] ? VDI_INDEX_COUNT : VDI_DENSE_COUNT;
+                        thirdGeometry.completedVertices += view.descI32[base + countWord];
                     }
                 } else {
                     errors++;

@@ -22,7 +22,7 @@ window.compareDeferredThirdTexturePixels = async () => {
     };
     const validationErrors = [];
     device.addEventListener("uncapturederror", event => validationErrors.push(event.error.message));
-    const flags = ["__openglThirdTextureUnit", "__openglVboEnabled", "__openglDeferredVboGeometry", "__openglDeferredThirdTexture", "__openglDeferSparseVboTriangles"];
+    const flags = ["__openglThirdTextureUnit", "__openglVboEnabled", "__openglDeferredVboGeometry", "__openglDeferredThirdTexture", "__openglExpandVboTrianglesOnWorker"];
     const prior = flags.map(name => globalThis[name]);
     const results = [];
     try {
@@ -83,7 +83,7 @@ window.compareDeferredThirdTexturePixels = async () => {
             draw(16, 16, true);               // Both ordinary units remain active.
             const counters = getDeferredVboGeometryStats(ctx);
             if (counters.acceptedDraws !== (deferred ? 3 : 0)
-                || counters.acceptedSparseDraws !== (deferred ? 3 : 0)
+                || counters.acceptedExpandedDraws !== (deferred ? 3 : 0)
                 || counters.acceptedThirdDraws !== (deferred ? 2 : 0)
                 || counters.acceptedThirdVertices !== (deferred ? 12 : 0)) {
                 throw new Error(JSON.stringify({ arm, counters }));
