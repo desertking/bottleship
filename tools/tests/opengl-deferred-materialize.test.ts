@@ -3,13 +3,13 @@ import { armGLWorkDigest, offGLWorkDigest } from "../../src/worker/modules/openg
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
 import type { OpenGLPacket } from "../../src/worker/modules/opengl32/render-packets";
 import { expect, test } from "bun:test";
-import { createOpenGLContext, GLCommandStream, CMD_I32, CI_VERT_OFFSET, CI_VERT_COUNT, DF_VERTEX_REUSED, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { createOpenGLContext, GLCommandStream, CMD_I32, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, DF_THIRD_TEXTURE, DF_VERTEX_REUSED, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createContextBufferExports, peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
 import { acknowledgeDeferredVboFrame, getDeferredVboGeometryStats, takeDeferredVboFrame } from "../../src/worker/modules/opengl32/deferred-vbo-geometry";
 import { DeferredVboReplaySession } from "../../src/worker/modules/opengl32/deferred-vbo-replay";
 
-function render(deferred: boolean) {
+function render(deferred: boolean, thirdTexture = false) {
     const memory = new Uint8Array(16384);
     const process = { getCurrentMemory: () => memory } as unknown as OpenGLContext["process"];
     const ctx = createOpenGLContext(process);
@@ -38,7 +38,18 @@ function render(deferred: boolean) {
     try {
         api.glDrawElements(null as never, memory, [4, index.length, 0x1403, 4096]);
         if (deferred) expect(ctx.vertArena.used).toBe(0);
-        api.glDrawElements(null as never, memory, [0, index.length, 0x1403, 4096]);
+        if (thirdTexture) {
+            ctx.textureUnits[2].enabled2d = true;
+            ctx.textureUnits[2].texGenMask = 9;
+            ctx.textureUnits[2].texGen[0].mode = 0x2401;
+            ctx.textureUnits[2].texGen[0].objectPlane.set([0, 0.25, 0, 0.5]);
+            ctx.textureUnits[2].texGen[3].mode = 0x2401;
+            ctx.textureUnits[2].texGen[3].objectPlane.set([0, 0, 0, 2]);
+            api.glDrawElements(null as never, memory, [4, index.length, 0x1403, 4096]);
+            ctx.textureUnits[2].enabled2d = false;
+        } else {
+            api.glDrawElements(null as never, memory, [0, index.length, 0x1403, 4096]);
+        }
         api.glDrawElements(null as never, memory, [4, index.length, 0x1403, 4096]);
     } finally { flags.__openglDeferredVboGeometry = old; flags.__openglVboEnabled = oldVbo; }
     return ctx;
@@ -47,6 +58,32 @@ function render(deferred: boolean) {
 function words(data: Float32Array) {
     return Array.from(new Uint32Array(data.buffer, data.byteOffset, data.length));
 }
+
+test("worker materialization preserves a native third-texture draw between two deferred draws", () => {
+    const flags = globalThis as { __openglThirdTextureUnit?: boolean };
+    const previous = flags.__openglThirdTextureUnit;
+    flags.__openglThirdTextureUnit = true;
+    try {
+        const native = render(false, true), mixed = render(true, true);
+        const transfer = takeDeferredVboFrame(mixed)!;
+        expect(transfer.drawCount).toBe(2);
+        const coords = mixed.vertArena.thirdTexCoords!.subarray(0, mixed.vertArena.thirdTexCoordUsed);
+        const nativeCoords = native.vertArena.thirdTexCoords!.subarray(0, native.vertArena.thirdTexCoordUsed);
+        expect(words(coords)).toEqual(words(nativeCoords));
+        const session = new DeferredVboReplaySession();
+        const output = session.materializeFrame(mixed.commands, transfer,
+            mixed.vertArena.data.subarray(0, mixed.vertArena.used), mixed.vertArena.cubeDirections ?? undefined,
+            mixed.commands.indices, mixed.commands.indexRanges, mixed.vertArena.cubeQ ?? undefined);
+        expect(output.errors).toBe(0);
+        expect(output.completedDraws).toBe(2);
+        expect(words(output.vertArena)).toEqual(words(native.vertArena.data.subarray(0, native.vertArena.used)));
+        expect(mixed.commands.i32[CMD_I32 + CI_FLAGS] & DF_THIRD_TEXTURE).toBe(DF_THIRD_TEXTURE);
+        expect(mixed.commands.thirdTextures?.get(1)).toMatchObject({ coordOffset: 0 });
+        expect(words(coords)).toEqual(words(nativeCoords));
+    } finally {
+        flags.__openglThirdTextureUnit = previous;
+    }
+});
 
 test("real array API skips Main prep and mixed Worker output matches native with Q and dedup", () => {
     const native = render(false), deferred = render(true);
