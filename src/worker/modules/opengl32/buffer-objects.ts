@@ -112,6 +112,15 @@ export interface GLBufferCounters {
   redundantBindCalls: number;
 }
 
+export interface GLBufferSubDataStamp {
+  valid: boolean;
+  predecessorEpoch: number;
+  newEpoch: number;
+  offset: number;
+  size: number;
+  logicalStoreSize: number;
+}
+
 /** Owned CPU shadow buffer object with monotonic identity and content epoch. */
 export class GLBufferObject {
   readonly name: number;
@@ -127,6 +136,14 @@ export class GLBufferObject {
   deleted = false;
   reclaimed = false;
   refCount = 0;
+  readonly lastSubDataStamp: GLBufferSubDataStamp = {
+    valid: false,
+    predecessorEpoch: 0,
+    newEpoch: 0,
+    offset: 0,
+    size: 0,
+    logicalStoreSize: 0,
+  };
 
   constructor(name: number, serial: number) {
     this.name = name;
@@ -280,6 +297,7 @@ export class GLBufferNamespace {
     obj.data = newData;
     obj.size = newSize;
     obj.contentEpoch++;
+    obj.lastSubDataStamp.valid = false;
     this.counters.uploads++;
     this.counters.bytesUploaded += newSize;
     this.counters.contentEpochs++;
@@ -306,6 +324,7 @@ export class GLBufferNamespace {
   private reclaimObject(obj: GLBufferObject, freeFn?: (ptr: number) => void): void {
     if (obj.reclaimed) return;
     obj.reclaimed = true;
+    obj.lastSubDataStamp.valid = false;
     if (obj.mapped && obj.mapPointer !== 0) {
       const free = freeFn ?? this._onFreeMapping;
       free?.(obj.mapPointer);
@@ -651,6 +670,7 @@ export function createBufferExports(
       }
       if (guestView) ns.counters.bytesSourceCopied += size;
       else ns.counters.nullDataUploads++;
+      obj.lastSubDataStamp.valid = false;
       notifyBufferMutation("data", ns, obj, 0, size);
       return 0;
     });
@@ -677,10 +697,22 @@ export function createBufferExports(
       }
       const guestView = memory.view(dataPtr, size);
       obj.data.set(guestView, offset);
-      obj.contentEpoch++;
+      const predecessorEpoch = obj.contentEpoch;
+      const newEpoch = ++obj.contentEpoch;
       ns.counters.subUpdates++;
       ns.counters.bytesSubUpdated += size;
       ns.counters.contentEpochs++;
+      const stamp = obj.lastSubDataStamp;
+      if ((globalThis as { __openglDeferredVboSubDataRanges?: boolean }).__openglDeferredVboSubDataRanges === true) {
+        stamp.predecessorEpoch = predecessorEpoch;
+        stamp.newEpoch = newEpoch;
+        stamp.offset = offset;
+        stamp.size = size;
+        stamp.logicalStoreSize = obj.size;
+        stamp.valid = true;
+      } else if (stamp.valid) {
+        stamp.valid = false;
+      }
       notifyBufferMutation("subdata", ns, obj, offset, size);
       return 0;
     });
@@ -743,6 +775,7 @@ export function createBufferExports(
       obj.access = access;
       obj.mapPointer = ptr;
       obj.mapLength = obj.size;
+      obj.lastSubDataStamp.valid = false;
       ns.counters.maps++;
       return ptr;
     });
@@ -763,6 +796,7 @@ export function createBufferExports(
         obj.contentEpoch++;
         ns.counters.contentEpochs++;
       }
+      obj.lastSubDataStamp.valid = false;
       const ptr = obj.mapPointer;
       obj.mapped = false;
       obj.mapPointer = 0;

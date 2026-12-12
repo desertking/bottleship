@@ -22,7 +22,7 @@ export interface OpenGLFrameReply {
     bitmap: ImageBitmap | null;
     audit?: GLWorkExecutorAudit;
     recycledVertexStorage?: ArrayBuffer;
-    deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number };
+    deferredReply?: { buffer?: ArrayBuffer; frameId?: number; completedDraws: number; errors: number; workerDataBytes: number; workerSubDataBytes: number };
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
 }
@@ -78,7 +78,8 @@ export async function replayOpenGLPacket(
         vertices = result.vertArena;
         directions = result.cubeDirections ?? undefined;
         deferredReply = { buffer: packet.deferredGeometry?.buffer, frameId: packet.deferredGeometry?.frameId,
-            completedDraws: result.completedDraws, errors: 0 };
+            completedDraws: result.completedDraws, errors: 0,
+            workerDataBytes: result.workerDataBytes, workerSubDataBytes: result.workerSubDataBytes };
     }
     const submitted = executor.executeFrame({ commands, vertArena: vertices, cubeDirections: directions,
         usedVertices: vertices.length, textures }, audit, packet.present);

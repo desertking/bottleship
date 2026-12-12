@@ -21,6 +21,12 @@ export interface DeferredGeometryStats {
     resourceBytes: number;
     indexBytes: number;
     errors: number;
+    mainDataBytes: number;
+    mainSubDataBytes: number;
+    workerDataBytes: number;
+    workerSubDataBytes: number;
+    subDataHits: number;
+    subDataFallbacks: number;
 }
 
 interface DeferredContextState {
@@ -83,6 +89,12 @@ function getOrCreateState(ctx: OpenGLContext): DeferredContextState {
                 resourceBytes: 0,
                 indexBytes: 0,
                 errors: 0,
+                mainDataBytes: 0,
+                mainSubDataBytes: 0,
+                workerDataBytes: 0,
+                workerSubDataBytes: 0,
+                subDataHits: 0,
+                subDataFallbacks: 0,
             },
         };
         contextStates.set(ctx, state);
@@ -154,6 +166,10 @@ export function takeDeferredVboFrame(ctx: OpenGLContext): PersistentVboFrameTran
     state.stats.deferredFrames++;
     state.stats.resourceBytes += res.transfer.resourceBytesUsed;
     state.stats.indexBytes += res.transfer.indexWordsUsed * Uint32Array.BYTES_PER_ELEMENT;
+    state.stats.mainDataBytes += res.transfer.mainDataBytes;
+    state.stats.mainSubDataBytes += res.transfer.mainSubDataBytes;
+    state.stats.subDataHits += res.transfer.subDataHits;
+    state.stats.subDataFallbacks += res.transfer.subDataFallbacks;
     return res.transfer;
 }
 
@@ -173,6 +189,7 @@ export function acknowledgeDeferredVboFrame(
     completedDraws: number,
     errors: number,
     poolId = 0,
+    applied?: { workerDataBytes?: number; workerSubDataBytes?: number },
 ): void {
     if (!ctx) return;
     const state = contextStates.get(ctx);
@@ -191,6 +208,8 @@ export function acknowledgeDeferredVboFrame(
     }
     state.stats.completedFrames++;
     state.stats.completedDraws += completedDraws;
+    state.stats.workerDataBytes += applied?.workerDataBytes ?? 0;
+    state.stats.workerSubDataBytes += applied?.workerSubDataBytes ?? 0;
     if (errors > 0) {
         state.stats.errors += errors;
         state.disabled = true;
@@ -231,6 +250,12 @@ export function getDeferredVboGeometryStats(ctx: OpenGLContext): DeferredGeometr
             resourceBytes: 0,
             indexBytes: 0,
             errors: 0,
+            mainDataBytes: 0,
+            mainSubDataBytes: 0,
+            workerDataBytes: 0,
+            workerSubDataBytes: 0,
+            subDataHits: 0,
+            subDataFallbacks: 0,
         };
     }
     return { ...state.stats };

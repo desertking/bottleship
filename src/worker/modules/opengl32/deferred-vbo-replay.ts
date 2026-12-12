@@ -71,6 +71,8 @@ export interface DeferredMaterializeResult {
     usedVertices: number;
     completedDraws: number;
     errors: number;
+    workerDataBytes: number;
+    workerSubDataBytes: number;
 }
 
 function copyArrayDescriptor(dst: GLArrayPointer, src: GLArrayPointer): void {
@@ -149,7 +151,7 @@ export class DeferredVboReplaySession {
 
     private applySubData(serial: number, epoch: number, dstOffset: number, src: Uint8Array): boolean {
         const entry = this.entries.get(serial);
-        if (!entry || epoch <= entry.epoch) return false;
+        if (!entry || epoch !== entry.epoch + 1) return false;
         if (dstOffset < 0 || dstOffset + src.byteLength > entry.byteLength) return false;
         if (src.byteLength > 0) entry.obj.data.set(src, dstOffset);
         entry.epoch = epoch;
@@ -363,6 +365,7 @@ export class DeferredVboReplaySession {
         let nextNativeCmd = 0;
         let completedDraws = 0;
         let errors = 0;
+        let workerDataBytes = 0, workerSubDataBytes = 0;
 
         for (let e = 0; view && e < view.eventCount; e++) {
             const iBase = e * EVENT_I32_STRIDE;
@@ -377,7 +380,7 @@ export class DeferredVboReplaySession {
                 if (srcOff < 0 || len < 0 || srcOff + len > view.resourceBytesUsed ||
                     !this.applyData(serial, epoch, view.resourceU8.subarray(srcOff, srcOff + len))) {
                     errors++;
-                }
+                } else workerDataBytes += len;
             } else if (kind === EVENT_SUBDATA) {
                 const srcOff = view.eventI32[iBase + 1];
                 const len = view.eventI32[iBase + 2];
@@ -387,7 +390,7 @@ export class DeferredVboReplaySession {
                 if (srcOff < 0 || len < 0 || srcOff + len > view.resourceBytesUsed ||
                     !this.applySubData(serial, epoch, dstOff, view.resourceU8.subarray(srcOff, srcOff + len))) {
                     errors++;
-                }
+                } else workerSubDataBytes += len;
             } else if (kind === EVENT_DELETE) {
                 this.applyDelete(view.eventF64[fBase + 0]);
             } else if (kind === EVENT_DRAW) {
@@ -430,6 +433,8 @@ export class DeferredVboReplaySession {
             usedVertices: arena.used,
             completedDraws,
             errors,
+            workerDataBytes,
+            workerSubDataBytes,
         };
     }
 }
