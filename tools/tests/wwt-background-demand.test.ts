@@ -63,3 +63,26 @@ test("a background demand result installs only missing entries and rejects stale
         machine.dispose();
     }
 });
+
+test("a background demand result checks only the guest bytes it decoded", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const guestLimit = 4 << 20;
+    const address = 0x100000;
+    const machine = new BottleShipMachine(compiler, guestLimit);
+    await machine.init();
+    try {
+        const ram = new Uint8Array(machine.memory.buffer);
+        const snapshot = new Uint8Array(64).fill(0xcc);
+        snapshot.set([0xb8, 42, 0, 0, 0, 0xc3]);
+        const wasm = compiler.translate(snapshot, address, [], guestLimit, false, 1);
+        const result = { module: new WebAssembly.Module(wasm), translateMs: 0, compileMs: 0 };
+        ram.set(snapshot, address);
+        ram[address + 40] = 0x90;
+        machine["installBackgroundDemand"](address, snapshot, result);
+        expect(machine.lookup(address)).toBeGreaterThan(0);
+        expect(machine.translationStats.demandPoolInstalled).toBe(1);
+    } finally {
+        machine.dispose();
+    }
+});

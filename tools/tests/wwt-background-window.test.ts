@@ -50,11 +50,11 @@ test.each([false, true])("a split miss replaces its foreground window with the b
         expect(job.address).toBe(code);
         expect(job.code.length).toBeGreaterThan(0x800);
         const wasm = compiler.translate(job.code, job.address, job.known, job.guestLimit, false, job.opt);
-        if (changed) memory[code + 0x900] = 0x90;
+        if (changed) memory[code + 0x801] = 3;
         complete({ module: new WebAssembly.Module(wasm), translateMs: 0, compileMs: 0 });
         expect(stats.demandPoolInstalled).toBe(changed ? 0 : 1);
         const compiled = stats.compiled;
-        expect(call(0)).toBe(2);
+        expect(call(0)).toBe(changed ? 3 : 2);
         expect(stats.compiled - compiled).toBe(changed ? 1 : 0);
     } finally {
         machine.dispose();

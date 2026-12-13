@@ -956,9 +956,7 @@ export class BottleShipMachine implements WwtMachine {
             }
             const replace = foregroundSlot !== undefined && this.lookup(address) === foregroundSlot ? address : undefined;
             if (!missing && replace === undefined) return;
-            for (let i = 0; i < code.length; i++) {
-                if (this.guestBytes[address + i] !== code[i]) return;
-            }
+            if (!this.sameDemandSource(result.module, address, code)) return;
             this.installCompiledModule(result.module, address.toString(16), undefined, undefined, true, address,
                 false, replace);
             stats.demandPoolInstalled++;
@@ -969,6 +967,27 @@ export class BottleShipMachine implements WwtMachine {
         } finally {
             stats.demandPoolInstallMs += performance.now() - started;
         }
+    }
+
+    private sameDemandSource(module: WebAssembly.Module, address: number, code: Uint8Array): boolean {
+        const [section] = WebAssembly.Module.customSections(module, "wwt.smc_ranges");
+        const end = address + code.length;
+        const guest = this.guestBytes;
+        if (!section || section.byteLength % 8) {
+            for (let i = 0; i < code.length; i++) {
+                if (guest[address + i] !== code[i]) return false;
+            }
+            return true;
+        }
+        const ranges = new Uint32Array(section);
+        for (let r = 0; r < ranges.length; r += 2) {
+            const first = Math.max(address, ranges[r]);
+            const last = Math.min(end, ranges[r + 1]);
+            for (let at = first; at < last; at++) {
+                if (guest[at] !== code[at - address]) return false;
+            }
+        }
+        return true;
     }
 
     private compileDemand(input: Uint8Array, address: number, known: number[], opt: number, calls: number[] = []):
