@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { encodeSavestate } from "../../src/worker/savestate/container";
 import { listSlots, noteBootIdentity } from "../../src/worker/savestate/host";
 import { OpfsDir } from "../../src/worker/savestate/slots";
+import { savestateParticipants } from "../../src/worker/savestate/participant";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 test("a slot from a supported legacy boot layout is offered for loading", async () => {
@@ -16,6 +17,8 @@ test("a slot from a supported legacy boot layout is offered for loading", async 
     flags.__savestateBuildBinding = false;
     flags.__savestateSchemaBinding = true;
     installFakeOpfs();
+    const registered = (savestateParticipants as unknown as { list: unknown[] }).list;
+    const registeredBefore = registered.splice(0, registered.length);
     try {
         const input = { gameId: "app:slot-compat", manifest: {}, entries: [], config: {} };
         const modules = ["kernel32", "kernelbase"];
@@ -50,6 +53,7 @@ test("a slot from a supported legacy boot layout is offered for loading", async 
             slot: "older", compatible: false, reasons: ["buildSha differs", "bootLayout differs"],
         });
     } finally {
+        registered.splice(0, registered.length, ...registeredBefore);
         Object.assign(flags, previous);
         Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: navigatorBefore });
     }
