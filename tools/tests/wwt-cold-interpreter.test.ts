@@ -278,7 +278,7 @@ test("the cold interpreter matches translated x87 code", async () => {
             const reg = (op: number, modrm: number) => [op, modrm];
             const list: number[][] = [];
             for (let r = 0; r < 8; r++) {
-                list.push(mem(0xd8, r), mem(0xdc, r));
+                list.push(mem(0xd8, r), mem(0xdc, r), mem(0xda, r), mem(0xde, r));
                 for (let i = 0; i < 8; i += 3) list.push(reg(0xd8, 0xc0 | (r << 3) | i));
                 for (const i of [1, 2, 5]) if (r !== 2 && r !== 3) { list.push(reg(0xdc, 0xc0 | (r << 3) | i)); list.push(reg(0xde, 0xc0 | (r << 3) | i)); }
             }
@@ -286,7 +286,10 @@ test("the cold interpreter matches translated x87 code", async () => {
                 mem(0xdb, 0), mem(0xdb, 2), mem(0xdb, 3), mem(0xdf, 0), [0xde, 0xd9], [0xda, 0xe9], [0xdf, 0xe0],
                 [0xd9, 0xe0], [0xd9, 0xe1], [0xd9, 0xfa], [0xd9, 0xe8], [0xd9, 0xee], [0xd9, 0xe4],
                 [0xd9, 0xc1], [0xd9, 0xc3], [0xd9, 0xc9], [0xd9, 0xcb], [0xdd, 0xd9], [0xdd, 0xda], [0xdd, 0xd1], [0xdd, 0xe1], [0xdd, 0xea],
-                [0xd9, 0xe8, 0xd8, 0xc1, 0xdf, 0xe0, 0x9e], [0xdd, 0x03, 0xd8, 0x4b, 0x08, 0xd9, 0x1b],
+                [0xd9, 0xe8, 0xd8, 0xc1, 0xdf, 0xe0, 0x9e],
+                [0xd8, 0xc1, 0xdf, 0xe0], [0xd8, 0xc9, 0xdf, 0xe0], [0xd8, 0xf1, 0xdf, 0xe0], [0xd8, 0x03, 0xdf, 0xe0],
+                [0xdc, 0x0b, 0xdf, 0xe0], [0xd9, 0x5b, 0x08, 0xdf, 0xe0], [0xdb, 0x5b, 0x08, 0xdf, 0xe0], [0xd9, 0xfa, 0xdf, 0xe0],
+                [0xdd, 0x03, 0xdf, 0xe0], [0xd9, 0x03, 0xdf, 0xe0], [0xde, 0xc1, 0xdf, 0xe0], [0xd8, 0xd1, 0xdf, 0xe0], [0xdd, 0x03, 0xd8, 0x4b, 0x08, 0xd9, 0x1b],
                 [0xd9, 0x03, 0xd8, 0x0b, 0xd8, 0x43, 0x04, 0xd9, 0x5b, 0x08], [0xd9, 0x7b, 0x10, 0xd9, 0x6b, 0x10]);
             let address = CODE + 0x100000;
             let checked = 0, skipped = 0;
@@ -328,7 +331,7 @@ test("the cold interpreter matches translated x87 code", async () => {
                         const regs: string[] = [];
                         for (let i = 0; i < 8; i++) if (t & (1 << i)) regs.push(`${i}:${view.getFloat64(cpu + A.FPU_ST + i * 8, true)}`);
                         return {
-                            text: `top ${words[(cpu + A.FPU_TOP) >>> 2] & 7} tag ${t.toString(16)} sw ${(view.getUint16(cpu + A.FPU_SW, true) & 0x4700).toString(16)} cw ${view.getUint16(cpu + A.FPU_CW, true).toString(16)} regs ${regs.join(" ")} gpr ${Array.from(words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8)).join()} fl ${machine.eflags(cpu) & ARITH}`,
+                            text: `top ${words[(cpu + A.FPU_TOP) >>> 2] & 7} tag ${t.toString(16)} sw ${(view.getUint16(cpu + A.FPU_SW, true) & 0x47ff).toString(16)} cw ${view.getUint16(cpu + A.FPU_CW, true).toString(16)} regs ${regs.join(" ")} gpr ${Array.from(words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8)).join()} fl ${machine.eflags(cpu) & ARITH}`,
                             data: Buffer.from(bytes.slice(low, CODE)),
                         };
                     };

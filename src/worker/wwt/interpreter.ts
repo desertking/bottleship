@@ -16,6 +16,40 @@ function round24(x: number): number {
     return Math.fround(x / scale) * scale;
 }
 
+const SPLIT = 134217729;
+
+function productError(a: number, b: number, p: number): number {
+    const ca = SPLIT * a, ah = ca - (ca - a), al = a - ah;
+    const cb = SPLIT * b, bh = cb - (cb - b), bl = b - bh;
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+
+function sumError(a: number, b: number, s: number): number {
+    const bb = s - a;
+    return (a - (s - bb)) + (b - bb);
+}
+
+const BITS = new DataView(new ArrayBuffer(8));
+
+function lowestBit(x: number): number {
+    BITS.setFloat64(0, x);
+    const hi = BITS.getUint32(0), lo = BITS.getUint32(4);
+    const exponent = (hi >>> 20) & 0x7ff;
+    const mantissaHi = (hi & 0xfffff) | (exponent ? 0x100000 : 0);
+    const trailing = lo ? 31 - Math.clz32(lo & -lo) : 32 + (31 - Math.clz32(mantissaHi & -mantissaHi));
+    return (exponent || 1) - 1075 + trailing;
+}
+
+function fitsExtended(value: number, error: number): boolean {
+    if (error === 0) return true;
+    if (value === 0) return true;
+    return Math.floor(Math.log2(Math.abs(value))) - lowestBit(error) < 64;
+}
+
+function fine(x: number): boolean {
+    return x === 0 || (Number.isFinite(x) && Math.abs(x) >= 2.2250738585072014e-308);
+}
+
 function roundEven(x: number): number {
     const f = Math.floor(x), d = x - f;
     if (d > 0.5) return f + 1;
@@ -602,7 +636,8 @@ export class WwtInterpreter {
         if (!(b[this.fpuAt(A.FPU_TAG)] & (1 << phys))) return undefined;
         if (b[this.fpuAt(A.FPU_I64_VALID)] & (1 << phys)) return undefined;
         if (v.getUint32(this.fpuAt(A.FPU_EXT_HI) + phys * 4, true)) return undefined;
-        return v.getFloat64(this.fpuAt(A.FPU_ST) + phys * 8, true);
+        const x = v.getFloat64(this.fpuAt(A.FPU_ST) + phys * 8, true);
+        return fine(x) ? x : undefined;
     }
 
     private fpuWrite(i: number, value: number): void {
@@ -647,19 +682,37 @@ export class WwtInterpreter {
         const cw = v.getUint16(this.fpuAt(A.FPU_CW), true);
         if ((cw & 0x3f) !== 0x3f || (cw & 0xc00)) return false;
         const pc24 = (cw & 0x300) === 0;
-        const round = pc24 ? round24 : (x: number) => x;
+        const pc64 = (cw & 0x300) === 0x300;
+        let inexact = false;
+        let invalid = false;
+        const round = (x: number, error: number): number => {
+            if (!Number.isFinite(x) || (x !== 0 && Math.abs(x) < 2.2250738585072014e-308)) invalid = true;
+            const r = pc24 ? round24(x) : x;
+            if (r !== x || error === Infinity || (error !== 0 && (!pc64 || !fitsExtended(x, error)))) inexact = true;
+            return r;
+        };
         if (!this.decodeModrm()) return false;
         const r = this.regField;
         const mem = this.eaReg < 0;
         const arith = (k: number, a: number, b: number): number => {
+            if (!Number.isFinite(a) || !Number.isFinite(b)) { invalid = true; return 0; }
             switch (k) {
-                case 0: return round(a + b);
-                case 1: return round(a * b);
-                case 4: return round(a - b);
-                case 5: return round(b - a);
-                case 6: return round(a / b);
-                default: return round(b / a);
+                case 0: { const r = a + b; return round(r, sumError(a, b, r)); }
+                case 1: { const r = a * b; return round(r, productError(a, b, r)); }
+                case 4: { const r = a - b; return round(r, sumError(a, -b, r)); }
+                case 5: { const r = b - a; return round(r, sumError(b, -a, r)); }
+                case 6: { if (b === 0) { invalid = true; return 0; } const r = a / b; return round(r, r * b === a && productError(r, b, r * b) === 0 ? 0 : Infinity); }
+                default: { if (a === 0) { invalid = true; return 0; } const r = b / a; return round(r, r * a === b && productError(r, a, r * a) === 0 ? 0 : Infinity); }
             }
+        };
+        const commit = (): boolean => {
+            if (invalid) return false;
+            if (inexact) {
+                const at = this.fpuAt(A.FPU_SW);
+                v.setUint16(at, v.getUint16(at, true) | 0x20, true);
+            }
+            this.eip = this.next;
+            return true;
         };
         if (op === 0xd8 || op === 0xdc) {
             const st0 = this.fpuRead(0); if (st0 === undefined) return false;
@@ -667,21 +720,33 @@ export class WwtInterpreter {
                 const size = op === 0xd8 ? 4 : 8;
                 if (!this.readable(this.ea, size)) return false;
                 const src = size === 4 ? v.getFloat32(this.ea, true) : v.getFloat64(this.ea, true);
+                if (!fine(src)) return false;
                 if (r === 2 || r === 3) { this.fpuCompare(st0, src); if (r === 3) this.fpuPop(); }
-                else this.fpuWrite(0, arith(r, st0, src));
+                else { const x = arith(r, st0, src); if (invalid) return false; this.fpuWrite(0, x); }
             } else {
                 const i = this.modrm & 7;
                 const sti = this.fpuRead(i); if (sti === undefined) return false;
                 if (r === 2 || r === 3) {
                     if (op === 0xdc) return false;
                     this.fpuCompare(st0, sti); if (r === 3) this.fpuPop();
-                } else if (op === 0xd8) this.fpuWrite(0, arith(r, st0, sti));
-                else this.fpuWrite(i, arith(r ^ (r >= 4 ? 1 : 0), sti, st0));
+                } else {
+                    const x = op === 0xd8 ? arith(r, st0, sti) : arith(r ^ (r >= 4 ? 1 : 0), sti, st0);
+                    if (invalid) return false;
+                    this.fpuWrite(op === 0xd8 ? 0 : i, x);
+                }
             }
-            this.eip = this.next; return true;
+            return commit();
+        }
+        if ((op === 0xda || op === 0xde) && mem) {
+            const st0 = this.fpuRead(0); if (st0 === undefined) return false;
+            const size = op === 0xda ? 4 : 2;
+            if (!this.readable(this.ea, size)) return false;
+            const src = size === 4 ? v.getInt32(this.ea, true) : v.getInt16(this.ea, true);
+            if (r === 2 || r === 3) { this.fpuCompare(st0, src); if (r === 3) this.fpuPop(); }
+            else { const x = arith(r, st0, src); if (invalid) return false; this.fpuWrite(0, x); }
+            return commit();
         }
         if (op === 0xde) {
-            if (mem) return false;
             const i = this.modrm & 7;
             const st0 = this.fpuRead(0); if (st0 === undefined) return false;
             if (r === 3) {
@@ -692,19 +757,27 @@ export class WwtInterpreter {
             }
             if (r === 2) return false;
             const sti = this.fpuRead(i); if (sti === undefined) return false;
-            this.fpuWrite(i, arith(r ^ (r >= 4 ? 1 : 0), sti, st0));
+            const x = arith(r ^ (r >= 4 ? 1 : 0), sti, st0);
+            if (invalid) return false;
+            this.fpuWrite(i, x);
             this.fpuPop();
-            this.eip = this.next; return true;
+            return commit();
         }
         if (op === 0xd9) {
             if (mem) {
                 if (r === 0) {
                     if (!this.readable(this.ea, 4) || !this.fpuFreeBelow()) return false;
-                    this.fpuPush(v.getFloat32(this.ea, true));
+                    const x = v.getFloat32(this.ea, true);
+                    if (!fine(x)) return false;
+                    this.fpuPush(x);
                 } else if (r === 2 || r === 3) {
                     const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 4)) return false;
-                    v.setFloat32(this.ea, st0, true);
+                    const x = Math.fround(st0);
+                    if (!fine(x)) return false;
+                    v.setFloat32(this.ea, x, true);
+                    if (x !== st0) inexact = true;
                     if (r === 3) this.fpuPop();
+                    return commit();
                 } else if (r === 5) {
                     if (!this.readable(this.ea, 2)) return false;
                     v.setUint16(this.fpuAt(A.FPU_CW), v.getUint16(this.ea, true), true);
@@ -724,7 +797,15 @@ export class WwtInterpreter {
                 this.fpuWrite(0, sti); this.fpuWrite(m & 7, st0);
             } else if (m === 0xe0 || m === 0xe1 || m === 0xfa) {
                 const st0 = this.fpuRead(0); if (st0 === undefined) return false;
-                this.fpuWrite(0, m === 0xe0 ? -st0 : m === 0xe1 ? Math.abs(st0) : round(Math.sqrt(st0)));
+                if (m === 0xfa) {
+                    if (st0 < 0) return false;
+                    const q = Math.sqrt(st0);
+                    const x = round(q, q * q === st0 && productError(q, q, q * q) === 0 ? 0 : Infinity);
+                    if (invalid) return false;
+                    this.fpuWrite(0, x);
+                    return commit();
+                }
+                this.fpuWrite(0, m === 0xe0 ? -st0 : Math.abs(st0));
             } else if (m === 0xe8 || m === 0xee) {
                 if (!this.fpuFreeBelow()) return false;
                 this.fpuPush(m === 0xe8 ? 1 : 0);
@@ -738,7 +819,9 @@ export class WwtInterpreter {
             if (mem) {
                 if (r === 0) {
                     if (!this.readable(this.ea, 8) || !this.fpuFreeBelow()) return false;
-                    this.fpuPush(v.getFloat64(this.ea, true));
+                    const x = v.getFloat64(this.ea, true);
+                    if (!fine(x)) return false;
+                    this.fpuPush(x);
                 } else if (r === 2 || r === 3) {
                     const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 8)) return false;
                     v.setFloat64(this.ea, st0, true);
@@ -762,7 +845,7 @@ export class WwtInterpreter {
             this.eip = this.next; return true;
         }
         if (op === 0xda) {
-            if (mem || this.modrm !== 0xe9) return false;
+            if (this.modrm !== 0xe9) return false;
             const st0 = this.fpuRead(0), st1 = this.fpuRead(1);
             if (st0 === undefined || st1 === undefined) return false;
             this.fpuCompare(st0, st1); this.fpuPop(); this.fpuPop();
@@ -778,7 +861,9 @@ export class WwtInterpreter {
                 const n = roundEven(st0);
                 if (!(n >= -2147483648 && n <= 2147483647)) return false;
                 v.setInt32(this.ea, n, true);
+                if (n !== st0) inexact = true;
                 if (r === 3) this.fpuPop();
+                return commit();
             } else return false;
             this.eip = this.next; return true;
         }
