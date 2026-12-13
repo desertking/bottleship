@@ -129,6 +129,9 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
         if (fast && (globalThis as { __wwtDemandPool?: boolean }).__wwtDemandPool !== false) {
             machine.enableDemandPool();
         }
+        if (fast && (globalThis as { __wwtColdInterpreter?: boolean }).__wwtColdInterpreter !== false) {
+            machine.enableColdInterpreter();
+        }
         await machine.wallClock?.init();
         return machine;
     } catch (error) {

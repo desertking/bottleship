@@ -1,0 +1,730 @@
+const CF = 1, PF = 4, AF = 16, ZF = 64, SF = 128, DF = 1024, OF = 2048;
+const ARITH = CF | PF | AF | ZF | SF | OF;
+const PARITY = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+    let bits = 0;
+    for (let v = i; v; v >>= 1) bits ^= v & 1;
+    PARITY[i] = bits ? 0 : PF;
+}
+const MASK = [0xff, 0xffff, 0, 0xffffffff];
+const SIGN = [0x80, 0x8000, 0, 0x80000000];
+
+export const InterpStop = { Budget: 1, Translated: 2, Unsupported: 3, Hot: 4, Special: 5 } as const;
+export type InterpStop = (typeof InterpStop)[keyof typeof InterpStop];
+
+export interface InterpHost {
+    readonly words: Uint32Array;
+    readonly bytes: Uint8Array;
+    readonly view: DataView;
+    readonly guestLimit: number;
+    readonly nullLimit: number;
+    readonly storeMap: number;
+    readonly stopAddress: number;
+    readonly yieldAddress: number;
+    readonly cpuLayout: Record<string, number>;
+    lookup(address: number): number;
+    boundary(address: number): boolean;
+    canExecute?: (address: number) => boolean;
+}
+
+export interface InterpResult {
+    eip: number;
+    executed: number;
+    stop: InterpStop;
+}
+
+const LOOP_LIMIT = 24;
+
+export class WwtInterpreter {
+    private regs = 0;
+    private fl = 0;
+    private eip = 0;
+    private next = 0;
+    private prefix = 0;
+    private seg = 0;
+    private modrm = 0;
+    private ea = 0;
+    private regField = 0;
+    private eaReg = -1;
+    private codePage = -1;
+    private readonly visits = new Map<number, number>();
+    instructions = 0;
+    runs = 0;
+    stops = [0, 0, 0, 0, 0, 0];
+
+    constructor(private readonly host: InterpHost) {}
+
+    run(cpu: number, eip: number, flags: number, budget: number): InterpResult {
+        const h = this.host;
+        const A = h.cpuLayout;
+        this.regs = (cpu + A.GPR) >>> 2;
+        this.fl = flags;
+        this.eip = eip >>> 0;
+        this.codePage = -1;
+        this.visits.clear();
+        let executed = 0;
+        let stop: InterpStop = InterpStop.Budget;
+        for (;;) {
+            const at = this.eip;
+            if (executed && (at === h.stopAddress || at === h.yieldAddress)) { stop = InterpStop.Special; break; }
+            if (executed >= budget) { stop = InterpStop.Budget; break; }
+            if (!this.step()) { stop = InterpStop.Unsupported; break; }
+            executed++;
+            const target = this.eip;
+            if (target !== this.next) {
+                if (target === h.stopAddress || target === h.yieldAddress) { stop = InterpStop.Special; break; }
+                if (h.lookup(target)) { stop = InterpStop.Translated; break; }
+                const seen = (this.visits.get(target) ?? 0) + 1;
+                this.visits.set(target, seen);
+                if (seen > LOOP_LIMIT) { stop = InterpStop.Hot; break; }
+            }
+        }
+        const W = h.words;
+        W[(cpu + A.EIP) >>> 2] = this.eip;
+        W[(cpu + A.FK) >>> 2] = 0;
+        W[(cpu + A.FR) >>> 2] = this.fl & ARITH;
+        W[(cpu + A.DF) >>> 2] = (this.fl >>> 10) & 1;
+        this.instructions += executed;
+        this.runs++;
+        this.stops[stop]++;
+        return { eip: this.eip, executed, stop };
+    }
+
+    private codeOk(address: number, length: number): boolean {
+        const h = this.host;
+        if (address < h.nullLimit || address + length > h.guestLimit) return false;
+        const page = address >>> 12;
+        const last = (address + length - 1) >>> 12;
+        if (page !== this.codePage) {
+            if (h.canExecute && !h.canExecute(address)) return false;
+            this.codePage = page;
+        }
+        if (last !== page) {
+            if (h.canExecute && !h.canExecute(last << 12)) return false;
+        }
+        return true;
+    }
+
+    private readable(address: number, size: number): boolean {
+        const h = this.host;
+        return address >= h.nullLimit && address + size <= h.guestLimit && address + size > address;
+    }
+
+    private writable(address: number, size: number): boolean {
+        const h = this.host;
+        if (!this.readable(address, size)) return false;
+        const map = h.bytes;
+        const last = (address + size - 1) >>> 12;
+        for (let page = address >>> 12; page <= last; page++) {
+            if (map[h.storeMap + page]) return false;
+        }
+        return true;
+    }
+
+    private fetch8(): number {
+        return this.host.bytes[this.next++];
+    }
+
+    private fetch16(): number {
+        const v = this.host.view.getUint16(this.next, true);
+        this.next += 2;
+        return v;
+    }
+
+    private fetch32(): number {
+        const v = this.host.view.getUint32(this.next, true);
+        this.next += 4;
+        return v;
+    }
+
+    private reg(i: number, w: number): number {
+        const W = this.host.words;
+        if (w === 3) return W[this.regs + i];
+        if (w === 1) return W[this.regs + i] & 0xffff;
+        return i < 4 ? W[this.regs + i] & 0xff : (W[this.regs + i - 4] >>> 8) & 0xff;
+    }
+
+    private setReg(i: number, w: number, v: number): void {
+        const W = this.host.words;
+        if (w === 3) W[this.regs + i] = v;
+        else if (w === 1) W[this.regs + i] = (W[this.regs + i] & 0xffff0000) | (v & 0xffff);
+        else if (i < 4) W[this.regs + i] = (W[this.regs + i] & 0xffffff00) | (v & 0xff);
+        else W[this.regs + i - 4] = (W[this.regs + i - 4] & 0xffff00ff) | ((v & 0xff) << 8);
+    }
+
+    private load(address: number, w: number): number {
+        const v = this.host.view;
+        return w === 3 ? v.getUint32(address, true) : w === 1 ? v.getUint16(address, true) : this.host.bytes[address];
+    }
+
+    private store(address: number, w: number, value: number): void {
+        const v = this.host.view;
+        if (w === 3) v.setUint32(address, value, true);
+        else if (w === 1) v.setUint16(address, value, true);
+        else this.host.bytes[address] = value;
+    }
+
+    private decodeModrm(): boolean {
+        const m = this.fetch8();
+        this.modrm = m;
+        this.regField = (m >>> 3) & 7;
+        const mod = m >>> 6;
+        const rm = m & 7;
+        if (mod === 3) { this.eaReg = rm; return true; }
+        this.eaReg = -1;
+        if (this.prefix & 0x67) return false;
+        const W = this.host.words;
+        let ea = 0;
+        if (rm === 4) {
+            const sib = this.fetch8();
+            const scale = sib >>> 6, index = (sib >>> 3) & 7, base = sib & 7;
+            if (base === 5 && mod === 0) ea = this.fetch32();
+            else ea = W[this.regs + base];
+            if (index !== 4) ea = (ea + (W[this.regs + index] << scale)) >>> 0;
+        } else if (rm === 5 && mod === 0) {
+            ea = this.fetch32();
+        } else {
+            ea = W[this.regs + rm];
+        }
+        if (mod === 1) ea = (ea + ((this.fetch8() << 24) >> 24)) >>> 0;
+        else if (mod === 2) ea = (ea + this.fetch32()) >>> 0;
+        this.ea = (ea + this.seg) >>> 0;
+        return true;
+    }
+
+    private readRm(w: number): number | undefined {
+        if (this.eaReg >= 0) return this.reg(this.eaReg, w);
+        const size = w === 3 ? 4 : w === 1 ? 2 : 1;
+        if (!this.readable(this.ea, size)) return undefined;
+        return this.load(this.ea, w);
+    }
+
+    private rmWritable(w: number): boolean {
+        if (this.eaReg >= 0) return true;
+        return this.writable(this.ea, w === 3 ? 4 : w === 1 ? 2 : 1);
+    }
+
+    private writeRm(w: number, v: number): void {
+        if (this.eaReg >= 0) this.setReg(this.eaReg, w, v);
+        else this.store(this.ea, w, v);
+    }
+
+    private szp(r: number, w: number): number {
+        const m = MASK[w];
+        r &= m;
+        return (r === 0 ? ZF : 0) | (r & SIGN[w] ? SF : 0) | PARITY[r & 0xff];
+    }
+
+    private alu(op: number, a: number, b: number, w: number): number {
+        const m = MASK[w], s = SIGN[w];
+        a = (a & m) >>> 0; b = (b & m) >>> 0;
+        let r: number, f: number;
+        switch (op) {
+            case 0: {
+                r = (a + b) >>> 0;
+                const rr = w === 3 ? r : r & m;
+                f = this.szp(rr, w) | ((a ^ b ^ rr) & 0x10 ? AF : 0) | ((~(a ^ b) & (a ^ rr) & s) ? OF : 0);
+                if (w === 3 ? r < a : (a + b) > m) f |= CF;
+                r = rr; break;
+            }
+            case 2: {
+                const c = this.fl & CF ? 1 : 0;
+                const full = a + b + c;
+                r = (w === 3 ? full >>> 0 : full & m) >>> 0;
+                f = this.szp(r, w) | ((a ^ b ^ r) & 0x10 ? AF : 0) | ((~(a ^ b) & (a ^ r) & s) ? OF : 0) | (full > m ? CF : 0);
+                break;
+            }
+            case 3: {
+                const c = this.fl & CF ? 1 : 0;
+                r = ((a - b - c) & m) >>> 0;
+                f = this.szp(r, w) | ((a ^ b ^ r) & 0x10 ? AF : 0) | (((a ^ b) & (a ^ r) & s) ? OF : 0) | (a < b + c ? CF : 0);
+                break;
+            }
+            case 5: case 7: {
+                r = ((a - b) & m) >>> 0;
+                f = this.szp(r, w) | ((a ^ b ^ r) & 0x10 ? AF : 0) | (((a ^ b) & (a ^ r) & s) ? OF : 0) | (a < b ? CF : 0);
+                break;
+            }
+            case 1: r = ((a | b) & m) >>> 0; f = this.szp(r, w); break;
+            case 4: r = ((a & b) & m) >>> 0; f = this.szp(r, w); break;
+            default: r = ((a ^ b) & m) >>> 0; f = this.szp(r, w); break;
+        }
+        this.fl = (this.fl & ~ARITH) | f;
+        return r;
+    }
+
+    private incdec(a: number, w: number, dec: boolean): number {
+        const m = MASK[w], s = SIGN[w];
+        a = (a & m) >>> 0;
+        const r = ((dec ? a - 1 : a + 1) & m) >>> 0;
+        let f = this.szp(r, w) | ((a ^ r) & 0x10 ? AF : 0);
+        if (dec ? a === s : r === s) f |= OF;
+        this.fl = (this.fl & ~(ARITH & ~CF)) | f;
+        return r;
+    }
+
+    private cond(cc: number): boolean {
+        const f = this.fl;
+        let r: boolean;
+        switch (cc >>> 1) {
+            case 0: r = !!(f & OF); break;
+            case 1: r = !!(f & CF); break;
+            case 2: r = !!(f & ZF); break;
+            case 3: r = !!(f & (CF | ZF)); break;
+            case 4: r = !!(f & SF); break;
+            case 5: r = !!(f & PF); break;
+            case 6: r = !(f & SF) !== !(f & OF); break;
+            default: r = !!(f & ZF) || (!(f & SF) !== !(f & OF)); break;
+        }
+        return cc & 1 ? !r : r;
+    }
+
+    private push(v: number, w: number): boolean {
+        const W = this.host.words;
+        const size = w === 3 ? 4 : 2;
+        const sp = (W[this.regs + 4] - size) >>> 0;
+        if (!this.writable(sp, size)) return false;
+        this.store(sp, w, v);
+        W[this.regs + 4] = sp;
+        return true;
+    }
+
+    private shift(op: number, a: number, count: number, w: number): number | undefined {
+        const m = MASK[w], s = SIGN[w], bits = w === 3 ? 32 : w === 1 ? 16 : 8;
+        count &= 31;
+        a = (a & m) >>> 0;
+        if (count === 0) return a;
+        let r: number, f = this.fl;
+        switch (op) {
+            case 0: {
+                const c = count % bits;
+                r = c ? (((a << c) | (a >>> (bits - c))) & m) >>> 0 : a;
+                f = (f & ~(CF | OF)) | (r & 1 ? CF : 0);
+                if (count === 1) f |= ((r & s ? 1 : 0) ^ (r & 1)) ? OF : 0;
+                this.fl = f; return r;
+            }
+            case 1: {
+                const c = count % bits;
+                r = c ? (((a >>> c) | (a << (bits - c))) & m) >>> 0 : a;
+                f = (f & ~(CF | OF)) | (r & s ? CF : 0);
+                if (count === 1) f |= (((r >>> (bits - 1)) ^ (r >>> (bits - 2))) & 1) ? OF : 0;
+                this.fl = f; return r;
+            }
+            case 4: case 6: {
+                if (count > bits) return undefined;
+                const wide = count === 32 ? 0 : (a << count) >>> 0;
+                r = (wide & m) >>> 0;
+                const cf = count <= bits ? ((a >>> (bits - count)) & 1) : 0;
+                f = (f & ~ARITH) | this.szp(r, w) | (cf ? CF : 0);
+                if (count === 1) f |= ((r & s ? 1 : 0) ^ cf) ? OF : 0;
+                this.fl = f; return r;
+            }
+            case 5: {
+                if (count > bits) return undefined;
+                r = count === 32 ? 0 : (a >>> count) >>> 0;
+                const cf = (a >>> (count - 1)) & 1;
+                f = (f & ~ARITH) | this.szp(r, w) | (cf ? CF : 0);
+                if (count === 1) f |= a & s ? OF : 0;
+                this.fl = f; return r;
+            }
+            case 7: {
+                const sa = w === 3 ? a | 0 : w === 1 ? (a << 16) >> 16 : (a << 24) >> 24;
+                const c = Math.min(count, bits - 1);
+                r = ((sa >> c) & m) >>> 0;
+                const cf = count >= bits ? (sa < 0 ? 1 : 0) : (sa >> (count - 1)) & 1;
+                f = (f & ~ARITH) | this.szp(r, w) | (cf ? CF : 0);
+                this.fl = f; return r;
+            }
+            default: return undefined;
+        }
+    }
+
+    private step(): boolean {
+        const h = this.host;
+        const W = h.words;
+        const start = this.eip;
+        if (!this.codeOk(start, 16) || h.boundary(start)) return false;
+        this.next = start;
+        this.prefix = 0;
+        this.seg = 0;
+        let w = 3;
+        let rep = 0;
+        let op = this.fetch8();
+        for (let n = 0; ; n++) {
+            if (n > 4) return false;
+            if (op === 0x66) { w = 1; this.prefix |= 0x100; }
+            else if (op === 0x67) this.prefix |= 0x67;
+            else if (op === 0xf3 || op === 0xf2) rep = op;
+            else if (op === 0x64) this.seg = W[(this.regs << 2) - this.host.cpuLayout.GPR + this.host.cpuLayout.FS_BASE >>> 2];
+            else if (op === 0x65) this.seg = W[(this.regs << 2) - this.host.cpuLayout.GPR + this.host.cpuLayout.GS_BASE >>> 2];
+            else if (op === 0x2e || op === 0x3e || op === 0x26 || op === 0x36 || op === 0xf0) { }
+            else break;
+            op = this.fetch8();
+        }
+        if (this.prefix & 0x67) return false;
+        if (op < 0x40 && (op & 7) < 6) {
+            const aluOp = [0, 1, 2, 3, 4, 5, 6, 7][op >>> 3];
+            const kind = op & 7;
+            const width = kind & 1 ? w : 0;
+            let a: number, b: number;
+            if (kind < 4) {
+                if (!this.decodeModrm()) return false;
+                const rmv = this.readRm(width);
+                if (rmv === undefined) return false;
+                if (kind < 2) {
+                    a = rmv; b = this.reg(this.regField, width);
+                    if (aluOp !== 7 && !this.rmWritable(width)) return false;
+                    const r = this.alu(aluOp, a, b, width);
+                    if (aluOp !== 7) this.writeRm(width, r);
+                } else {
+                    a = this.reg(this.regField, width); b = rmv;
+                    const r = this.alu(aluOp, a, b, width);
+                    if (aluOp !== 7) this.setReg(this.regField, width, r);
+                }
+            } else {
+                a = this.reg(0, width);
+                b = width === 0 ? this.fetch8() : width === 1 ? this.fetch16() : this.fetch32();
+                const r = this.alu(aluOp, a, b, width);
+                if (aluOp !== 7) this.setReg(0, width, r);
+            }
+            this.eip = this.next;
+            return true;
+        }
+        if (op >= 0x40 && op <= 0x4f) {
+            const i = op & 7;
+            this.setReg(i, w, this.incdec(this.reg(i, w), w, op >= 0x48));
+            this.eip = this.next; return true;
+        }
+        if (op >= 0x50 && op <= 0x57) {
+            if (!this.push(this.reg(op & 7, w), w)) return false;
+            this.eip = this.next; return true;
+        }
+        if (op >= 0x58 && op <= 0x5f) {
+            const size = w === 3 ? 4 : 2;
+            const sp = W[this.regs + 4];
+            if (!this.readable(sp, size)) return false;
+            const v = this.load(sp, w);
+            W[this.regs + 4] = (sp + size) >>> 0;
+            this.setReg(op & 7, w, v);
+            this.eip = this.next; return true;
+        }
+        if (op >= 0x70 && op <= 0x7f) {
+            const d = (this.fetch8() << 24) >> 24;
+            this.eip = this.cond(op & 15) ? (this.next + d) >>> 0 : this.next;
+            return true;
+        }
+        if (op >= 0x90 && op <= 0x97) {
+            if (op !== 0x90 || rep) {
+                if (op === 0x90) return false;
+                const i = op & 7, t = this.reg(0, w);
+                this.setReg(0, w, this.reg(i, w)); this.setReg(i, w, t);
+            }
+            this.eip = this.next; return true;
+        }
+        if (op >= 0xb0 && op <= 0xb7) { this.setReg(op & 7, 0, this.fetch8()); this.eip = this.next; return true; }
+        if (op >= 0xb8 && op <= 0xbf) { this.setReg(op & 7, w, w === 3 ? this.fetch32() : this.fetch16()); this.eip = this.next; return true; }
+        switch (op) {
+            case 0x68: if (!this.push(w === 3 ? this.fetch32() : this.fetch16(), w)) return false; this.eip = this.next; return true;
+            case 0x6a: if (!this.push(((this.fetch8() << 24) >> 24) >>> 0, w)) return false; this.eip = this.next; return true;
+            case 0x69: case 0x6b: {
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(w); if (a === undefined) return false;
+                const imm = op === 0x6b ? (this.fetch8() << 24) >> 24 : w === 3 ? this.fetch32() | 0 : (this.fetch16() << 16) >> 16;
+                this.imul(this.regField, a, imm, w);
+                this.eip = this.next; return true;
+            }
+            case 0x80: case 0x81: case 0x83: {
+                const width = op === 0x80 ? 0 : w;
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(width); if (a === undefined) return false;
+                const b = op === 0x81 ? (width === 3 ? this.fetch32() : this.fetch16()) : ((this.fetch8() << 24) >> 24) >>> 0;
+                const aluOp = this.regField;
+                if (aluOp !== 7 && !this.rmWritable(width)) return false;
+                const r = this.alu(aluOp, a, b, width);
+                if (aluOp !== 7) this.writeRm(width, r);
+                this.eip = this.next; return true;
+            }
+            case 0x84: case 0x85: {
+                const width = op & 1 ? w : 0;
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(width); if (a === undefined) return false;
+                this.alu(4, a, this.reg(this.regField, width), width);
+                this.eip = this.next; return true;
+            }
+            case 0x86: case 0x87: {
+                const width = op & 1 ? w : 0;
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(width); if (a === undefined || !this.rmWritable(width)) return false;
+                this.writeRm(width, this.reg(this.regField, width));
+                this.setReg(this.regField, width, a);
+                this.eip = this.next; return true;
+            }
+            case 0x88: case 0x89: {
+                const width = op & 1 ? w : 0;
+                if (!this.decodeModrm() || !this.rmWritable(width)) return false;
+                this.writeRm(width, this.reg(this.regField, width));
+                this.eip = this.next; return true;
+            }
+            case 0x8a: case 0x8b: {
+                const width = op & 1 ? w : 0;
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(width); if (a === undefined) return false;
+                this.setReg(this.regField, width, a);
+                this.eip = this.next; return true;
+            }
+            case 0x8d: {
+                if (this.seg) return false;
+                if (!this.decodeModrm() || this.eaReg >= 0) return false;
+                this.setReg(this.regField, w, this.ea);
+                this.eip = this.next; return true;
+            }
+            case 0x8f: {
+                if (!this.decodeModrm() || this.regField !== 0 || w !== 3) return false;
+                const sp = W[this.regs + 4];
+                if (!this.readable(sp, 4)) return false;
+                if (this.eaReg < 0 && ((this.modrm & 7) === 4)) return false;
+                if (!this.rmWritable(3)) return false;
+                const v = this.load(sp, 3);
+                W[this.regs + 4] = (sp + 4) >>> 0;
+                this.writeRm(3, v);
+                this.eip = this.next; return true;
+            }
+            case 0x98: if (w === 3) W[this.regs] = (W[this.regs] << 16) >> 16; else this.setReg(0, 1, (W[this.regs] << 24 >> 24) & 0xffff); this.eip = this.next; return true;
+            case 0x99: if (w !== 3) return false; W[this.regs + 2] = (W[this.regs] | 0) < 0 ? 0xffffffff : 0; this.eip = this.next; return true;
+            case 0x9e: this.fl = (this.fl & ~(SF | ZF | AF | PF | CF)) | (((W[this.regs] >>> 8) & 0xff) & (SF | ZF | AF | PF | CF)); this.eip = this.next; return true;
+            case 0x9f: this.setReg(4, 0, (this.fl & (SF | ZF | AF | PF | CF)) | 2); this.eip = this.next; return true;
+            case 0xa0: case 0xa1: case 0xa2: case 0xa3: {
+                const width = op & 1 ? w : 0;
+                const size = width === 3 ? 4 : width === 1 ? 2 : 1;
+                const addr = (this.fetch32() + this.seg) >>> 0;
+                if (op < 0xa2) {
+                    if (!this.readable(addr, size)) return false;
+                    this.setReg(0, width, this.load(addr, width));
+                } else {
+                    if (!this.writable(addr, size)) return false;
+                    this.store(addr, width, this.reg(0, width));
+                }
+                this.eip = this.next; return true;
+            }
+            case 0xa4: case 0xa5: case 0xaa: case 0xab: return this.string(op, op & 1 ? w : 0, rep);
+            case 0xa8: case 0xa9: {
+                const width = op & 1 ? w : 0;
+                const b = width === 0 ? this.fetch8() : width === 1 ? this.fetch16() : this.fetch32();
+                this.alu(4, this.reg(0, width), b, width);
+                this.eip = this.next; return true;
+            }
+            case 0xc0: case 0xc1: case 0xd0: case 0xd1: case 0xd2: case 0xd3: {
+                const width = op & 1 ? w : 0;
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(width); if (a === undefined || !this.rmWritable(width)) return false;
+                const count = op <= 0xc1 ? this.fetch8() : op <= 0xd1 ? 1 : W[this.regs + 1] & 0xff;
+                const r = this.shift(this.regField, a, count, width);
+                if (r === undefined) return false;
+                this.writeRm(width, r);
+                this.eip = this.next; return true;
+            }
+            case 0xc2: case 0xc3: {
+                if (w !== 3) return false;
+                const n = op === 0xc2 ? this.fetch16() : 0;
+                const sp = W[this.regs + 4];
+                if (!this.readable(sp, 4)) return false;
+                this.eip = this.load(sp, 3);
+                W[this.regs + 4] = (sp + 4 + n) >>> 0;
+                return true;
+            }
+            case 0xc6: case 0xc7: {
+                const width = op & 1 ? w : 0;
+                if (!this.decodeModrm() || this.regField !== 0) return false;
+                const v = width === 0 ? this.fetch8() : width === 1 ? this.fetch16() : this.fetch32();
+                if (!this.rmWritable(width)) return false;
+                this.writeRm(width, v);
+                this.eip = this.next; return true;
+            }
+            case 0xc9: {
+                if (w !== 3) return false;
+                const bp = W[this.regs + 5];
+                if (!this.readable(bp, 4)) return false;
+                W[this.regs + 5] = this.load(bp, 3);
+                W[this.regs + 4] = (bp + 4) >>> 0;
+                this.eip = this.next; return true;
+            }
+            case 0xe8: {
+                if (w !== 3) return false;
+                const d = this.fetch32();
+                if (!this.push(this.next, 3)) return false;
+                this.eip = (this.next + d) >>> 0;
+                return true;
+            }
+            case 0xe9: if (w !== 3) return false; { const d = this.fetch32(); this.eip = (this.next + d) >>> 0; } return true;
+            case 0xeb: { const d = (this.fetch8() << 24) >> 24; this.eip = (this.next + d) >>> 0; } return true;
+            case 0xf5: this.fl ^= CF; this.eip = this.next; return true;
+            case 0xf8: this.fl &= ~CF; this.eip = this.next; return true;
+            case 0xf9: this.fl |= CF; this.eip = this.next; return true;
+            case 0xfc: this.fl &= ~DF; this.eip = this.next; return true;
+            case 0xfd: this.fl |= DF; this.eip = this.next; return true;
+            case 0xf6: case 0xf7: return this.group3(op & 1 ? w : 0);
+            case 0xfe: case 0xff: return this.group45(op, op & 1 ? w : 0);
+            case 0x0f: return this.twoByte(w);
+            default: return false;
+        }
+    }
+
+    private imul(dst: number, a: number, b: number, w: number): void {
+        const sa = w === 3 ? a | 0 : (a << 16) >> 16;
+        const full = BigInt(sa) * BigInt(b);
+        const r = w === 3 ? Number(BigInt.asIntN(32, full)) : Number(BigInt.asIntN(16, full));
+        const over = BigInt(r) !== full;
+        this.fl = (this.fl & ~ARITH) | (over ? CF | OF : 0) | this.szp(r >>> 0, w);
+        this.setReg(dst, w, r >>> 0);
+    }
+
+    private group3(w: number): boolean {
+        const W = this.host.words;
+        if (!this.decodeModrm()) return false;
+        const sub = this.regField;
+        const a = this.readRm(w); if (a === undefined) return false;
+        switch (sub) {
+            case 0: case 1: {
+                const b = w === 0 ? this.fetch8() : w === 1 ? this.fetch16() : this.fetch32();
+                this.alu(4, a, b, w); break;
+            }
+            case 2: if (!this.rmWritable(w)) return false; this.writeRm(w, ~a & MASK[w]); break;
+            case 3: {
+                if (!this.rmWritable(w)) return false;
+                const r = this.alu(5, 0, a, w);
+                this.fl = (this.fl & ~CF) | (a & MASK[w] ? CF : 0);
+                this.writeRm(w, r); break;
+            }
+            case 4: case 5: {
+                if (w !== 3) return false;
+                const x = W[this.regs];
+                const full = sub === 4 ? BigInt(x) * BigInt(a) : BigInt(x | 0) * BigInt(a | 0);
+                const lo = Number(BigInt.asUintN(32, full)), hi = Number(BigInt.asUintN(32, full >> 32n));
+                W[this.regs] = lo; W[this.regs + 2] = hi;
+                const over = sub === 4 ? hi !== 0 : BigInt.asIntN(32, full) !== full;
+                this.fl = (this.fl & ~ARITH) | (over ? CF | OF : 0) | this.szp(lo, 3);
+                break;
+            }
+            case 6: case 7: {
+                if (w !== 3 || a === 0) return false;
+                const lo = W[this.regs], hi = W[this.regs + 2];
+                if (sub === 6) {
+                    const n = (BigInt(hi) << 32n) | BigInt(lo);
+                    const q = n / BigInt(a);
+                    if (q > 0xffffffffn) return false;
+                    W[this.regs] = Number(q); W[this.regs + 2] = Number(n % BigInt(a));
+                } else {
+                    const n = BigInt.asIntN(64, (BigInt(hi) << 32n) | BigInt(lo));
+                    const d = BigInt(a | 0);
+                    const q = n / d;
+                    if (q > 0x7fffffffn || q < -0x80000000n) return false;
+                    W[this.regs] = Number(BigInt.asUintN(32, q)); W[this.regs + 2] = Number(BigInt.asUintN(32, n % d));
+                }
+                break;
+            }
+        }
+        this.eip = this.next; return true;
+    }
+
+    private group45(op: number, w: number): boolean {
+        if (!this.decodeModrm()) return false;
+        const sub = this.regField;
+        if (op === 0xfe && sub > 1) return false;
+        if (sub === 0 || sub === 1) {
+            const a = this.readRm(w); if (a === undefined || !this.rmWritable(w)) return false;
+            this.writeRm(w, this.incdec(a, w, sub === 1));
+            this.eip = this.next; return true;
+        }
+        if (w !== 3) return false;
+        const t = this.readRm(3); if (t === undefined) return false;
+        if (sub === 2) { if (!this.push(this.next, 3)) return false; this.eip = t; return true; }
+        if (sub === 4) { this.eip = t; return true; }
+        if (sub === 6) { if (!this.push(t, 3)) return false; this.eip = this.next; return true; }
+        return false;
+    }
+
+    private string(op: number, w: number, rep: number): boolean {
+        const W = this.host.words;
+        const size = w === 3 ? 4 : w === 1 ? 2 : 1;
+        const step = this.fl & DF ? -size : size;
+        if (this.seg) return false;
+        let count = rep ? W[this.regs + 1] : 1;
+        if (count > 0x100000) return false;
+        let si = W[this.regs + 6], di = W[this.regs + 7];
+        const move = op <= 0xa5;
+        if (count) {
+            const lowD = step > 0 ? di : di - (count - 1) * size;
+            if (!this.writable(lowD >>> 0, count * size) || lowD < 0) return false;
+            if (move) {
+                const lowS = step > 0 ? si : si - (count - 1) * size;
+                if (lowS < 0 || !this.readable(lowS >>> 0, count * size)) return false;
+            }
+        }
+        const value = this.reg(0, w);
+        while (count) {
+            this.store(di, w, move ? this.load(si, w) : value);
+            di = (di + step) >>> 0;
+            if (move) si = (si + step) >>> 0;
+            count--;
+        }
+        W[this.regs + 7] = di;
+        if (move) W[this.regs + 6] = si;
+        if (rep) W[this.regs + 1] = 0;
+        this.eip = this.next; return true;
+    }
+
+    private twoByte(w: number): boolean {
+        const W = this.host.words;
+        const op = this.fetch8();
+        if (op >= 0x80 && op <= 0x8f) {
+            if (w !== 3) return false;
+            const d = this.fetch32();
+            this.eip = this.cond(op & 15) ? (this.next + d) >>> 0 : this.next;
+            return true;
+        }
+        if (op >= 0x90 && op <= 0x9f) {
+            if (!this.decodeModrm() || !this.rmWritable(0)) return false;
+            this.writeRm(0, this.cond(op & 15) ? 1 : 0);
+            this.eip = this.next; return true;
+        }
+        if (op >= 0x40 && op <= 0x4f) {
+            if (!this.decodeModrm()) return false;
+            const v = this.readRm(w); if (v === undefined) return false;
+            if (this.cond(op & 15)) this.setReg(this.regField, w, v);
+            else if (w === 3) this.setReg(this.regField, 3, this.reg(this.regField, 3));
+            this.eip = this.next; return true;
+        }
+        if (op >= 0xc8 && op <= 0xcf) {
+            if (w !== 3) return false;
+            const i = op & 7, v = W[this.regs + i];
+            W[this.regs + i] = ((v >>> 24) | ((v >>> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24)) >>> 0;
+            this.eip = this.next; return true;
+        }
+        switch (op) {
+            case 0xb6: case 0xb7: case 0xbe: case 0xbf: {
+                const src = op & 1 ? 1 : 0;
+                if (!this.decodeModrm()) return false;
+                const v = this.readRm(src); if (v === undefined) return false;
+                let r = v;
+                if (op >= 0xbe) r = src ? (v << 16) >> 16 : (v << 24) >> 24;
+                this.setReg(this.regField, w, (r & MASK[w]) >>> 0);
+                this.eip = this.next; return true;
+            }
+            case 0xaf: {
+                if (!this.decodeModrm()) return false;
+                const a = this.readRm(w); if (a === undefined) return false;
+                const b = this.reg(this.regField, w);
+                this.imul(this.regField, a, w === 3 ? b | 0 : (b << 16) >> 16, w);
+                this.eip = this.next; return true;
+            }
+            case 0x1f: if (!this.decodeModrm()) return false; this.eip = this.next; return true;
+            case 0xa3: {
+                if (!this.decodeModrm() || this.eaReg < 0 || w !== 3) return false;
+                const bit = this.reg(this.regField, 3) & 31;
+                this.fl = (this.fl & ~CF) | ((this.reg(this.eaReg, 3) >>> bit) & 1 ? CF : 0);
+                this.eip = this.next; return true;
+            }
+            default: return false;
+        }
+    }
+}
