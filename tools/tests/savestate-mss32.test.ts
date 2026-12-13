@@ -515,7 +515,7 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 3, schemaHash: "1ed07c699b5ae2a7" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 4, schemaHash: "e14dc5add5c06465" });
             ctx.insideAilServe = true;
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {
