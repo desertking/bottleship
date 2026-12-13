@@ -281,10 +281,11 @@ export function packFlatCpuPrepState(
     let off = fBase + 80;
     for (let u = 0; u < 2; u++) {
         const unit = ctx.textureUnits[u];
-        for (let c = 0; c < 4; c++) {
-            stateF32.set(unit.texGen[c].objectPlane, off);
-            stateF32.set(unit.texGen[c].eyePlane, off + 4);
-            off += 8;
+        for (let c = 0; c < 4; c++, off += 8) {
+            if (!(unit.texGenMask & (1 << c))) continue;
+            const generator = unit.texGen[c];
+            if (generator.mode === GL_OBJECT_LINEAR) stateF32.set(generator.objectPlane, off);
+            if (generator.mode === GL_EYE_LINEAR) stateF32.set(generator.eyePlane, off + 4);
         }
     }
     const u2 = ctx.textureUnits[2];

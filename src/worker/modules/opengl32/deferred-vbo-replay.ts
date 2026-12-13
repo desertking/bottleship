@@ -106,9 +106,11 @@ function restoreTextureUnitForReplay(ctx: OpenGLContext, unitIndex: number, src:
     unit.enabledCube = src.enabledCube;
     unit.texGenMask = src.texGenMask;
     for (let c = 0; c < 4; c++) {
-        unit.texGen[c].mode = src.texGen[c].mode;
-        unit.texGen[c].objectPlane.set(src.texGen[c].objectPlane);
-        unit.texGen[c].eyePlane.set(src.texGen[c].eyePlane);
+        const generator = src.texGen[c];
+        unit.texGen[c].mode = generator.mode;
+        if (!(src.texGenMask & (1 << c))) continue;
+        if (generator.mode === GL_OBJECT_LINEAR) unit.texGen[c].objectPlane.set(generator.objectPlane);
+        if (generator.mode === GL_EYE_LINEAR) unit.texGen[c].eyePlane.set(generator.eyePlane);
     }
     const stack = textureStackForUnit(ctx, unitIndex);
     stack.stack[stack.top].set(src.textureMatrix);
