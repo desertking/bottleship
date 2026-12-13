@@ -102,9 +102,9 @@ export function createArrayExports(
             !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0;
         const preferIndexed = supportsIndexed && denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75;
         const allowSparseWorker = !preferIndexed && supportsIndexed && denseCount * 10 <= indexCount * 11 &&
-            (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles === true;
+            (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles !== false;
         const expandOnWorker = !preferIndexed && !allowSparseWorker && supportsIndexed &&
-            (globalThis as { __openglExpandVboTrianglesOnWorker?: boolean }).__openglExpandVboTrianglesOnWorker === true;
+            (globalThis as { __openglExpandVboTrianglesOnWorker?: boolean }).__openglExpandVboTrianglesOnWorker !== false;
         // Packet admission validates every enabled array against its owned VBO.
         // Client memory and rejected packets still need the native range check.
         const enqueued = (preferIndexed || allowSparseWorker || expandOnWorker) && isDeferredGeometryEnabled(ctx) &&

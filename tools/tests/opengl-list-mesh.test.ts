@@ -43,9 +43,11 @@ function rig() {
 }
 
 test("render meshes own vertices and selection still reads the live arrays", () => {
-    const host = globalThis as { __glListMeshes?: boolean };
+    const host = globalThis as { __glListMeshes?: boolean; __openglVboEnabled?: boolean };
     const saved = host.__glListMeshes;
+    const savedVbo = host.__openglVboEnabled;
     try {
+        host.__openglVboEnabled = false;
         host.__glListMeshes = false;
         const control = rig();
         control.compile();
@@ -76,5 +78,6 @@ test("render meshes own vertices and selection still reads the live arrays", () 
         expect(test.ctx.commands.count).toBe(2);
     } finally {
         host.__glListMeshes = saved;
+        host.__openglVboEnabled = savedVbo;
     }
 });

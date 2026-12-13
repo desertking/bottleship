@@ -64,7 +64,7 @@ export function hasPendingDeferredGeometry(ctx?: OpenGLContext): boolean {
     return ctx ? pendingContexts.has(ctx) : pendingContexts.size > 0;
 }
 export function isDeferredGeometryEnabled(ctx: OpenGLContext): boolean {
-    return (globalThis as { __openglDeferredVboGeometry?: boolean }).__openglDeferredVboGeometry === true &&
+    return (globalThis as { __openglDeferredVboGeometry?: boolean }).__openglDeferredVboGeometry !== false &&
         isBufferFeatureActive(ctx) && executorSupportsDeferredVboGeometry(ctx.executor) &&
         !contextStates.get(ctx)?.disabled && (contextGuards.get(ctx)?.() ?? true) && !isGLFrameCaptureArmed(ctx) && !isGLWorkDigestArmed(ctx);
 }
@@ -74,7 +74,7 @@ export function disposeDeferredVboGeometry(ctx: OpenGLContext): void {
     contextGuards.delete(ctx);
 }
 export function recordDeferredDrawFallback(ctx: OpenGLContext): void {
-    if ((globalThis as { __openglDeferredVboGeometry?: boolean }).__openglDeferredVboGeometry !== true ||
+    if ((globalThis as { __openglDeferredVboGeometry?: boolean }).__openglDeferredVboGeometry === false ||
         !executorSupportsDeferredVboGeometry(ctx.executor)) return;
     getOrCreateState(ctx).stats.fallbackDraws++;
 }

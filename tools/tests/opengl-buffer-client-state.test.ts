@@ -201,16 +201,23 @@ describe("opengl32 Stage 2B client state, queries, and VBO list snapshots", () =
     });
 
     test("Legacy PushClientAttrib without buffer APIs does not allocate VBO state and extensions stay unchanged", () => {
-        const h = createHarness();
-        expect(isBufferFeatureActive(h.ctx)).toBe(false);
-        h.call("glPushClientAttrib", GL_CLIENT_VERTEX_ARRAY_BIT);
-        h.call("glPopClientAttrib");
-        expect(peekBufferBindings(h.ctx)).toBeNull();
-        expect(getBufferDiagnostics(h.ctx)).toBeNull();
+        const flags = globalThis as { __openglVboEnabled?: boolean };
+        const previous = flags.__openglVboEnabled;
+        flags.__openglVboEnabled = false;
+        try {
+            const h = createHarness();
+            expect(isBufferFeatureActive(h.ctx)).toBe(false);
+            h.call("glPushClientAttrib", GL_CLIENT_VERTEX_ARRAY_BIT);
+            h.call("glPopClientAttrib");
+            expect(peekBufferBindings(h.ctx)).toBeNull();
+            expect(getBufferDiagnostics(h.ctx)).toBeNull();
 
-        const extPtr = h.call("glGetString", GL_EXTENSIONS);
-        const ext = h.readCString(extPtr);
-        expect(ext).not.toContain("GL_ARB_vertex_buffer_object");
+            const extPtr = h.call("glGetString", GL_EXTENSIONS);
+            const ext = h.readCString(extPtr);
+            expect(ext).not.toContain("GL_ARB_vertex_buffer_object");
+        } finally {
+            flags.__openglVboEnabled = previous;
+        }
     });
 
     test("Buffer/stack queries convert across all 4 Get types and glGetPointerv validates guest writes", () => {

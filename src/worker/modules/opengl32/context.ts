@@ -1222,7 +1222,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
 export function configuredTextureUnitCount(ctx: OpenGLContext): number {
     if (ctx.textureUnits.length === 2
-        && (globalThis as { __openglThirdTextureUnit?: boolean }).__openglThirdTextureUnit === true) {
+        && (globalThis as { __openglThirdTextureUnit?: boolean }).__openglThirdTextureUnit !== false) {
         ctx.textureUnits.push(createTextureUnit());
         ctx.texCoordArrays.push(defaultArrayPointer());
         ctx.currentTexCoord.push(new Float32Array([0, 0, 0, 1]));

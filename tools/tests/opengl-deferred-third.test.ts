@@ -76,7 +76,7 @@ function scene(deferred: boolean, thirdDeferred: boolean, epoch = 1, updateGeome
         if (deferred && thirdDeferred) {
             expect(ctx.vertArena.used).toBe(0);
             expect(ctx.vertArena.thirdTexCoordUsed).toBe(0);
-            const expanded = sparser && flags.__openglExpandVboTrianglesOnWorker && !flags.__openglDeferSparseVboTriangles;
+            const expanded = sparser && flags.__openglExpandVboTrianglesOnWorker !== false && flags.__openglDeferSparseVboTriangles === false;
             expect(ctx.vertArena.deferredThirdTexCoordUsed).toBe((expanded ? index.length : 58) * 3);
         }
         if (updateGeometry) {
@@ -230,7 +230,9 @@ test("the looser worker threshold preserves referenced triangles while the nativ
 
 test("the render worker can expand sparse triangles with the native output order and coordinates", () => {
     const previous = flags.__openglExpandVboTrianglesOnWorker;
+    const prevSparse = flags.__openglDeferSparseVboTriangles;
     flags.__openglExpandVboTrianglesOnWorker = true;
+    flags.__openglDeferSparseVboTriangles = false;
     try {
         const native = scene(false, false, 1, false, true).ctx;
         const mixed = scene(true, true, 1, false, true).ctx;
@@ -243,6 +245,7 @@ test("the render worker can expand sparse triangles with the native output order
         compare(native, mixed, output);
     } finally {
         flags.__openglExpandVboTrianglesOnWorker = previous;
+        flags.__openglDeferSparseVboTriangles = prevSparse;
     }
 });
 

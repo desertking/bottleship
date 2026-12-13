@@ -18,7 +18,7 @@ const journals = new WeakMap<GLBufferObject, ObjectJournal>();
 const namespaceBytes = new WeakMap<GLBufferNamespace, number>();
 
 export function isSubDataJournalEnabled(): boolean {
-    return (globalThis as { __openglDeferredVboSubDataJournal?: boolean }).__openglDeferredVboSubDataJournal === true;
+    return (globalThis as { __openglDeferredVboSubDataJournal?: boolean }).__openglDeferredVboSubDataJournal !== false;
 }
 
 export function recordJournalSubData(

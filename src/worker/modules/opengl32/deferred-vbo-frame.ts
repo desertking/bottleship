@@ -550,7 +550,7 @@ export class PersistentVboFrame {
             return { ok: false, reason: "unsupported coordinate-unit packet layout" };
         }
         if (third && (third.enabled2d || third.enabledCube)) {
-            if ((globalThis as { __openglDeferredThirdTexture?: boolean }).__openglDeferredThirdTexture !== true
+            if ((globalThis as { __openglDeferredThirdTexture?: boolean }).__openglDeferredThirdTexture === false
                 || !third.enabled2d || third.enabledCube) {
                 return { ok: false, reason: "unsupported third texture unit state" };
             }

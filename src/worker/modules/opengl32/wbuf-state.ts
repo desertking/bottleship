@@ -128,7 +128,7 @@ export function registerWriteBufferGLStateFunctions(
 
     const apiRegistry = APIRegistry.getInstance();
     const flags = globalThis as { __openglVboEnabled?: boolean; __openglVboBindWbuf?: boolean };
-    const functions = flags.__openglVboEnabled === true && flags.__openglVboBindWbuf === true
+    const functions = flags.__openglVboEnabled !== false && flags.__openglVboBindWbuf !== false
         ? [...RING_FUNCTIONS, ...VBO_BIND_RING_FUNCTIONS] : RING_FUNCTIONS;
     let count = 0;
     for (const [name, argCount] of functions) {

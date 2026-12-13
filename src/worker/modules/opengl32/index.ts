@@ -177,19 +177,18 @@ export class OpenGL32 implements IModule {
             },
             prepare: () => {
                 if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot be saved as AB2");
-                if (this.context && this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
+                if (this.context && this.context.vertArena.thirdTexCoordUsed > 0) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 return prepareOpenGL(this.context);
             },
             capture: (io) => {
                 if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot be captured as AB2");
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
-                if (this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
+                if (this.context.vertArena.thirdTexCoordUsed > 0) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 return captureOpenGL(this.context, this.wgl, io) as unknown as SaveValue;
             },
             restore: (saved, io) => {
-                if ((globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true || (this.context && peekBufferBindings(this.context))) throw new Error("opengl32: diagnostic VBO mode cannot restore AB2");
+                if (this.context && peekBufferBindings(this.context)) throw new Error("opengl32: diagnostic VBO state cannot restore AB2");
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
-                if (this.context.textureUnits.length > 2) throw new Error("OpenGL third-texture probe: snapshot unavailable");
                 restoreOpenGL(this.context, this.wgl, saved as unknown as OpenGLSavedState, io.blob, this.restoreDebt);
                 const glu = this.context.process?.getModule?.("glu32") as { dropCachedStrings?: () => void } | undefined;
                 glu?.dropCachedStrings?.();
@@ -210,7 +209,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createClientAttribExports(this.context));
         Object.assign(this.exports, createMatrixExports(this.context));
         Object.assign(this.exports, createQueryExports(this.context, {
-            vboDiagnosticsAllowed: () => (globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true
+            vboDiagnosticsAllowed: () => (globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled !== false
                 && this.wgl.contexts.size === 1 && this.wgl.currentHglrc !== 0,
         }));
         Object.assign(this.exports, createImmediateExports(this.context));

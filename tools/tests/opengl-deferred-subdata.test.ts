@@ -1,6 +1,6 @@
 import { DeferredVboReplaySession } from "../../src/worker/modules/opengl32/deferred-vbo-replay";
 import { GLCommandStream, GLDrawCommandType, CMD_I32, CI_MODE, CI_FLAGS, CI_VERT_COUNT, DF_ELEMENTS_INDEXED } from "../../src/worker/modules/opengl32/context";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createOpenGLContext, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createContextBufferExports, peekBufferBindings } from "../../src/worker/modules/opengl32/buffer-context";
 import {
@@ -12,8 +12,10 @@ import {
     PersistentVboFrame,
 } from "../../src/worker/modules/opengl32/deferred-vbo-frame";
 
-const flags = globalThis as { __openglDeferredVboSubDataRanges?: boolean };
-afterEach(() => { flags.__openglDeferredVboSubDataRanges = undefined; });
+const flags = globalThis as { __openglDeferredVboSubDataRanges?: boolean; __openglDeferredVboSubDataJournal?: boolean };
+let savedJournal: boolean | undefined;
+beforeEach(() => { savedJournal = flags.__openglDeferredVboSubDataJournal; flags.__openglDeferredVboSubDataJournal = false; });
+afterEach(() => { flags.__openglDeferredVboSubDataRanges = undefined; flags.__openglDeferredVboSubDataJournal = savedJournal; });
 
 function setupApiFixture(initialBytes = 64) {
     const memory = new Uint8Array(4096);

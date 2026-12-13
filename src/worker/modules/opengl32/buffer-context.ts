@@ -87,7 +87,7 @@ export function peekBufferBindings(ctx: OpenGLContext): GLBufferBindings | null 
 
 /** True when VBO feature is explicitly opted in or buffer state has already been created on `ctx`. */
 export function isBufferFeatureActive(ctx: OpenGLContext): boolean {
-    return (globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled === true
+    return (globalThis as { __openglVboEnabled?: boolean }).__openglVboEnabled !== false
         || peekBufferBindings(ctx) !== null;
 }
 

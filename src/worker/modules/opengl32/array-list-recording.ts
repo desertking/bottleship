@@ -95,7 +95,7 @@ export function decodeElementIndices(
     }
     if (!indicesPtr) return { idx: null, clientIndexBytes: 0 };
     const views = guestViews(ctx);
-    const direct = allowBorrow && (globalThis as { __openglSimdDrawIndexRange?: boolean }).__openglSimdDrawIndexRange === true
+    const direct = allowBorrow && (globalThis as { __openglSimdDrawIndexRange?: boolean }).__openglSimdDrawIndexRange !== false
         ? decodeDrawIndicesSimd(ctx.process.v86?.cpu?.wasm_memory, views, indicesPtr, type, count) : null;
     const idx = direct ?? decodeIndices(views, indicesPtr, type, count);
     if (!idx) {

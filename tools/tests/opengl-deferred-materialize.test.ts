@@ -60,9 +60,11 @@ function words(data: Float32Array) {
 }
 
 test("worker materialization preserves a native third-texture draw between two deferred draws", () => {
-    const flags = globalThis as { __openglThirdTextureUnit?: boolean };
+    const flags = globalThis as { __openglThirdTextureUnit?: boolean; __openglDeferredThirdTexture?: boolean };
     const previous = flags.__openglThirdTextureUnit;
+    const prevDeferredThird = flags.__openglDeferredThirdTexture;
     flags.__openglThirdTextureUnit = true;
+    flags.__openglDeferredThirdTexture = false;
     try {
         const native = render(false, true), mixed = render(true, true);
         const transfer = takeDeferredVboFrame(mixed)!;
@@ -82,6 +84,7 @@ test("worker materialization preserves a native third-texture draw between two d
         expect(words(coords)).toEqual(words(nativeCoords));
     } finally {
         flags.__openglThirdTextureUnit = previous;
+        flags.__openglDeferredThirdTexture = prevDeferredThird;
     }
 });
 
