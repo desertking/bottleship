@@ -190,7 +190,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, functionRegionMs: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -1123,6 +1123,7 @@ export class BottleShipMachine implements WwtMachine {
         if (this.probeEntry) boundaries.push(this.probeEntry.pc);
         if (this.opcodeAabb?.stats.active) boundaries.push(...this.opcodeAabb.entries.map(entry => entry.pc));
         this.translationStats.functionRegionAttempts++;
+        const attempt = performance.now();
         try {
             const wasm = this.compiler.translate(this.guestBytes.subarray(begin, end), begin,
                 boundaries, this.guestLimit, false, opt, false, false, [], true, address, true);
@@ -1135,6 +1136,8 @@ export class BottleShipMachine implements WwtMachine {
         } catch {
             // Unbounded or unsupported decoding goes through regular demand.
             return;
+        } finally {
+            this.translationStats.functionRegionMs += performance.now() - attempt;
         }
     }
 
