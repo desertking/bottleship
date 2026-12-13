@@ -133,7 +133,7 @@ test.each([
             return translate(bytes, ...args);
         };
         expect(call(CODE)).toBe(42);
-        expect(foreground).toEqual(bounded || deferred ? [[256, 0]] : [[4096, 1]]);
+        expect(foreground).toEqual(bounded || deferred ? [[128, 0]] : [[4096, 1]]);
         expect(machine.translationStats.bundledCallRegions).toBe(bounded || deferred ? 0 : 1);
         expect(machine.translationStats.deferredCallRegions).toBe(deferred ? 1 : 0);
         expect(submitted).toEqual((bounded || deferred) && pool !== "unavailable" ? [CODE] : []);
