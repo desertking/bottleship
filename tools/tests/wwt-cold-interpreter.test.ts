@@ -133,7 +133,7 @@ test("the cold interpreter matches translated code instruction by instruction", 
         const interpreter = new WwtInterpreter({
             words, bytes, view, guestLimit: GUEST_LIMIT - 16, nullLimit: machine.abi.null_limit,
             storeMap: internals.storeMap, stopAddress: machine.stopAddress, yieldAddress: machine.yieldAddress,
-            cpuLayout: A, lookup: () => 0, boundary: () => false,
+            cpuLayout: A, cpuSize: A.SIZE, lookup: () => 0, boundary: () => false,
         });
         bytes.fill(1, internals.storeMap + (CODE >>> 12), internals.storeMap + (GUEST_LIMIT >>> 12));
         const random = rng(0x5eed1234);
@@ -216,6 +216,7 @@ test("a cold miss is interpreted until the entry turns warm, and unsupported cod
         const bytes = new Uint8Array(machine.memory.buffer);
         const view = new DataView(machine.memory.buffer);
         const A = machine.abi.cpu;
+        view.setUint16(cpu + A.FPU_CW, 0x27f, true);
         const warmup = CODE + 0x3000;
         bytes.set([0xb8, 7, 0, 0, 0, 0xc3], warmup);
         const call = (pc: number, ecx: number) => {
@@ -243,12 +244,23 @@ test("a cold miss is interpreted until the entry turns warm, and unsupported cod
         const loop = CODE + 0x1000;
         bytes.set([0x31, 0xc0, 0x40, 0x49, 0x75, 0xfc, 0xc3], loop);
         expect(call(loop, 1000)).toBe(1000);
-        expect(stats.interpRuns).toBe(runs + 3);
+        expect(stats.interpRuns).toBe(runs + 2);
+        expect(stats.interpUnsupported).toBe(1);
+        expect(machine.lookup(loop)).toBeGreaterThan(1);
         const x87 = CODE + 0x2000;
         bytes.set([0xd9, 0xe8, 0xdd, 0xd8, 0xb8, 5, 0, 0, 0, 0xc3], x87);
         expect(call(x87, 0)).toBe(5);
-        expect(stats.interpUnsupported).toBe(1);
-        expect(machine.lookup(x87)).toBeGreaterThan(1);
+        expect(stats.interpRuns).toBe(runs + 3);
+        const sse = CODE + 0x2800;
+        bytes.set([0xb8, 9, 0, 0, 0, 0x0f, 0x57, 0xc0, 0xc3], sse);
+        expect(call(sse, 0)).toBe(9);
+        expect(stats.interpUnsupported).toBe(2);
+        const undo = CODE + 0x2c00;
+        view.setUint32(DATA, 41, true);
+        bytes.set([0xff, 0x05, ...le32(DATA), 0x6a, 0x07, 0x58, 0x0f, 0x57, 0xc0, 0xa1, ...le32(DATA), 0xc3], undo);
+        expect(call(undo, 0)).toBe(42);
+        expect(stats.interpUnsupported).toBe(3);
+        expect(machine.lookup(sse)).toBeGreaterThan(1);
     } finally {
         machine.dispose();
     }
@@ -271,7 +283,7 @@ test("the cold interpreter matches translated x87 code", async () => {
             const interpreter = new WwtInterpreter({
                 words, bytes, view, guestLimit: GUEST_LIMIT - 16, nullLimit: machine.abi.null_limit,
                 storeMap: internals.storeMap, stopAddress: machine.stopAddress, yieldAddress: machine.yieldAddress,
-                cpuLayout: A, lookup: () => 0, boundary: () => false,
+                cpuLayout: A, cpuSize: A.SIZE, lookup: () => 0, boundary: () => false,
             });
             const random = rng(0x77aa11);
             const mem = (op: number, reg: number) => [op, 0x03 | (reg << 3)];

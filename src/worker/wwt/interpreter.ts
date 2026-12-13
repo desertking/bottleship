@@ -58,7 +58,7 @@ function roundEven(x: number): number {
 }
 const SIGN = [0x80, 0x8000, 0, 0x80000000];
 
-export const InterpStop = { Budget: 1, Translated: 2, Unsupported: 3, Hot: 4, Special: 5 } as const;
+export const InterpStop = { Budget: 1, Translated: 2, Unsupported: 3, Hot: 4, Special: 5, Return: 6 } as const;
 export type InterpStop = (typeof InterpStop)[keyof typeof InterpStop];
 
 export interface InterpHost {
@@ -71,6 +71,7 @@ export interface InterpHost {
     readonly stopAddress: number;
     readonly yieldAddress: number;
     readonly cpuLayout: Record<string, number>;
+    readonly cpuSize: number;
     lookup(address: number): number;
     boundary(address: number): boolean;
     canExecute?: (address: number) => boolean;
@@ -99,7 +100,16 @@ export class WwtInterpreter {
     private readonly visits = new Map<number, number>();
     instructions = 0;
     runs = 0;
-    stops = [0, 0, 0, 0, 0, 0];
+    stops = [0, 0, 0, 0, 0, 0, 0];
+    private undoAddress: number[] = [];
+    private undoSize: number[] = [];
+    private undoLow: number[] = [];
+    private undoHigh: number[] = [];
+    private undoCount = 0;
+    private undoBlocks: { address: number; bytes: Uint8Array }[] = [];
+    private undoBytes = 0;
+    private cpuCopy = new Uint8Array(0);
+    private returned = false;
 
     constructor(private readonly host: InterpHost) {}
 
@@ -111,22 +121,37 @@ export class WwtInterpreter {
         this.eip = eip >>> 0;
         this.codePage = -1;
         this.visits.clear();
+        this.undoCount = 0;
+        this.undoBlocks.length = 0;
+        this.undoBytes = 0;
+        if (this.cpuCopy.length !== h.cpuSize) this.cpuCopy = new Uint8Array(h.cpuSize);
+        this.cpuCopy.set(h.bytes.subarray(cpu, cpu + h.cpuSize));
+        const entryStack = h.words[this.regs + 4];
         let executed = 0;
         let stop: InterpStop = InterpStop.Budget;
         for (;;) {
             const at = this.eip;
             if (executed && (at === h.stopAddress || at === h.yieldAddress)) { stop = InterpStop.Special; break; }
             if (executed >= budget) { stop = InterpStop.Budget; break; }
+            this.returned = false;
             if (!this.step()) { stop = InterpStop.Unsupported; break; }
             executed++;
             const target = this.eip;
             if (target !== this.next) {
+                if (this.returned && h.words[this.regs + 4] - entryStack > 0 && h.words[this.regs + 4] - entryStack < 0x10000) {
+                    stop = InterpStop.Return; break;
+                }
                 if (target === h.stopAddress || target === h.yieldAddress) { stop = InterpStop.Special; break; }
                 if (h.lookup(target)) { stop = InterpStop.Translated; break; }
                 const seen = (this.visits.get(target) ?? 0) + 1;
                 this.visits.set(target, seen);
                 if (seen > LOOP_LIMIT) { stop = InterpStop.Hot; break; }
             }
+        }
+        if (stop !== InterpStop.Translated && stop !== InterpStop.Return && stop !== InterpStop.Special) {
+            this.rollback(cpu);
+            this.stops[stop]++;
+            return { eip: eip >>> 0, executed: 0, stop };
         }
         const W = h.words;
         W[(cpu + A.EIP) >>> 2] = this.eip;
@@ -137,6 +162,39 @@ export class WwtInterpreter {
         this.runs++;
         this.stops[stop]++;
         return { eip: this.eip, executed, stop };
+    }
+
+    private rollback(cpu: number): void {
+        const h = this.host, v = h.view;
+        for (let j = this.undoCount - 1; j >= 0; j--) {
+            const a = this.undoAddress[j], size = this.undoSize[j];
+            if (size === 8) { v.setUint32(a, this.undoLow[j], true); v.setUint32(a + 4, this.undoHigh[j], true); }
+            else if (size === 4) v.setUint32(a, this.undoLow[j], true);
+            else if (size === 2) v.setUint16(a, this.undoLow[j], true);
+            else if (size === 1) h.bytes[a] = this.undoLow[j];
+            else h.bytes.set(this.undoBlocks[this.undoLow[j]].bytes, a);
+        }
+        h.bytes.set(this.cpuCopy, cpu);
+    }
+
+    private log(address: number, size: number): void {
+        const v = this.host.view;
+        const n = this.undoCount++;
+        this.undoAddress[n] = address;
+        this.undoSize[n] = size;
+        this.undoLow[n] = size >= 4 ? v.getUint32(address, true) : size === 2 ? v.getUint16(address, true) : this.host.bytes[address];
+        this.undoHigh[n] = size === 8 ? v.getUint32(address + 4, true) : 0;
+    }
+
+    private logBlock(address: number, size: number): boolean {
+        if (this.undoBytes + size > 1 << 16) return false;
+        this.undoBytes += size;
+        const n = this.undoCount++;
+        this.undoAddress[n] = address;
+        this.undoSize[n] = 0;
+        this.undoLow[n] = this.undoBlocks.length;
+        this.undoBlocks.push({ address, bytes: this.host.bytes.slice(address, address + size) });
+        return true;
     }
 
     private codeOk(address: number, length: number): boolean {
@@ -206,8 +264,9 @@ export class WwtInterpreter {
         return w === 3 ? v.getUint32(address, true) : w === 1 ? v.getUint16(address, true) : this.host.bytes[address];
     }
 
-    private store(address: number, w: number, value: number): void {
+    private store(address: number, w: number, value: number, logged = true): void {
         const v = this.host.view;
+        if (logged) this.log(address, w === 3 ? 4 : w === 1 ? 2 : 1);
         if (w === 3) v.setUint32(address, value, true);
         else if (w === 1) v.setUint16(address, value, true);
         else this.host.bytes[address] = value;
@@ -579,6 +638,7 @@ export class WwtInterpreter {
                 if (!this.readable(sp, 4)) return false;
                 this.eip = this.load(sp, 3);
                 W[this.regs + 4] = (sp + 4 + n) >>> 0;
+                this.returned = true;
                 return true;
             }
             case 0xc6: case 0xc7: {
@@ -774,7 +834,7 @@ export class WwtInterpreter {
                     const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 4)) return false;
                     const x = Math.fround(st0);
                     if (!fine(x)) return false;
-                    v.setFloat32(this.ea, x, true);
+                    this.log(this.ea, 4); v.setFloat32(this.ea, x, true);
                     if (x !== st0) inexact = true;
                     if (r === 3) this.fpuPop();
                     return commit();
@@ -783,7 +843,7 @@ export class WwtInterpreter {
                     v.setUint16(this.fpuAt(A.FPU_CW), v.getUint16(this.ea, true), true);
                 } else if (r === 7) {
                     if (!this.writable(this.ea, 2)) return false;
-                    v.setUint16(this.ea, cw, true);
+                    this.log(this.ea, 2); v.setUint16(this.ea, cw, true);
                 } else return false;
                 this.eip = this.next; return true;
             }
@@ -824,11 +884,11 @@ export class WwtInterpreter {
                     this.fpuPush(x);
                 } else if (r === 2 || r === 3) {
                     const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 8)) return false;
-                    v.setFloat64(this.ea, st0, true);
+                    this.log(this.ea, 8); v.setFloat64(this.ea, st0, true);
                     if (r === 3) this.fpuPop();
                 } else if (r === 7) {
                     if (!this.writable(this.ea, 2)) return false;
-                    v.setUint16(this.ea, (v.getUint16(this.fpuAt(A.FPU_SW), true) & ~0x3800) | ((this.fpuWord(A.FPU_TOP) & 7) << 11), true);
+                    this.log(this.ea, 2); v.setUint16(this.ea, (v.getUint16(this.fpuAt(A.FPU_SW), true) & ~0x3800) | ((this.fpuWord(A.FPU_TOP) & 7) << 11), true);
                 } else return false;
                 this.eip = this.next; return true;
             }
@@ -860,7 +920,7 @@ export class WwtInterpreter {
                 const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 4)) return false;
                 const n = roundEven(st0);
                 if (!(n >= -2147483648 && n <= 2147483647)) return false;
-                v.setInt32(this.ea, n, true);
+                this.log(this.ea, 4); v.setInt32(this.ea, n, true);
                 if (n !== st0) inexact = true;
                 if (r === 3) this.fpuPop();
                 return commit();
@@ -974,9 +1034,10 @@ export class WwtInterpreter {
                 if (lowS < 0 || !this.readable(lowS >>> 0, count * size)) return false;
             }
         }
+        if (count && !this.logBlock(step > 0 ? di : (di - (count - 1) * size) >>> 0, count * size)) return false;
         const value = this.reg(0, w);
         while (count) {
-            this.store(di, w, move ? this.load(si, w) : value);
+            this.store(di, w, move ? this.load(si, w) : value, false);
             di = (di + step) >>> 0;
             if (move) si = (si + step) >>> 0;
             count--;

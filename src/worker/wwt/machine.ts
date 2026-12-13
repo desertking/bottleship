@@ -1183,7 +1183,7 @@ export class BottleShipMachine implements WwtMachine {
         const interpreter = this.interpreter ??= new WwtInterpreter({
             words: this.words, bytes: this.bytes, view: new DataView(this.memory.buffer),
             guestLimit: this.guestLimit - 16, nullLimit: this.abi.null_limit, storeMap: this.storeMap,
-            stopAddress: this.stopAddress, yieldAddress: this.yieldAddress, cpuLayout: A,
+            stopAddress: this.stopAddress, yieldAddress: this.yieldAddress, cpuLayout: A, cpuSize: A.SIZE,
             lookup: pc => this.lookup(pc),
             boundary: pc => pc === this.parkExit?.address || pc === this.probeEntry?.pc,
             canExecute: pc => this.canExecute?.(pc) ?? true,
@@ -1199,8 +1199,6 @@ export class BottleShipMachine implements WwtMachine {
         }
         stats.interpRuns++;
         stats.interpInstructions += result.executed;
-        if (result.stop === InterpStop.Unsupported) this.interpRefused.add(result.eip);
-        else if (result.stop === InterpStop.Hot) this.interpVisits.set(result.eip, INTERP_ENTRY_VISITS);
         return true;
     }
 
