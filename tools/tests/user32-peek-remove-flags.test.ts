@@ -67,6 +67,8 @@ test("empty PeekMessage yields only after a sustained native clock and message p
     const exit = spyOn(preemptionManager, "requestImmediateExit").mockImplementation(() => {});
     const input = spyOn(system.inputManager, "poll").mockImplementation(() => {});
     const messages = spyOn(system.windowManager, "hasMessages").mockReturnValue(false);
+    const queued = spyOn(system.windowManager, "peekMessage").mockReturnValue(null);
+    const quit = spyOn(system.scheduler, "getQuitState").mockReturnValue(undefined);
     const peek = fastPaths.get("PeekMessageA")!;
     try {
         view.setUint32(esp, 0x402114, true);
@@ -83,6 +85,8 @@ test("empty PeekMessage yields only after a sustained native clock and message p
         expect(peek(esp, view, memory)).toBe(0);
         expect(yieldPoll).toHaveBeenCalledTimes(1);
     } finally {
+        quit.mockRestore();
+        queued.mockRestore();
         messages.mockRestore();
         input.mockRestore();
         exit.mockRestore();
