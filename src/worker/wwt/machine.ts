@@ -22,6 +22,7 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
 const FOREGROUND_DEMAND_WINDOW = 1024;
+const BUDGETED_FOREGROUND_DEMAND_WINDOW = 512;
 const FRAME_DEMAND_BUDGET_MS = 25;
 const GRAPHICS_PRESENT_MAX_AGE_MS = 1000;
 const RETURN_SCAN_WORDS = 64;
@@ -184,6 +185,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
+        budgetedShortAttempts: 0, budgetedShortInstalls: 0, budgetedShortRetries: 0,
         functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
@@ -1192,6 +1194,7 @@ export class BottleShipMachine implements WwtMachine {
             !this.physx?.stats.active && end - address > FOREGROUND_DEMAND_WINDOW;
         let foreground = split;
         let tryWarm = true;
+        let retryRegularForeground = false;
         let compiled: WebAssembly.Module;
         let built: number;
         for (;;) {
@@ -1317,9 +1320,19 @@ export class BottleShipMachine implements WwtMachine {
                     }
                 }
             }
+            const shortForeground = limitRegions && foreground && !retryRegularForeground &&
+                !this.warmPackage && !this.warmRecorder;
+            const demandInput = shortForeground ? input.subarray(0, BUDGETED_FOREGROUND_DEMAND_WINDOW) : input;
+            const demandEntries = shortForeground ? inputEntries.filter(pc => pc < address + demandInput.length) : inputEntries;
+            if (shortForeground) this.translationStats.budgetedShortAttempts++;
             try {
-                ({ wasm, built, module: compiled } = this.compileDemand(input, address, inputEntries, this.regionOpt));
+                ({ wasm, built, module: compiled } = this.compileDemand(demandInput, address, demandEntries, this.regionOpt));
             } catch (error) {
+                if (shortForeground) {
+                    retryRegularForeground = true;
+                    this.translationStats.budgetedShortRetries++;
+                    continue;
+                }
                 if (foreground) {
                     foreground = false;
                     tryWarm = false;
@@ -1338,9 +1351,10 @@ export class BottleShipMachine implements WwtMachine {
             }
             this.installCompiledModule(compiled, address.toString(16), undefined, undefined,
                 this.wallClock !== undefined || this.guestOffset !== 0, address);
+            if (shortForeground) this.translationStats.budgetedShortInstalls++;
             if (wasm) {
-                this.hotBlocks?.note(address, input.length, flags, this.regionOpt, inputEntries);
-                this.warmRecorder?.demand(address, input, inputEntries, flags, this.regionOpt, built - start, wasm);
+                this.hotBlocks?.note(address, demandInput.length, flags, this.regionOpt, demandEntries);
+                this.warmRecorder?.demand(address, demandInput, demandEntries, flags, this.regionOpt, built - start, wasm);
             } else {
                 this.translationStats.reusedDemandModules++;
             }

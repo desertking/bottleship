@@ -125,7 +125,7 @@ test.each([
             return translate(bytes, ...args);
         };
         expect(call(CODE)).toBe(42);
-        expect(foreground).toEqual(bounded ? [[1024, 0]] : [[4096, 1]]);
+        expect(foreground).toEqual(bounded ? [[512, 0]] : [[4096, 1]]);
         expect(machine.translationStats.bundledCallRegions).toBe(bounded ? 0 : 1);
         expect(submitted).toEqual(bounded && pool !== "unavailable" ? [CODE] : []);
     } finally {
