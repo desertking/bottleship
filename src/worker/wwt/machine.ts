@@ -181,6 +181,7 @@ export class BottleShipMachine implements WwtMachine {
         (globalThis as { __wwtForegroundCallBundles?: boolean }).__wwtForegroundCallBundles === true;
     private interpretColdCode = false;
     private runDepth = 0;
+    private interpreting = false;
     private interpreter?: WwtInterpreter;
     private readonly interpVisits = new Map<number, number>();
     private readonly interpRefused = new Set<number>();
@@ -1171,7 +1172,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private interpretAt(cpu: number, address: number): boolean {
         if (!this.wallClock || this.guestOffset || this.guestMmio || !this.evalFlags || this.warmRecorder ||
-            this.aliasDepth || this.runDepth !== 1 ||
+            this.aliasDepth || this.runDepth !== 1 || this.interpreting ||
             this.physx?.stats.active || this.opcodeAabb?.stats.active || this.interpRefused.has(address)) return false;
         const A = this.abi.cpu;
         if (this.words[(cpu + A.EFLAGS_SYS) >>> 2] & 0x100) return false;
@@ -1187,9 +1188,17 @@ export class BottleShipMachine implements WwtMachine {
             lookup: pc => this.lookup(pc),
             boundary: pc => pc === this.parkExit?.address || pc === this.probeEntry?.pc,
             canExecute: pc => this.canExecute?.(pc) ?? true,
+            call: (slot, state) => (this.table.get(slot) as WasmFn)(state),
+            eflags: state => this.eflags(state),
         });
         const started = performance.now();
-        const result = interpreter.run(cpu, address, this.eflags(cpu), INTERP_BUDGET);
+        let result;
+        this.interpreting = true;
+        try {
+            result = interpreter.run(cpu, address, this.eflags(cpu), INTERP_BUDGET);
+        } finally {
+            this.interpreting = false;
+        }
         const stats = this.translationStats;
         stats.interpMs += performance.now() - started;
         if (!result.executed) {
@@ -1199,6 +1208,8 @@ export class BottleShipMachine implements WwtMachine {
         }
         stats.interpRuns++;
         stats.interpInstructions += result.executed;
+        if (result.stop === InterpStop.Unsupported) this.interpRefused.add(result.eip);
+        else if (result.stop === InterpStop.Hot) this.interpVisits.set(result.eip, INTERP_ENTRY_VISITS);
         return true;
     }
 

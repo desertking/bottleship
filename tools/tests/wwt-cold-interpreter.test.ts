@@ -260,6 +260,14 @@ test("a cold miss is interpreted until the entry turns warm, and unsupported cod
         bytes.set([0xff, 0x05, ...le32(DATA), 0x6a, 0x07, 0x58, 0x0f, 0x57, 0xc0, 0xa1, ...le32(DATA), 0xc3], undo);
         expect(call(undo, 0)).toBe(42);
         expect(stats.interpUnsupported).toBe(3);
+        expect(call(warmup, 0)).toBe(7);
+        expect(call(warmup, 0)).toBe(7);
+        expect(machine.lookup(warmup)).toBeGreaterThan(1);
+        const caller = CODE + 0x2e00;
+        bytes.set([0xe8, ...le32(warmup - (caller + 5)), 0x83, 0xc0, 0x01, 0xc3], caller);
+        const before = stats.compiled;
+        expect(call(caller, 0)).toBe(8);
+        expect(stats.compiled).toBe(before);
         expect(machine.lookup(sse)).toBeGreaterThan(1);
     } finally {
         machine.dispose();

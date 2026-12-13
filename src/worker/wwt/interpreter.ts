@@ -74,6 +74,8 @@ export interface InterpHost {
     readonly cpuSize: number;
     lookup(address: number): number;
     boundary(address: number): boolean;
+    call?: (slot: number, cpu: number) => number;
+    eflags?: (cpu: number) => number;
     canExecute?: (address: number) => boolean;
 }
 
@@ -110,6 +112,8 @@ export class WwtInterpreter {
     private undoBytes = 0;
     private cpuCopy = new Uint8Array(0);
     private returned = false;
+    private callReturn = -1;
+    calls = 0;
 
     constructor(private readonly host: InterpHost) {}
 
@@ -127,6 +131,7 @@ export class WwtInterpreter {
         if (this.cpuCopy.length !== h.cpuSize) this.cpuCopy = new Uint8Array(h.cpuSize);
         this.cpuCopy.set(h.bytes.subarray(cpu, cpu + h.cpuSize));
         const entryStack = h.words[this.regs + 4];
+        let committed = false;
         let executed = 0;
         let stop: InterpStop = InterpStop.Budget;
         for (;;) {
@@ -134,6 +139,7 @@ export class WwtInterpreter {
             if (executed && (at === h.stopAddress || at === h.yieldAddress)) { stop = InterpStop.Special; break; }
             if (executed >= budget) { stop = InterpStop.Budget; break; }
             this.returned = false;
+            this.callReturn = -1;
             if (!this.step()) { stop = InterpStop.Unsupported; break; }
             executed++;
             const target = this.eip;
@@ -142,26 +148,42 @@ export class WwtInterpreter {
                     stop = InterpStop.Return; break;
                 }
                 if (target === h.stopAddress || target === h.yieldAddress) { stop = InterpStop.Special; break; }
-                if (h.lookup(target)) { stop = InterpStop.Translated; break; }
+                const slot = h.lookup(target);
+                if (slot) {
+                    if (this.callReturn < 0 || !h.call || !h.eflags) { stop = InterpStop.Translated; break; }
+                    this.commit(cpu);
+                    committed = true;
+                    this.calls++;
+                    const next = h.call(slot, cpu) >>> 0;
+                    this.fl = h.eflags(cpu);
+                    this.eip = next;
+                    this.codePage = -1;
+                    if (next !== this.callReturn) { stop = InterpStop.Translated; break; }
+                    continue;
+                }
                 const seen = (this.visits.get(target) ?? 0) + 1;
                 this.visits.set(target, seen);
                 if (seen > LOOP_LIMIT) { stop = InterpStop.Hot; break; }
             }
         }
-        if (stop !== InterpStop.Translated && stop !== InterpStop.Return && stop !== InterpStop.Special) {
+        if (!committed && stop !== InterpStop.Translated && stop !== InterpStop.Return && stop !== InterpStop.Special) {
             this.rollback(cpu);
             this.stops[stop]++;
             return { eip: eip >>> 0, executed: 0, stop };
         }
-        const W = h.words;
-        W[(cpu + A.EIP) >>> 2] = this.eip;
-        W[(cpu + A.FK) >>> 2] = 0;
-        W[(cpu + A.FR) >>> 2] = this.fl & ARITH;
-        W[(cpu + A.DF) >>> 2] = (this.fl >>> 10) & 1;
+        this.commit(cpu);
         this.instructions += executed;
         this.runs++;
         this.stops[stop]++;
         return { eip: this.eip, executed, stop };
+    }
+
+    private commit(cpu: number): void {
+        const W = this.host.words, A = this.host.cpuLayout;
+        W[(cpu + A.EIP) >>> 2] = this.eip;
+        W[(cpu + A.FK) >>> 2] = 0;
+        W[(cpu + A.FR) >>> 2] = this.fl & ARITH;
+        W[(cpu + A.DF) >>> 2] = (this.fl >>> 10) & 1;
     }
 
     private rollback(cpu: number): void {
@@ -661,6 +683,7 @@ export class WwtInterpreter {
                 if (w !== 3) return false;
                 const d = this.fetch32();
                 if (!this.push(this.next, 3)) return false;
+                this.callReturn = this.next;
                 this.eip = (this.next + d) >>> 0;
                 return true;
             }
@@ -1011,7 +1034,7 @@ export class WwtInterpreter {
         }
         if (w !== 3) return false;
         const t = this.readRm(3); if (t === undefined) return false;
-        if (sub === 2) { if (!this.push(this.next, 3)) return false; this.eip = t; return true; }
+        if (sub === 2) { if (!this.push(this.next, 3)) return false; this.callReturn = this.next; this.eip = t; return true; }
         if (sub === 4) { this.eip = t; return true; }
         if (sub === 6) { if (!this.push(t, 3)) return false; this.eip = this.next; return true; }
         return false;
