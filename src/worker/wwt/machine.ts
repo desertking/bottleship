@@ -175,6 +175,8 @@ export class BottleShipMachine implements WwtMachine {
         (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
     private readonly foregroundCallBundles =
         (globalThis as { __wwtForegroundCallBundles?: boolean }).__wwtForegroundCallBundles === true;
+    private readonly poolOpt =
+        (globalThis as { __wwtDemandPoolOpt0?: boolean }).__wwtDemandPoolOpt0 === true ? undefined : 1;
     private lastGraphicsPresentMs?: () => number;
     private budgetFrameMs = 0;
     private budgetFrameCostMs = 0;
@@ -919,7 +921,7 @@ export class BottleShipMachine implements WwtMachine {
             const snapshot = this.guestBytes.slice(ret, end);
             this.returnPrefetched.add(ret);
             this.translationStats.returnPrefetchSubmitted++;
-            pool.submit({ address: ret, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+            pool.submit({ address: ret, code: snapshot, known, guestLimit: this.guestLimit, opt: this.poolOpt ?? this.regionOpt },
                 result => this.installBackgroundDemand(ret, snapshot, result));
             submitted++;
         }
@@ -1362,7 +1364,7 @@ export class BottleShipMachine implements WwtMachine {
                     result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
                 } else {
                     const snapshot = code.slice();
-                    pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+                    pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.poolOpt ?? this.regionOpt },
                         result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
                 }
             }
