@@ -675,4 +675,23 @@ describe("drawFrame uploads the committed bytes, not guest memory at draw time",
         const gpuOnly = await upload(name, format, null, 0x41, true);
         expect(gpuOnly).toEqual(expected);
     });
+
+    test("a CPU-only 24-bit image gets a full scanout texture on its first present", async () => {
+        const format = { bpp: 24, flags: 0x40, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0 };
+        const s = primarySurface({
+            width: 5, format, mode: "CPU", version: 2, lastUploadVersion: 2, gpuDirty: true,
+            caps: 0x200, dirtyRegion: { left: 0, top: 0, right: 1, bottom: 1 },
+        });
+        const p = presenter();
+        p.compositeFrameOverlays = () => {};
+        fill(0x41);
+        const committed = p.copyCommittedPixels(s);
+        expect(committed).not.toBeNull();
+        fill(0x42);
+        await p.drawFrame(s, { throttle: true }, committed);
+        expect(presents).toBe(1);
+        expect(uploaded).toHaveLength(1);
+        const row = Array.from({ length: 5 }, () => [0x41, 0x41, 0x41, 0xff]).flat();
+        expect(uploaded[0]!.slice(0, row.length)).toEqual(row);
+    });
 });

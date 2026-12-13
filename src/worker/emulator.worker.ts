@@ -4,6 +4,7 @@ import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship
 import { physxMode } from "./wwt/physx";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
+import { bundlePeAot } from "./wwt/pe-aot-layer";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, prefetchStartImage, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
@@ -112,6 +113,7 @@ import { Oleaut32 } from "./modules/oleaut32";
 import { Oledlg } from "./modules/oledlg";
 import { DDraw } from "./modules/ddraw";
 import { getOverlayCompositePlan } from "./modules/user32/dialog-overlay";
+import { getGdiMenuLayer } from "./modules/user32/menu-bar";
 import { dropVideoPlaneDirty, getVideoPlanePlan, isVideoPlaneDirty, notifyVideoPlaneComposited } from "./video/video-plane-policy";
 import { getVirtualScreenRect } from "./modules/user32/shared-state";
 import { guestViewOnPlane, setGuestView, setPresentRectListener } from "./backends/webgpu/shared/present-geometry";
@@ -697,6 +699,7 @@ const gdiPresentOnce = () => {
     // canvas is actually cleared instead of staying stale/black.
     const gdiCanvas = (gdi.hasOverlayContent() || gdiDirty) ? gdi.getOverlayCanvas() : null;
     const videoDirty = isVideoPlaneDirty();
+    const menu = gdiCanvas ? getGdiMenuLayer(gdiCanvas.width, gdiCanvas.height) : null;
 
     // One-shot diagnostic for GDI present loop
     if (!gdiPresentDiagLogged && (gdiDirty || (gdiCanvas !== null))) {
@@ -708,7 +711,7 @@ const gdiPresentOnce = () => {
     // When a 3D renderer is active, only composite if GDI/video has fresh content.
     // Note: Never clear the canvas when a 3D renderer (D3D/OpenGL) is active —
     // the renderer owns the canvas. GDI overlay should blend on top, not replace.
-    const shouldComposite = !renderActive || gdiDirty || videoDirty;
+    const shouldComposite = !renderActive || gdiDirty || videoDirty || menu?.changed;
     const shouldClear = !renderActive; // Only clear for GDI-only games (no 3D renderer)
 
     if (shouldComposite) {
@@ -720,7 +723,7 @@ const gdiPresentOnce = () => {
       // background hides the whole movie (Max Payne's movies\intro.mpg: black screen).
       const videoWillComposite = videoPlan.onScreen && (videoDirty || gdiDirty);
 
-      if (gdiCanvas && (gdiDirty || videoWillComposite)) {
+      if (gdiCanvas && (gdiDirty || videoWillComposite || menu?.changed)) {
         backend.composite(gdiCanvas, shouldClear);
         if (gdiDirty) {
           gdi.clearOverlayDirty();
@@ -733,6 +736,8 @@ const gdiPresentOnce = () => {
         notifyVideoPlaneComposited(videoPlan);
         composedAny = true;
       }
+
+      if (composedAny && menu?.canvas) backend.composite(menu.canvas, false);
 
       if (composedAny) {
         system.services.render.notifyPresent("gdi");
@@ -2498,6 +2503,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
     await warm;
+    if (system.process?.v86 instanceof WwtEmulator) {
+      const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
+      system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
+    }
     const movementGate = movementKeysGate(deployment.movementKeysWhen);
     system.inputManager.setMovementKeysGate(movementGate
       ? () => movementGate(system.process?.getCurrentMemory())
@@ -4771,6 +4780,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       manifest: message.manifest,
       registry: message.registry,
       editedFiles: message.editedFiles,
+      bakeAot: message.bakeAot === true,
+      aotSidecar: message.aotSidecar instanceof Blob ? message.aotSidecar : undefined,
       destination,
       onProgress: (percent, label) => {
         self.postMessage({ type: "wgb_finalize_progress", percent, label });

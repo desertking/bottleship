@@ -186,9 +186,6 @@ function applyDisplayModeChange(system: System, ddrawCtx: DDrawContext, width: n
     system.requestHostResize(width, height, {
         modeSet: true, bpp: ddrawCtx.display.bpp, refreshRate: ddrawCtx.display.refresh,
     });
-    // The resize helper must see the previous client extent to deliver WM_SIZE.
-    // Normalizing first overwrites both window maps and hides a real size transition,
-    // leaving guest child layout and cached drawing extents at their old dimensions.
     resizeFullscreenWindow(system, width, height);
     if (ddrawCtx.cooperative.exclusive) {
         normalizeExclusiveCoopWindow(system, ddrawCtx, width, height);

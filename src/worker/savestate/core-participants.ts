@@ -8,6 +8,7 @@ import type { TimerWheel } from '../core/scheduler/timer-wheel';
 import type { ThunkDispatcher } from '../core/thunking/thunk-dispatcher';
 import type { CallbackManager } from '../core/thunking/callback-manager';
 import { hypercallDataManager, type HypercallState } from '../core/cpu/hypercall-data';
+import { cpuViews } from '../core/cpu/cpu-views';
 import { ThreadState, WaitReason, type KernelEventObject, type KernelMutexObject, type KernelSemaphoreObject, type KernelThreadObject } from '../core/scheduler/types';
 import { THREAD_FIELDS, type SchedulerState } from '../core/scheduler/scheduler';
 import type { ResourceProviderState } from '../core/resources/system-resource-provider';
@@ -364,7 +365,15 @@ export function registerCoreParticipants(childExecutable?: string): void {
         savestateParticipants.add({
             id: 'cpu', version: 1, order: 99, schema: schema(SCHEMAS.cpu),
             capture: (ctx) => captureCpu(v86Cpu(), ctx.cpuOverride()),
-            restore: (s) => restoreCpu(v86Cpu(), s),
+            restore: (s) => {
+                const cpu = v86Cpu();
+                restoreCpu(cpu, s);
+                const { addressSpace, pageTableManager } = process();
+                if (pageTableManager) {
+                    pageTableManager.syncPagingFromCr0(cpuViews(cpu).cr[0]!);
+                    pageTableManager.rebuildWriteMap(addressSpace.getFastWritableRanges());
+                }
+            },
         });
     }
 }

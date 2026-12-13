@@ -111,9 +111,11 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             expect(translation).not.toBe(0);
             run(pc, dst - 2, mask);
             expect(machine.lookup(entry)).toBe(translation);
+            expect(memory[entry]).toBe(0xc3);
             mask[2] = 0x80;
             run(pc, dst - 2, mask);
             expect(machine.lookup(entry)).toBe(0);
+            expect(memory[entry]).toBe(data[2]);
             expect(faults).toEqual([]);
         });
     }

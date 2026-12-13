@@ -1947,6 +1947,11 @@ export class HypercallDataManager {
 
     /** Whether any thread has a PostQuitMessage that GetMessage/PeekMessage has not consumed. */
     private quitPendingProbe: (() => boolean) | null = null;
+    private nonqueuedMessageProbe: (() => boolean) | null = null;
+
+    setNonqueuedMessageProbe(probe: () => boolean): void {
+        this.nonqueuedMessageProbe = probe;
+    }
 
     /** The scheduler owns the per-thread quit flags; it registers how to ask about them. */
     setQuitPendingProbe(probe: (() => boolean) | null): void {
@@ -1968,7 +1973,7 @@ export class HypercallDataManager {
         if (!this.initialized || !this.view) return;
         this.refreshViews();
         if (!this.view) return;
-        const flag = hasMessages || (this.quitPendingProbe?.() ?? false);
+        const flag = hasMessages || this.quitPendingProbe?.() || this.nonqueuedMessageProbe?.();
         this.view.setUint32(this.hpBase + OFF_HC_MSG_QUEUE_FLAG, flag ? 1 : 0, true);
     }
 

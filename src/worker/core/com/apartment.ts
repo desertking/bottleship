@@ -36,6 +36,7 @@ const APTTYPEQUALIFIER_IMPLICIT_MTA = 1;
 
 export class ComApartments {
     private threads = new Map<number, ThreadApartment>();
+    private mta: object | undefined;
 
     static modelFromCoInit(dwCoInit: number): ApartmentModel {
         return (dwCoInit & COINIT_APARTMENTTHREADED) ? "sta" : "mta";
@@ -45,6 +46,7 @@ export class ComApartments {
         const apt = this.threads.get(threadId);
         if (!apt) {
             this.threads.set(threadId, { kind: model === "mta" ? "mta" : this.newStaKind(), inits: 1, oleInits: 0 });
+            if (model === "mta") this.mta ??= {};
             return S_OK;
         }
         if (this.model(threadId) !== model) return RPC_E_CHANGED_MODE;
@@ -56,7 +58,7 @@ export class ComApartments {
     leave(threadId: number): void {
         const apt = this.threads.get(threadId);
         if (!apt) return;
-        if (--apt.inits <= 0) this.threads.delete(threadId);
+        if (--apt.inits <= 0) this.leaveThread(threadId);
     }
 
     /** OleInitialize: S_FALSE reports a repeated OLE initialization, not a repeated COM one. */
@@ -73,6 +75,18 @@ export class ComApartments {
         if (!apt || apt.oleInits === 0) return;
         apt.oleInits--;
         this.leave(threadId);
+    }
+
+    /** An STA identity changes when its thread leaves and enters COM again. */
+    identity(threadId: number): object | undefined {
+        const apt = this.threads.get(threadId);
+        return apt && apt.kind !== "mta" ? apt : this.mta;
+    }
+
+    leaveThread(threadId: number): void {
+        const wasMta = this.threads.get(threadId)?.kind === "mta";
+        this.threads.delete(threadId);
+        if (wasMta && !this.hasMta()) this.mta = undefined;
     }
 
     model(threadId: number): ApartmentModel | undefined {
@@ -110,6 +124,7 @@ export class ComApartments {
 
     reset(): void {
         this.threads.clear();
+        this.mta = undefined;
     }
 
     captureState(): ApartmentRow[] {
@@ -123,6 +138,7 @@ export class ComApartments {
             const kind = savedKind === "sta" ? this.newStaKind() : savedKind;
             this.threads.set(threadId, { kind, inits, oleInits });
         }
+        this.mta = this.hasMta() ? {} : undefined;
     }
 }
 

@@ -31,6 +31,9 @@ import { coCreateDxDiag } from './ole32-dxdiag';
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { CLSID_MMDEVICE_ENUMERATOR, MMDevice, type MMDeviceState } from "./ole32-mmdevice";
 import { coCreateInstanceEx } from "./ole32-create-ex";
+import { errorInfoExports } from "./oleaut32-error-info";
+import { InterThreadMarshaling, type MarshaledReference } from "./ole32-interthread-marshaling";
+import { hasLiveApartmentDispatch, resetApartmentDispatch } from "../core/com/apartment-dispatch";
 
 // COM error codes
 const REGDB_E_CLASSNOTREG = 0x80040154;
@@ -53,7 +56,7 @@ export const OLE32_FIELDS = {
     name: 'transient', exports: 'host', process: 'host', iunknownStubs: 'derive', guidState: 'save', guidCounter: 'save',
     blowfishInstances: 'save', blowfishVtableAddr: 'save', mallocObjAddr: 'save', taskMemSizes: 'save', classRegistrations: 'save',
     nextClassRegistration: 'save', messageFilter: 'save', dragDropRegistrations: 'save', structuredStorage: 'derive',
-    hglobalStreams: 'derive', mmdevice: 'derive',
+    hglobalStreams: 'derive', mmdevice: 'derive', interfaceMarshaling: 'derive',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface Ole32State {
@@ -74,7 +77,7 @@ export interface Ole32State {
     mmdevice: MMDeviceState | null;
 }
 
-const { structuredStorage: _derivedStorage, hglobalStreams: _derivedStreams, mmdevice: _derivedMMDevice, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
+const { structuredStorage: _derivedStorage, hglobalStreams: _derivedStreams, mmdevice: _derivedMMDevice, interfaceMarshaling: _derivedMarshaling, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
 export const OLE32_SCHEMA = {
     module: OLE32_SCHEMA_FIELDS,
     classRegistrationRow: ['cookie', 'clsid', 'punk', 'flags'],
@@ -114,7 +117,8 @@ export class Ole32 implements IModule {
     private nextClassRegistration = 0x1000;
     private messageFilter = 0;
     private structuredStorage: StructuredStorage | null = null;
-    private hglobalStreams: HGlobalStreams | null = null;
+    private hglobalStreams: HGlobalStreams<MarshaledReference> | null = null;
+    private interfaceMarshaling: InterThreadMarshaling | null = null;
     private mmdevice: MMDevice | null = null;
     private dragDropRegistrations = new DragDropRegistry({
         isOleInitialized: () => comApartments.isOleInitialized(System.getInstance().scheduler.getCurrentThreadId()),
@@ -129,6 +133,9 @@ export class Ole32 implements IModule {
     captureSavestate(): Ole32State {
         if (this.structuredStorage?.hasOpenObjects) throw new CaptureRefusal('ole32: structured storage has open objects');
         if (this.hglobalStreams?.hasOpenObjects) throw new CaptureRefusal('ole32: global memory has open streams');
+        if (this.interfaceMarshaling?.hasOpenObjects || hasLiveApartmentDispatch(this.process)) {
+            throw new CaptureRefusal('ole32: live marshaled COM interfaces');
+        }
         const sizes = new Uint32Array(this.taskMemSizes.size * 2);
         let i = 0;
         for (const [address, bytes] of this.taskMemSizes) { sizes[i++] = address; sizes[i++] = bytes; }
@@ -152,8 +159,10 @@ export class Ole32 implements IModule {
     }
 
     restoreSavestate(s: Ole32State): void {
+        resetApartmentDispatch(this.process);
         this.structuredStorage = null;
         this.hglobalStreams = null;
+        this.interfaceMarshaling = null;
         this.mallocObjAddr = 0;
         if (s.mallocObjAddr) {
             const vtableAddr = Mem.readUint32(s.mallocObjAddr) ?? 0;
@@ -212,6 +221,23 @@ export class Ole32 implements IModule {
         this.process = process;
         const system = System.getInstance();
         const interfaceRegistry = InterfaceRegistry.getInstance();
+        Object.assign(this.exports, errorInfoExports(process));
+        this.exports.CoMarshalInterThreadInterfaceInStream = (ctx, mem, args) => {
+            this.hglobalStreams ??= new HGlobalStreams(process);
+            this.interfaceMarshaling ??= new InterThreadMarshaling(process, this.hglobalStreams);
+            return this.interfaceMarshaling.marshal(ctx, process.getCurrentMemory(), args);
+        };
+        this.exports.CoGetInterfaceAndReleaseStream = (ctx, mem, args) => {
+            this.hglobalStreams ??= new HGlobalStreams(process);
+            this.interfaceMarshaling ??= new InterThreadMarshaling(process, this.hglobalStreams);
+            return this.interfaceMarshaling.unmarshal(ctx, process.getCurrentMemory(), args);
+        };
+
+        this.exports.CoReleaseMarshalData = (ctx, mem, args) => {
+            this.hglobalStreams ??= new HGlobalStreams(process);
+            this.interfaceMarshaling ??= new InterThreadMarshaling(process, this.hglobalStreams);
+            return this.interfaceMarshaling.releaseMarshalData(ctx, process.getCurrentMemory(), args);
+        };
 
         registerWindowDestroyObserver(hwnd => this.dragDropRegistrations.windowDestroyed(hwnd));
 
@@ -1566,6 +1592,7 @@ export class Ole32 implements IModule {
         this.hglobalStreams = null;
         this.mmdevice?.reset();
         this.mmdevice = null;
+        this.interfaceMarshaling = null;
         releaseHleComServerLoads(this.process, true);
         comApartments.reset();
         this.dragDropRegistrations.reset();

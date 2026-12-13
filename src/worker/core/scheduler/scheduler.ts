@@ -552,6 +552,7 @@ export class Scheduler {
 
     // One-way callbacks to ThunkDispatcher
     public onThreadSwitchCallback: ((oldId: number, newId: number) => void) | null = null;
+    public onThreadTerminated: ((threadId: number) => void) | null = null;
     /** Called at tick/thunk boundaries to process pending async restores.
      *  Returns true if a restore was applied (CPU state modified). */
     public onPollAsyncRestores: ((cpu: V86Cpu, source?: string) => boolean) | null = null;
@@ -2906,6 +2907,8 @@ export class Scheduler {
         if (thread.tebAddress > 0) {
             clearAllActiveExceptions(thread.tebAddress);
         }
+
+        this.onThreadTerminated?.(threadId);
 
         // Wake threads waiting on this thread handle
         this.wakeWaitingThreadsForHandle(thread.handle);

@@ -95,10 +95,6 @@ export function baseInternalFormat(internalFormat: number): BaseFormat {
     }
 }
 
-/** TexImage2D takes ordinary source texels even for an S3TC internal format.
- * The renderer decodes S3TC uploads but has no S3TC encoder. ARB_texture_compression
- * allows choosing the corresponding uncompressed base format in this case.
- */
 export function resolveTexImage2DInternalFormat(requestedFormat: number): number {
     switch (requestedFormat) {
         case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return GL_RGB;

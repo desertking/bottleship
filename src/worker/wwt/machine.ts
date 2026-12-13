@@ -9,6 +9,7 @@ import type { PhysxBinding } from "./physx";
 import type { OpcodeAabbBinding } from "./opcode-aabb";
 import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
 import { WwtDemandReuse } from "./demand-reuse";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 import { WwtSharedEflags } from "./shared-eflags";
@@ -1374,7 +1375,8 @@ export class BottleShipMachine implements WwtMachine {
 
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, cacheOnly = false, refreshOnly = false): Promise<boolean> {
+        onStatus?: (status: PeAotStatus) => void, cacheOnly = false, refreshOnly = false,
+        bundle?: BundlePeAot, allowCompile = true): Promise<boolean> {
         const guestMmio = this.guestMmio;
         if (this.guestOffset || (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage)))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
@@ -1402,10 +1404,12 @@ export class BottleShipMachine implements WwtMachine {
             try { portableModule = await WebAssembly.compile(portable.bytes); }
             catch { warm!.stats.errors++; }
         }
-        const cached = portableModule ? portable! : await readPeAot(file, modeKey, key);
-        const save = (bytes: Uint8Array<ArrayBuffer>, seeds: number[]) => {
+        const cached = portableModule ? portable! : allowCompile ? await readPeAot(file, modeKey, key) : null;
+        const layerKey = bundle ? (key ?? await peAotKey(file, modeKey)) + ".wasm" : undefined;
+        const save = async (bytes: Uint8Array<ArrayBuffer>, seeds: number[]) => {
             if (key) recorder?.pe(key, seeds, bytes);
-            return writePeAot(file, modeKey, bytes, seeds);
+            await writePeAot(file, modeKey, bytes, seeds);
+            if (layerKey) await bundle?.record(layerKey);
         };
         const background = !!this.wallClock && typeof Worker !== "undefined";
         const binding = this.physx;
@@ -1427,8 +1431,17 @@ export class BottleShipMachine implements WwtMachine {
             return false;
         }
         const plan = cacheOnly || portableModule ? "use" : planPeAot(cached?.seeds ?? null, profile, background);
-        if (!refreshOnly) notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
-        if (background && plan !== "use" &&
+        let layerModule: WebAssembly.Module | undefined;
+        const baked = plan !== "use" && layerKey ? await bundle!.read(layerKey).catch(() => undefined) : undefined;
+        if (baked && planPeAot(baked.seeds, profile, false) === "use") {
+            layerModule = await WebAssembly.compile(baked.bytes).catch(() => undefined);
+        }
+        if (!allowCompile && !layerModule && !cached) {
+            onStatus?.({ phase: "fallback", reason: "ineligible" });
+            return false;
+        }
+        if (!refreshOnly) notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
+        if (!layerModule && background && plan !== "use" &&
             (recorder || typeof globalThis.navigator?.storage?.getDirectory === "function")) {
             // Size the budget by executable bytes, since the packed PE can
             // also contain a large volume of resources or read-only data.
@@ -1451,8 +1464,11 @@ export class BottleShipMachine implements WwtMachine {
         }
         if (refreshOnly) return false;
         let bytes: Uint8Array<ArrayBuffer>;
-        if (plan !== "rebuild") {
+        if (layerModule) {
+            bytes = baked!.bytes;
+        } else if (plan !== "rebuild") {
             bytes = cached!.bytes;
+            if (layerKey) void bundle!.record(layerKey);
             const cachedKey = portableModule ? warmKey : key;
             if (cachedKey) recorder?.pe(cachedKey, cached!.seeds, bytes);
         } else {
@@ -1471,7 +1487,7 @@ export class BottleShipMachine implements WwtMachine {
         const source: PeAotSource = portableModule ? "server" : translated ? "compiler" : "cache";
         onStatus?.({ phase: "finalizing", source });
         const compiling = performance.now();
-        const compiled = portableModule ?? await WebAssembly.compile(bytes);
+        const compiled = portableModule ?? layerModule ?? await WebAssembly.compile(bytes);
         if (this.guestMmio !== guestMmio || !verifyCurrent()) {
             onStatus?.({ phase: "fallback", reason: "image-changed" });
             return false;
@@ -1486,7 +1502,7 @@ export class BottleShipMachine implements WwtMachine {
         const report = { name, policy, seeds: (translated ? profile : cached!.seeds).length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,
             installMs: performance.now() - installing,
-            wasmBytes: bytes.length, entries: module.entries };
+            wasmBytes: bytes.length, entries: module.entries, ...(layerModule ? { baked: true } : {}) };
         console.info("[WWT AOT] " + JSON.stringify(report));
         onStatus?.({ phase: "ready", source });
         return true;

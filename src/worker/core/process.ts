@@ -311,10 +311,6 @@ export class MemoryManager {
         if (size <= 0 || start === 0 || (start % DLL_IMAGE_GRANULARITY) !== 0) return false;
         if (end <= start || end > this.addressSpace.getMemorySize()) return false;
         if (this.addressSpace.findBlockingRegion(start, span)) return false;
-        // MemoryManager records are deliberately omitted by findBlockingRegion,
-        // which also serves sub-allocation. Fixed-address reservations can sit
-        // above the bump high-water mark, so image placement must consult the
-        // live allocation table as well as that frontier.
         if (this.allocs.firstOverlapping(start, end, () => false)) return false;
 
         // EXE window — everything between low memory and the heap.

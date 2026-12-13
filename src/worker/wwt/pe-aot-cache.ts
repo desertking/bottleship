@@ -18,6 +18,28 @@ async function cacheDirectory(): Promise<Directory | null> {
     }
 }
 
+export async function getPeAotFile(key: string, dir?: Directory): Promise<File | undefined> {
+    if (!/^[0-9a-f]{64}\.wasm$/.test(key)) return;
+    try {
+        const cache = dir ?? await cacheDirectory();
+        const file = await (await cache?.getFileHandle(key))?.getFile();
+        if (file && file.size > HEADER_BYTES && file.size <= DISK_BUDGET) return file;
+    } catch { /* Missing or unreadable cache entries are rebuilt from the PE. */ }
+}
+
+export async function decodePeAotFile(raw: Uint8Array<ArrayBuffer>): Promise<PeAotCacheEntry | undefined> {
+    if (raw.length <= HEADER_BYTES + 4 || raw.length > DISK_BUDGET) return;
+    const payload = raw.subarray(HEADER_BYTES);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+    if (!raw.subarray(0, HEADER_BYTES).every((b, i) => b === hash[i])) return;
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const count = view.getUint32(0, true);
+    const wasmStart = 4 + count * 4;
+    if (count > 65_536 || wasmStart >= payload.length) return;
+    const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
+    return { bytes: payload.subarray(wasmStart), seeds };
+}
+
 async function readEntry(dir: Directory, key: string): Promise<PeAotCacheEntry | undefined> {
     try {
         const file = await (await dir.getFileHandle(key)).getFile();
@@ -65,6 +87,10 @@ export async function peAotKey(image: Uint8Array<ArrayBuffer>, modeKey: string):
     return await sha256Hex(new TextEncoder().encode(modeKey + "/" + digest));
 }
 
+export async function peAotCacheKey(image: Uint8Array<ArrayBuffer>, modeKey: string): Promise<string> {
+    return await peAotKey(image, modeKey) + ".wasm";
+}
+
 async function readSeeds(dir: Directory, key: string): Promise<number[]> {
     try {
         const file = await (await dir.getFileHandle(key + ".seeds")).getFile();
@@ -87,10 +113,12 @@ async function writeFile(dir: Directory, name: string, parts: BufferSource[]): P
     }
 }
 
-export async function readPeAot(image: Uint8Array<ArrayBuffer>, modeKey: string, key?: string): Promise<PeAotCacheEntry | null> {
+export async function readPeAot(cacheFile: string): Promise<PeAotCacheEntry | null>;
+export async function readPeAot(image: Uint8Array<ArrayBuffer>, modeKey: string, key?: string): Promise<PeAotCacheEntry | null>;
+export async function readPeAot(first: string | Uint8Array<ArrayBuffer>, modeKey?: string, key?: string): Promise<PeAotCacheEntry | null> {
     const dir = await cacheDirectory();
     if (!dir) return null;
-    const name = (key ?? await peAotKey(image, modeKey)) + ".wasm";
+    const name = typeof first === "string" ? first : (key ?? await peAotKey(first, modeKey!)) + ".wasm";
     return (await readEntry(dir, name)) ?? null;
 }
 
@@ -109,14 +137,20 @@ export function planPeAot(cachedSeeds: readonly number[] | null, profile: readon
     return refreshInBackground ? "use-and-refresh" : "rebuild";
 }
 
+export async function writePeAot(cacheFile: string, bytes: Uint8Array<ArrayBuffer>, seeds?: readonly number[]): Promise<void>;
 export async function writePeAot(image: Uint8Array<ArrayBuffer>, modeKey: string,
-    bytes: Uint8Array<ArrayBuffer>, seeds: readonly number[] = []): Promise<void> {
+    bytes: Uint8Array<ArrayBuffer>, seeds?: readonly number[]): Promise<void>;
+export async function writePeAot(first: string | Uint8Array<ArrayBuffer>, second: string | Uint8Array<ArrayBuffer>,
+    third?: Uint8Array<ArrayBuffer> | readonly number[], fourth?: readonly number[]): Promise<void> {
+    const named = typeof first === "string";
+    const bytes = (named ? second : third) as Uint8Array<ArrayBuffer>;
+    const seeds = ((named ? third : fourth) ?? []) as readonly number[];
     const dir = await cacheDirectory();
     const metadataBytes = 4 + seeds.length * 4;
     const size = HEADER_BYTES + metadataBytes + bytes.length;
     if (!dir || !bytes.length || size > DISK_BUDGET) return;
     try {
-        const key = (await peAotKey(image, modeKey)) + ".wasm";
+        const key = named ? first : (await peAotKey(first, second as string)) + ".wasm";
         await makeRoom(dir, key, size);
         const payload = new Uint8Array(metadataBytes + bytes.length);
         const view = new DataView(payload.buffer);
