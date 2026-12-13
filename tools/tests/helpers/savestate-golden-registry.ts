@@ -43,7 +43,14 @@ import { WinMM } from "../../../src/worker/modules/winmm";
 import { XInput1_3 } from "../../../src/worker/modules/xinput1_3";
 
 export function registerGoldenParticipants() {
+    const internals = savestateParticipants as unknown as { list: unknown[]; statelessList: Map<string, string> };
+    const listBefore = [...internals.list];
+    const statelessBefore = new Map(internals.statelessList);
     const flags = globalThis as Record<string, unknown>;
+    const flagsBefore = { savestates: flags.__savestates, dispatchFrame: flags.__savestateDispatchFrame };
+    const restoreFlag = (key: string, value: unknown) => {
+        if (value === undefined) delete flags[key]; else flags[key] = value;
+    };
     flags.__savestates = true;
     flags.__savestateDispatchFrame = true;
     const system = System.getInstance();
@@ -85,5 +92,12 @@ export function registerGoldenParticipants() {
         new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),
         new WinMM(), new XInput1_3(),
     ]) owner.registerSavestate();
-    return { registry: savestateParticipants, legacyCpu };
+    const dispose = () => {
+        restoreFlag("__savestates", flagsBefore.savestates);
+        restoreFlag("__savestateDispatchFrame", flagsBefore.dispatchFrame);
+        internals.list.splice(0, internals.list.length, ...listBefore);
+        internals.statelessList.clear();
+        for (const [key, value] of statelessBefore) internals.statelessList.set(key, value);
+    };
+    return { registry: savestateParticipants, legacyCpu, dispose };
 }

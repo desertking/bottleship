@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { decodeSavestate, incompatibilities, type Savestate } from "../../src/worker/savestate/container";
 import { PARTICIPANT_IDS } from "../../src/worker/savestate/participant-ids";
 import { restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
@@ -6,8 +6,15 @@ import { encodeValue } from "../../src/worker/savestate/value-codec";
 import { registerGoldenParticipants } from "./helpers/savestate-golden-registry";
 import legacySchema from "../../fixtures/savestate-golden/legacy-cpu.json";
 
-const { registry, legacyCpu } = registerGoldenParticipants();
-const current = registry.schemas();
+let registry: ReturnType<typeof registerGoldenParticipants>["registry"];
+let legacyCpu: ReturnType<typeof registerGoldenParticipants>["legacyCpu"];
+let current: ReturnType<typeof registry.schemas>;
+let dispose: () => void;
+beforeAll(() => {
+    ({ registry, legacyCpu, dispose } = registerGoldenParticipants());
+    current = registry.schemas();
+});
+afterAll(() => dispose());
 const url = (name: string) => new URL(`../../fixtures/savestate-golden/${name}.bss`, import.meta.url);
 const baseline = decodeSavestate(new Uint8Array(await Bun.file(url("wwt-baseline")).arrayBuffer()));
 const extended = decodeSavestate(new Uint8Array(await Bun.file(url("graphics-and-quartz")).arrayBuffer()));
