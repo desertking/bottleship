@@ -253,3 +253,107 @@ test("a cold miss is interpreted until the entry turns warm, and unsupported cod
         machine.dispose();
     }
 });
+
+test("the cold interpreter matches translated x87 code", async () => {
+    for (const provider of ["wwt_abi11.wasm", "wwt_abi11_function_regions.wasm"]) {
+        const file = Bun.file(new URL(`../../public/wwt-provider/${provider}`, import.meta.url));
+        const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+        const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
+        await machine.init();
+        try {
+            const cpu = machine.newCpu();
+            const words = new Uint32Array(machine.memory.buffer);
+            const bytes = new Uint8Array(machine.memory.buffer);
+            const view = new DataView(machine.memory.buffer);
+            const A = machine.abi.cpu;
+            const internals = machine as unknown as { storeMap: number };
+            bytes.fill(1, internals.storeMap + (CODE >>> 12), internals.storeMap + (GUEST_LIMIT >>> 12));
+            const interpreter = new WwtInterpreter({
+                words, bytes, view, guestLimit: GUEST_LIMIT - 16, nullLimit: machine.abi.null_limit,
+                storeMap: internals.storeMap, stopAddress: machine.stopAddress, yieldAddress: machine.yieldAddress,
+                cpuLayout: A, lookup: () => 0, boundary: () => false,
+            });
+            const random = rng(0x77aa11);
+            const mem = (op: number, reg: number) => [op, 0x03 | (reg << 3)];
+            const reg = (op: number, modrm: number) => [op, modrm];
+            const list: number[][] = [];
+            for (let r = 0; r < 8; r++) {
+                list.push(mem(0xd8, r), mem(0xdc, r));
+                for (let i = 0; i < 8; i += 3) list.push(reg(0xd8, 0xc0 | (r << 3) | i));
+                for (const i of [1, 2, 5]) if (r !== 2 && r !== 3) { list.push(reg(0xdc, 0xc0 | (r << 3) | i)); list.push(reg(0xde, 0xc0 | (r << 3) | i)); }
+            }
+            list.push(mem(0xd9, 0), mem(0xd9, 2), mem(0xd9, 3), mem(0xd9, 7), mem(0xdd, 0), mem(0xdd, 2), mem(0xdd, 3), mem(0xdd, 7),
+                mem(0xdb, 0), mem(0xdb, 2), mem(0xdb, 3), mem(0xdf, 0), [0xde, 0xd9], [0xda, 0xe9], [0xdf, 0xe0],
+                [0xd9, 0xe0], [0xd9, 0xe1], [0xd9, 0xfa], [0xd9, 0xe8], [0xd9, 0xee], [0xd9, 0xe4],
+                [0xd9, 0xc1], [0xd9, 0xc3], [0xd9, 0xc9], [0xd9, 0xcb], [0xdd, 0xd9], [0xdd, 0xda], [0xdd, 0xd1], [0xdd, 0xe1], [0xdd, 0xea],
+                [0xd9, 0xe8, 0xd8, 0xc1, 0xdf, 0xe0, 0x9e], [0xdd, 0x03, 0xd8, 0x4b, 0x08, 0xd9, 0x1b],
+                [0xd9, 0x03, 0xd8, 0x0b, 0xd8, 0x43, 0x04, 0xd9, 0x5b, 0x08], [0xd9, 0x7b, 0x10, 0xd9, 0x6b, 0x10]);
+            let address = CODE + 0x100000;
+            let checked = 0, skipped = 0;
+            const failures: string[] = [];
+            const values = [0, 1, -1, 0.5, 1.5, 2.5, -2.5, 3.25, 1e10, -7.75, 123456.789, 0.1, Math.PI, 1e-3, 16777217];
+            for (const code of list) {
+                for (let trial = 0; trial < 8; trial++) {
+                    bytes.set([...code, 0xc3], address);
+                    const cw = [0x27f, 0x37f, 0x7f, 0x27f][trial & 3];
+                    const top = random() & 7;
+                    const tag = trial === 7 ? 0xff : (random() | 0x0f) & 0xff;
+                    const st = Array.from({ length: 8 }, () => values[random() % values.length] * (random() & 1 ? 1 : 1.0000001));
+                    const data = new Float64Array(8).map(() => values[random() % values.length]);
+                    const flags = random() & ARITH;
+                    const low = machine.abi.null_limit;
+                    const saved = bytes.slice(low, CODE);
+                    const setup = () => {
+                        bytes.set(saved, low);
+                        for (let i = 0; i < 8; i++) words[((cpu + A.GPR) >>> 2) + i] = i === 4 ? STACK : i === 3 ? DATA : 0;
+                        words[(cpu + A.FK) >>> 2] = 0; words[(cpu + A.FR) >>> 2] = flags; words[(cpu + A.DF) >>> 2] = 0;
+                        new Float64Array(machine.memory.buffer, DATA, 8).set(data);
+                        view.setFloat32(DATA + 4, Math.fround(data[1]), true);
+                        view.setInt32(DATA + 0x10 - 16, 0, true);
+                        view.setUint16(DATA + 0x10, cw, true);
+                        words[(cpu + A.FPU_TOP) >>> 2] = top;
+                        view.setUint16(cpu + A.FPU_CW, cw, true);
+                        view.setUint16(cpu + A.FPU_SW, 0, true);
+                        bytes[cpu + A.FPU_TAG] = tag;
+                        bytes[cpu + A.FPU_I64_VALID] = 0;
+                        for (let i = 0; i < 8; i++) {
+                            view.setFloat64(cpu + A.FPU_ST + i * 8, st[i], true);
+                            view.setUint32(cpu + A.FPU_EXT_HI + i * 4, 0, true);
+                        }
+                        view.setUint32(STACK, machine.stopAddress, true);
+                        words[(cpu + A.PREEMPT_AT) >>> 2] = 0x70000000;
+                    };
+                    const snapshot = () => {
+                        const t = bytes[cpu + A.FPU_TAG];
+                        const regs: string[] = [];
+                        for (let i = 0; i < 8; i++) if (t & (1 << i)) regs.push(`${i}:${view.getFloat64(cpu + A.FPU_ST + i * 8, true)}`);
+                        return {
+                            text: `top ${words[(cpu + A.FPU_TOP) >>> 2] & 7} tag ${t.toString(16)} sw ${(view.getUint16(cpu + A.FPU_SW, true) & 0x4700).toString(16)} cw ${view.getUint16(cpu + A.FPU_CW, true).toString(16)} regs ${regs.join(" ")} gpr ${Array.from(words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8)).join()} fl ${machine.eflags(cpu) & ARITH}`,
+                            data: Buffer.from(bytes.slice(low, CODE)),
+                        };
+                    };
+                    setup();
+                    const result = interpreter.run(cpu, address, machine.eflags(cpu), 100);
+                    if (result.eip !== machine.stopAddress) { skipped++; address += 64; continue; }
+                    const interpreted = snapshot();
+                    setup();
+                    let ok = true;
+                    try { expect(machine.run(cpu, address)).toBe(machine.stopAddress); } catch { ok = false; }
+                    if (!ok) { skipped++; address += 64; continue; }
+                    const compiled = snapshot();
+                    const name = `${provider} ${code.map(b => b.toString(16)).join(" ")} cw ${cw.toString(16)}`;
+                    if (interpreted.text !== compiled.text) failures.push(`${name}\n  I ${interpreted.text}\n  C ${compiled.text}`);
+                    else if (!interpreted.data.equals(compiled.data)) failures.push(`${name}: data`);
+                    checked++;
+                    address += 64;
+                }
+            }
+            if (failures.length) console.log(failures.slice(0, 30).join("\n"));
+            console.log(`${provider}: checked ${checked}, skipped ${skipped}`);
+            expect(failures).toEqual([]);
+            expect(checked).toBeGreaterThan(list.length * 3);
+        } finally {
+            machine.dispose();
+        }
+    }
+}, 120000);

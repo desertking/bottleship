@@ -7,6 +7,21 @@ for (let i = 0; i < 256; i++) {
     PARITY[i] = bits ? 0 : PF;
 }
 const MASK = [0xff, 0xffff, 0, 0xffffffff];
+
+function round24(x: number): number {
+    const a = Math.abs(x);
+    if (a === 0 || a === Infinity || a !== a) return x;
+    if (a >= 1.1754943508222875e-38 && a <= 3.4028234663852886e38) return Math.fround(x);
+    const scale = Math.pow(2, Math.floor(Math.log2(a)));
+    return Math.fround(x / scale) * scale;
+}
+
+function roundEven(x: number): number {
+    const f = Math.floor(x), d = x - f;
+    if (d > 0.5) return f + 1;
+    if (d < 0.5) return f;
+    return f % 2 === 0 ? f : f + 1;
+}
 const SIGN = [0x80, 0x8000, 0, 0x80000000];
 
 export const InterpStop = { Budget: 1, Translated: 2, Unsupported: 3, Hot: 4, Special: 5 } as const;
@@ -565,8 +580,222 @@ export class WwtInterpreter {
             case 0xf6: case 0xf7: return this.group3(op & 1 ? w : 0);
             case 0xfe: case 0xff: return this.group45(op, op & 1 ? w : 0);
             case 0x0f: return this.twoByte(w);
+            case 0x9b: this.eip = this.next; return true;
+            case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
+                return w === 3 && this.x87(op);
             default: return false;
         }
+    }
+
+    private fpuWord(offset: number): number {
+        return this.host.words[((this.regs << 2) - this.host.cpuLayout.GPR + offset) >>> 2];
+    }
+
+    private fpuAt(offset: number): number {
+        return (this.regs << 2) - this.host.cpuLayout.GPR + offset;
+    }
+
+    private fpuRead(i: number): number | undefined {
+        const A = this.host.cpuLayout, b = this.host.bytes, v = this.host.view;
+        const top = this.fpuWord(A.FPU_TOP) & 7;
+        const phys = (top + i) & 7;
+        if (!(b[this.fpuAt(A.FPU_TAG)] & (1 << phys))) return undefined;
+        if (b[this.fpuAt(A.FPU_I64_VALID)] & (1 << phys)) return undefined;
+        if (v.getUint32(this.fpuAt(A.FPU_EXT_HI) + phys * 4, true)) return undefined;
+        return v.getFloat64(this.fpuAt(A.FPU_ST) + phys * 8, true);
+    }
+
+    private fpuWrite(i: number, value: number): void {
+        const A = this.host.cpuLayout, b = this.host.bytes, v = this.host.view;
+        const phys = ((this.fpuWord(A.FPU_TOP) & 7) + i) & 7;
+        v.setFloat64(this.fpuAt(A.FPU_ST) + phys * 8, value, true);
+        v.setUint32(this.fpuAt(A.FPU_EXT_HI) + phys * 4, 0, true);
+        b[this.fpuAt(A.FPU_I64_VALID)] &= ~(1 << phys);
+        b[this.fpuAt(A.FPU_TAG)] |= 1 << phys;
+    }
+
+    private fpuFreeBelow(): boolean {
+        const A = this.host.cpuLayout;
+        const phys = ((this.fpuWord(A.FPU_TOP) & 7) + 7) & 7;
+        return !(this.host.bytes[this.fpuAt(A.FPU_TAG)] & (1 << phys));
+    }
+
+    private fpuPush(value: number): void {
+        const A = this.host.cpuLayout, W = this.host.words;
+        const at = this.fpuAt(A.FPU_TOP) >>> 2;
+        W[at] = (W[at] + 7) & 7;
+        this.fpuWrite(0, value);
+    }
+
+    private fpuPop(): void {
+        const A = this.host.cpuLayout, W = this.host.words;
+        const at = this.fpuAt(A.FPU_TOP) >>> 2;
+        const phys = W[at] & 7;
+        this.host.bytes[this.fpuAt(A.FPU_TAG)] &= ~(1 << phys);
+        W[at] = (phys + 1) & 7;
+    }
+
+    private fpuCompare(a: number, b: number): void {
+        const A = this.host.cpuLayout, v = this.host.view;
+        const at = this.fpuAt(A.FPU_SW);
+        const c = a !== a || b !== b ? 0x4500 : a < b ? 0x0100 : a === b ? 0x4000 : 0;
+        v.setUint16(at, (v.getUint16(at, true) & ~0x4700) | c, true);
+    }
+
+    private x87(op: number): boolean {
+        const A = this.host.cpuLayout, v = this.host.view;
+        const cw = v.getUint16(this.fpuAt(A.FPU_CW), true);
+        if ((cw & 0x3f) !== 0x3f || (cw & 0xc00)) return false;
+        const pc24 = (cw & 0x300) === 0;
+        const round = pc24 ? round24 : (x: number) => x;
+        if (!this.decodeModrm()) return false;
+        const r = this.regField;
+        const mem = this.eaReg < 0;
+        const arith = (k: number, a: number, b: number): number => {
+            switch (k) {
+                case 0: return round(a + b);
+                case 1: return round(a * b);
+                case 4: return round(a - b);
+                case 5: return round(b - a);
+                case 6: return round(a / b);
+                default: return round(b / a);
+            }
+        };
+        if (op === 0xd8 || op === 0xdc) {
+            const st0 = this.fpuRead(0); if (st0 === undefined) return false;
+            if (mem) {
+                const size = op === 0xd8 ? 4 : 8;
+                if (!this.readable(this.ea, size)) return false;
+                const src = size === 4 ? v.getFloat32(this.ea, true) : v.getFloat64(this.ea, true);
+                if (r === 2 || r === 3) { this.fpuCompare(st0, src); if (r === 3) this.fpuPop(); }
+                else this.fpuWrite(0, arith(r, st0, src));
+            } else {
+                const i = this.modrm & 7;
+                const sti = this.fpuRead(i); if (sti === undefined) return false;
+                if (r === 2 || r === 3) {
+                    if (op === 0xdc) return false;
+                    this.fpuCompare(st0, sti); if (r === 3) this.fpuPop();
+                } else if (op === 0xd8) this.fpuWrite(0, arith(r, st0, sti));
+                else this.fpuWrite(i, arith(r ^ (r >= 4 ? 1 : 0), sti, st0));
+            }
+            this.eip = this.next; return true;
+        }
+        if (op === 0xde) {
+            if (mem) return false;
+            const i = this.modrm & 7;
+            const st0 = this.fpuRead(0); if (st0 === undefined) return false;
+            if (r === 3) {
+                if (i !== 1) return false;
+                const st1 = this.fpuRead(1); if (st1 === undefined) return false;
+                this.fpuCompare(st0, st1); this.fpuPop(); this.fpuPop();
+                this.eip = this.next; return true;
+            }
+            if (r === 2) return false;
+            const sti = this.fpuRead(i); if (sti === undefined) return false;
+            this.fpuWrite(i, arith(r ^ (r >= 4 ? 1 : 0), sti, st0));
+            this.fpuPop();
+            this.eip = this.next; return true;
+        }
+        if (op === 0xd9) {
+            if (mem) {
+                if (r === 0) {
+                    if (!this.readable(this.ea, 4) || !this.fpuFreeBelow()) return false;
+                    this.fpuPush(v.getFloat32(this.ea, true));
+                } else if (r === 2 || r === 3) {
+                    const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 4)) return false;
+                    v.setFloat32(this.ea, st0, true);
+                    if (r === 3) this.fpuPop();
+                } else if (r === 5) {
+                    if (!this.readable(this.ea, 2)) return false;
+                    v.setUint16(this.fpuAt(A.FPU_CW), v.getUint16(this.ea, true), true);
+                } else if (r === 7) {
+                    if (!this.writable(this.ea, 2)) return false;
+                    v.setUint16(this.ea, cw, true);
+                } else return false;
+                this.eip = this.next; return true;
+            }
+            const m = this.modrm;
+            if (m >= 0xc0 && m <= 0xc7) {
+                const sti = this.fpuRead(m & 7); if (sti === undefined || !this.fpuFreeBelow()) return false;
+                this.fpuPush(sti);
+            } else if (m >= 0xc8 && m <= 0xcf) {
+                const st0 = this.fpuRead(0), sti = this.fpuRead(m & 7);
+                if (st0 === undefined || sti === undefined) return false;
+                this.fpuWrite(0, sti); this.fpuWrite(m & 7, st0);
+            } else if (m === 0xe0 || m === 0xe1 || m === 0xfa) {
+                const st0 = this.fpuRead(0); if (st0 === undefined) return false;
+                this.fpuWrite(0, m === 0xe0 ? -st0 : m === 0xe1 ? Math.abs(st0) : round(Math.sqrt(st0)));
+            } else if (m === 0xe8 || m === 0xee) {
+                if (!this.fpuFreeBelow()) return false;
+                this.fpuPush(m === 0xe8 ? 1 : 0);
+            } else if (m === 0xe4) {
+                const st0 = this.fpuRead(0); if (st0 === undefined) return false;
+                this.fpuCompare(st0, 0);
+            } else return false;
+            this.eip = this.next; return true;
+        }
+        if (op === 0xdd) {
+            if (mem) {
+                if (r === 0) {
+                    if (!this.readable(this.ea, 8) || !this.fpuFreeBelow()) return false;
+                    this.fpuPush(v.getFloat64(this.ea, true));
+                } else if (r === 2 || r === 3) {
+                    const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 8)) return false;
+                    v.setFloat64(this.ea, st0, true);
+                    if (r === 3) this.fpuPop();
+                } else if (r === 7) {
+                    if (!this.writable(this.ea, 2)) return false;
+                    v.setUint16(this.ea, (v.getUint16(this.fpuAt(A.FPU_SW), true) & ~0x3800) | ((this.fpuWord(A.FPU_TOP) & 7) << 11), true);
+                } else return false;
+                this.eip = this.next; return true;
+            }
+            const m = this.modrm, i = m & 7;
+            const st0 = this.fpuRead(0); if (st0 === undefined) return false;
+            if (m >= 0xd0 && m <= 0xdf) {
+                this.fpuWrite(i, st0);
+                if (m >= 0xd8) this.fpuPop();
+            } else if (m >= 0xe0 && m <= 0xef) {
+                const sti = this.fpuRead(i); if (sti === undefined) return false;
+                this.fpuCompare(st0, sti);
+                if (m >= 0xe8) this.fpuPop();
+            } else return false;
+            this.eip = this.next; return true;
+        }
+        if (op === 0xda) {
+            if (mem || this.modrm !== 0xe9) return false;
+            const st0 = this.fpuRead(0), st1 = this.fpuRead(1);
+            if (st0 === undefined || st1 === undefined) return false;
+            this.fpuCompare(st0, st1); this.fpuPop(); this.fpuPop();
+            this.eip = this.next; return true;
+        }
+        if (op === 0xdb) {
+            if (!mem) return false;
+            if (r === 0) {
+                if (!this.readable(this.ea, 4) || !this.fpuFreeBelow()) return false;
+                this.fpuPush(v.getInt32(this.ea, true));
+            } else if (r === 2 || r === 3) {
+                const st0 = this.fpuRead(0); if (st0 === undefined || !this.writable(this.ea, 4)) return false;
+                const n = roundEven(st0);
+                if (!(n >= -2147483648 && n <= 2147483647)) return false;
+                v.setInt32(this.ea, n, true);
+                if (r === 3) this.fpuPop();
+            } else return false;
+            this.eip = this.next; return true;
+        }
+        if (op === 0xdf) {
+            if (!mem) {
+                if (this.modrm !== 0xe0) return false;
+                this.setReg(0, 1, (v.getUint16(this.fpuAt(A.FPU_SW), true) & ~0x3800) | ((this.fpuWord(A.FPU_TOP) & 7) << 11));
+                this.eip = this.next; return true;
+            }
+            if (r === 0) {
+                if (!this.readable(this.ea, 2) || !this.fpuFreeBelow()) return false;
+                this.fpuPush(v.getInt16(this.ea, true));
+                this.eip = this.next; return true;
+            }
+            return false;
+        }
+        return false;
     }
 
     private imul(dst: number, a: number, b: number, w: number): void {
