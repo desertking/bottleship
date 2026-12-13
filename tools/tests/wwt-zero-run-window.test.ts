@@ -71,23 +71,27 @@ test("fast demand translation limits dynamic code and invalidates straddling ins
 });
 
 test.each([
-    { override: undefined, pool: "busy", bounded: false },
-    { override: undefined, pool: "idle", bounded: false },
-    { override: false, pool: "busy", bounded: false },
-    { override: true, pool: "busy", bounded: true },
-    { override: true, pool: "idle", bounded: true },
-    { override: undefined, pool: "unavailable", bounded: false },
-])("a demand miss uses the selected foreground policy: %j", async ({ override, pool, bounded }) => {
+    { override: undefined, pool: "busy", bounded: false, deferred: true },
+    { override: undefined, pool: "idle", bounded: false, deferred: true },
+    { override: false, pool: "busy", bounded: false, deferred: true },
+    { override: true, pool: "busy", bounded: true, deferred: false },
+    { override: true, pool: "idle", bounded: true, deferred: false },
+    { override: undefined, pool: "unavailable", bounded: false, deferred: false },
+    { override: undefined, pool: "idle", bounded: false, deferred: false, foregroundBundles: true },
+])("a demand miss uses the selected foreground policy: %j", async ({ override, pool, bounded, deferred, foregroundBundles }) => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
     const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
-    const flags = globalThis as { __wwtSplitDemandBudget?: boolean };
+    const flags = globalThis as { __wwtSplitDemandBudget?: boolean; __wwtForegroundCallBundles?: boolean };
     const previous = flags.__wwtSplitDemandBudget;
+    const previousBundles = flags.__wwtForegroundCallBundles;
     flags.__wwtSplitDemandBudget = override;
+    flags.__wwtForegroundCallBundles = foregroundBundles;
     let machine: BottleShipMachine;
     try {
         machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
     } finally {
         flags.__wwtSplitDemandBudget = previous;
+        flags.__wwtForegroundCallBundles = previousBundles;
     }
     await machine.init();
     try {
@@ -99,10 +103,14 @@ test.each([
         machine.codeEnd = () => CODE + 0x2000;
         machine.canWriteCode = () => false;
         const submitted: number[] = [];
+        const jobs: { address: number; code: Uint8Array; opt: number; calls?: number[] }[] = [];
         Object.assign(machine, { demandCompiler: {
             available: pool !== "unavailable",
             hasIdleWorker: pool === "idle",
-            submit: ({ address }: { address: number }) => submitted.push(address),
+            submit: (job: { address: number; code: Uint8Array; opt: number; calls?: number[] }) => {
+                submitted.push(job.address);
+                jobs.push(job);
+            },
             dispose() {},
         } });
         memory.set([0xb8, 41, 0, 0, 0, 0xc3], callee);
@@ -125,9 +133,15 @@ test.each([
             return translate(bytes, ...args);
         };
         expect(call(CODE)).toBe(42);
-        expect(foreground).toEqual(bounded ? [[1024, 0]] : [[4096, 1]]);
-        expect(machine.translationStats.bundledCallRegions).toBe(bounded ? 0 : 1);
-        expect(submitted).toEqual(bounded && pool !== "unavailable" ? [CODE] : []);
+        expect(foreground).toEqual(bounded || deferred ? [[1024, 0]] : [[4096, 1]]);
+        expect(machine.translationStats.bundledCallRegions).toBe(bounded || deferred ? 0 : 1);
+        expect(machine.translationStats.deferredCallRegions).toBe(deferred ? 1 : 0);
+        expect(submitted).toEqual((bounded || deferred) && pool !== "unavailable" ? [CODE] : []);
+        if (deferred) {
+            expect(jobs.at(-1)!.opt).toBe(1);
+            expect(jobs.at(-1)!.calls).toEqual([callee]);
+            expect(jobs.at(-1)!.code.length).toBe(4096);
+        }
     } finally {
         machine.dispose();
     }

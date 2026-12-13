@@ -6,6 +6,7 @@ export interface DemandCompileJob {
     known: number[];
     guestLimit: number;
     opt: number;
+    calls?: number[];
     wasm?: Uint8Array<ArrayBuffer>;
 }
 

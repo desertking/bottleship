@@ -15,7 +15,8 @@ self.onmessage = ({ data }: MessageEvent<DemandCompileJob | {
     const started = performance.now();
     let result: DemandCompileResult;
     try {
-        const wasm = data.wasm ?? compiler.translate(data.code, data.address, data.known, data.guestLimit, false, data.opt);
+        const wasm = data.wasm ?? compiler.translate(data.code, data.address, data.known, data.guestLimit, false, data.opt,
+            false, false, data.calls ?? []);
         const translated = performance.now();
         const module = new WebAssembly.Module(wasm);
         warmModule(module, wasm);

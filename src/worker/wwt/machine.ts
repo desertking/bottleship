@@ -173,6 +173,8 @@ export class BottleShipMachine implements WwtMachine {
         (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
     private readonly splitDemandBudget =
         (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
+    private readonly foregroundCallBundles =
+        (globalThis as { __wwtForegroundCallBundles?: boolean }).__wwtForegroundCallBundles === true;
     private lastGraphicsPresentMs?: () => number;
     private budgetFrameMs = 0;
     private budgetFrameCostMs = 0;
@@ -185,7 +187,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -1193,6 +1195,7 @@ export class BottleShipMachine implements WwtMachine {
             !this.physx?.stats.active && end - address > FOREGROUND_DEMAND_WINDOW;
         let foreground = split;
         let tryWarm = true;
+        let deferredBundle: { end: number; known: number[]; calls: number[] } | undefined;
         let compiled: WebAssembly.Module;
         let built: number;
         for (;;) {
@@ -1299,7 +1302,10 @@ export class BottleShipMachine implements WwtMachine {
                             // Retry through the usual bounded bundle and demand paths.
                         }
                     }
-                    if (callEntries.length) {
+                    if (callEntries.length && foreground && !this.foregroundCallBundles) {
+                        const bundled = new Set(callEntries);
+                        deferredBundle = { end: regionEnd, known: regionKnown.filter(pc => !bundled.has(pc)), calls: callEntries };
+                    } else if (callEntries.length) {
                         const bundled = new Set(callEntries);
                         try {
                             const result = this.compileDemand(code.subarray(0, regionEnd - address),
@@ -1346,11 +1352,19 @@ export class BottleShipMachine implements WwtMachine {
                 this.translationStats.reusedDemandModules++;
             }
             if (wasm && foreground && pool?.available) {
-                const snapshot = code.slice();
                 const foregroundSlot = this.lookup(address);
                 this.translationStats.demandPoolSubmitted++;
-                pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+                if (deferredBundle) {
+                    const snapshot = code.slice(0, deferredBundle.end - address);
+                    this.translationStats.deferredCallRegions++;
+                    pool.submit({ address, code: snapshot, known: deferredBundle.known, guestLimit: this.guestLimit,
+                        opt: 1, calls: deferredBundle.calls },
                     result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
+                } else {
+                    const snapshot = code.slice();
+                    pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+                        result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
+                }
             }
             break;
         }
