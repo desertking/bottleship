@@ -210,6 +210,7 @@ import {
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
 // @transient(sampled views are derived from the live GPU textures that weakly key the cache)
+const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
 
 /** Numeric sort comparator, hoisted: the light gather sorts per draw. */
 const ascending = (a: number, b: number): number => a - b;
@@ -928,7 +929,6 @@ export class D3D9Device {
     /** Per-GPU-texture sRGB views, keyed by dimension. WebGPU requires the
      *  compatible sRGB format in the texture's viewFormats at creation time. */
     private srgbTextureViews = new WeakMap<GPUTexture, Map<string, GPUTextureView>>();
-    private readonly depthSamplingViews = new WeakMap<GPUTexture, GPUTextureView>();
     // Per-face 2D render views into cube RTs, cached by "index:face:level".
     private cubeFaceRenderViews: Map<string, GPUTextureView> = new Map();
     // Depth attachments for RT passes, cached by "WxH:format:samples" (most RTs share the screen size).
@@ -1614,6 +1614,9 @@ export class D3D9Device {
         });
         const attachment = texture.createView();
         this.textures.setGpuTexture(index, texture, attachment);
+        if (format === "depth24plus-stencil8" || format === "depth32float-stencil8") {
+            depthSampleViews.set(texture, texture.createView({ aspect: "depth-only" }));
+        }
         this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
         this.textures.setDirty(index, false);
     }
@@ -12383,8 +12386,12 @@ export class D3D9Device {
         // FFP/hybrid layouts expose ordinary float textures. A depth resource can only be
         // bound through the comparison-sampler layout used by a programmable PS; leave it
         // null here so the executor supplies the ordinary 2D fallback for the FFP layout.
-        const isDepth = isDxDepthStencilFormat(this.textures.getFormat(ti), 9);
-        if (ps === null && isDepth) return null;
+        if (isDxDepthStencilFormat(this.textures.getFormat(ti), 9)) {
+            if (ps === null || ((cubeMask >> stage) & 1) !== 0) return null;
+            this.ensureTexture(ti);
+            const texture = this.textures.getGpuTexture(ti);
+            return texture ? depthSampleViews.get(texture) ?? this.textures.getView(ti) : null;
+        }
         this.ensureTexture(ti);
         // The bind-group layout slot for this stage is cube (cubeMask bit) or 2D, fixed by the
         // shader. A bound view of the OTHER dimension (e.g. a cube RT still bound on a stage a
@@ -12393,20 +12400,6 @@ export class D3D9Device {
         // null so the executor supplies the correct-dimension fallback.
         const stageIsCube = ((cubeMask >> stage) & 1) !== 0;
         if (stageIsCube !== this.textures.isCubeMap(ti)) return null;
-        if (isDepth) {
-            const texture = this.textures.getGpuTexture(ti);
-            if (texture?.format === "depth24plus-stencil8" || texture?.format === "depth32float-stencil8") {
-                // A depth binding can sample only the depth plane. The render
-                // attachment view must still expose the stencil plane.
-                let view = this.depthSamplingViews.get(texture);
-                if (!view) {
-                    view = texture.createView({ aspect: "depth-only" });
-                    this.depthSamplingViews.set(texture, view);
-                }
-                return view;
-            }
-            return this.textures.getView(ti);
-        }
         return this.resolveTextureView(stage, ti, stageIsCube);
     }
 

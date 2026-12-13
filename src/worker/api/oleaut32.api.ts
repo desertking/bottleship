@@ -166,8 +166,6 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("QueryPathOfRegTypeLib", 5, { onUnimplemented: "hresult" }),
 
         // Misc
-        makeFunc("ord_170", 0, { ordinal: 170 }), // OaBuildVersion
-        makeFunc("OaBuildVersion", 0),
         makeFunc("DosDateTimeToVariantTime", 3),
         makeFunc("VariantTimeToDosDateTime", 4),
         makeFunc("SystemTimeToVariantTime", 2),

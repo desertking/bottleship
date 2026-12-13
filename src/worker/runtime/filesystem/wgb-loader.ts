@@ -536,7 +536,7 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string,
 
     for (const entry of archive.listEntries()) {
         const entryName = normalizeZipPath(entry.name);
-        if (!entryName.startsWith(prefix) || entry.isDirectory || isWgbLayerMember(entry.name) || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
+        if (!entryName.startsWith(prefix) || isWgbLayerMember(entry.name) || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
         const rel = entryName.slice(prefix.length);
         if (rel) index.set(rel, entry);
     }
