@@ -186,6 +186,7 @@ export class BottleShipMachine implements WwtMachine {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
         functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
+        demandPoolSkippedBusy: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
         /** Guest EIPs of engine bounds traps (Wasm trap path), at most 64 distinct sites. */
@@ -1345,11 +1346,17 @@ export class BottleShipMachine implements WwtMachine {
                 this.translationStats.reusedDemandModules++;
             }
             if (wasm && foreground && pool?.available) {
-                const snapshot = code.slice();
-                const foregroundSlot = this.lookup(address);
-                this.translationStats.demandPoolSubmitted++;
-                pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
-                    result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
+                if (limitRegions && !this.warmPackage && !this.warmRecorder && !pool.hasIdleWorker) {
+                    // Once the graphics frame is over budget, do not copy code
+                    // for another speculative job that cannot start yet.
+                    this.translationStats.demandPoolSkippedBusy++;
+                } else {
+                    const snapshot = code.slice();
+                    const foregroundSlot = this.lookup(address);
+                    this.translationStats.demandPoolSubmitted++;
+                    pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
+                        result => this.installBackgroundDemand(address, snapshot, result, foregroundSlot || undefined));
+                }
             }
             break;
         }

@@ -124,10 +124,12 @@ test.each([
             if (args[0] === CODE) foreground.push([bytes.length, args[4]]);
             return translate(bytes, ...args);
         };
+        const skipped = machine.translationStats.demandPoolSkippedBusy;
         expect(call(CODE)).toBe(42);
         expect(foreground).toEqual(bounded ? [[1024, 0]] : [[4096, 1]]);
         expect(machine.translationStats.bundledCallRegions).toBe(bounded ? 0 : 1);
-        expect(submitted).toEqual(bounded && pool !== "unavailable" ? [CODE] : []);
+        expect(submitted).toEqual(bounded && pool === "idle" ? [CODE] : []);
+        expect(machine.translationStats.demandPoolSkippedBusy - skipped).toBe(bounded && pool === "busy" ? 1 : 0);
     } finally {
         machine.dispose();
     }
