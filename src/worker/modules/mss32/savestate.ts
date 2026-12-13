@@ -149,7 +149,7 @@ export const MSS_SCHEMA = {
     context: MSS_CONTEXT_FIELDS, sample: MSS_SAMPLE_FIELDS, stream: MSS_STREAM_FIELDS, source: MSS_STREAM_SOURCE_FIELDS,
     timer: MSS_TIMER_FIELDS, sequence: MSS_SEQUENCE_FIELDS, redbook: MSS_REDBOOK_FIELDS, waveOut: MSS_WAVEOUT_FIELDS,
     state: stateKeys<MssState>({
-        scalars: true, startupAgeMs: true, heartbeat: true, preferences: true, provider3DNamePtrs: true, listener3D: true,
+        sampleUserDataOffset: true, scalars: true, startupAgeMs: true, heartbeat: true, preferences: true, provider3DNamePtrs: true, listener3D: true,
         samples: true, quickAudio: true, streams: true, timers: true, sequences: true, redbook: true, waveOuts: true, ribProviders: true,
         memAllocatedByMss: true, wavFormatByDataPtr: true, fileCallbacks: true, memCallbacks: true, streamUserData: true,
         streamCallbacks: true, sequenceUserData: true, sequenceCallbacks: true,
