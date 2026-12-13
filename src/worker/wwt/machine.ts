@@ -23,6 +23,7 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const STAGED_DEMAND_WINDOW = 512;
 const FOREGROUND_DEMAND_WINDOW = 1024;
+const FOREGROUND_SPLIT_WINDOW = 256;
 const FRAME_DEMAND_BUDGET_MS = 25;
 const GRAPHICS_PRESENT_MAX_AGE_MS = 1000;
 const RETURN_SCAN_WORDS = 64;
@@ -1194,7 +1195,7 @@ export class BottleShipMachine implements WwtMachine {
         let wasm: Uint8Array<ArrayBuffer> | undefined;
         const pool = this.demandCompiler;
         const split = pool?.available && !this.guestMmio &&
-            !this.physx?.stats.active && end - address > FOREGROUND_DEMAND_WINDOW;
+            !this.physx?.stats.active && end - address > FOREGROUND_SPLIT_WINDOW;
         let foreground = split;
         let tryWarm = true;
         let deferredBundle: { end: number; known: number[]; calls: number[] } | undefined;
@@ -1202,8 +1203,8 @@ export class BottleShipMachine implements WwtMachine {
         let built: number;
         for (;;) {
             const code = this.guestBytes.subarray(address, end);
-            const foregroundEnd = foreground ? address + FOREGROUND_DEMAND_WINDOW : end;
-            const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
+            const foregroundEnd = foreground ? address + FOREGROUND_SPLIT_WINDOW : end;
+            const input = foreground ? code.subarray(0, FOREGROUND_SPLIT_WINDOW) : code;
             const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
             let cachedEnd = end;
             let cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt, portableFlags) : undefined;
