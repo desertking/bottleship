@@ -45,6 +45,7 @@ export const PARTICIPANT_IDS = [
     'tapi32',
     'wtsapi32',
     'netapi32',
+    'opengl32-attrib',
     'dsound',
     'mss32',
     'dinput',

@@ -1,3 +1,4 @@
+import { GL_ATTRIB_SCHEMA, captureAttribStacks, restoreAttribStacks, type GLAttribStacks } from "./attrib-stack";
 import { registerFastPathGLFunctions } from "./fast-draw";
 import { IModule } from "../../core/module";
 import { Process } from "../../core/process";
@@ -73,7 +74,18 @@ export class OpenGL32 implements IModule {
     private restoreDebt = createRestoreDebt();
 
     registerSavestate(): () => void {
-        return savestateParticipants.add({
+        const removeAttribs = savestateParticipants.add({
+            id: 'opengl32-attrib', version: 1, order: 60, schema: GL_ATTRIB_SCHEMA as unknown as SaveValue,
+            capture: () => {
+                if (!this.context) throw new Error("opengl32: the module is not initialized");
+                return captureAttribStacks(this.context) as unknown as SaveValue;
+            },
+            restore: (saved) => {
+                if (!this.context) throw new Error("opengl32: the module is not initialized");
+                restoreAttribStacks(this.context, saved as unknown as GLAttribStacks);
+            },
+        });
+        const removeContext = savestateParticipants.add({
             id: 'opengl32', version: 5, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: { 4: { schemaHash: 'ca0bccc7148e42a1', migrate: migrateOpenGLTexGen } },
             prepare: () => prepareOpenGL(this.context),
@@ -88,6 +100,7 @@ export class OpenGL32 implements IModule {
                 glu?.dropCachedStrings?.();
             },
         });
+        return () => { removeContext(); removeAttribs(); };
     }
 
     initialize(process: Process): void {

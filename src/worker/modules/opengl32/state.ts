@@ -3,6 +3,7 @@
  * Each function follows (ctx, mem, args) => number pattern (ThunkImplementation).
  */
 
+import { popAttrib, popClientAttrib, pushAttrib, pushClientAttrib } from "./attrib-stack";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
@@ -860,10 +861,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         },
 
         // Attrib stack (stubs)
-        glPushAttrib: () => stubWarn("glPushAttrib"),
-        glPopAttrib: () => stubWarn("glPopAttrib"),
-        glPushClientAttrib: () => stubWarn("glPushClientAttrib"),
-        glPopClientAttrib: () => stubWarn("glPopClientAttrib"),
+        glPushAttrib: (_c, _m, args) => { if (outsidePrimitive()) pushAttrib(ctx, args[0] >>> 0); return 0; },
+        glPopAttrib: () => { if (outsidePrimitive()) popAttrib(ctx); return 0; },
+        glPushClientAttrib: (_c, _m, args) => { pushClientAttrib(ctx, args[0] >>> 0); return 0; },
+        glPopClientAttrib: () => { popClientAttrib(ctx); return 0; },
 
         // Clip planes are captured in eye coordinates at definition time.
         glClipPlane: (_c, _m, args) => {

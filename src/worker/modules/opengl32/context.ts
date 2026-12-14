@@ -1,3 +1,4 @@
+import { clearAttribStacks } from "./attrib-stack";
 import type { ListMeshDraw } from "./list-mesh";
 /**
  * OpenGL 1.3 context state machine.
@@ -1131,4 +1132,5 @@ export function resetOpenGLContext(ctx: OpenGLContext): void {
     ctx.backend = backend;
     ctx.presenter = presenter;
     ctx.executor = null;
+    clearAttribStacks(ctx);
 }
