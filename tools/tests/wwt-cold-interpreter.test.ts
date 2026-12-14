@@ -486,3 +486,75 @@ test("the cold interpreter matches translated SSE code", async () => {
         }
     }
 }, 120000);
+
+test("a reused cold entry is compiled in the pool and interpreted until the pool result arrives", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
+    await machine.init();
+    machine.enableColdInterpreter();
+    const jobs: [{ address: number; code: Uint8Array; known: number[]; opt?: number }, (result: { module?: WebAssembly.Module; translateMs?: number; compileMs?: number }) => void][] = [];
+    (machine as unknown as { demandCompiler: unknown }).demandCompiler = {
+        available: true, queued: 0, hasIdleWorker: true,
+        submit: (job: (typeof jobs)[number][0], complete: (typeof jobs)[number][1]) => { jobs.push([job, complete]); },
+        dispose: () => undefined,
+    };
+    try {
+        const cpu = machine.newCpu();
+        const words = new Uint32Array(machine.memory.buffer);
+        const bytes = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(machine.memory.buffer);
+        const A = machine.abi.cpu;
+        view.setUint16(cpu + A.FPU_CW, 0x27f, true);
+        const call = (pc: number, ecx: number) => {
+            words[((cpu + A.GPR) >>> 2) + 1] = ecx;
+            words[((cpu + A.GPR) >>> 2) + 4] = STACK;
+            view.setUint32(STACK, machine.stopAddress, true);
+            words[(cpu + A.PREEMPT_AT) >>> 2] = 0x70000000;
+            expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+            return words[(cpu + A.GPR) >>> 2];
+        };
+        const warmup = CODE + 0x3000;
+        bytes.set([0xb8, 7, 0, 0, 0, 0xc3], warmup);
+        expect(call(warmup, 0)).toBe(7);
+        const stats = machine.translationStats;
+        const entry = CODE + 0x100;
+        bytes.set([0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0xc3], entry);
+        const compiled = stats.compiled;
+        expect(call(entry, 3)).toBe(6);
+        expect(jobs.length).toBe(0);
+        expect(call(entry, 4)).toBe(10);
+        expect(jobs.length).toBe(1);
+        expect(stats.interpPoolSubmitted).toBe(1);
+        for (let i = 0; i < 5; i++) expect(call(entry, 2)).toBe(3);
+        expect(stats.compiled).toBe(compiled);
+        expect(stats.interpPoolRuns).toBe(5);
+        expect(machine.lookup(entry)).toBe(0);
+        const [job, complete] = jobs[0];
+        const wasm = compiler.translate(job.code, job.address, job.known, GUEST_LIMIT, false, job.opt ?? 1);
+        complete({ module: new WebAssembly.Module(wasm), translateMs: 0, compileMs: 0 });
+        expect(stats.interpPoolInstalled).toBe(1);
+        expect(machine.lookup(entry)).toBeGreaterThan(1);
+        const runs = stats.interpRuns;
+        expect(call(entry, 5)).toBe(15);
+        expect(stats.interpRuns).toBe(runs);
+        const heavy = CODE + 0x400;
+        bytes.set([0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0xc3], heavy);
+        expect(call(heavy, 20)).toBe(210);
+        expect(call(heavy, 20)).toBe(210);
+        expect(jobs.length).toBe(2);
+        const before = stats.compiled;
+        for (let i = 0; i < 2000 && stats.compiled === before; i++) expect(call(heavy, 20)).toBe(210);
+        expect(stats.compiled).toBe(before + 1);
+        expect(stats.interpCostCapped).toBe(0);
+        expect(stats.interpPoolRuns).toBeLessThan(5 + 64);
+        const straight = CODE + 0x800;
+        bytes.set([0x31, 0xc0, ...new Array(1500).fill(0x40), 0xc3], straight);
+        const capped = stats.compiled;
+        for (let i = 0; i < 64 && stats.compiled === capped; i++) expect(call(straight, 0)).toBe(1500);
+        expect(stats.compiled).toBe(capped + 1);
+        expect(stats.interpCostCapped).toBe(1);
+    } finally {
+        machine.dispose();
+    }
+});

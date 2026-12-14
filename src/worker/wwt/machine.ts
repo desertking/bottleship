@@ -28,6 +28,9 @@ const FRAME_DEMAND_BUDGET_MS = 25;
 const INTERP_ENTRY_VISITS = 2;
 const INTERP_BUDGET = 2000;
 const INTERP_MEMORY = 1 << 18;
+const INTERP_POOL_VISITS = 64;
+const INTERP_ENTRY_INSTRUCTIONS = 20000;
+const INTERP_POOL_QUEUE = 8;
 const GRAPHICS_PRESENT_MAX_AGE_MS = 1000;
 const RETURN_SCAN_WORDS = 64;
 const MAX_RETURN_PREFETCH = 2;
@@ -186,6 +189,8 @@ export class BottleShipMachine implements WwtMachine {
     private readonly interpVisits = new Map<number, number>();
     private readonly interpRefused = new Set<number>();
     private readonly interpMidExitEips = new Set<number>();
+    private readonly interpPending = new Set<number>();
+    private readonly interpCost = new Map<number, number>();
     private readonly interpOps = new Map<number | string, number>();
     private readonly poolOpt =
         (globalThis as { __wwtDemandPoolOpt0?: boolean }).__wwtDemandPoolOpt0 === true ? undefined : 1;
@@ -201,7 +206,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, interpPoolSubmitted: 0, interpPoolInstalled: 0, interpPoolRuns: 0, interpCostCapped: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -1196,8 +1201,15 @@ export class BottleShipMachine implements WwtMachine {
         const A = this.abi.cpu;
         if (this.words[(cpu + A.EFLAGS_SYS) >>> 2] & 0x100) return false;
         const visits = this.interpVisits.get(address) ?? 0;
-        if (visits >= INTERP_ENTRY_VISITS) return false;
+        const pending = this.interpPending.has(address);
+        if (visits >= (pending ? INTERP_POOL_VISITS : INTERP_ENTRY_VISITS)) return false;
+        const cost = this.interpCost.get(address) ?? 0;
+        if (pending && cost >= INTERP_ENTRY_INSTRUCTIONS) {
+            this.translationStats.interpCostCapped++;
+            return false;
+        }
         if (this.interpVisits.size >= INTERP_MEMORY) this.interpVisits.clear();
+        if (this.interpCost.size >= INTERP_MEMORY) this.interpCost.clear();
         if (this.interpRefused.size >= INTERP_MEMORY) this.interpRefused.clear();
         this.interpVisits.set(address, visits + 1);
         const interpreter = this.interpreter ??= new WwtInterpreter({
@@ -1242,10 +1254,36 @@ export class BottleShipMachine implements WwtMachine {
             this.interpMidExitEips.add(result.eip);
         }
         stats.interpRuns++;
+        if (pending) stats.interpPoolRuns++;
+        this.interpCost.set(address, cost + result.executed);
         stats.interpInstructions += result.executed;
         if (result.stop === InterpStop.Unsupported) this.interpRefused.add(result.eip);
         else if (result.stop === InterpStop.Hot) this.interpVisits.set(result.eip, INTERP_ENTRY_VISITS);
         return true;
+    }
+
+    private submitColdDemand(address: number, end: number): void {
+        const pool = this.demandCompiler;
+        if (!pool?.available || pool.queued >= INTERP_POOL_QUEUE || this.interpPending.has(address) ||
+            this.guestMmio || this.physx?.stats.active || this.lookup(address)) return;
+        const known: number[] = [];
+        for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
+            const entries = this.entriesByPage.get(page);
+            if (entries && this.l1At(page) !== this.zeroL2) for (const pc of entries) {
+                if (pc > address && pc < end) known.push(pc);
+            }
+        }
+        const snapshot = this.guestBytes.slice(address, end);
+        const stats = this.translationStats;
+        this.interpPending.add(address);
+        stats.interpPoolSubmitted++;
+        pool.submit({ address, code: snapshot, known, guestLimit: this.guestLimit, opt: this.poolOpt ?? this.regionOpt },
+            result => {
+                this.interpPending.delete(address);
+                const before = this.lookup(address);
+                this.installBackgroundDemand(address, snapshot, result);
+                if (!before && this.lookup(address)) stats.interpPoolInstalled++;
+            });
     }
 
     private translateAt(cpu: number, address: number): number {
@@ -1284,7 +1322,10 @@ export class BottleShipMachine implements WwtMachine {
         }
         const preparedSlot = this.installPreparedDemand(address, end);
         if (preparedSlot) return preparedSlot;
-        if (this.interpretColdCode && this.interpretAt(cpu, address)) return 1;
+        if (this.interpretColdCode && this.interpretAt(cpu, address)) {
+            if ((this.interpVisits.get(address) ?? 0) >= INTERP_ENTRY_VISITS) this.submitColdDemand(address, end);
+            return 1;
+        }
         if (this.interpMidExitEips.delete(address)) this.translationStats.interpMidExitCompiles++;
         // Cold misses after a staged handoff run synchronously on the game worker.
         // Keep prepared regions intact and bound the input for unprepared code.
