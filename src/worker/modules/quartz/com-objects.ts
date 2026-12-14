@@ -144,7 +144,7 @@ export class FilterGraphObject extends BaseComObject {
             tag: "quartz-filter-graph-v1",
             matches: (value): value is FilterGraphObject => value instanceof FilterGraphObject,
             capture: (graph, _ref, blob): FilterGraphState => {
-                if (graph.playbackTimer || graph.completionResolvers.length || (graph.audioHostActive && !graph.midiSource) ||
+                if (graph.playbackTimer || graph.completionResolvers.length ||
                     (graph.engineHandle && graph.state !== FilterState.COMPLETED)) {
                     throw new CaptureRefusal("quartz: a media session or completion wait is active");
                 }
@@ -370,6 +370,11 @@ export class FilterGraphObject extends BaseComObject {
         this.audioBytes = wave.bytes;
         this.audioSampleRate = wave.sampleRate;
         if (this.state === FilterState.RUNNING) this.startAudioPlayback();
+    }
+
+    async resumeAfterRestore(): Promise<void> {
+        if (this.midiSource) return this.restoreMidiAudio();
+        if (this.audioBytes && this.state === FilterState.RUNNING) this.startAudioPlayback();
     }
 
     prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {

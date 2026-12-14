@@ -113,9 +113,7 @@ export class Quartz implements IModule {
             capture: () => null,
             restore: async () => {
                 const pending: Array<Promise<void>> = [];
-                this.forEachFilterGraph(graph => {
-                    if (graph.midiSource) pending.push(graph.restoreMidiAudio());
-                });
+                this.forEachFilterGraph(graph => pending.push(graph.resumeAfterRestore()));
                 await Promise.all(pending);
             },
         });
