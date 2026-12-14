@@ -22,7 +22,7 @@ import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType,
     CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1, CI_CULL_FACE, CI_FRONT_FACE,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
-    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK,
+    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_COPY_TEX_ID,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
@@ -159,6 +159,10 @@ export function registerGlCommands(svc: HarnessService): void {
             }
             if (type === GLDrawCommandType.CLEAR) {
                 commands.push({ k, cmd: "CLEAR", mask: "0x" + (I[i + CI_CLEAR_MASK] >>> 0).toString(16), color: [F[f], F[f + 1], F[f + 2], F[f + 3]].map(round) });
+                continue;
+            }
+            if (type === GLDrawCommandType.COPY_TEX_IMAGE) {
+                commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID] });
                 continue;
             }
             const off = I[i + CI_VERT_OFFSET];

@@ -28,6 +28,7 @@ export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend)
 
 export class OpenGLRemoteExecutor {
     readonly supportsDeferredVboGeometry = true;
+    readonly supportsGpuCopyTexImage = true;
     private deferredInFlight = 0;
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
@@ -142,7 +143,7 @@ export class OpenGLRemoteExecutor {
                 old.width === tex.width && old.height === tex.height && old.internalFormat === tex.internalFormat &&
                 old.wrapS === tex.wrapS && old.wrapT === tex.wrapT &&
                 old.minFilter === tex.minFilter && old.magFilter === tex.magFilter) continue;
-            this.textures.set(id, { ...tex });
+            this.textures.set(id, { ...tex, dirty: false });
             const data = tex.data?.slice() ?? null;
             if (data) transfer.push(data.buffer);
             const cubeImages = tex.cubeImages && Object.fromEntries(Object.entries(tex.cubeImages).map(([key, image]) => {
@@ -150,6 +151,7 @@ export class OpenGLRemoteExecutor {
                 return [key, { ...image, data: copy }];
             }));
             changed.push({ ...tex, data, cubeImages });
+            tex.dirty = false;
         }
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;
