@@ -31,6 +31,8 @@ const INTERP_MEMORY = 1 << 18;
 const INTERP_POOL_VISITS = 64;
 const INTERP_ENTRY_INSTRUCTIONS = 20000;
 const INTERP_POOL_QUEUE = 8;
+const INTERP_WINDOW_MS = 33;
+const INTERP_WINDOW_BUDGET_MS = 8;
 const GRAPHICS_PRESENT_MAX_AGE_MS = 1000;
 const RETURN_SCAN_WORDS = 64;
 const MAX_RETURN_PREFETCH = 2;
@@ -191,6 +193,8 @@ export class BottleShipMachine implements WwtMachine {
     private readonly interpMidExitEips = new Set<number>();
     private readonly interpPending = new Set<number>();
     private readonly interpCost = new Map<number, number>();
+    private interpWindowStart = 0;
+    private interpWindowMs = 0;
     private readonly interpOps = new Map<number | string, number>();
     private readonly poolOpt =
         (globalThis as { __wwtDemandPoolOpt0?: boolean }).__wwtDemandPoolOpt0 === true ? undefined : 1;
@@ -206,7 +210,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, interpPoolSubmitted: 0, interpPoolInstalled: 0, interpPoolRuns: 0, interpCostCapped: 0, interpMaxMs: 0, interpMaxAt: 0, interpMaxStop: 0, interpMaxExecuted: 0, interpMaxCalls: 0, interpSlowRuns: 0, interpSlowMs: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, interpPoolSubmitted: 0, interpPoolInstalled: 0, interpPoolRuns: 0, interpCostCapped: 0, interpMaxMs: 0, interpMaxAt: 0, interpMaxStop: 0, interpMaxExecuted: 0, interpMaxCalls: 0, interpSlowRuns: 0, interpSlowMs: 0, interpWindowCapped: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -1200,6 +1204,14 @@ export class BottleShipMachine implements WwtMachine {
             this.physx?.stats.active || this.opcodeAabb?.stats.active || this.interpRefused.has(address)) return false;
         const A = this.abi.cpu;
         if (this.words[(cpu + A.EFLAGS_SYS) >>> 2] & 0x100) return false;
+        const now = performance.now();
+        if (now - this.interpWindowStart >= INTERP_WINDOW_MS) {
+            this.interpWindowStart = now;
+            this.interpWindowMs = 0;
+        } else if (this.interpWindowMs >= INTERP_WINDOW_BUDGET_MS) {
+            this.translationStats.interpWindowCapped++;
+            return false;
+        }
         const visits = this.interpVisits.get(address) ?? 0;
         const pending = this.interpPending.has(address);
         if (visits >= (pending ? INTERP_POOL_VISITS : INTERP_ENTRY_VISITS)) return false;
@@ -1234,6 +1246,7 @@ export class BottleShipMachine implements WwtMachine {
         const stats = this.translationStats;
         const spent = performance.now() - started;
         stats.interpMs += spent;
+        this.interpWindowMs += spent;
         if (spent > 5) { stats.interpSlowRuns++; stats.interpSlowMs += spent; }
         if (spent > stats.interpMaxMs) {
             stats.interpMaxMs = spent; stats.interpMaxAt = address; stats.interpMaxStop = result.stop;
