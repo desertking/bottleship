@@ -85,6 +85,44 @@ export interface InterpResult {
     stop: InterpStop;
 }
 
+const SCRATCH = new DataView(new ArrayBuffer(8));
+
+function nan32(b: number): boolean {
+    return (b & 0x7fffffff) > 0x7f800000;
+}
+
+function nan64(lo: number, hi: number): boolean {
+    const h = hi & 0x7fffffff;
+    return h > 0x7ff00000 || (h === 0x7ff00000 && lo !== 0);
+}
+
+function f32(b: number): number {
+    SCRATCH.setUint32(0, b, true);
+    return SCRATCH.getFloat32(0, true);
+}
+
+function b32(x: number): number {
+    SCRATCH.setFloat32(0, x, true);
+    return SCRATCH.getUint32(0, true);
+}
+
+function f64(lo: number, hi: number): number {
+    SCRATCH.setUint32(0, lo, true);
+    SCRATCH.setUint32(4, hi, true);
+    return SCRATCH.getFloat64(0, true);
+}
+
+function truncInt(x: number): number {
+    if (x !== x) return 0x80000000;
+    const v = Math.trunc(x);
+    return v < -2147483648 || v > 2147483647 ? 0x80000000 : v >>> 0;
+}
+
+const SSE_OPS = new Uint8Array(256);
+for (const op of [0x18, 0x2b, 0xae, 0xe7, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x28, 0x29, 0x2a, 0x2c, 0x2d, 0x2e, 0x2f,
+    0x51, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x6e, 0x6f, 0x7e, 0x7f,
+    0xc2, 0xc6, 0xd6, 0xdb, 0xdf, 0xeb, 0xef]) SSE_OPS[op] = 1;
+
 const LOOP_LIMIT = 24;
 
 export class WwtInterpreter {
@@ -700,7 +738,7 @@ export class WwtInterpreter {
             case 0xfd: this.fl |= DF; this.eip = this.next; return true;
             case 0xf6: case 0xf7: return this.group3(op & 1 ? w : 0);
             case 0xfe: case 0xff: return this.group45(op, op & 1 ? w : 0);
-            case 0x0f: return this.twoByte(w);
+            case 0x0f: return this.twoByte(w, rep);
             case 0x9b: this.eip = this.next; return true;
             case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
                 return w === 3 && this.x87(op);
@@ -1075,9 +1113,10 @@ export class WwtInterpreter {
         this.eip = this.next; return true;
     }
 
-    private twoByte(w: number): boolean {
+    private twoByte(w: number, rep: number): boolean {
         const W = this.host.words;
         const op = this.fetch8();
+        if (SSE_OPS[op]) return this.sse(op, rep === 0xf3 ? 2 : rep === 0xf2 ? 3 : this.prefix & 0x100 ? 1 : 0, rep !== 0 && (this.prefix & 0x100) !== 0);
         if (op >= 0x80 && op <= 0x8f) {
             if (w !== 3) return false;
             const d = this.fetch32();
@@ -1125,6 +1164,344 @@ export class WwtInterpreter {
                 const bit = this.reg(this.regField, 3) & 31;
                 this.fl = (this.fl & ~CF) | ((this.reg(this.eaReg, 3) >>> bit) & 1 ? CF : 0);
                 this.eip = this.next; return true;
+            }
+            default: return false;
+        }
+    }
+
+    private readonly src = new Uint32Array(4);
+    private readonly dst = new Uint32Array(4);
+    private rlo = 0;
+    private rhi = 0;
+
+    private xmm(i: number): number {
+        return (((this.regs << 2) - this.host.cpuLayout.GPR + this.host.cpuLayout.XMM) >>> 2) + i * 4;
+    }
+
+    private roundingNearest(): boolean {
+        const A = this.host.cpuLayout;
+        return ((this.host.words[((this.regs << 2) - A.GPR + A.MXCSR) >>> 2] >>> 13) & 3) === 0;
+    }
+
+    private readSource(size: number, aligned: boolean): boolean {
+        const W = this.host.words, s = this.src;
+        if (this.eaReg >= 0) {
+            const x = this.xmm(this.eaReg);
+            s[0] = W[x]; s[1] = W[x + 1]; s[2] = W[x + 2]; s[3] = W[x + 3];
+            return true;
+        }
+        if (aligned && (this.ea & 15)) return false;
+        if (!this.readable(this.ea, size)) return false;
+        const v = this.host.view;
+        for (let i = 0; i < 4; i++) s[i] = i * 4 < size ? v.getUint32(this.ea + i * 4, true) : 0;
+        return true;
+    }
+
+    private storeWords(words: number, aligned: boolean, from: Uint32Array, offset = 0): boolean {
+        if (aligned && (this.ea & 15)) return false;
+        const size = words * 4;
+        if (!this.writable(this.ea, size)) return false;
+        const v = this.host.view;
+        for (let i = 0; i < words; i += 2) {
+            if (i + 1 < words) {
+                this.log(this.ea + i * 4, 8);
+                v.setUint32(this.ea + i * 4, from[offset + i], true);
+                v.setUint32(this.ea + i * 4 + 4, from[offset + i + 1], true);
+            } else {
+                this.log(this.ea + i * 4, 4);
+                v.setUint32(this.ea + i * 4, from[offset + i], true);
+            }
+        }
+        return true;
+    }
+
+    private arith32(op: number, a: number, b: number): number {
+        if (op === 0x5d || op === 0x5f) {
+            if (nan32(a) || nan32(b)) return b;
+            const x = f32(a), y = f32(b);
+            return (op === 0x5d ? x < y : x > y) ? a : b;
+        }
+        if (op === 0x51) {
+            if (nan32(b)) return (b | 0x400000) >>> 0;
+            const y = f32(b);
+            return y < 0 ? 0xffc00000 : b32(Math.sqrt(y));
+        }
+        if (nan32(a)) return (a | 0x400000) >>> 0;
+        if (nan32(b)) return (b | 0x400000) >>> 0;
+        const x = f32(a), y = f32(b);
+        const r = Math.fround(op === 0x58 ? x + y : op === 0x59 ? x * y : op === 0x5c ? x - y : x / y);
+        return r !== r ? 0xffc00000 : b32(r);
+    }
+
+    private arith64(op: number, alo: number, ahi: number, blo: number, bhi: number): void {
+        if (op === 0x5d || op === 0x5f) {
+            if (nan64(alo, ahi) || nan64(blo, bhi)) { this.rlo = blo; this.rhi = bhi; return; }
+            const x = f64(alo, ahi), y = f64(blo, bhi);
+            if (op === 0x5d ? x < y : x > y) { this.rlo = alo; this.rhi = ahi; } else { this.rlo = blo; this.rhi = bhi; }
+            return;
+        }
+        if (op === 0x51) {
+            if (nan64(blo, bhi)) { this.rlo = blo; this.rhi = (bhi | 0x80000) >>> 0; return; }
+            const y = f64(blo, bhi);
+            if (y < 0) { this.rlo = 0; this.rhi = 0xfff80000; return; }
+            this.setDouble(Math.sqrt(y));
+            return;
+        }
+        if (nan64(alo, ahi)) { this.rlo = alo; this.rhi = (ahi | 0x80000) >>> 0; return; }
+        if (nan64(blo, bhi)) { this.rlo = blo; this.rhi = (bhi | 0x80000) >>> 0; return; }
+        const x = f64(alo, ahi), y = f64(blo, bhi);
+        const r = op === 0x58 ? x + y : op === 0x59 ? x * y : op === 0x5c ? x - y : x / y;
+        if (r !== r) { this.rlo = 0; this.rhi = 0xfff80000; return; }
+        this.setDouble(r);
+    }
+
+    private setDouble(x: number): void {
+        SCRATCH.setFloat64(0, x, true);
+        this.rlo = SCRATCH.getUint32(0, true);
+        this.rhi = SCRATCH.getUint32(4, true);
+    }
+
+    private toSingle(lo: number, hi: number): number {
+        if (nan64(lo, hi)) return ((hi & 0x80000000) | 0x7fc00000 | ((hi & 0xfffff) << 3) | (lo >>> 29)) >>> 0;
+        return b32(f64(lo, hi));
+    }
+
+    private toDouble(a: number): void {
+        if (nan32(a)) {
+            this.rhi = ((a & 0x80000000) | 0x7ff80000 | ((a & 0x7fffff) >>> 3)) >>> 0;
+            this.rlo = ((a & 7) << 29) >>> 0;
+            return;
+        }
+        this.setDouble(f32(a));
+    }
+
+    private compare(pred: number, x: number, y: number, unordered: boolean): boolean {
+        switch (pred & 7) {
+            case 0: return x === y;
+            case 1: return x < y;
+            case 2: return x <= y;
+            case 3: return unordered;
+            case 4: return !(x === y);
+            case 5: return !(x < y);
+            case 6: return !(x <= y);
+            default: return !unordered;
+        }
+    }
+
+    private sse(op: number, p: number, conflict: boolean): boolean {
+        if (conflict || !this.decodeModrm()) return false;
+        const W = this.host.words, s = this.src, d = this.dst;
+        const r = this.xmm(this.regField);
+        const mem = this.eaReg < 0;
+        const ok = () => { this.eip = this.next; return true; };
+        switch (op) {
+            case 0x10: case 0x11: case 0x28: case 0x29: {
+                const aligned = op >= 0x28;
+                if (aligned && p >= 2) return false;
+                const width = p === 2 ? 1 : p === 3 ? 2 : 4;
+                if (op & 1) {
+                    for (let i = 0; i < 4; i++) d[i] = W[r + i];
+                    if (mem) return this.storeWords(width, aligned, d) && ok();
+                    const x = this.xmm(this.eaReg);
+                    for (let i = 0; i < width; i++) W[x + i] = d[i];
+                    return ok();
+                }
+                if (!this.readSource(width * 4, aligned)) return false;
+                if (mem || width === 4) for (let i = 0; i < 4; i++) W[r + i] = s[i];
+                else for (let i = 0; i < width; i++) W[r + i] = s[i];
+                return ok();
+            }
+            case 0x12: case 0x13: case 0x16: case 0x17: {
+                if (p >= 2) return false;
+                const high = op >= 0x16;
+                if (op & 1) {
+                    if (!mem) return false;
+                    return this.storeWords(2, false, W as unknown as Uint32Array, r + (high ? 2 : 0)) && ok();
+                }
+                if (!mem) {
+                    if (p) return false;
+                    const x = this.xmm(this.eaReg);
+                    if (high) { W[r + 2] = W[x]; W[r + 3] = W[x + 1]; }
+                    else { W[r] = W[x + 2]; W[r + 1] = W[x + 3]; }
+                    return ok();
+                }
+                if (!this.readSource(8, false)) return false;
+                const at = high ? 2 : 0;
+                W[r + at] = s[0]; W[r + at + 1] = s[1];
+                return ok();
+            }
+            case 0x14: case 0x15: {
+                if (p >= 2 || !this.readSource(16, true)) return false;
+                for (let i = 0; i < 4; i++) d[i] = W[r + i];
+                if (p === 1) {
+                    const at = op === 0x15 ? 2 : 0;
+                    W[r] = d[at]; W[r + 1] = d[at + 1]; W[r + 2] = s[at]; W[r + 3] = s[at + 1];
+                } else {
+                    const at = op === 0x15 ? 2 : 0;
+                    W[r] = d[at]; W[r + 1] = s[at]; W[r + 2] = d[at + 1]; W[r + 3] = s[at + 1];
+                }
+                return ok();
+            }
+            case 0xc6: {
+                if (p >= 2 || !this.readSource(16, true)) return false;
+                const imm = this.fetch8();
+                for (let i = 0; i < 4; i++) d[i] = W[r + i];
+                if (p === 1) {
+                    const a = (imm & 1) * 2, b = ((imm >>> 1) & 1) * 2;
+                    W[r] = d[a]; W[r + 1] = d[a + 1]; W[r + 2] = s[b]; W[r + 3] = s[b + 1];
+                } else {
+                    W[r] = d[imm & 3]; W[r + 1] = d[(imm >>> 2) & 3]; W[r + 2] = s[(imm >>> 4) & 3]; W[r + 3] = s[(imm >>> 6) & 3];
+                }
+                return ok();
+            }
+            case 0x54: case 0x55: case 0x56: case 0x57: case 0xdb: case 0xdf: case 0xeb: case 0xef: {
+                if (op >= 0xdb ? p !== 1 : p >= 2) return false;
+                if (!this.readSource(16, true)) return false;
+                const kind = op === 0x54 || op === 0xdb ? 0 : op === 0x55 || op === 0xdf ? 1 : op === 0x56 || op === 0xeb ? 2 : 3;
+                for (let i = 0; i < 4; i++) {
+                    const a = W[r + i], b = s[i];
+                    W[r + i] = (kind === 0 ? a & b : kind === 1 ? ~a & b : kind === 2 ? a | b : a ^ b) >>> 0;
+                }
+                return ok();
+            }
+            case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
+                if (op !== 0x5d && op !== 0x5f && !this.roundingNearest()) return false;
+                const scalar = p >= 2, double = p === 1 || p === 3;
+                if (!this.readSource(scalar ? (double ? 8 : 4) : 16, !scalar)) return false;
+                if (double) {
+                    for (let i = 0; i < (scalar ? 2 : 4); i += 2) {
+                        this.arith64(op, W[r + i], W[r + i + 1], s[i], s[i + 1]);
+                        W[r + i] = this.rlo; W[r + i + 1] = this.rhi;
+                    }
+                } else {
+                    for (let i = 0; i < (scalar ? 1 : 4); i++) W[r + i] = this.arith32(op, W[r + i], s[i]);
+                }
+                return ok();
+            }
+            case 0xc2: {
+                const scalar = p >= 2, double = p === 1 || p === 3;
+                if (!this.readSource(scalar ? (double ? 8 : 4) : 16, !scalar)) return false;
+                const pred = this.fetch8();
+                if (pred > 7) return false;
+                if (double) {
+                    for (let i = 0; i < (scalar ? 2 : 4); i += 2) {
+                        const un = nan64(W[r + i], W[r + i + 1]) || nan64(s[i], s[i + 1]);
+                        const m = this.compare(pred, f64(W[r + i], W[r + i + 1]), f64(s[i], s[i + 1]), un) ? 0xffffffff : 0;
+                        W[r + i] = m; W[r + i + 1] = m;
+                    }
+                } else {
+                    for (let i = 0; i < (scalar ? 1 : 4); i++) {
+                        const un = nan32(W[r + i]) || nan32(s[i]);
+                        W[r + i] = this.compare(pred, f32(W[r + i]), f32(s[i]), un) ? 0xffffffff : 0;
+                    }
+                }
+                return ok();
+            }
+            case 0x5a: {
+                if (p === 0) {
+                    if (!this.readSource(8, false)) return false;
+                    const a = s[0], b = s[1];
+                    this.toDouble(a); W[r] = this.rlo; W[r + 1] = this.rhi;
+                    this.toDouble(b); W[r + 2] = this.rlo; W[r + 3] = this.rhi;
+                    return ok();
+                }
+                if (!this.roundingNearest()) return false;
+                if (p === 1) {
+                    if (!this.readSource(16, true)) return false;
+                    W[r] = this.toSingle(s[0], s[1]); W[r + 1] = this.toSingle(s[2], s[3]); W[r + 2] = 0; W[r + 3] = 0;
+                    return ok();
+                }
+                if (p === 2) {
+                    if (!this.readSource(4, false)) return false;
+                    this.toDouble(s[0]); W[r] = this.rlo; W[r + 1] = this.rhi;
+                    return ok();
+                }
+                if (!this.readSource(8, false)) return false;
+                W[r] = this.toSingle(s[0], s[1]);
+                return ok();
+            }
+            case 0x5b: {
+                if (p === 3 || !this.readSource(16, true)) return false;
+                if (p !== 2 && !this.roundingNearest()) return false;
+                for (let i = 0; i < 4; i++) {
+                    if (p === 0) W[r + i] = b32(s[i] | 0);
+                    else if (nan32(s[i])) W[r + i] = 0x80000000;
+                    else W[r + i] = truncInt(p === 2 ? f32(s[i]) : roundEven(f32(s[i])));
+                }
+                return ok();
+            }
+            case 0x2a: {
+                if (p < 2) return false;
+                const v = this.readRm(3); if (v === undefined) return false;
+                if (p === 2) {
+                    if (!this.roundingNearest()) return false;
+                    W[r] = b32(v | 0);
+                } else {
+                    this.setDouble(v | 0); W[r] = this.rlo; W[r + 1] = this.rhi;
+                }
+                return ok();
+            }
+            case 0x2c: case 0x2d: {
+                if (p < 2) return false;
+                if (op === 0x2d && !this.roundingNearest()) return false;
+                if (!this.readSource(p === 3 ? 8 : 4, false)) return false;
+                const x = p === 3 ? (nan64(s[0], s[1]) ? NaN : f64(s[0], s[1])) : (nan32(s[0]) ? NaN : f32(s[0]));
+                W[this.regs + this.regField] = truncInt(op === 0x2c ? x : x === x ? roundEven(x) : x);
+                return ok();
+            }
+            case 0x2e: case 0x2f: {
+                if (p >= 2) return false;
+                if (!this.readSource(p ? 8 : 4, false)) return false;
+                let un: boolean, x: number, y: number;
+                if (p) { un = nan64(W[r], W[r + 1]) || nan64(s[0], s[1]); x = f64(W[r], W[r + 1]); y = f64(s[0], s[1]); }
+                else { un = nan32(W[r]) || nan32(s[0]); x = f32(W[r]); y = f32(s[0]); }
+                const f = un ? ZF | PF | CF : x < y ? CF : x === y ? ZF : 0;
+                this.fl = (this.fl & ~ARITH) | f;
+                return ok();
+            }
+            case 0x6e: {
+                if (p !== 1) return false;
+                const v = this.readRm(3); if (v === undefined) return false;
+                W[r] = v; W[r + 1] = 0; W[r + 2] = 0; W[r + 3] = 0;
+                return ok();
+            }
+            case 0x7e: {
+                if (p === 1) {
+                    if (!this.rmWritable(3)) return false;
+                    this.writeRm(3, W[r]);
+                    return ok();
+                }
+                if (p !== 2 || !this.readSource(8, false)) return false;
+                W[r] = s[0]; W[r + 1] = s[1]; W[r + 2] = 0; W[r + 3] = 0;
+                return ok();
+            }
+            case 0xd6: {
+                if (p !== 1) return false;
+                if (mem) return this.storeWords(2, false, W as unknown as Uint32Array, r) && ok();
+                const x = this.xmm(this.eaReg);
+                W[x] = W[r]; W[x + 1] = W[r + 1]; W[x + 2] = 0; W[x + 3] = 0;
+                return ok();
+            }
+            case 0x6f: case 0x7f: {
+                if (p !== 1 && p !== 2) return false;
+                const aligned = p === 1;
+                if (op === 0x7f) {
+                    for (let i = 0; i < 4; i++) d[i] = W[r + i];
+                    if (mem) return this.storeWords(4, aligned, d) && ok();
+                    const x = this.xmm(this.eaReg);
+                    for (let i = 0; i < 4; i++) W[x + i] = d[i];
+                    return ok();
+                }
+                if (!this.readSource(16, aligned)) return false;
+                for (let i = 0; i < 4; i++) W[r + i] = s[i];
+                return ok();
+            }
+            case 0x18: return this.regField < 4 && mem && ok();
+            case 0xae: return !mem && this.regField >= 5 && p === 0 && ok();
+            case 0x2b: case 0xe7: {
+                if (!mem || (op === 0x2b ? p >= 2 : p !== 1)) return false;
+                for (let i = 0; i < 4; i++) d[i] = W[r + i];
+                return this.storeWords(4, true, d) && ok();
             }
             default: return false;
         }

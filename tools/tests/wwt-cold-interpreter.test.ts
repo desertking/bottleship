@@ -252,12 +252,12 @@ test("a cold miss is interpreted until the entry turns warm, and unsupported cod
         expect(call(x87, 0)).toBe(5);
         expect(stats.interpRuns).toBe(runs + 3);
         const sse = CODE + 0x2800;
-        bytes.set([0xb8, 9, 0, 0, 0, 0x0f, 0x57, 0xc0, 0xc3], sse);
+        bytes.set([0xb8, 9, 0, 0, 0, 0x0f, 0xef, 0xc0, 0xc3], sse);
         expect(call(sse, 0)).toBe(9);
         expect(stats.interpUnsupported).toBe(2);
         const undo = CODE + 0x2c00;
         view.setUint32(DATA, 41, true);
-        bytes.set([0xff, 0x05, ...le32(DATA), 0x6a, 0x07, 0x58, 0x0f, 0x57, 0xc0, 0xa1, ...le32(DATA), 0xc3], undo);
+        bytes.set([0xff, 0x05, ...le32(DATA), 0x6a, 0x07, 0x58, 0x0f, 0xef, 0xc0, 0xa1, ...le32(DATA), 0xc3], undo);
         expect(call(undo, 0)).toBe(42);
         expect(stats.interpUnsupported).toBe(3);
         expect(call(warmup, 0)).toBe(7);
@@ -373,6 +373,112 @@ test("the cold interpreter matches translated x87 code", async () => {
             }
             if (failures.length) console.log(failures.slice(0, 30).join("\n"));
             console.log(`${provider}: checked ${checked}, skipped ${skipped}`);
+            expect(failures).toEqual([]);
+            expect(checked).toBeGreaterThan(list.length * 3);
+        } finally {
+            machine.dispose();
+        }
+    }
+}, 120000);
+
+test("the cold interpreter matches translated SSE code", async () => {
+    for (const provider of ["wwt_abi11.wasm", "wwt_abi11_function_regions.wasm"]) {
+        const file = Bun.file(new URL(`../../public/wwt-provider/${provider}`, import.meta.url));
+        const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+        const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
+        await machine.init();
+        try {
+            const cpu = machine.newCpu();
+            const words = new Uint32Array(machine.memory.buffer);
+            const bytes = new Uint8Array(machine.memory.buffer);
+            const view = new DataView(machine.memory.buffer);
+            const A = machine.abi.cpu;
+            const internals = machine as unknown as { storeMap: number };
+            bytes.fill(1, internals.storeMap + (CODE >>> 12), internals.storeMap + (GUEST_LIMIT >>> 12));
+            const interpreter = new WwtInterpreter({
+                words, bytes, view, guestLimit: GUEST_LIMIT - 16, nullLimit: machine.abi.null_limit,
+                storeMap: internals.storeMap, stopAddress: machine.stopAddress, yieldAddress: machine.yieldAddress,
+                cpuLayout: A, cpuSize: A.SIZE, lookup: () => 0, boundary: () => false,
+            });
+            const random = rng(0x55e5e1);
+            const f32bits = (x: number) => { const d = new DataView(new ArrayBuffer(4)); d.setFloat32(0, x, true); return d.getUint32(0, true); };
+            const singles = [0, 0x80000000, f32bits(1), f32bits(-1), f32bits(0.1), f32bits(3.5), f32bits(-2.5), f32bits(1e30), f32bits(1e-30),
+                0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000, 0x7f812345, 0x7fd00001, 0x00000001, 0x807fffff, f32bits(16777217), f32bits(2147483648), f32bits(-2147483904), f32bits(1.5), f32bits(2.5)];
+            const pick = () => random() & 3 ? singles[random() % singles.length] : random();
+            const modrm = (reg: number) => {
+                const k = random() % 3;
+                if (k === 0) return [0xc0 | (reg << 3) | (random() & 7)];
+                if (k === 1) return [0x43 | (reg << 3), (random() % 4) * 16];
+                return [0x43 | (reg << 3), (random() % 8) * 4];
+            };
+            const list: number[][] = [];
+            const add = (prefix: number[], op: number, extra: number[] = []) => {
+                for (let i = 0; i < 5; i++) list.push([...prefix, 0x0f, op, ...modrm(random() & 7), ...extra.map(e => e < 0 ? random() & 0xff : e)]);
+            };
+            for (const pfx of [[], [0x66], [0xf3], [0xf2]]) {
+                for (const op of [0x10, 0x11, 0x51, 0x58, 0x59, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f]) add(pfx, op);
+                add(pfx, 0xc2, [-1].map(() => random() & 7));
+            }
+            for (const pfx of [[], [0x66]]) {
+                for (const op of [0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x28, 0x29, 0x2e, 0x2f, 0x54, 0x55, 0x56, 0x57]) add(pfx, op);
+                add(pfx, 0xc6, [-1]);
+            }
+            for (const pfx of [[0xf3], [0xf2]]) for (const op of [0x2c, 0x2d]) add(pfx, op);
+            for (const pfx of [[], [0x66], [0xf3]]) add(pfx, 0x5b);
+            for (const op of [0x6e, 0x7e, 0xd6, 0x6f, 0x7f, 0xdb, 0xdf, 0xeb, 0xef]) add([0x66], op);
+            for (const op of [0x6f, 0x7f, 0x7e]) add([0xf3], op);
+            for (let i = 0; i < 6; i++) {
+                list.push([0xf3, 0x0f, 0x2a, 0xc0 | ((random() & 7) << 3) | (random() & 7)]);
+                list.push([0xf2, 0x0f, 0x2a, 0xc0 | ((random() & 7) << 3) | (random() & 7)]);
+            }
+            list.push([0x0f, 0x18, 0x0b], [0x0f, 0xae, 0xf8], [0x0f, 0x2b, 0x43, 0x10], [0x66, 0x0f, 0xe7, 0x4b, 0x20],
+                [0xf3, 0x0f, 0x10, 0x03, 0xf3, 0x0f, 0x59, 0x43, 0x04, 0xf3, 0x0f, 0x58, 0x43, 0x08, 0xf3, 0x0f, 0x11, 0x43, 0x0c],
+                [0x0f, 0x28, 0x03, 0x0f, 0x59, 0x43, 0x10, 0x0f, 0xc6, 0xc0, 0x1b, 0x0f, 0x29, 0x43, 0x20],
+                [0xf3, 0x0f, 0x10, 0x03, 0x0f, 0x2f, 0x43, 0x04, 0x0f, 0x97, 0xc0, 0x0f, 0x92, 0xc1, 0x0f, 0x9a, 0xc2]);
+            let address = CODE + 0x180000;
+            let checked = 0, skipped = 0;
+            const failures: string[] = [];
+            const low = machine.abi.null_limit;
+            const saved = bytes.slice(low, CODE);
+            for (const code of list) {
+                for (let trial = 0; trial < 6; trial++) {
+                    bytes.set([...code, 0xc3], address);
+                    const xmm = Array.from({ length: 32 }, pick);
+                    const data = Array.from({ length: 32 }, pick);
+                    const gpr = Array.from({ length: 8 }, (_, i) => i === 4 ? STACK : i === 3 ? DATA : pick());
+                    const flags = random() & ARITH;
+                    const setup = () => {
+                        bytes.set(saved, low);
+                        for (let i = 0; i < 8; i++) words[((cpu + A.GPR) >>> 2) + i] = gpr[i];
+                        words[(cpu + A.FK) >>> 2] = 0; words[(cpu + A.FR) >>> 2] = flags; words[(cpu + A.DF) >>> 2] = 0;
+                        for (let i = 0; i < 32; i++) words[((cpu + A.XMM) >>> 2) + i] = xmm[i];
+                        for (let i = 0; i < 32; i++) words[(DATA >>> 2) + i] = data[i];
+                        words[(cpu + A.MXCSR) >>> 2] = 0x1f80;
+                        view.setUint32(STACK, machine.stopAddress, true);
+                        words[(cpu + A.PREEMPT_AT) >>> 2] = 0x70000000;
+                    };
+                    const snapshot = () => ({
+                        text: `xmm ${Array.from(words.subarray((cpu + A.XMM) >>> 2, ((cpu + A.XMM) >>> 2) + 32)).map(v => v.toString(16)).join(" ")} gpr ${Array.from(words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8)).map(v => v.toString(16)).join()} fl ${(machine.eflags(cpu) & ARITH).toString(16)} mx ${words[(cpu + A.MXCSR) >>> 2].toString(16)}`,
+                        data: Buffer.from(bytes.slice(low, CODE)),
+                    });
+                    setup();
+                    const result = interpreter.run(cpu, address, machine.eflags(cpu), 1000);
+                    if (result.eip !== machine.stopAddress) { skipped++; address += 64; continue; }
+                    const interpreted = snapshot();
+                    setup();
+                    let compiledOk = true;
+                    try { expect(machine.run(cpu, address)).toBe(machine.stopAddress); } catch { compiledOk = false; }
+                    if (!compiledOk) { skipped++; address += 64; continue; }
+                    const compiled = snapshot();
+                    const name = code.map(b => b.toString(16).padStart(2, "0")).join(" ");
+                    if (interpreted.text !== compiled.text) failures.push(`${provider} ${name}:\n  i ${interpreted.text}\n  c ${compiled.text}`);
+                    else if (!interpreted.data.equals(compiled.data)) failures.push(`${provider} ${name}: data`);
+                    checked++;
+                    address += 64;
+                }
+            }
+            if (failures.length) console.log(failures.slice(0, 30).join("\n"));
+            console.log(`${provider}: SSE checked ${checked}, skipped ${skipped}`);
             expect(failures).toEqual([]);
             expect(checked).toBeGreaterThan(list.length * 3);
         } finally {
