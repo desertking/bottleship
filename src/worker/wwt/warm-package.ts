@@ -157,6 +157,8 @@ function knownHash(known: readonly number[]): string {
     return known.length ? sha256HexSync(encoder.encode(known.join(","))) : EMPTY_KNOWN_HASH;
 }
 
+const SYNC_DEMAND_BYTES = 1 << 20;
+
 function looseDemandContext(input: { length: number; flags: number; opt: number }): string {
     return `${input.length}/${input.flags}/${input.opt}`;
 }
@@ -172,6 +174,7 @@ export interface WarmPackageStats {
     demandCompiled: number;
     demandNotReady: number;
     demandLooseHits: number;
+    demandSyncCompiled: number;
     demandBytes: number;
     downloadBytes: number;
     downloadMs: number;
@@ -193,7 +196,7 @@ export class WwtWarmPackage {
     private manifest?: WarmManifest;
     private root?: URL;
     readonly stats: WarmPackageStats = {
-        peHits: 0, demandHits: 0, demandPrepared: 0, demandCompiled: 0, demandNotReady: 0, demandLooseHits: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
+        peHits: 0, demandHits: 0, demandPrepared: 0, demandCompiled: 0, demandNotReady: 0, demandLooseHits: 0, demandSyncCompiled: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
         manifestLoaded: false, demandPending: false,
     };
     readonly ready: Promise<void> = Promise.resolve();
@@ -433,6 +436,15 @@ export class WwtWarmPackage {
             }
         }
         if (!entry) return undefined;
+        if (!entry.module && entry.wasm && entry.wasm.length <= SYNC_DEMAND_BYTES &&
+            (globalThis as { __wwtSyncWarmDemand?: boolean }).__wwtSyncWarmDemand !== false) {
+            try {
+                entry.module = new WebAssembly.Module(entry.wasm);
+                this.stats.demandSyncCompiled++;
+            } catch {
+                this.stats.errors++;
+            }
+        }
         if (!entry.module) {
             this.stats.demandNotReady++;
             this.followDemand(entry.index);

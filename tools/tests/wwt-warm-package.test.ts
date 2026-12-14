@@ -294,6 +294,7 @@ test("demand records compile one at a time in the background and follow the late
         gates.shift()?.();
         for (let i = 0; i < 100 && server.stats.demandCompiled === before; i++) await Bun.sleep(2);
     };
+    (globalThis as { __wwtSyncWarmDemand?: boolean }).__wwtSyncWarmDemand = false;
     const server = new WwtWarmPackage("/game/wwt", compiler);
     try {
         await server.ready;
@@ -320,6 +321,7 @@ test("demand records compile one at a time in the background and follow the late
         expect(peak).toBe(1);
         expect(syncCompiles).toBe(0);
     } finally {
+        delete (globalThis as { __wwtSyncWarmDemand?: boolean }).__wwtSyncWarmDemand;
         server.close();
         while (gates.length) gates.shift()!();
         WebAssembly.compile = originalCompile;
@@ -350,6 +352,7 @@ test("bounded warm demand compiles ahead only after an exact cache match", async
     Object.defineProperty(globalThis, "__wwtBoundedWarmDemand", { configurable: true, value: true });
     globalThis.fetch = (async (input: URL) => input.pathname.endsWith("/index.json")
         ? Response.json(manifest) : new Response(pack)) as typeof fetch;
+    (globalThis as { __wwtSyncWarmDemand?: boolean }).__wwtSyncWarmDemand = false;
     const server = new WwtWarmPackage("/game/wwt", compiler);
     const waitForCompiles = async (count: number) => {
         for (let i = 0; i < 200 && server.stats.demandCompiled < count; i++) await Bun.sleep(5);
@@ -368,6 +371,7 @@ test("bounded warm demand compiles ahead only after an exact cache match", async
         expect(server.lookupDemand(base + 351, code, [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
         expect(server.stats.errors).toBe(0);
     } finally {
+        delete (globalThis as { __wwtSyncWarmDemand?: boolean }).__wwtSyncWarmDemand;
         server.close();
         globalThis.fetch = originalFetch;
         if (flag) Object.defineProperty(globalThis, "__wwtBoundedWarmDemand", flag);
@@ -520,5 +524,47 @@ test("a module translated with other known entries runs correctly and is not use
         }
         expect(calls[0]).toBe(variant === "loose");
         expect(stats.demandHits - hits).toBe(variant === "loose" ? 1 : 0);
+    }
+});
+
+test("a matching demand record that the background has not compiled yet is compiled on the spot", async () => {
+    const compiler = "b".repeat(64);
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const codes = [1, 2].map(n => new Uint8Array(n).fill(0x90));
+    const empty = await sha256Hex(new Uint8Array());
+    const frames = await Promise.all(codes.map(async (code, i) => frame({
+        kind: "demand", address: 0x20000 + i * 0x100, length: code.length, flags: 0, opt: 0,
+        code: await sha256Hex(code), knownHash: empty, sha256: await sha256Hex(wasm),
+    }, wasm)));
+    const pack = new Uint8Array(frames.flatMap(bytes => [...bytes]));
+    const manifest = { version: 1, compiler, pe: {}, demand: { size: pack.length, sha256: compiler } };
+    const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const originalFetch = globalThis.fetch;
+    const originalCompile = WebAssembly.compile;
+    const gates: (() => void)[] = [];
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    globalThis.fetch = (async (input: URL) => input.pathname.endsWith("/index.json")
+        ? Response.json(manifest) : new Response(pack)) as typeof fetch;
+    WebAssembly.compile = (async (bytes: BufferSource) => {
+        await new Promise<void>(resolve => gates.push(resolve));
+        return originalCompile(bytes);
+    }) as typeof WebAssembly.compile;
+    const server = new WwtWarmPackage("/game/wwt", compiler);
+    try {
+        await server.ready;
+        for (let i = 0; i < 100 && server.stats.demandPrepared < 2; i++) await Bun.sleep(5);
+        expect(server.stats.demandCompiled).toBe(0);
+        expect(server.lookupDemand(0x20100, codes[1], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.stats.demandSyncCompiled).toBe(1);
+        expect(server.stats.demandNotReady).toBe(0);
+        expect(server.lookupDemand(0x20100, codes[1], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.stats.demandSyncCompiled).toBe(1);
+    } finally {
+        server.close();
+        while (gates.length) gates.shift()!();
+        WebAssembly.compile = originalCompile;
+        globalThis.fetch = originalFetch;
+        if (location) Object.defineProperty(globalThis, "location", location);
+        else Reflect.deleteProperty(globalThis, "location");
     }
 });
