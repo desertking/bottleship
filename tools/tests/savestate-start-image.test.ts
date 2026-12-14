@@ -340,6 +340,27 @@ describe('binding policy', () => {
         }
     });
 
+    it('finds images from before the wide and 64-bit CRT directory exports shifted thunk IDs', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['msvcrt', 'msvcr90', 'kernel32', 'netapi32'];
+        const layout = (names: string[]) => ({ thunks: names.map((name, i): [number, string] => [10 + i, name]), modules });
+        const before = ['msvcrt:_findfirst64i32', 'msvcrt:_findclose', 'msvcrt:pow', 'msvcr90:_findclose', 'kernel32:Sleep',
+            'netapi32:NetApiBufferFree', 'netapi32:NetStatisticsGet'];
+        const previous = await noteBootIdentity({ ...input, layout: layout(before) });
+        const current = await noteBootIdentity({ ...input, layout: layout([
+            'msvcrt:_findfirst64i32', 'msvcrt:_findclose', 'msvcrt:_findfirst64', 'msvcrt:_wfindfirst', 'msvcrt:_wrename', 'msvcrt:pow',
+            'msvcr90:_findclose', 'msvcr90:_wgetcwd', 'kernel32:Sleep', 'netapi32:NetApiBufferFree', 'netapi32:NetStatisticsGet',
+        ]) });
+        expect(current.legacyLayouts).toContain(previous.bootLayout);
+        for (const legacy of previous.legacyLayouts) expect(current.legacyLayouts).toContain(legacy);
+        const [, legacyKey] = await startImageKeys({ ...KEY, ...previous }, []);
+        expect(await startImageKeys({ ...KEY, ...current }, current.legacyLayouts)).toContain(legacyKey);
+        const unrelated = await noteBootIdentity({ ...input, layout: layout(['msvcrt:_wfindfirst', ...before]) });
+        expect(unrelated.legacyLayouts).toContain(previous.bootLayout);
+        const kernelWide = await noteBootIdentity({ ...input, layout: layout(['kernel32:_wrename', ...before]) });
+        expect(kernelWide.legacyLayouts).not.toContain(previous.bootLayout);
+    });
+
     it('finds unchanged legacy images after the VEH, statistics and wide file-mapping exports shift thunk IDs', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase', 'ntdll', 'netapi32', 'gdi32'];

@@ -98,6 +98,25 @@ export async function noteBootIdentity(input: {
         }
     };
     await addLegacyLayout(layout, false);
+    {
+        const wideCrtExports = new Set([
+            '_findfirst64', '_findnext64', '_findfirsti64', '_findnexti64', '_wfindfirst', '_wfindnext',
+            '_wfindfirsti64', '_wfindnexti64', '_wfindfirst64i32', '_wfindnext64i32', '_wfindfirst64', '_wfindnext64',
+            '_wmkdir', '_wrmdir', '_wchdir', '_wgetcwd', '_wgetdcwd', '_wchmod', '_wunlink', '_wremove', '_wrename',
+        ]);
+        const crt = (dll: string) => dll === 'msvcr90' || resolveThunkedDllAlias(dll) === 'msvcrt';
+        const previous: Array<[number, string]> = [];
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            const [dll, fn] = name.toLowerCase().split(':', 2);
+            if (fn !== undefined && crt(dll!) && wideCrtExports.has(fn)) removed++;
+            else previous.push([id - removed, name]);
+        }
+        if (removed) {
+            thunks = previous;
+            await addLegacyLayout({ thunks, modules });
+        }
+    }
     // d3dxof was added after the layouts carried by existing start images.
     // The snapshots retain their own thunk table; keep the prior identity reachable.
     {
