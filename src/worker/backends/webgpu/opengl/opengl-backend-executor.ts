@@ -191,6 +191,11 @@ export function quadIndexPattern(quads: number): Uint32Array {
     return out;
 }
 
+export function gpuLightingSupported(limits: GPUSupportedLimits | undefined): boolean {
+    return !!limits && (limits.maxStorageBuffersInVertexStage ?? limits.maxStorageBuffersPerShaderStage) >= 1 &&
+        limits.maxStorageBufferBindingSize >= MAX_LIGHTING_BYTES && limits.maxBufferSize >= MAX_LIGHTING_BYTES;
+}
+
 export class OpenGLBackendExecutor {
     private readonly backend: WebGPUBackend;
 
@@ -384,9 +389,7 @@ export class OpenGLBackendExecutor {
     }
 
     supportsGpuLighting(): boolean {
-        const limits = this.backend.getDevice()?.limits;
-        return !!limits && (limits.maxStorageBuffersInVertexStage ?? limits.maxStorageBuffersPerShaderStage) >= 1 &&
-            limits.maxStorageBufferBindingSize >= MAX_LIGHTING_BYTES && limits.maxBufferSize >= MAX_LIGHTING_BYTES;
+        return gpuLightingSupported(this.backend.getDevice()?.limits);
     }
 
     executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, presentToCanvas = true): boolean {

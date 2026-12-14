@@ -2,8 +2,11 @@ import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
 import { CMD_I32, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
-import { repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply } from "./render-packets";
-import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
+import type { ListMesh } from "./list-mesh";
+import {
+    repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply, type OpenGLListMeshPacket,
+} from "./render-packets";
+import { gpuLightingSupported, OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { acquireSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
 import { PacketScreen } from "../../render/split/packet-screen";
 import { Logger, LogCategory } from "../../core/logger";
@@ -26,6 +29,13 @@ export class OpenGLRemoteExecutor {
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
     private readonly textures = new Map<number, GLTextureObject>();
+    private meshIds = new WeakMap<ListMesh, number>();
+    private nextMeshId = 1;
+    private readonly removedMeshes: number[] = [];
+    private readonly meshRegistry = typeof FinalizationRegistry !== "undefined"
+        ? new FinalizationRegistry<number>(id => { this.removedMeshes.push(id); })
+        : null;
+    private client: SplitRenderClient | null = null;
     private tail: Promise<void> = Promise.resolve();
     private width = 0;
     private height = 0;
@@ -33,6 +43,7 @@ export class OpenGLRemoteExecutor {
     private destroyed = false;
     private local = false;
     private resetTextures = false;
+    private resetMeshes = false;
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
@@ -44,6 +55,7 @@ export class OpenGLRemoteExecutor {
     constructor(private readonly backend: WebGPUBackend, private readonly ready: Promise<SplitRenderClient | null>,
         private readonly isActive: () => boolean) {
         this.screen = new PacketScreen(backend);
+        void ready.then(client => { this.client = client; });
     }
 
     setDrawableSize(width: number, height: number): void {
@@ -62,6 +74,11 @@ export class OpenGLRemoteExecutor {
     }
 
     hasPendingPresentation(): boolean { return this.pendingPresentation; }
+
+    supportsGpuLighting(): boolean {
+        if (this.client?.openglGpuLightingSupported) return this.client.openglGpuLightingSupported();
+        return gpuLightingSupported(this.backend.getDevice()?.limits);
+    }
 
     private enqueue(packet: OpenGLPacket, transfer: Transferable[] = []): Promise<unknown> {
         const next = this.tail.then(async () => {
@@ -101,11 +118,49 @@ export class OpenGLRemoteExecutor {
             if (data) transfer.push(data.buffer);
             changed.push({ ...tex, data });
         }
+        const lighting = commands.lightingUsed > 0 ? commands.lightingData.slice(0, commands.lightingUsed) : null;
+        if (lighting) transfer.push(lighting.buffer);
+        const listInstances = commands.listInstanceCount > 0
+            ? commands.listInstances.slice(0, commands.listInstanceCount) : null;
+        if (listInstances) transfer.push(listInstances.buffer);
+        const newMeshes: OpenGLListMeshPacket[] = [];
+        let listDraws: Int32Array<ArrayBuffer> | null = null;
+        if (commands.listMeshes.size > 0) {
+            listDraws = new Int32Array(commands.listMeshes.size * 4);
+            let cursor = 0;
+            for (const [command, draw] of commands.listMeshes) {
+                let meshId = this.meshIds.get(draw.mesh);
+                if (meshId === undefined) {
+                    meshId = this.nextMeshId++;
+                    this.meshIds.set(draw.mesh, meshId);
+                    this.meshRegistry?.register(draw.mesh, meshId);
+                    const vertices = draw.mesh.vertices.slice();
+                    transfer.push(vertices.buffer);
+                    newMeshes.push({
+                        id: meshId,
+                        count: draw.mesh.count,
+                        vertices,
+                        clientState: draw.mesh.clientState,
+                    });
+                }
+                listDraws[cursor++] = command;
+                listDraws[cursor++] = meshId;
+                listDraws[cursor++] = draw.firstInstance;
+                listDraws[cursor++] = draw.instances;
+            }
+            transfer.push(listDraws.buffer);
+        }
+        const removedMeshes = this.removedMeshes.length > 0 ? this.removedMeshes.splice(0) : [];
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
-        return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, changed, removed, resetTextures }, transfer).then(raw => {
+        const resetMeshes = this.resetMeshes;
+        this.resetMeshes = false;
+        return this.enqueue({
+            type: "frame", width, height, present, audit: !!audit,
+            count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
+            lighting, listInstances, listDraws, newMeshes, removedMeshes, resetMeshes,
+        }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);
@@ -117,6 +172,8 @@ export class OpenGLRemoteExecutor {
             // The worker may not hold the textures this frame carried: replace its whole set.
             this.textures.clear();
             this.resetTextures = true;
+            this.meshIds = new WeakMap();
+            this.resetMeshes = true;
             throw error;
         });
     }
@@ -142,6 +199,8 @@ export class OpenGLRemoteExecutor {
         this.destroyed = true;
         this.screen.destroy();
         this.textures.clear();
+        this.meshIds = new WeakMap();
+        this.removedMeshes.length = 0;
         void this.enqueue({ type: "drop" }).catch(error =>
             Logger.warn(LogCategory.SYSTEM, `OpenGL drop: ${String(error)}`));
     }

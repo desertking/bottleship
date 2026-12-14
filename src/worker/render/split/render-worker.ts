@@ -85,9 +85,10 @@ async function loadKind(kind: string): Promise<RenderTwinFactory> {
 
 async function init(msg: InitMessage): Promise<void> {
     applyFlags(msg.flags);
-    const [{ SplitReplayer }, { WebGPUBackend }, { System }, gpuErrors, lifecycle] = await Promise.all([
+    const [{ SplitReplayer }, { WebGPUBackend }, { gpuLightingSupported }, { System }, gpuErrors, lifecycle] = await Promise.all([
         import("./replay"),
         import("../../backends/webgpu/webgpu-backend"),
+        import("../../backends/webgpu/opengl/opengl-backend-executor"),
         import("../../core/system"),
         import("../../core/gpu-error-log"),
         import("../../core/gpu/gpu-device-lifecycle"),
@@ -114,7 +115,12 @@ async function init(msg: InitMessage): Promise<void> {
         onDeviceRecreated: () => post({ type: "gpuLifecycle", gpu: gpuSnapshot!() }),
     });
     replayer = new SplitReplayer();
-    post({ type: "ready", gpu: gpuSnapshot(), timestampQuery: backend.getDevice()?.features.has("timestamp-query") === true });
+    post({
+        type: "ready",
+        gpu: gpuSnapshot(),
+        timestampQuery: backend.getDevice()?.features.has("timestamp-query") === true,
+        openglGpuLighting: gpuLightingSupported(backend.getDevice()?.limits),
+    });
 }
 
 /** Run the front's handler registration against a dispatcher that keeps only the ring handlers,

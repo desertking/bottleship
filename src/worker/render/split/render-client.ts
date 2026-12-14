@@ -10,6 +10,7 @@
 
 import type { RemoteTwinScreen, SplitDevice, SplitProfile, SplitRemote, SplitScreenLayer } from "./types";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
+import { gpuLightingSupported } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { System } from "../../core/system";
 import type { SplitReplayStats } from "./replay";
 import { Logger, type LogCategory } from "../../core/logger";
@@ -153,6 +154,7 @@ export class SplitRenderClient implements SplitRemote {
     readonly gpuLifecycle = new RemoteGpuLifecycle();
     /** The worker device's timestamp-query feature, once it reported in. */
     private workerTimestampQuery: boolean | null = null;
+    private workerOpenGLGpuLighting: boolean | null = null;
     private readyState: boolean | null = null;
     private readonly readyWaiters: Array<(ok: boolean) => void> = [];
     private readonly log: LogCategory;
@@ -236,6 +238,12 @@ export class SplitRenderClient implements SplitRemote {
         if (this.workerTimestampQuery !== null) return this.workerTimestampQuery;
         const backend = System.getInstance().services.render.getBackend() as WebGPUBackend | null;
         return backend?.getDevice()?.features.has("timestamp-query") === true;
+    }
+
+    openglGpuLightingSupported(): boolean {
+        if (this.workerOpenGLGpuLighting !== null) return this.workerOpenGLGpuLighting;
+        const backend = System.getInstance().services.render.getBackend() as WebGPUBackend | null;
+        return gpuLightingSupported(backend?.getDevice()?.limits);
     }
 
     async fetchTexture(slot: number, texPtr: number, method: string): Promise<{ data: Uint8Array | null; answer: unknown }> {
@@ -361,6 +369,7 @@ export class SplitRenderClient implements SplitRemote {
         queryResults?: SplitQueryResult[];
         gpu?: [RemoteGpuStatus, number];
         timestampQuery?: boolean;
+        openglGpuLighting?: boolean;
         bytes?: ArrayBuffer;
     }): void {
         switch (msg.type) {
@@ -372,6 +381,7 @@ export class SplitRenderClient implements SplitRemote {
             }
             case "ready":
                 this.workerTimestampQuery = msg.timestampQuery === true;
+                this.workerOpenGLGpuLighting = msg.openglGpuLighting === true;
                 if (msg.gpu) this.gpuLifecycle.apply(msg.gpu[0], msg.gpu[1]);
                 this.settleReady(!msg.gpu || msg.gpu[0] === "ok");
                 return;
