@@ -35,6 +35,7 @@ import { Msvcp90 } from "../../../src/worker/modules/msvcp90";
 import { Msvcrt } from "../../../src/worker/modules/msvcrt";
 import { Msvfw32 } from "../../../src/worker/modules/msvfw32";
 import { Netapi32 } from "../../../src/worker/modules/netapi32";
+import { ALUT, OpenAL } from "../../../src/worker/modules/openal/openal";
 import { Ole32 } from "../../../src/worker/modules/ole32";
 import { Quartz } from "../../../src/worker/modules/quartz";
 import { Oleaut32 } from "../../../src/worker/modules/oleaut32";
@@ -89,7 +90,7 @@ export function registerGoldenParticipants() {
         new DInput(), new DMusic(), new DPlayX(), dsound, new GdiPlus(),
         new ImageHlp(), new Imm32(), new Msacm32(), new Msvcp90(), new Msvcrt(), new Msvfw32(),
         new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),
-        new WinMM(), new XInput1_3(), new Netapi32(), new Tapi32(), new Wtsapi32(),
+        new WinMM(), new XInput1_3(), new Netapi32(), new Tapi32(), new Wtsapi32(), new OpenAL(), new ALUT(),
     ]) owner.registerSavestate();
     return { registry: savestateParticipants, legacyCpu };
 }
