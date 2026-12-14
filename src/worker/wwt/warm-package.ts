@@ -157,6 +157,10 @@ function knownHash(known: readonly number[]): string {
     return known.length ? sha256HexSync(encoder.encode(known.join(","))) : EMPTY_KNOWN_HASH;
 }
 
+function looseDemandContext(input: { length: number; flags: number; opt: number }): string {
+    return `${input.length}/${input.flags}/${input.opt}`;
+}
+
 function demandContext(input: DemandInput, known: string): string {
     return `${input.length}/${input.flags}/${input.opt}/${known}`;
 }
@@ -167,6 +171,7 @@ export interface WarmPackageStats {
     demandPrepared: number;
     demandCompiled: number;
     demandNotReady: number;
+    demandLooseHits: number;
     demandBytes: number;
     downloadBytes: number;
     downloadMs: number;
@@ -178,6 +183,7 @@ export interface WarmPackageStats {
 export class WwtWarmPackage {
     private readonly controller = new AbortController();
     private readonly demand = new Map<number, DemandEntries>();
+    private readonly demandLoose = new Map<number, DemandEntries>();
     private readonly demandOrder: DemandEntry[] = [];
     private readonly boundedDemand = (globalThis as { __wwtBoundedWarmDemand?: boolean }).__wwtBoundedWarmDemand === true;
     private compileAt = 0;
@@ -187,7 +193,7 @@ export class WwtWarmPackage {
     private manifest?: WarmManifest;
     private root?: URL;
     readonly stats: WarmPackageStats = {
-        peHits: 0, demandHits: 0, demandPrepared: 0, demandCompiled: 0, demandNotReady: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
+        peHits: 0, demandHits: 0, demandPrepared: 0, demandCompiled: 0, demandNotReady: 0, demandLooseHits: 0, demandBytes: 0, downloadBytes: 0, downloadMs: 0, errors: 0,
         manifestLoaded: false, demandPending: false,
     };
     readonly ready: Promise<void> = Promise.resolve();
@@ -390,13 +396,19 @@ export class WwtWarmPackage {
             if (!codes) contexts.set(context, codes = new Map());
             codes.set(record.code, entry);
         }
+        let loose = this.demandLoose.get(record.address);
+        if (!loose) this.demandLoose.set(record.address, loose = new Map());
+        const looseContext = looseDemandContext(record);
+        let looseCodes = loose.get(looseContext);
+        if (!looseCodes) loose.set(looseContext, looseCodes = new Map());
+        if (!looseCodes.has(record.code)) looseCodes.set(record.code, entry);
         this.stats.demandPrepared++;
         this.stats.demandBytes += wasm.length;
         this.pumpCompile();
     }
 
     lookupDemand(address: number, code: Uint8Array, known: number[], flags: number, opt: number,
-        portableFlags = flags): WebAssembly.Module | undefined {
+        portableFlags = flags, allowLoose = false): WebAssembly.Module | undefined {
         const contexts = this.demand.get(address);
         if (!contexts) return undefined;
         const knownKey = knownHash(known);
@@ -404,9 +416,22 @@ export class WwtWarmPackage {
         const candidates = contexts.get(demandContext(context, knownKey));
         const portable = portableFlags === flags ? undefined
             : contexts.get(demandContext({ ...context, flags: portableFlags }, knownKey));
-        if (!candidates && !portable) return undefined;
-        const codeKey = sha256HexSync(code);
-        const entry = candidates?.get(codeKey) ?? portable?.get(codeKey);
+        let codeKey: string | undefined;
+        let entry: DemandEntry | undefined;
+        if (candidates || portable) {
+            codeKey = sha256HexSync(code);
+            entry = candidates?.get(codeKey) ?? portable?.get(codeKey);
+        }
+        if (!entry && allowLoose) {
+            const loose = this.demandLoose.get(address);
+            const looseCandidates = loose?.get(looseDemandContext(context));
+            const loosePortable = portableFlags === flags ? undefined : loose?.get(looseDemandContext({ ...context, flags: portableFlags }));
+            if (looseCandidates || loosePortable) {
+                codeKey ??= sha256HexSync(code);
+                entry = looseCandidates?.get(codeKey) ?? loosePortable?.get(codeKey);
+                if (entry) this.stats.demandLooseHits++;
+            }
+        }
         if (!entry) return undefined;
         if (!entry.module) {
             this.stats.demandNotReady++;

@@ -1097,6 +1097,13 @@ export class BottleShipMachine implements WwtMachine {
         }
     }
 
+    private looseDemandAllowed(address: number, end: number): boolean {
+        if ((globalThis as { __wwtLooseWarmDemand?: boolean }).__wwtLooseWarmDemand === false) return false;
+        if (this.physx?.stats.active || this.opcodeAabb?.stats.active || this.guestMmio) return false;
+        const inside = (pc: number | undefined) => pc !== undefined && pc > address && pc < end;
+        return !inside(this.probeEntry?.pc) && !inside(this.parkExit?.address);
+    }
+
     private translateAt(cpu: number, address: number): number {
         let observedIndirect = false;
         if (this.unitIndirectTarget && this.unitIndirectTarget.value !== 0) {
@@ -1165,9 +1172,10 @@ export class BottleShipMachine implements WwtMachine {
             const input = foreground ? code.subarray(0, FOREGROUND_DEMAND_WINDOW) : code;
             const inputEntries = foreground ? known.filter(pc => pc < foregroundEnd) : known;
             let cachedEnd = end;
-            let cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt, portableFlags) : undefined;
+            const loose = tryWarm && this.warmPackage !== undefined && this.looseDemandAllowed(address, end);
+            let cached = tryWarm ? this.warmPackage?.lookupDemand(address, code, known, flags, this.regionOpt, portableFlags, loose) : undefined;
             if (!cached && tryWarm && foreground) {
-                cached = this.warmPackage?.lookupDemand(address, input, inputEntries, flags, this.regionOpt, portableFlags);
+                cached = this.warmPackage?.lookupDemand(address, input, inputEntries, flags, this.regionOpt, portableFlags, loose);
                 cachedEnd = foregroundEnd;
             }
             if (cached) {

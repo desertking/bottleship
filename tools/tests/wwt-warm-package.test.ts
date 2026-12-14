@@ -422,3 +422,103 @@ test("demand prewarming only compiles records for this guest RAM limit", async (
         else Reflect.deleteProperty(globalThis, "location");
     }
 });
+
+test("a demand record recorded with other known entries matches only through the loose lookup", async () => {
+    const compiler = "b".repeat(64);
+    const code = Uint8Array.of(0x90, 0x90, 0xc3);
+    const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const recordedKnown = await sha256Hex(new TextEncoder().encode([0x20001].join(",")));
+    const pack = frame({ kind: "demand", address: 0x20000, length: code.length, flags: 0, opt: 0,
+        code: await sha256Hex(code), knownHash: recordedKnown, sha256: await sha256Hex(wasm) }, wasm);
+    const manifest = { version: 1, compiler, pe: {}, demand: { size: pack.length, sha256: compiler } };
+    const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+    const originalFetch = globalThis.fetch;
+    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://game.test/engine/worker.js") });
+    globalThis.fetch = (async (input: URL) => input.pathname.endsWith("/index.json")
+        ? Response.json(manifest) : new Response(pack)) as typeof fetch;
+    const server = new WwtWarmPackage("/game/wwt", compiler);
+    try {
+        await server.ready;
+        for (let i = 0; i < 200 && server.stats.demandCompiled < 1; i++) await Bun.sleep(5);
+        expect(server.lookupDemand(0x20000, code, [0x20001], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.stats.demandLooseHits).toBe(0);
+        expect(server.lookupDemand(0x20000, code, [], 0, 0)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, code, [0x20002], 0, 0, 0, false)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, code, [0x20002], 0, 0, 0, true)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.lookupDemand(0x20000, code, [], 0, 0, 0, true)).toBeInstanceOf(WebAssembly.Module);
+        expect(server.stats.demandLooseHits).toBe(2);
+        expect(server.lookupDemand(0x20000, Uint8Array.of(0x90, 0x90, 0xcc), [], 0, 0, 0, true)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, Uint8Array.of(0x90, 0x90), [], 0, 0, 0, true)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, code, [], 0, 1, 0, true)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, code, [], 1, 0, 1, true)).toBeUndefined();
+        expect(server.stats.demandLooseHits).toBe(2);
+    } finally {
+        server.close();
+        globalThis.fetch = originalFetch;
+        if (location) Object.defineProperty(globalThis, "location", location);
+        else Reflect.deleteProperty(globalThis, "location");
+    }
+});
+
+test("a module translated with other known entries runs correctly and is not used across a probe or park boundary", async () => {
+    const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
+    const wwt = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const guestLimit = 16 << 20, CODE = 0x200000, STACK = 0x60000;
+    const program = [0xb8, 1, 0, 0, 0, 0xeb, 0x00, 0x83, 0xc0, 0x02, 0x83, 0xc0, 0x04, 0xc3];
+    const boundary = CODE + 7;
+    const setup = async () => {
+        const machine = new BottleShipMachine(wwt, guestLimit, 0x40000, 0);
+        await machine.init();
+        const cpu = machine.newCpu();
+        const words = new Uint32Array(machine.memory.buffer);
+        const view = new DataView(machine.memory.buffer);
+        new Uint8Array(machine.memory.buffer).set(program, CODE);
+        const run = () => {
+            words[((machine.abi.cpu.GPR + cpu) >>> 2) + 4] = STACK;
+            view.setUint32(STACK, machine.stopAddress, true);
+            words[(cpu + machine.abi.cpu.PREEMPT_AT) >>> 2] = 0x70000000;
+            expect(machine.run(cpu, CODE)).toBe(machine.stopAddress);
+            return words[(cpu + machine.abi.cpu.GPR) >>> 2];
+        };
+        return { machine, run };
+    };
+    let captured: { code: Uint8Array; flags: number; opt: number } | undefined;
+    const spy = await setup();
+    const stats = { demandHits: 0, errors: 0 };
+    (spy.machine as unknown as { warmPackage: unknown }).warmPackage = {
+        stats, close: () => undefined,
+        lookupDemand: (_a: number, code: Uint8Array, _k: number[], flags: number, opt: number) => {
+            captured ??= { code: code.slice(), flags, opt };
+            return undefined;
+        },
+    };
+    expect(spy.run()).toBe(7);
+    spy.machine.dispose();
+    expect(captured).toBeDefined();
+    const recorded = new WebAssembly.Module(wwt.translate(captured!.code, CODE, [boundary], guestLimit, false, captured!.opt));
+    for (const variant of ["loose", "probe", "park", "off"] as const) {
+        const { machine, run } = await setup();
+        const calls: boolean[] = [];
+        const internals = machine as unknown as { warmPackage: unknown; parkExit?: unknown };
+        internals.warmPackage = {
+            stats, close: () => undefined,
+            lookupDemand: (_a: number, code: Uint8Array, _k: number[], _f: number, _o: number, _p: number, loose: boolean) => {
+                calls.push(loose);
+                return loose && code.length === captured!.code.length ? recorded : undefined;
+            },
+        };
+        const flag = globalThis as { __wwtLooseWarmDemand?: boolean };
+        if (variant === "probe") machine.setProbeEntry(boundary, () => 0, () => undefined);
+        if (variant === "park") internals.parkExit = { address: boundary, publish: () => undefined };
+        if (variant === "off") flag.__wwtLooseWarmDemand = false;
+        const hits = stats.demandHits;
+        try {
+            expect(run()).toBe(7);
+        } finally {
+            delete flag.__wwtLooseWarmDemand;
+            machine.dispose();
+        }
+        expect(calls[0]).toBe(variant === "loose");
+        expect(stats.demandHits - hits).toBe(variant === "loose" ? 1 : 0);
+    }
+});
