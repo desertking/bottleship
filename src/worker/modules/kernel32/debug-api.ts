@@ -9,6 +9,7 @@ import { setWaitCompletionHandler } from '../../core/scheduler/wait-completion';
 import { WaitCompletionKind, type CpuContext } from '../../core/scheduler/types';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { hleImageBase } from '../../core/hle-module-images';
+import { applyBfmeDiscPatchIfPresent } from './bfme-disc-patch';
 
 const TOPIC = 'kernel32.debug';
 const INFINITE = 0xFFFFFFFF;
@@ -101,6 +102,7 @@ setWaitCompletionHandler(WaitCompletionKind.DEBUG_CONTINUE, completion => {
 export function routeExceptionToDebugger(cpu: any, record: { code: number; address: number; params: number[] },
     regs: { eip: number; esp: number; eax: number; edx: number; eflags: number }, reraiseEip: number): boolean {
     if (!debuggerPid) return false;
+    applyBfmeDiscPatchIfPresent();
     const scheduler = System.getInstance().scheduler;
     const thread = scheduler.getCurrentThread();
     if (!thread) return false;
