@@ -8,7 +8,8 @@ import { readGuidFromMem } from '../core/com/typelib/typelib-types';
 import { System } from '../core/system';
 import { readXBinary } from './d3dxof/x-binary';
 import { readXTemplates, type XTemplate } from './d3dxof/x-templates';
-import { readXText, type XDataObject } from './d3dxof/x-text';
+import { readXFile } from './d3dxof/x-file';
+import type { XDataObject } from './d3dxof/x-data';
 import { savestateParticipants, savestatesEnabled } from '../savestate/participant';
 import type { SaveValue } from '../savestate/value-codec';
 
@@ -199,7 +200,7 @@ export class D3dxof implements IModule {
         } else return BADVALUE;
         if(!bytes)return FILENOTFOUND;
         try {
-            const templates=new Map(state.templates), objects=readXText(bytes,templates), names=new Map<string,XDataObject>();
+            const templates=new Map(state.templates), objects=readXFile(bytes,templates), names=new Map<string,XDataObject>();
             const collect=(items:XDataObject[])=>{for(const node of items){if(node.name)names.set(node.name,node);
                 collect(node.children.filter((c):c is XDataObject=>!('reference' in c)));}};collect(objects);
             const p=this.make({kind:'enum',refs:1,cursor:0,blocks:[],objects,names,templates});if(!p)return BADALLOC;this.put(out,p);return 0;
