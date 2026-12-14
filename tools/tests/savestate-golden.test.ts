@@ -29,8 +29,8 @@ describe("saved participant schemas", () => {
     test("every participant has a fixed reference section", () => {
         const ids = [...new Set(PARTICIPANT_IDS)].sort();
         expect(Object.keys(current).sort()).toEqual(ids);
-        // These reference images predate d3dxof, bass, netapi32, tapi32, wtsapi32 and the GL attribute stacks. They must stay loadable without them.
-        const later = ['d3dxof', 'bass', 'netapi32', 'tapi32', 'wtsapi32', 'opengl32-attrib'];
+        // These reference images predate d3dxof, bass, netapi32, tapi32, wtsapi32, OpenAL, ALUT and the GL attribute stacks. They must stay loadable without them.
+        const later = ['d3dxof', 'bass', 'netapi32', 'tapi32', 'wtsapi32', 'opengl32-attrib', 'openal', 'alut'];
         const historicalIds = ids.filter(id => !later.includes(id));
         expect([...new Set([...baseline.sections.keys(), ...extended.sections.keys()])].sort()).toEqual(historicalIds);
         expect([...new Set([...Object.keys(baseline.header.key.participants), ...Object.keys(extended.header.key.participants)])].sort()).toEqual(historicalIds);
