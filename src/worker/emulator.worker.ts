@@ -1,4 +1,5 @@
 import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig, startImageFirst, wwtDeploymentRam } from "../deployment-config";
+import { restartSelfInWorker } from "./reexec-policy";
 import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { physxMode } from "./wwt/physx";
@@ -2852,6 +2853,17 @@ const requestSelfReExec = (commandLine: string, imagePath?: string, imagePatches
   pendingInheritedObjects = imagePath && !launcherExits ? namedObjects.snapshot() : null;
   System.getInstance().isReExecPending = true;
   const payload = lastBundlePayload;
+
+  if (payload && restartSelfInWorker({
+    hasPayload: true, imagePath, patches: pendingReExecPatches?.length ?? 0,
+    inWorkerFlag: (globalThis as { __reExecInWorker?: unknown }).__reExecInWorker,
+  })) {
+    Logger.log(LogCategory.SYSTEM, `[ReExec] in-worker self restart (__reExecInWorker) with args "${commandLine}"`);
+    stopChildProcesses().then(() => System.getInstance().drainDurableState())
+      .catch((e) => Logger.warn(LogCategory.SYSTEM, `[ReExec] flushAll failed: ${e}`))
+      .then(() => setTimeout(() => loadBundle(payload), 0));
+    return true;
+  }
 
   // Ask the HOST to restart us by reloading the page. A re-exec has to land in a pristine
   // process, and an in-worker teardown+reload is not that: the relaunched image boots into
