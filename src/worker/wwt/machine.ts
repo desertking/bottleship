@@ -185,6 +185,8 @@ export class BottleShipMachine implements WwtMachine {
     private interpreter?: WwtInterpreter;
     private readonly interpVisits = new Map<number, number>();
     private readonly interpRefused = new Set<number>();
+    private readonly interpMidExitEips = new Set<number>();
+    private readonly interpOps = new Map<number | string, number>();
     private readonly poolOpt =
         (globalThis as { __wwtDemandPoolOpt0?: boolean }).__wwtDemandPoolOpt0 === true ? undefined : 1;
     private lastGraphicsPresentMs?: () => number;
@@ -199,7 +201,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -245,7 +247,24 @@ export class BottleShipMachine implements WwtMachine {
     physxActive(): boolean { return this.physx?.stats.active ?? false; }
     hasWarmPeArtifacts(): boolean { return this.warmPackage?.hasPeArtifacts ?? false; }
     warmProfile(digest: string): readonly number[] { return this.warmPackage?.profile(digest) ?? []; }
-    warmStats() { return this.warmPackage && { ...this.warmPackage.stats }; }
+    warmStats() {
+        if (this.warmPackage) return { ...this.warmPackage.stats };
+        if (!this.interpreter) return undefined;
+        const ops = [...this.interpOps].sort((a, b) => b[1] - a[1]).slice(0, 80);
+        return { interpOps: Object.fromEntries(ops), interpStops: [...this.interpreter.stops] } as unknown as WwtWarmPackage["stats"];
+    }
+
+    private noteInterpFailure(at: number): void {
+        const b = this.guestBytes;
+        if (at < 0 || at + 4 >= this.guestLimit) return;
+        let i = at, prefix = "";
+        while (i < at + 4 && [0x66, 0xf2, 0xf3, 0x2e, 0x3e, 0x26, 0x64, 0x65, 0x36, 0xf0].includes(b[i])) prefix += b[i++].toString(16) + " ";
+        let key = prefix + b[i].toString(16).padStart(2, "0");
+        if (b[i] === 0x0f) key += " " + b[i + 1].toString(16).padStart(2, "0");
+        else if ((b[i] >= 0xd8 && b[i] <= 0xdf) || b[i] === 0xf7 || b[i] === 0xff || b[i] === 0xf6 || b[i] === 0xfe) key += "/" + ((b[i + 1] >> 3) & 7) + (b[i + 1] >= 0xc0 ? "r" : "m");
+        if (!this.interpOps.has(key) && this.interpOps.size >= 4096) return;
+        this.interpOps.set(key, (this.interpOps.get(key) ?? 0) + 1);
+    }
     closeWarmRecording() { return this.warmRecorder?.close(); }
 
     settlePeAotWrites(): Promise<void> {
@@ -1201,10 +1220,26 @@ export class BottleShipMachine implements WwtMachine {
         }
         const stats = this.translationStats;
         stats.interpMs += performance.now() - started;
+        stats.interpCalls = interpreter.calls;
+        if (result.stop === InterpStop.Unsupported) this.noteInterpFailure(interpreter.failAt);
         if (!result.executed) {
             this.interpRefused.add(address);
             stats.interpUnsupported++;
+            if (result.stop !== InterpStop.Unsupported || interpreter.lastRolledBack) {
+                stats.interpRollbacks++;
+                if (result.stop === InterpStop.Budget) stats.interpRollbackBudget++;
+                else if (result.stop === InterpStop.Hot) stats.interpRollbackHot++;
+                else stats.interpRollbackUnsupported++;
+            }
             return false;
+        }
+        if (result.stop === InterpStop.Translated) stats.interpStopTranslated++;
+        else if (result.stop === InterpStop.Return) stats.interpStopReturn++;
+        else if (result.stop === InterpStop.Special) stats.interpStopSpecial++;
+        else {
+            stats.interpMidExits++;
+            if (this.interpMidExitEips.size >= INTERP_MEMORY) this.interpMidExitEips.clear();
+            this.interpMidExitEips.add(result.eip);
         }
         stats.interpRuns++;
         stats.interpInstructions += result.executed;
@@ -1250,6 +1285,7 @@ export class BottleShipMachine implements WwtMachine {
         const preparedSlot = this.installPreparedDemand(address, end);
         if (preparedSlot) return preparedSlot;
         if (this.interpretColdCode && this.interpretAt(cpu, address)) return 1;
+        if (this.interpMidExitEips.delete(address)) this.translationStats.interpMidExitCompiles++;
         // Cold misses after a staged handoff run synchronously on the game worker.
         // Keep prepared regions intact and bound the input for unprepared code.
         if (this.guestOffset) end = Math.min(end, address + STAGED_DEMAND_WINDOW);

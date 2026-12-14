@@ -114,6 +114,8 @@ export class WwtInterpreter {
     private returned = false;
     private callReturn = -1;
     calls = 0;
+    lastRolledBack = false;
+    failAt = -1;
 
     constructor(private readonly host: InterpHost) {}
 
@@ -128,6 +130,7 @@ export class WwtInterpreter {
         this.undoCount = 0;
         this.undoBlocks.length = 0;
         this.undoBytes = 0;
+        this.lastRolledBack = false;
         if (this.cpuCopy.length !== h.cpuSize) this.cpuCopy = new Uint8Array(h.cpuSize);
         this.cpuCopy.set(h.bytes.subarray(cpu, cpu + h.cpuSize));
         const entryStack = h.words[this.regs + 4];
@@ -140,7 +143,7 @@ export class WwtInterpreter {
             if (executed >= budget) { stop = InterpStop.Budget; break; }
             this.returned = false;
             this.callReturn = -1;
-            if (!this.step()) { stop = InterpStop.Unsupported; break; }
+            if (!this.step()) { this.failAt = at; stop = InterpStop.Unsupported; break; }
             executed++;
             const target = this.eip;
             if (target !== this.next) {
@@ -168,6 +171,7 @@ export class WwtInterpreter {
         }
         if (!committed && stop !== InterpStop.Translated && stop !== InterpStop.Return && stop !== InterpStop.Special) {
             this.rollback(cpu);
+            this.lastRolledBack = executed > 0;
             this.stops[stop]++;
             return { eip: eip >>> 0, executed: 0, stop };
         }
