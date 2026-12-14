@@ -63,7 +63,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         meshes.delete(list);
         meshBytes.set(ctx.displayLists, meshBytes.get(ctx.displayLists)! - mesh.vertices.byteLength);
     }
-    const gpuListsEnabled = () => (globalThis as { __glListMeshes?: boolean }).__glListMeshes === true && !savestatesEnabled();
+    const gpuListsEnabled = () => (globalThis as { __glListMeshes?: boolean }).__glListMeshes !== false && !savestatesEnabled();
     // @transient(prebake cache, rebuilt from the saved display-list commands)
     const localItems = new WeakMap<GLDisplayList, ListItem[] | null>();
     // @transient(prebake cache, rebuilt from the saved display-list commands)
