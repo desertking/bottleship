@@ -178,10 +178,19 @@ function both(script: (r: ReturnType<typeof rig>) => Vertex[][]) {
 }
 
 describe("display-list meshes match the replayed lists", () => {
-    const host = globalThis as { __glListMeshes?: boolean };
-    let saved: boolean | undefined;
-    beforeEach(() => { saved = host.__glListMeshes; delete host.__glListMeshes; });
-    afterEach(() => { if (saved === undefined) delete host.__glListMeshes; else host.__glListMeshes = saved; });
+    const host = globalThis as Record<string, unknown>;
+    const flags = ["__glListMeshes", "__savestates", "__noOpenGLGpuLighting"];
+    let saved: Record<string, unknown> = {};
+    beforeEach(() => {
+        saved = Object.fromEntries(flags.map(flag => [flag, host[flag]]));
+        for (const flag of flags) delete host[flag];
+    });
+    afterEach(() => {
+        for (const flag of flags) {
+            if (saved[flag] === undefined) delete host[flag];
+            else host[flag] = saved[flag];
+        }
+    });
 
     test("lists are meshed by default", () => {
         const r = rig(true);
