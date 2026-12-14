@@ -291,6 +291,16 @@ export function createFolderPathExports(): Record<string, ThunkImplementation> {
     return exports;
 }
 
+export function shellFileTarget(file: string): string {
+    const trimmed = file.trim().replace(/^"+|"+$/g, "");
+    const url = /^file:(?:\/\/localhost\/|\/\/\/?)?(.*)$/i.exec(trimmed);
+    if (!url) return trimmed;
+    let path = url[1]!;
+    try { path = decodeURIComponent(path); } catch { path = url[1]!; }
+    if (/^\/[a-z][:|]/i.test(path)) path = path.slice(1);
+    return path.replace(/^([a-z])\|/i, "$1:").replace(/\//g, "\\");
+}
+
 export class Shell32 implements IModule {
     name = "shell32";
     exports: Record<string, ThunkImplementation> = {};
@@ -321,7 +331,7 @@ export class Shell32 implements IModule {
             directory: string, nShowCmd: number, retainProcess = false,
         ): Promise<ShellLaunch> => {
             const system = System.getInstance();
-            const imagePath = system.resolveImagePath(file, directory);
+            const imagePath = system.resolveImagePath(shellFileTarget(file), directory);
             if (!imagePath || !system.fileSystem.fileExists(imagePath)) {
                 system.scheduler.setLastError(2);
                 return { value: 2 };
@@ -329,6 +339,11 @@ export class Shell32 implements IModule {
             if (operation.toLowerCase() !== "open" && operation.toLowerCase() !== "runas") {
                 system.scheduler.setLastError(ERROR_ACCESS_DENIED);
                 return { value: SE_ERR_ACCESSDENIED };
+            }
+            if (system.isSelfImage(imagePath) && system.requestReExec(parameters, undefined, undefined, true)) {
+                system.scheduler.setLastError(0);
+                Logger.log(LogCategory.SYSTEM, "[SHELL32] " + apiName + " -> self re-exec \"" + parameters + "\"");
+                return { value: SHELL_EXEC_OK };
             }
             const baseName = imagePath.slice(imagePath.lastIndexOf("\\") + 1).toLowerCase();
             const reExecImages = (await loadDeploymentConfig()).reExecImages ?? [];
