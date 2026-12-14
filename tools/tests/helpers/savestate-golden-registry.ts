@@ -16,6 +16,7 @@ import { createInputExports } from "../../../src/worker/modules/user32/input";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
 import { createSystemExports } from "../../../src/worker/modules/user32/system";
 import { Avifil32 } from "../../../src/worker/modules/avifil32";
+import { Bass } from "../../../src/worker/modules/bass";
 import { BinkW32 } from "../../../src/worker/modules/binkw32";
 import { Comctl32 } from "../../../src/worker/modules/comctl32";
 import { Comdlg32 } from "../../../src/worker/modules/comdlg32";
@@ -33,14 +34,17 @@ import { Msacm32 } from "../../../src/worker/modules/msacm32";
 import { Msvcp90 } from "../../../src/worker/modules/msvcp90";
 import { Msvcrt } from "../../../src/worker/modules/msvcrt";
 import { Msvfw32 } from "../../../src/worker/modules/msvfw32";
+import { Netapi32 } from "../../../src/worker/modules/netapi32";
 import { Ole32 } from "../../../src/worker/modules/ole32";
 import { Quartz } from "../../../src/worker/modules/quartz";
 import { Oleaut32 } from "../../../src/worker/modules/oleaut32";
 import { OpenGL32 } from "../../../src/worker/modules/opengl32";
 import { SmackW32 } from "../../../src/worker/modules/smackw32";
+import { Tapi32 } from "../../../src/worker/modules/tapi32";
 import { Version } from "../../../src/worker/modules/version";
 import { WinMM } from "../../../src/worker/modules/winmm";
 import { XInput1_3 } from "../../../src/worker/modules/xinput1_3";
+import { Wtsapi32 } from "../../../src/worker/modules/wtsapi32";
 
 export function registerGoldenParticipants() {
     const flags = globalThis as Record<string, unknown>;
@@ -78,12 +82,14 @@ export function registerGoldenParticipants() {
     new OpenGL32().initialize(process);
     const dsound = new DSound();
     Object.assign(dsound, { process });
+    const bass = new Bass();
+    Object.assign(bass, { process });
     for (const owner of [
-        new Avifil32(), new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new D3dxof(), new DbgHelp(),
+        new Avifil32(), bass, new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new D3dxof(), new DbgHelp(),
         new DInput(), new DMusic(), new DPlayX(), dsound, new GdiPlus(),
         new ImageHlp(), new Imm32(), new Msacm32(), new Msvcp90(), new Msvcrt(), new Msvfw32(),
         new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),
-        new WinMM(), new XInput1_3(),
+        new WinMM(), new XInput1_3(), new Netapi32(), new Tapi32(), new Wtsapi32(),
     ]) owner.registerSavestate();
     return { registry: savestateParticipants, legacyCpu };
 }

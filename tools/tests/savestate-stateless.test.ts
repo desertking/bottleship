@@ -29,6 +29,10 @@ const MODULES: Record<string, () => Promise<object>> = {
     oledlg: async () => new (await import("../../src/worker/modules/oledlg")).Oledlg(),
     shell32: async () => new (await import("../../src/worker/modules/shell32")).Shell32(),
     advapi32: async () => new (await import("../../src/worker/modules/advapi32")).Advapi32(),
+    w32skrnl: async () => new (await import("../../src/worker/modules/w32skrnl")).W32skrnl(),
+    msvcp140: async () => new (await import("../../src/worker/modules/msvcp140")).Msvcp140(),
+    d3dim700: async () => new (await import("../../src/worker/modules/d3dim700")).D3dim700(),
+    wing32: async () => new (await import("../../src/worker/modules/wing32")).Wing32(),
 };
 
 const DESCRIPTORS = {
@@ -52,6 +56,10 @@ describe("stateless modules", () => {
             if (name === "bcrypt") {
                 expect(extra).toEqual(["random"]);
                 expect(Reflect.get(instance, "random")).toBeInstanceOf(Uint8Array);
+                continue;
+            }
+            if (name === "msvcp140") {
+                expect(extra).toEqual(["msvcrt"]);
                 continue;
             }
             if (name === "iphlpapi") {

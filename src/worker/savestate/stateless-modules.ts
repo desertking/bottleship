@@ -25,5 +25,9 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     oledlg: 'OleUIAddVerbMenu answers without creating or keeping a menu',
     oleacc: 'accessibility exports are stubs and keep no host objects or handles',
     shell32: 'folder queries answer from the fixed folder layout, file operations act on the file system (disk), launches go through kernel32 child processes, drag-accept is a window style user32 saves, and tray icons are not kept',
+    w32skrnl: 'module-image lookups answer from the module registry and guest memory',
+    msvcp140: 'the container throw helpers terminate the process and keep no state',
+    d3dim700: 'every private entry point stops the process; nothing is kept',
+    wing32: 'WinG DCs and bitmaps are gdi32 memory DCs and DIB sections, which the gdi32 participant saves',
     advapi32: 'registry key handles are saved by the resource table and the registry is disk; open service and crypto handles are refused by name',
 };

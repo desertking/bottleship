@@ -29,11 +29,18 @@ describe("saved participant schemas", () => {
     test("every participant has a fixed reference section", () => {
         const ids = [...new Set(PARTICIPANT_IDS)].sort();
         expect(Object.keys(current).sort()).toEqual(ids);
-        // These reference images predate d3dxof. They must stay loadable without it.
-        const historicalIds = ids.filter(id => id !== 'd3dxof');
+        // These reference images predate d3dxof, bass, netapi32, tapi32 and wtsapi32. They must stay loadable without them.
+        const later = ['d3dxof', 'bass', 'netapi32', 'tapi32', 'wtsapi32'];
+        const historicalIds = ids.filter(id => !later.includes(id));
         expect([...new Set([...baseline.sections.keys(), ...extended.sections.keys()])].sort()).toEqual(historicalIds);
         expect([...new Set([...Object.keys(baseline.header.key.participants), ...Object.keys(extended.header.key.participants)])].sort()).toEqual(historicalIds);
         expect(registry.all().find(p => p.id === 'd3dxof')!.capture(capture)).toEqual({tables:[],objects:[]});
+        expect(registry.all().find(p => p.id === 'bass')!.capture(capture)).toEqual({
+            nextId: 0xB0000, defaultFreq: 44100, globalPaused: false, streams: [], samples: [], channels: [],
+        });
+        expect(registry.all().find(p => p.id === 'tapi32')!.capture(capture)).toEqual({ lineApp: 0, nextCall: 0x30000 });
+        expect(registry.all().find(p => p.id === 'wtsapi32')!.capture(capture)).toEqual({ allocations: [] });
+        expect(registry.all().find(p => p.id === 'netapi32')!.capture(capture)).toEqual({ allocated: [] });
         expect(legacyCpu).toEqual(legacySchema);
     });
 
