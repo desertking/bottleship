@@ -206,7 +206,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly recycledCpus: number[] = [];
     readonly translationStats = {
         jumpAliases: 0, compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, frameBudgetMisses: 0,
-        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, interpPoolSubmitted: 0, interpPoolInstalled: 0, interpPoolRuns: 0, interpCostCapped: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
+        functionRegionAttempts: 0, functionRegions: 0, demandPoolReplaced: 0, returnPrefetchSubmitted: 0, indirectUnitHints: 0, bundledCallRegions: 0, deferredCallRegions: 0, interpRuns: 0, interpInstructions: 0, interpMs: 0, interpUnsupported: 0, interpRollbacks: 0, interpRollbackBudget: 0, interpRollbackHot: 0, interpRollbackUnsupported: 0, interpStopTranslated: 0, interpStopReturn: 0, interpStopSpecial: 0, interpMidExits: 0, interpMidExitCompiles: 0, interpCalls: 0, interpPoolSubmitted: 0, interpPoolInstalled: 0, interpPoolRuns: 0, interpCostCapped: 0, interpMaxMs: 0, interpMaxAt: 0, interpMaxStop: 0, interpMaxExecuted: 0, interpMaxCalls: 0, interpSlowRuns: 0, interpSlowMs: 0, demandSuperblocks: 0, wideDemandSuperblocks: 0, reusedDemandModules: 0,
         demandPoolSubmitted: 0, demandPoolInstalled: 0, demandPoolEntries: 0,
         demandPoolFailed: 0, demandPoolTranslateMs: 0, demandPoolCompileMs: 0, demandPoolInstallMs: 0,
         memTraps: 0, guestFaults: 0,
@@ -1223,6 +1223,7 @@ export class BottleShipMachine implements WwtMachine {
             eflags: state => this.eflags(state),
         });
         const started = performance.now();
+        const callsBefore = interpreter.calls;
         let result;
         this.interpreting = true;
         try {
@@ -1231,7 +1232,13 @@ export class BottleShipMachine implements WwtMachine {
             this.interpreting = false;
         }
         const stats = this.translationStats;
-        stats.interpMs += performance.now() - started;
+        const spent = performance.now() - started;
+        stats.interpMs += spent;
+        if (spent > 5) { stats.interpSlowRuns++; stats.interpSlowMs += spent; }
+        if (spent > stats.interpMaxMs) {
+            stats.interpMaxMs = spent; stats.interpMaxAt = address; stats.interpMaxStop = result.stop;
+            stats.interpMaxExecuted = result.executed; stats.interpMaxCalls = interpreter.calls - callsBefore;
+        }
         stats.interpCalls = interpreter.calls;
         if (result.stop === InterpStop.Unsupported) this.noteInterpFailure(interpreter.failAt);
         if (!result.executed) {
