@@ -4419,7 +4419,13 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   if (message?.type === "liveness_ping") {
     let presents = 0;
     try { presents = System.getInstance().services.render.getGuestPresentSerial(); } catch { presents = 0; }
-    self.postMessage({ type: "liveness_pong", seq: message.seq, presents, busyMs: workerTime.snapshot().inTickMs });
+    let compileMs: number | undefined;
+    try {
+      const process = System.getInstance().process as { v86?: { cpu?: unknown; v86?: { cpu?: unknown } } } | null;
+      const cpu = (process?.v86?.cpu ?? process?.v86?.v86?.cpu) as { foregroundCompileMs?: () => number } | undefined;
+      compileMs = cpu?.foregroundCompileMs?.();
+    } catch { compileMs = undefined; }
+    self.postMessage({ type: "liveness_pong", seq: message.seq, presents, busyMs: workerTime.snapshot().inTickMs, compileMs });
     return;
   }
 

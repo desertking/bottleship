@@ -131,6 +131,8 @@ export const STARVATION_BOOST_QUANTA = 2;
 /** One pass examines at most 16 ready threads and boosts at most 10. */
 export const STARVATION_SCAN_COUNT = 16;
 export const STARVATION_BOOST_COUNT = 10;
+/** A new thread is preferred until its first wait, for at most this many quanta of its own running. */
+export const BOOTSTRAP_PREFERENCE_QUANTA = 8;
 
 // NT wait-completion boosts (KiUnwaitThread): base + increment, never past 15, decaying by one
 // per quantum end. Increments are the ones the signalling side passes.
@@ -6120,6 +6122,13 @@ export class Scheduler {
         return !!t && t.state === ThreadState.READY && t.suspendCount === 0;
     }
 
+    private bootstrapPreferenceSpent(t: Thread, cpu: V86Cpu): boolean {
+        const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number } | undefined)?.wallClockQuantumMs;
+        if (wallQuantum !== undefined) return (this.threadCpuMs.get(t.id) ?? 0) >= BOOTSTRAP_PREFERENCE_QUANTA * wallQuantum;
+        const budget = BOOTSTRAP_PREFERENCE_QUANTA * this.config.minQuantumMs * TARGET_INSN_PER_MS;
+        return (this.threadRetiredInsns.get(t.id) ?? 0) >= budget;
+    }
+
     private pickNextRunnable(excludeId: number | undefined, cpu: V86Cpu): Thread | null {
         if (this.runQueue.length === 0) return null;
 
@@ -6129,6 +6138,10 @@ export class Scheduler {
         for (const id of this.bootstrapUntilFirstWait) {
             if (id !== excludeId) {
                 const t = this.threads.get(id);
+                if (t && this.bootstrapPreferenceSpent(t, cpu)) {
+                    this.bootstrapUntilFirstWait.delete(id);
+                    continue;
+                }
                 if (this.isRunnable(t) && this.effectivePriority(t) >= floor) return t;
             }
         }

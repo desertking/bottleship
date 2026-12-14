@@ -7,11 +7,13 @@ function harness() {
     const watch = createStallWatch((seq) => pings.push(seq), (v) => changes.push(v), DEFAULT_STALL_WATCH);
     let presents = 0;
     let busy = 0;
-    const step = (t: number, opts: { answer?: boolean; frames?: number; busyPerStep?: number } = {}) => {
+    let compile = 0;
+    const step = (t: number, opts: { answer?: boolean; frames?: number; busyPerStep?: number; compilePerStep?: number; noCompile?: boolean } = {}) => {
         watch.tick(t);
         presents += opts.frames ?? 0;
         busy += opts.busyPerStep ?? 0;
-        if (opts.answer !== false) watch.pong(pings[pings.length - 1]!, presents, busy, t);
+        compile += opts.compilePerStep ?? 0;
+        if (opts.answer !== false) watch.pong(pings[pings.length - 1]!, presents, busy, t, opts.noCompile ? undefined : compile);
     };
     return { pings, changes, step };
 }
@@ -35,14 +37,30 @@ describe("emulation stall hint", () => {
         expect(changes).toEqual([true, false]);
     });
 
-    it("turns on when continuous presents stop while the guest stays busy", () => {
+    it("turns on when continuous presents stop while the worker translates code", () => {
         const { changes, step } = harness();
         let t = 0;
         for (; t < 2000; t += 250) step(t, { frames: 15, busyPerStep: 200 });
-        for (; t < 3500; t += 250) step(t, { busyPerStep: 240 });
+        for (; t < 3500; t += 250) step(t, { busyPerStep: 240, compilePerStep: 120 });
         expect(changes).toEqual([true]);
         step(t, { frames: 1, busyPerStep: 240 });
         expect(changes).toEqual([true, false]);
+    });
+
+    it("stays off while a running game computes without presenting", () => {
+        const { changes, step } = harness();
+        let t = 0;
+        for (; t < 2000; t += 250) step(t, { frames: 15, busyPerStep: 200 });
+        for (; t < 8000; t += 250) step(t, { busyPerStep: 245, compilePerStep: 2 });
+        expect(changes).toEqual([]);
+    });
+
+    it("stays off for a present stall when the worker reports no translation time", () => {
+        const { changes, step } = harness();
+        let t = 0;
+        for (; t < 2000; t += 250) step(t, { frames: 15, busyPerStep: 200, noCompile: true });
+        for (; t < 5000; t += 250) step(t, { busyPerStep: 245, noCompile: true });
+        expect(changes).toEqual([]);
     });
 
     it("stays off on a static screen whose guest is idle", () => {

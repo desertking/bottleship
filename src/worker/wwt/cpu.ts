@@ -565,6 +565,11 @@ export class WwtCpu {
         return this.readFpuSlot((this.fpu_stack_ptr[0] + index) & 7);
     }
 
+    foregroundCompileMs(): number {
+        const stats = this.machine.translationStats;
+        return stats ? stats.compilerMs + stats.installMs : 0;
+    }
+
     getTranslationStats() {
         return { ...this.machine.translationStats, contract: { ...this.contract }, untranslatable: [...this.untranslatable], peAotCache: peAotCacheStats(), warmPackage: this.machine.warmStats?.() };
     }

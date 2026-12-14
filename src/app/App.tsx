@@ -3192,7 +3192,7 @@ export default function App() {
     );
     const onMessage = (event: MessageEvent) => {
       if (event.data?.type === "liveness_pong") {
-        watch.pong(event.data.seq, event.data.presents, event.data.busyMs, performance.now());
+        watch.pong(event.data.seq, event.data.presents, event.data.busyMs, performance.now(), event.data.compileMs);
       }
     };
     worker.addEventListener("message", onMessage);

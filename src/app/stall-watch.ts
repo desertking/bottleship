@@ -2,18 +2,20 @@ export interface StallWatchOptions {
     thresholdMs: number;
     continuousPresents: number;
     busyFraction: number;
+    compileFraction: number;
     maxPresentStallMs: number;
 }
 
 export interface StallWatch {
     tick(now: number): void;
-    pong(seq: number, presents: number, busyMs: number, now: number): void;
+    pong(seq: number, presents: number, busyMs: number, now: number, compileMs?: number): void;
 }
 
 export const DEFAULT_STALL_WATCH: StallWatchOptions = {
     thresholdMs: 1000,
     continuousPresents: 10,
     busyFraction: 0.7,
+    compileFraction: 0.1,
     maxPresentStallMs: 60_000,
 };
 
@@ -29,8 +31,9 @@ export function createStallWatch(
     let lastPresents = -1;
     let lastAdvanceAt = 0;
     let continuous = false;
-    let stallBusyFrom: { at: number; busyMs: number } | null = null;
+    let stallBusyFrom: { at: number; busyMs: number; compileMs?: number } | null = null;
     let busyNow = false;
+    let loadingNow = false;
     const history: Array<{ at: number; presents: number }> = [];
     const set = (value: boolean) => {
         if (value === stalled) return;
@@ -38,7 +41,7 @@ export function createStallWatch(
         onStalled(value);
     };
     const presentStalled = (now: number) =>
-        continuous && busyNow
+        continuous && busyNow && loadingNow
         && now - lastAdvanceAt > options.thresholdMs
         && now - lastAdvanceAt < options.maxPresentStallMs;
     return {
@@ -53,7 +56,7 @@ export function createStallWatch(
             }
             set(presentStalled(now));
         },
-        pong(answered: number, presents: number, busyMs: number, now: number) {
+        pong(answered: number, presents: number, busyMs: number, now: number, compileMs?: number) {
             if (answered !== pendingSeq) return;
             pendingSeq = -1;
             if (presents < lastPresents) {
@@ -68,10 +71,14 @@ export function createStallWatch(
                 lastAdvanceAt = now;
                 stallBusyFrom = null;
                 busyNow = false;
+                loadingNow = false;
             } else if (!stallBusyFrom) {
-                stallBusyFrom = { at: now, busyMs };
+                stallBusyFrom = { at: now, busyMs, compileMs };
             } else if (now > stallBusyFrom.at) {
-                busyNow = (busyMs - stallBusyFrom.busyMs) / (now - stallBusyFrom.at) >= options.busyFraction;
+                const elapsed = now - stallBusyFrom.at;
+                busyNow = (busyMs - stallBusyFrom.busyMs) / elapsed >= options.busyFraction;
+                loadingNow = compileMs !== undefined && stallBusyFrom.compileMs !== undefined &&
+                    (compileMs - stallBusyFrom.compileMs) / elapsed >= options.compileFraction;
             }
             set(presentStalled(now));
         },
