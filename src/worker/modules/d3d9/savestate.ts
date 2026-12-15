@@ -42,7 +42,7 @@ import {
 } from "./resource-registry";
 import { registerComFinalizer } from "./com-refs";
 import {
-    captureBaseTextureState, openResourceLocks, registerBufferFinalizer, registerStandaloneSurfaceFinalizer,
+    captureBaseTextureState, openNonTextureResourceLocks, serializeTextureLockPromises, restoreTextureLockPromises, registerBufferFinalizer, registerStandaloneSurfaceFinalizer,
     registerTextureFinalizer, restoreBaseTextureState, clearResourceLockPromises,
 } from "./resources";
 import {
@@ -160,6 +160,7 @@ export interface D3D9SavedState {
     volumes: SavedVolume[];
     vertexBuffers: SavedBufferObject[];
     indexBuffers: SavedBufferObject[];
+    textureLockPromises: Array<[string, { readOnly: boolean; noDirtyUpdate: boolean }]>;
     vertexShaders: SavedShaderObject[];
     pixelShaders: SavedShaderObject[];
     declarations: SavedDeclaration[];
@@ -374,7 +375,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         return owner;
     };
 
-    if (openResourceLocks() > 0) throw new CaptureRefusal("d3d9: a texture or buffer lock is still open");
+    if (openNonTextureResourceLocks() > 0) throw new CaptureRefusal("d3d9: a cube or buffer lock is still open");
     if (volumeLocksOpen() > 0) throw new CaptureRefusal("d3d9: a volume texture lock is still open");
 
     const savedDevices: SavedDevice[] = [];
@@ -535,6 +536,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         volumes,
         vertexBuffers,
         indexBuffers,
+        textureLockPromises: serializeTextureLockPromises(),
         vertexShaders,
         pixelShaders,
         declarations,
@@ -794,6 +796,7 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
         if (t.levelSurfaces.length > 0) textureLevelSurfaces.set(t.ptr, new Map(t.levelSurfaces));
         if (t.faceSurfaces.length > 0) cubeFaceSurfaces.set(t.ptr, new Map(t.faceSurfaces));
     }
+    restoreTextureLockPromises(state.textureLockPromises);
     for (const v of state.volumes) {
         const device = deviceFor(v.devicePtr, `volume texture ${name32(v.ptr)}`);
         adoptComObject(v.ptr);

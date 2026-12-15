@@ -198,6 +198,23 @@ export function defineD3D9MainSuite(split = false): void {
         });
     });
 
+    describe("a texture locked at capture time survives save and restore", () => {
+        test("capturing while level 0 is locked does not refuse, and the texture is locked again after a load", async () => {
+            const { r, scene } = await sceneRig();
+            await ok(r, "IDirect3DTexture9_LockRect", scene.tex, 0, ANS, 0, 0x10);
+            const store0 = (r.device as unknown as Record<string, any>).textures;
+            expect(store0.isLocked(store0.getIndex(scene.tex))).toBe(true);
+            const first = await capture(r);
+            const ram = snapshotRam(r);
+            freshWorker(r, ram);
+            await restoreInto(r, first.saved, first.graph);
+            r.device = devices.get(r.devicePtr)!;
+            const store1 = (r.device as unknown as Record<string, any>).textures;
+            expect(store1.isLocked(store1.getIndex(scene.tex))).toBe(true);
+            await ok(r, "IDirect3DTexture9_UnlockRect", scene.tex, 0);
+        });
+    });
+
     type Mutation = (r: Rig, scene: Scene) => () => void;
     const priv = (o: unknown): Record<string, any> => o as Record<string, any>;
 
