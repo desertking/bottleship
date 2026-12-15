@@ -1,3 +1,4 @@
+import { captureChildPaths, restoreChildPaths } from '../modules/kernel32/process/process';
 import { liveChildProcessCount, runningTasks, type ChildProcessRequest, type ChildProcessTask, type MemberSnapshot } from '../core/child-process';
 import { getProcessIdentity } from '../core/process-identity';
 import { processIpcState } from '../core/process-ipc';
@@ -77,6 +78,7 @@ function captureGroup(ctx: CaptureContext) {
     const childIds = children.map(c => c.request.processId!);
     return {
         pid, parentPid, nextPid: Atomics.load(new Int32Array(ids), 0), children,
+        paths: captureChildPaths(),
         manager: getVirtualProcessManager().captureProcessRecords(childIds),
         connections: saveDebugConnections([...childIds, parentPid]),
     };
@@ -94,6 +96,7 @@ async function restoreGroup(saved: ReturnType<typeof captureGroup>, ctx: Restore
     Atomics.store(counter, 0, saved.nextPid);
     getVirtualProcessManager().restoreProcessRecords(saved.manager);
     loadDebugConnections(saved.connections);
+    restoreChildPaths(saved.paths);
     for (const child of saved.children) {
         const { processId } = child.request;
         if (!processId || processId === pid || processId >= saved.nextPid) throw new Error('savestate: bad child PID');
@@ -121,7 +124,7 @@ async function restoreGroup(saved: ReturnType<typeof captureGroup>, ctx: Restore
 export function registerProcessGroup(): void {
     savestateParticipants.add({
         id: 'process-group', version: 1, order: 105,
-        schema: ['pid', 'parentPid', 'nextPid', 'children', 'manager', 'connections'],
+        schema: ['pid', 'parentPid', 'nextPid', 'children', 'manager', 'connections', 'paths'],
         capture: ctx => captureGroup(ctx) as unknown as SaveValue,
         restore: (state, ctx) => restoreGroup(state as unknown as ReturnType<typeof captureGroup>, ctx),
     });

@@ -133,8 +133,19 @@ export function resetProcessApiState(): void {
     childImagePathsByPid.clear();
 }
 
-export function captureProcessApiState(): { priorityClass: number; executionState: number } {
-    if (childImageByPid.size > 0 || childImagePathsByPid.size > 0 || virtualProcessMemoryByPid.size > 0) throw new Error('kernel32: child process images are not part of a v1 savestate');
+export function captureChildPaths() {
+    if (virtualProcessMemoryByPid.size > 0) throw new Error('savestate: pending virtual memory changes');
+    return [...childImagePathsByPid];
+}
+
+export function restoreChildPaths(paths: Array<[number, string]>): void {
+    childImageByPid.clear();
+    childImagePathsByPid.clear();
+    for (const [pid, path] of paths) childImagePathsByPid.set(pid, path);
+}
+
+export function captureProcessApiState(group = false): { priorityClass: number; executionState: number } {
+    if (!group && (childImageByPid.size > 0 || childImagePathsByPid.size > 0 || virtualProcessMemoryByPid.size > 0)) throw new Error('kernel32: child process images are not part of a v1 savestate');
     return { priorityClass: currentPriorityClass, executionState: threadExecutionState };
 }
 

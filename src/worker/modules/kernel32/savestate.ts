@@ -65,7 +65,7 @@ export function captureKernel32State(): Kernel32State {
         consoleModes: captureConsoleModes(),
         fileApisAnsi: areFileApisAnsi(),
         console: consoleScreenBuffers.captureState(),
-        process: captureProcessApiState(),
+        process: captureProcessApiState(savestateParticipants.all().some(p => p.id === 'process-group')),
         vista: captureVistaSystemState(),
         actCtx: captureActCtxState(),
         threadPool: captureVistaRuntimeState(),
