@@ -24,7 +24,7 @@
 import { System } from "../../core/system";
 import { Logger, LogCategory } from "../../core/logger";
 import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
-import { forgetLossTrackedSurface, isSurfaceLost, markSurfaceLost, markSurfaceRestored } from "../../core/gpu/gpu-device-loss-contract";
+import { forgetLossTrackedSurface, isSurfaceLost, markSurfaceRestored } from "../../core/gpu/gpu-device-loss-contract";
 import { registerSurfaceTeardownHook } from "./surface-teardown";
 import { resetDDrawWorkerCapture } from "./worker-capture";
 import { clearGPUTexturePool } from "./gpu-texture-utils";
@@ -79,8 +79,13 @@ function invalidateSurface(state: DirectDrawSurfaceState, tally: SurfaceLossTall
         tally.restorable++;
     } else if (isRenderSurface(state)) {
         if (state.mode === "GPU_ONLY") {
-            // No CPU copy existed. Report it lost; Restore() gives back a cleared surface.
-            markSurfaceLost(state);
+            // A WebGPU device loss is a host event the guest cannot see on real hardware, so it
+            // must not surface as DDERR_SURFACELOST. The only copy was on the lost device, so the
+            // texture is recreated lazily (cleared) on next use; games redraw render targets every
+            // frame, which makes the one-frame content loss invisible.
+            state.gpuDirty = true;
+            state.lastUploadVersion = -1;
+            state.cpuSyncedVersion = undefined;
             tally.contentLost++;
         } else {
             state.gpuDirty = true;

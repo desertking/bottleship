@@ -202,3 +202,32 @@ describe("d3d9 resource stores restore from their CPU shadow", () => {
         expect(store.getData(rt)![0]).toBe(0);
     });
 });
+
+describe("DirectDraw device loss never loses surfaces to the guest (Weg B)", () => {
+    beforeEach(() => {
+        resetDeviceLossContract();
+        if (gpuDeviceLifecycle.status() !== "ok") gpuDeviceLifecycle.notifyRecreated(FAKE_DEVICE);
+    });
+
+    test("a GPU-only render surface is NOT reported lost after a device loss; its texture is recreated lazily", async () => {
+        const { invalidateAllDDrawSurfaces, registerDDrawSurfaceSource } =
+            await import("../../src/worker/modules/ddraw/surface-device-loss");
+        const surf: any = {
+            surfaceType: "render_surface", surfacePtr: 0x1000, mode: "GPU_ONLY",
+            gpuTexture: {}, gpuTextureView: {},
+        };
+        const unregister = registerDDrawSurfaceSource("test-gpu-only", function* () { yield { state: surf }; });
+        try {
+            const tally = invalidateAllDDrawSurfaces();
+            // texture dropped (recreated lazily), content counted, but the guest is NOT told it is lost
+            expect(surf.gpuTexture).toBeUndefined();
+            expect(surf.gpuDirty).toBe(true);
+            expect(surf.lastUploadVersion).toBe(-1);
+            expect(tally.contentLost).toBe(1);
+            expect(isSurfaceLost(surf)).toBe(false);
+            expect(lostSurfaceCount()).toBe(0);
+        } finally {
+            unregister();
+        }
+    });
+});
