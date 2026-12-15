@@ -1,7 +1,23 @@
 import { expect, test } from "bun:test";
 import { ChildStartupGate } from "../../src/worker/core/child-startup";
+import { childSectionLayout } from "../../src/worker/savestate/child-image-path";
 
 const turn = async () => { await Promise.resolve(); await Promise.resolve(); };
+
+test("the child slot depends on inherited section layout, not mutable contents or handle order", () => {
+    const a = { kind: "section", handle: 0x30004, access: 6, size: 2, protect: 4, bytes: Uint8Array.of(4, 5) } as const;
+    const b = { ...a, handle: 0x30008 };
+    const layout = childSectionLayout([b, a]);
+    expect(childSectionLayout()).toEqual([]);
+    expect(layout).toEqual([
+        { handle: a.handle, access: 6, size: 2, protect: 4 },
+        { handle: b.handle, access: 6, size: 2, protect: 4 },
+    ]);
+    expect(childSectionLayout([{ ...a, bytes: Uint8Array.of(0, 0) }, b])).toEqual(layout);
+    expect(childSectionLayout([a, { ...b, protect: 2 }])).not.toEqual(layout);
+    expect(childSectionLayout([{ ...a, size: 3 }])).toBeNull();
+    expect(childSectionLayout([a, { kind: "event", handle: b.handle, access: 2, ownerPid: 12, id: 1, manualReset: false, signaled: false }])).toBeNull();
+});
 
 test("child preparation publishes readiness while every guest instruction remains held", async () => {
     const observations: string[] = [], errors: unknown[] = [];

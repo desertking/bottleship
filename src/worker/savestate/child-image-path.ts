@@ -1,3 +1,15 @@
+import type { InheritedHandleSpec } from '../core/child-process';
+
+export function childSectionLayout(handles: readonly InheritedHandleSpec[] = []) {
+    const layout: Array<{ handle: number; access: number; size: number; protect: number }> = [];
+    for (const spec of handles) {
+        if (spec.kind !== 'section' || spec.size !== spec.bytes.byteLength) return null;
+        const { handle, access, size, protect } = spec;
+        layout.push({ handle, access, size, protect });
+    }
+    return layout.sort((a, b) => a.handle - b.handle);
+}
+
 export function temporaryChildDirectory(path: string): string | null {
     return /^[a-z]:[\\/](?:temp|tmp)[\\/][^\\/]+(?=[\\/])/i.exec(path)?.[0] ?? null;
 }

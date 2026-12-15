@@ -10,7 +10,7 @@ import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError,
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerChildWorkingDirectory, registerCoreParticipants } from "./savestate/core-participants";
-import { childLaunchValue, remapTemporaryChildPath, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
+import { childLaunchValue, childSectionLayout, remapTemporaryChildPath, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
 import { sha256Hex } from "./savestate/chunk-store";
 import { Process } from "./core/process";
 import { System, type GuestImagePatch } from "./core/system";
@@ -1561,7 +1561,12 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
 async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const inherited = boot.savestate;
   const identity = boot.processIdentity;
-  if (!inherited || inherited.coldStart || !identity || boot.inheritedHandles?.length || boot.startSuspended) return;
+  if (!inherited || !identity || boot.startSuspended || boot.stagedWwt) return;
+  const sections = childSectionLayout(boot.inheritedHandles);
+  if (!sections) {
+    noteBootError('this child inherited unsupported cross-process handles');
+    return;
+  }
 
   const system = System.getInstance();
   const process = system.process!;
@@ -1587,6 +1592,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         environment: boot.environment?.map(([key, value]) => [key, invocation(value)]),
         pid: identity.pid, parentPid: identity.parentPid, rootPid: identity.rootPid,
         startupInfo: boot.startupInfo, namedObjects: boot.namedObjects,
+        ...(sections.length && { sections }),
       },
       entries: [],
       config: EmulatorConfig.getInstance().snapshotForChild(),
@@ -1596,6 +1602,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         modules: [...process.modules.keys()],
       },
     });
+    if (inherited.coldStart) return;
     const image = await stageStartImageAtEntry(true);
     flags.__bsStartImage = image;
     fromImage = image.kind === "staged";
@@ -4102,7 +4109,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         // Inherited handles first: they hold the PARENT's values, and every object this
         // process creates from here on (the named-object adoption below included) must be
         // allocated around them, as a Windows child's own handles are.
-        if (boot.inheritedHandles?.length) adoptInheritedHandles(boot.inheritedHandles);
+        const incompleteInheritance = boot.inheritedHandles?.length &&
+          adoptInheritedHandles(boot.inheritedHandles) !== boot.inheritedHandles.length;
+        if (incompleteInheritance) boot.savestate = undefined;
         // A child is matched on its own image, not on its parent's: it inherits the bundle's
         // whole rule list in its EmulatorConfig and picks the entry that names it.
         system.registry.setRedirectsForImage(EmulatorConfig.getInstance().registryRedirects, boot.imagePath);
@@ -4153,7 +4162,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         system.executableArgs = boot.commandLine;
         system.executableCommandLine = boot.rawCommandLine ?? null;
         if (boot.environment) process.environment = new Map(boot.environment);
-        noteBootError('this child process has no independent savestate boot identity');
+        noteBootError(incompleteInheritance ? 'this child could not adopt every inherited handle' :
+          'this child process has no independent savestate boot identity');
         if (await loadPeData(boot.bytes, true) === 'ok') resolveChildImageReady?.();
       }
 
