@@ -4,7 +4,7 @@ import { Msvcrt } from '../../src/worker/modules/msvcrt';
 import { CHILD_IO_BYTES, createChildVfsServer } from '../../src/worker/core/child-vfs';
 import {
     runChildProcess, startChildProcess, stopChildProcesses, pendingChildHandoff, ChildNeedsSession, type ChildBoot,
-    setChildSessionPublisher, promoteChildSession, hasChildSession, win32ErrorOf,
+    setChildSessionPublisher, promoteChildSession, hasChildSession, liveChildProcessCount, win32ErrorOf,
 } from '../../src/worker/core/child-process';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import type { ZipArchive, ZipEntry } from '@bottleship/formats/zip';
@@ -58,6 +58,17 @@ describe('isolated child lifecycle', () => {
         expect(task.record.needsSession).toBeUndefined();
         worker.exit(0);
         expect(await task.completion).toBe(0);
+    });
+
+    test('a child that is active and unfinished counts once until its cleanup finishes', async () => {
+        const worker = new FakeWorker();
+        const before = liveChildProcessCount();
+        const task = startChildProcess(filesystem(), request, () => worker as unknown as Worker);
+        await started(worker);
+        expect(liveChildProcessCount()).toBe(before + 1);
+        worker.exit(0);
+        await task.completion;
+        expect(liveChildProcessCount()).toBe(before);
     });
 
     test('exit waits for durability and destroys the child worker', async () => {

@@ -551,5 +551,7 @@ export function runChildProcess(vfs: VirtualFileSystem, request: ChildProcessReq
 
 /** Child process workers that are booting, running, or not yet reaped. */
 export function liveChildProcessCount(): number {
-    return active.size + unfinished.size;
+    let count = unfinished.size;
+    for (const task of active) if (!unfinished.has(task.record)) count++;
+    return count;
 }
