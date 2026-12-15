@@ -1602,7 +1602,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         rawCommandLine: invocation(boot.rawCommandLine),
         environment: boot.environment?.map(([key, value]) => [key, invocation(value)]),
         pid: identity.pid, parentPid: identity.parentPid, rootPid: identity.rootPid,
-        startupInfo: boot.startupInfo, namedObjects: member ? undefined : boot.namedObjects,
+        startupInfo: member && boot.startupInfo ? Object.fromEntries(Object.entries(boot.startupInfo).sort(([a],[b]) => a.localeCompare(b))) : boot.startupInfo, namedObjects: member ? undefined : boot.namedObjects,
         ...(sections?.length && { sections }),
       },
       entries: [],
