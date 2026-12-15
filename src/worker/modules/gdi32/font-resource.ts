@@ -18,6 +18,7 @@ const TAG_OS2 = 0x4f532f32;   // 'OS/2'
 const TAG_HEAD = 0x68656164;  // 'head'
 const TAG_HHEA = 0x68686561;  // 'hhea'
 const TAG_CMAP = 0x636d6170;  // 'cmap'
+const TAG_HMTX = 0x686d7478;  // 'hmtx'
 const NAME_ID_FAMILY = 1;
 const NAME_ID_FULL = 4;
 
@@ -136,7 +137,20 @@ export function parseSfntFace(data: Uint8Array): SfntFace | null {
 }
 
 // The worker owns one guest process, so its FontFaceSet also scopes FR_PRIVATE fonts.
-interface InstalledFont { bytes: Uint8Array; faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null }
+export interface SfntAdvances { upm: number; advances: Uint16Array }
+
+export function parseSfntAdvances(data: Uint8Array): SfntAdvances | null {
+    const head = sfntTable(data, TAG_HEAD), hhea = sfntTable(data, TAG_HHEA), hmtx = sfntTable(data, TAG_HMTX);
+    if (!head || !hhea || !hmtx || head + 20 > data.byteLength || hhea + 36 > data.byteLength) return null;
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const upm = dv.getUint16(head + 18), count = dv.getUint16(hhea + 34);
+    if (!upm || !count || hmtx + count * 4 > data.byteLength) return null;
+    const advances = new Uint16Array(count);
+    for (let i = 0; i < count; i++) advances[i] = dv.getUint16(hmtx + i * 4);
+    return { upm, advances };
+}
+
+interface InstalledFont { bytes: Uint8Array; faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null; advances: SfntAdvances | null }
 // @participant(gdi32)
 const installedFonts = new Map<string, InstalledFont>();
 // @refuse(a font registration is in progress)
@@ -241,7 +255,7 @@ async function loadFontResource(resolvedPath: string, data: Uint8Array, generati
         Logger.log(LogCategory.GDI32,
             `AddFontResource: installed '${names.join("' / '")}' from "${resolvedPath}"`);
         const bytes = new Uint8Array(buf);
-        return { bytes, faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(bytes) };
+        return { bytes, faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(bytes), advances: parseSfntAdvances(bytes) };
     } catch (e) {
         Logger.warn(LogCategory.GDI32, `AddFontResource: FontFace load failed for "${resolvedPath}": ${e}`);
         return null;
@@ -293,6 +307,16 @@ export function installedFontCoverage(faceName: string): SfntCoverage | null {
     const name = faceName.toLowerCase();
     for (const entry of installedFonts.values()) {
         if (entry.family.toLowerCase() === name || entry.fullName?.toLowerCase() === name) return entry.coverage;
+    }
+    return null;
+}
+
+export function installedFontAdvances(faceName: string): { glyphs: Uint16Array; upm: number; advances: Uint16Array } | null {
+    const name = faceName.toLowerCase();
+    for (const entry of installedFonts.values()) {
+        if (entry.family.toLowerCase() !== name && entry.fullName?.toLowerCase() !== name) continue;
+        if (!entry.coverage || !entry.advances) return null;
+        return { glyphs: entry.coverage.glyphs, upm: entry.advances.upm, advances: entry.advances.advances };
     }
     return null;
 }
