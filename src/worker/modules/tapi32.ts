@@ -2,6 +2,7 @@
  * TAPI 2.x stub — offline modem/voice line with zero devices so games skip dial-up paths.
  */
 
+import { savestateParticipants, savestatesEnabled } from "../savestate/participant";
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
@@ -33,6 +34,19 @@ export class Tapi32 implements IModule {
     private nextCall = 0x30000;
 
     initialize(_process: Process): void {
+        if (savestatesEnabled()) savestateParticipants.add({
+            id: 'tapi32', version: 1, order: 48, covers: [this.name], schema: ['lineApp', 'nextCall'],
+            capture: () => ({ lineApp: this.lineApp, nextCall: this.nextCall }),
+            restore: (state) => {
+                const { lineApp, nextCall } = state as { lineApp: number; nextCall: number };
+                if ((lineApp !== 0 && lineApp !== 0x10001) || !Number.isSafeInteger(nextCall) || nextCall < 0x30000) {
+                    throw new Error('savestate: invalid TAPI state');
+                }
+                this.lineApp = lineApp;
+                this.nextCall = nextCall;
+            },
+        });
+
         const ok = () => 0;
 
         this.exports["lineInitialize"] = (_ctx, _mem, args) => {

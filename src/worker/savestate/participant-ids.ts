@@ -47,6 +47,8 @@ export const PARTICIPANT_IDS = [
     'comdlg32',
     'smackw32',
     'winsock',
+    'netapi32',
+    'tapi32',
     'msacm32',
     'mscoree',
     'xinput1_3',

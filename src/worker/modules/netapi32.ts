@@ -4,6 +4,7 @@
  * fingerprint/licence check that treats a failure as "cannot identify this machine".
  */
 
+import { savestateParticipants, savestatesEnabled } from "../savestate/participant";
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
@@ -46,6 +47,19 @@ export class Netapi32 implements IModule {
         /** Blocks handed out by a Net*GetInfo, keyed by the pointer the caller received. */
         const allocated = new Set<number>();
         this.resetAllocated = () => allocated.clear();
+        if (savestatesEnabled()) savestateParticipants.add({
+            id: 'netapi32', version: 1, order: 48, covers: [this.name], schema: ['allocated'],
+            capture: () => ({ allocated: [...allocated] }),
+            restore: (state) => {
+                const { allocated: saved } = state as { allocated: number[] };
+                if (!Array.isArray(saved) || !saved.every(p => p > 0 && p === (p >>> 0))) {
+                    throw new Error('savestate: invalid NetAPI buffer list');
+                }
+                allocated.clear();
+                for (const address of saved) allocated.add(address);
+            },
+        });
+
 
         // UCHAR NETBIOSAPI Netbios(PNCB pncb)
         this.exports["Netbios"] = (_ctx, _mem, args) => {
