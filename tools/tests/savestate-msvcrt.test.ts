@@ -90,6 +90,33 @@ describe("msvcrt participant", () => {
         expect(fresh.exitHandlers).toEqual([0x403000, 0x404000]);
     });
 
+    test("restored CRT streams share the reopened child VFS cursor", () => {
+        const saved = played().captureSavestate();
+        saved.files = [[5, { path: "C:\\audio.big", position: 314, access: 0x80000000, source: "rom", sequential: true }]];
+        saved.streams = [[0x70000000, { fd: 5, ungetChar: -1, ungetWide: null, wideRead: false, text: false, eof: false, err: false, structPtr: null, bufPtr: null }]];
+        const vfs = System.getInstance().fileSystem;
+        const reopen = vfs.rehydrateSavestateHandle;
+        const remote = { kind: "file", path: "C:\\audio.big", position: 314, access: 0x80000000, source: "rom", sequentialFlag: true, childHandle: 76 } as const;
+        const cursor = { ...remote, position: 314 };
+        let calls = 0;
+        vfs.rehydrateSavestateHandle = file => {
+            calls++;
+            expect(file).toEqual({ kind: "file", path: remote.path, position: 314, access: remote.access, source: "rom", sequentialFlag: true });
+            return cursor;
+        };
+        try {
+            const fresh = boot();
+            fresh.restoreSavestate(saved);
+            expect(calls).toBe(1);
+            expect((fresh.fds as Map<number, unknown>).get(5)).toBe(cursor);
+            expect((fresh.fileStreams as Map<number, { handle: unknown }>).get(0x70000000)?.handle).toBe(cursor);
+            cursor.position += 12;
+            expect(fresh.captureSavestate().files).toEqual([[5, { ...saved.files[0]![1], position: 326 }]]);
+        } finally {
+            vfs.rehydrateSavestateHandle = reopen;
+        }
+    });
+
     test("every instance field has a policy", () => {
         expect(Object.keys(new Msvcrt()).sort()).toEqual(Object.keys(MSVCRT_FIELDS).sort());
     });
