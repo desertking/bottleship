@@ -6,7 +6,7 @@ import { bindingPolicy, decodeSavestate, type BindingPolicy, type CompatibilityK
 import { referencedChunks } from './ram';
 import { savedBlobs } from './blobs';
 import type { SlotStore, Dir } from './slots';
-import { checkPackageFiles, findPackageRefs, stagePackageRefs, validatePackageRefs, type PackageRefs, type PackageRefStats, type StartImagePackage } from './package-refs';
+import { checkPackageFiles, findPackageRefs, isRamRef, stagePackageRefs, validatePackageRefs, type PackageRefs, type PackageRefStats, type StartImagePackage } from './package-refs';
 
 export const START_IMAGE_SLOT = 'startabbild';
 const FAILED_MARK = 'startabbild-failed.json';
@@ -215,7 +215,8 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     const listed = new Set([...m.chunks.map(([h]) => h), ...refs.map(([h]) => h)]);
     const absent = needed.filter(h => !listed.has(h));
     if (absent.length > 0) throw new Error(`start image manifest omits ${absent.length} chunk(s) the state needs`);
-    if (m.refs) checkPackageFiles(m.refs, io.package);
+    const slotRam = decodeSavestate(slot).header.ram;
+    if (m.refs) checkPackageFiles(m.refs, io.package, slotRam.length);
     if (local) {
         const missing = [];
         for (const hash of listed) if (!(await io.store.chunkStore.has(hash))) missing.push(hash);
@@ -237,7 +238,7 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     io.progress?.(0, total);
     let referenced = 0;
     if (m.refs && refs.length > 0) {
-        const staged = await stagePackageRefs(m.refs, io.package!, io.store.chunkStore, FETCH_LANES, advance);
+        const staged = await stagePackageRefs(m.refs, refs.filter(item => !isRamRef(m.refs!, item)), io.package, slotRam, io.store.chunkStore, FETCH_LANES, advance);
         referenced = staged.staged;
         reused += staged.reused;
     }
@@ -272,6 +273,11 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
         bytes += file.length;
         advance(size);
     });
+    if (m.refs && refs.some(item => isRamRef(m.refs!, item))) {
+        const staged = await stagePackageRefs(m.refs, refs.filter(item => isRamRef(m.refs!, item)), io.package, slotRam, io.store.chunkStore, FETCH_LANES, advance);
+        referenced += staged.staged;
+        reused += staged.reused;
+    }
     bytes += await importImageFiles(io, m.files);
     await io.store.save(START_IMAGE_SLOT, slot, m.chunks.reduce((n, [, s]) => n + s, 0));
     if (!local) bytes += slot.length;

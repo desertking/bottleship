@@ -83,3 +83,39 @@ test("both modules register as participants covering their DLLs", () => {
         removeAlut();
     }
 });
+
+test("buffer data is saved as 64 KiB blobs and a version 1 state with inline data still restores", () => {
+    const { al, call, gen } = module();
+    call("alcMakeContextCurrent", call("alcCreateContext", call("alcOpenDevice", 0), 0));
+    const big = gen("alGenBuffers");
+    for (let i = 0; i < 150000; i++) mem[PCM + i] = (i * 7) & 0xff;
+    call("alBufferData", big, AL_FORMAT_MONO16, PCM, 150000, 44100);
+    const remove = al.registerSavestate();
+    const participant = () => savestateParticipants.all().find(p => p.id === "openal")!;
+    const blobs = new Map<string, Uint8Array>();
+    let saved: { buffers: Array<{ data: string[] }> };
+    try {
+        expect(participant().version).toBe(2);
+        let n = 0;
+        saved = participant().capture({
+            ref: () => 0, patchRam: () => {}, overrideCpu: () => {}, cpuOverride: () => null,
+            blob: (bytes) => { const name = `b${n++}`; blobs.set(name, bytes.slice()); return name; },
+        }) as unknown as { buffers: Array<{ data: string[] }> };
+    } finally { remove(); }
+    expect(saved.buffers[0]!.data.length).toBe(3);
+    expect([...blobs.values()].map(b => b.byteLength)).toEqual([65536, 65536, 150000 - 131072]);
+    const original = al.captureSavestate().buffers[0]!.data;
+    const restoredFrom = (state: unknown) => {
+        const { al: fresh } = module();
+        const undo = fresh.registerSavestate();
+        try {
+            participant().restore(state as SaveValue, { object: () => null, blob: (hash) => blobs.get(hash)! });
+            return fresh.captureSavestate().buffers[0]!.data;
+        } finally { undo(); }
+    };
+    expect(restoredFrom(saved)).toEqual(original);
+    const undo = al.registerSavestate();
+    let migrated: SaveValue;
+    try { migrated = savestateParticipants.migrate("openal", 1, throughCodec(al.captureSavestate()) as unknown as SaveValue); } finally { undo(); }
+    expect(restoredFrom(migrated)).toEqual(original);
+});

@@ -50,7 +50,7 @@ import {
     i32ToFloat,
 } from "../../../audio/audio-ring-buffer";
 import { Mem } from "../../core/memory/mem-accessor";
-import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
+import { savestateParticipants, savestatesEnabled, schemaHash, stateKeys, type CaptureContext, type FieldPolicy, type RestoreContext } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
     ALContextSpatial, ALListenerState, ALSourceSpatial,
@@ -323,6 +323,37 @@ export const OPENAL_SCHEMA = {
     }),
 };
 
+export const OPENAL_BUFFER_PIECE = 64 * 1024;
+
+type OpenALSavedState = Omit<OpenALState, 'buffers'> & { buffers: Array<Omit<ALBuffer, 'data'> & { data: Uint8Array | string[] }> };
+
+function pieceBuffers(state: OpenALState, ctx: CaptureContext): OpenALSavedState {
+    return {
+        ...state,
+        buffers: state.buffers.map(b => {
+            const pieces: string[] = [];
+            for (let at = 0; at < b.data.byteLength; at += OPENAL_BUFFER_PIECE) {
+                pieces.push(ctx.blob(b.data.subarray(at, Math.min(b.data.byteLength, at + OPENAL_BUFFER_PIECE))));
+            }
+            return { ...b, data: pieces };
+        }),
+    };
+}
+
+function joinBuffers(saved: OpenALSavedState, ctx: RestoreContext): OpenALState {
+    return {
+        ...saved,
+        buffers: saved.buffers.map(b => {
+            if (b.data instanceof Uint8Array) return { ...b, data: b.data };
+            const pieces = b.data.map(hash => ctx.blob(hash));
+            const data = new Uint8Array(pieces.reduce((n, piece) => n + piece.byteLength, 0));
+            let at = 0;
+            for (const piece of pieces) { data.set(piece, at); at += piece.byteLength; }
+            return { ...b, data };
+        }),
+    };
+}
+
 // ── OpenAL Module (wrap_oal.dll) ─────────────────────────────────────────────
 
 export class OpenAL implements IModule {
@@ -400,9 +431,10 @@ export class OpenAL implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'openal', version: 1, order: 80, covers: ['wrap_oal', 'openal32'], schema: OPENAL_SCHEMA as unknown as SaveValue,
-            capture: () => this.captureSavestate() as unknown as SaveValue,
-            restore: (saved) => this.restoreSavestate(saved as unknown as OpenALState),
+            id: 'openal', version: 2, order: 80, covers: ['wrap_oal', 'openal32'], schema: OPENAL_SCHEMA as unknown as SaveValue,
+            migrations: { 1: { schemaHash: schemaHash(OPENAL_SCHEMA as unknown as SaveValue), migrate: s => s } },
+            capture: (ctx) => pieceBuffers(this.captureSavestate(), ctx) as unknown as SaveValue,
+            restore: (saved, ctx) => this.restoreSavestate(joinBuffers(saved as unknown as OpenALSavedState, ctx)),
         });
     }
 

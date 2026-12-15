@@ -6,7 +6,7 @@ import { MemoryDir, SlotStore } from '../../src/worker/savestate/slots';
 import { encodeSavestate, type CompatibilityKey } from '../../src/worker/savestate/container';
 import { captureRam, rawChunkFile, readChunk, restoreRam, RAM_CHUNK_SIZE } from '../../src/worker/savestate/ram';
 import { forgetGuestMemory } from '../../src/worker/core/memory/guest-page-dirty';
-import { archivePackage, findPackageRefs, type StartImagePackage } from '../../src/worker/savestate/package-refs';
+import { archivePackage, findPackageRefs, RAM_REF_FILE, type StartImagePackage } from '../../src/worker/savestate/package-refs';
 import { START_IMAGE_SLOT, exportStartImage, stageStartImage, startImageKey, type StartImageIo } from '../../src/worker/savestate/start-image';
 
 afterEach(() => forgetGuestMemory());
@@ -192,5 +192,32 @@ describe('start image package references', () => {
         expect(out.manifest.refs).toBeUndefined();
         expect(out.manifest.chunks).toHaveLength(s.chunkCount);
         expect(out.refStats).toMatchObject({ matched: 0 });
+    });
+
+    it('references a blob that repeats a RAM range and rebuilds it from the restored RAM', async () => {
+        const s = await scene();
+        const echo = s.mem.slice(10 * RAM_CHUNK_SIZE + 300, 10 * RAM_CHUNK_SIZE + 300 + 40000);
+        const echoHash = await sha256Hex(echo);
+        await s.chunks.put(echoHash, rawChunkFile(echo));
+        const blobs = [[s.blobHash, s.blob.byteLength], [echoHash, echo.byteLength]];
+        const state = encodeSavestate({ header: { key: KEY, overlay: 'ov', createdAt: 1, gameId: 'g', ram: s.manifest }, sections: new Map([['$blobs', blobs]]) });
+        await s.store.save(START_IMAGE_SLOT, state, 1);
+        const key = await startImageKey(KEY);
+        const out = await exportStartImage(s.store, START_IMAGE_SLOT, key, 'g', 'ov', 5, memoryPackage(s.files));
+        const refs = out.manifest.refs!;
+        const ramFile = refs.files.findIndex(([name]) => name === RAM_REF_FILE);
+        expect(refs.files[ramFile]).toEqual([RAM_REF_FILE, s.mem.byteLength]);
+        expect(refs.items.find(([hash]) => hash === echoHash)).toEqual([echoHash, ramFile, 10 * RAM_CHUNK_SIZE + 300, 40000]);
+        expect(refs.items.filter(([, file]) => file === ramFile)).toHaveLength(1);
+        const served = new Map<string, Uint8Array>([[`${key}.json`, new TextEncoder().encode(JSON.stringify(out.manifest))], [`${key}.bss`, out.slot]]);
+        for (const [hash] of out.manifest.chunks) served.set(`chunks/${hash}`, (await s.chunks.get(hash))!);
+        const v = await visitor(served, memoryPackage(s.files));
+        expect(await stageStartImage(v.io, key, 'ov')).toMatchObject({ kind: 'staged', referenced: 8 });
+        expect(await readChunk(v.chunks, echoHash, echo.byteLength)).toEqual(echo);
+
+        const wrong = JSON.parse(JSON.stringify(out.manifest));
+        wrong.refs.files[ramFile][1] = s.mem.byteLength * 2;
+        served.set(`${key}.json`, new TextEncoder().encode(JSON.stringify(wrong)));
+        await expect(stageStartImage((await visitor(served, memoryPackage(s.files))).io, key, 'ov')).rejects.toThrow('RAM of another size');
     });
 });
