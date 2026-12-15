@@ -146,6 +146,7 @@ export interface SavedCrtFile { path: string; position: number; access: number; 
 export interface SavedCrtStream {
     fd: number; ungetChar: number; ungetWide: number | null; wideRead: boolean; text: boolean; eof: boolean; err: boolean;
     structPtr: number | null; bufPtr: number | null;
+    own: SavedCrtFile | null;
 }
 
 export const MSVCRT_SCHEMA = {
@@ -165,7 +166,7 @@ export const MSVCRT_SCHEMA = {
         bootAddresses: true, files: true, streams: true, fileMutexes: true,
     }),
     file: stateKeys<SavedCrtFile>({ path: true, position: true, access: true, source: true, sequential: true }),
-    stream: stateKeys<SavedCrtStream>({ fd: true, ungetChar: true, ungetWide: true, wideRead: true, text: true, eof: true, err: true, structPtr: true, bufPtr: true }),
+    stream: stateKeys<SavedCrtStream>({ fd: true, ungetChar: true, ungetWide: true, wideRead: true, text: true, eof: true, err: true, structPtr: true, bufPtr: true, own: true }),
 };
 
 export class Msvcrt implements IModule {
@@ -312,16 +313,15 @@ export class Msvcrt implements IModule {
     private vc9AbiState: Vc9AbiState | null = null;
 
     captureSavestate(): MsvcrtState {
-        for (const [token, st] of this.fileStreams) {
-            if (this.fds.get(st.fd) !== st.handle) throw new Error(`msvcrt: FILE 0x${token.toString(16)} does not use the handle of its descriptor`);
-        }
-        const files: Array<[number, SavedCrtFile]> = [...this.fds].map(([fd, h]) => {
-            if (h.kind !== 'file') throw new Error(`msvcrt: descriptor ${fd} is not a file`);
-            return [fd, { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false }];
-        });
+        const saveFile = (h: VfsFileHandle, what: string): SavedCrtFile => {
+            if (h.kind !== 'file') throw new Error(`msvcrt: ${what} is not a file`);
+            return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false };
+        };
+        const files: Array<[number, SavedCrtFile]> = [...this.fds].map(([fd, h]) => [fd, saveFile(h, `descriptor ${fd}`)]);
         const streams: Array<[number, SavedCrtStream]> = [...this.fileStreams].map(([token, st]) => [token, {
             fd: st.fd, ungetChar: st.ungetChar, ungetWide: st.ungetWide ?? null, wideRead: st.wideRead ?? false, text: st.text,
             eof: st.eof, err: st.err, structPtr: st.structPtr ?? null, bufPtr: st.bufPtr ?? null,
+            own: this.fds.get(st.fd) === st.handle ? null : saveFile(st.handle, `FILE 0x${token.toString(16)}`),
         }]);
         if (this.temporaryFiles.size > 0) throw new Error('msvcrt: a tmpfile() stream is open');
         if (this.fdHandles.size > 0 || this.handleFds.size > 0) throw new Error('msvcrt: a file descriptor is bound to a Win32 handle');
@@ -361,6 +361,12 @@ export class Msvcrt implements IModule {
             streams,
             fileMutexes: [...(this.fileMutexes ?? [])],
         };
+    }
+
+    private restoreFileHandle(f: SavedCrtFile): VfsFileHandle {
+        const handle: VfsFileHandle = { kind: 'file', path: f.path, position: f.position, access: f.access, source: f.source };
+        if (f.sequential) handle.sequentialFlag = true;
+        return handle;
     }
 
     restoreSavestate(s: MsvcrtState): void {
@@ -404,13 +410,9 @@ export class Msvcrt implements IModule {
         restoreCrtTimeStatics(s.time);
         restoreCrtConvStatics(s.cvtBuffers);
         restoreVc9IoStatics(s.vc9Io);
-        for (const [fd, f] of s.files) {
-            const handle: VfsFileHandle = { kind: 'file', path: f.path, position: f.position, access: f.access, source: f.source };
-            if (f.sequential) handle.sequentialFlag = true;
-            this.fds.set(fd, handle);
-        }
+        for (const [fd, f] of s.files) this.fds.set(fd, this.restoreFileHandle(f));
         for (const [token, st] of s.streams) {
-            const handle = this.fds.get(st.fd);
+            const handle = st.own ? this.restoreFileHandle(st.own) : this.fds.get(st.fd);
             if (!handle) throw new Error(`msvcrt: FILE 0x${token.toString(16)} names descriptor ${st.fd}, which the snapshot does not hold`);
             const stream: MsvcrtFileStream = { fd: st.fd, handle, ungetChar: st.ungetChar, text: st.text, eof: st.eof, err: st.err };
             if (st.ungetWide !== null) stream.ungetWide = st.ungetWide;
@@ -430,8 +432,15 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 4, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 5, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
             migrations: {
+                4: {
+                    schemaHash: 'add3811bd8f9fcc7',
+                    migrate: saved => {
+                        const state = saved as unknown as MsvcrtState;
+                        return { ...state, streams: state.streams.map(([token, st]) => [token, { ...st, own: null }]) } as unknown as SaveValue;
+                    },
+                },
                 3: {
                     schemaHash: '390386ea6bb9e328',
                     migrate: saved => ({ ...(saved as Record<string, SaveValue>), fileMutexes: [] }),

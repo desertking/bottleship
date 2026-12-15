@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
+import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { Msvcrt, MSVCRT_BOOT_ADDRESSES, MSVCRT_FIELDS, type MsvcrtState } from "../../src/worker/modules/msvcrt";
 import { resetCrtTimeStatics } from "../../src/worker/modules/crt-time";
 import { resetCrtConvStatics } from "../../src/worker/modules/crt-conv";
@@ -157,7 +157,7 @@ describe("msvcrt participant", () => {
         (crt.fds as Map<number, unknown>).set(3, handle);
         expect(crt.captureSavestate().files).toEqual([[3, { path: "C:\\save.dat", position: 7, access: 0x80000000, source: "rom", sequential: false }]]);
         (crt.fileStreams as Map<number, unknown>).set(0x70000000, { fd: 3, handle: { ...handle } });
-        expect(() => crt.captureSavestate()).toThrow("does not use the handle of its descriptor");
+        expect(crt.captureSavestate().streams[0]![1].own).toEqual({ path: "C:\\save.dat", position: 7, access: 0x80000000, source: "rom", sequential: false });
         (crt.fileStreams as Map<number, unknown>).clear();
         (crt.fds as Map<number, unknown>).clear();
         (crt.temporaryFiles as Map<string, unknown>).set("x", {});
@@ -170,6 +170,34 @@ describe("msvcrt participant", () => {
         expect(() => crt.captureSavestate()).toThrow("exit handlers");
         crt.exitChainRunning = false;
         expect(() => crt.captureSavestate()).not.toThrow();
+    });
+
+    test("a FILE whose descriptor was closed and reused keeps its own file across save and load", () => {
+        const crt = played();
+        const stale = { kind: "file", path: "C:\\settings.txt", position: 5, access: 0x40000000, source: "overlay" };
+        const reused = { kind: "file", path: "C:\\log.txt", position: 9, access: 0x80000000, source: "rom" };
+        (crt.fds as Map<number, unknown>).set(3, reused);
+        (crt.fileStreams as Map<number, unknown>).set(0x70000000, { fd: 3, handle: stale, ungetChar: -1, text: true, eof: false, err: false });
+        (crt.fileStreams as Map<number, unknown>).set(0x70000040, { fd: 3, handle: reused, ungetChar: -1, text: false, eof: false, err: false });
+        const saved = crt.captureSavestate();
+        expect(saved.streams.map(([, st]) => st.own?.path ?? null)).toEqual(["C:\\settings.txt", null]);
+        const fresh = boot();
+        fresh.restoreSavestate(decodeValue(encodeValue(saved as unknown as SaveValue)) as unknown as MsvcrtState);
+        const streams = fresh.fileStreams as Map<number, { handle: { path: string; position: number } }>;
+        expect([streams.get(0x70000000)!.handle.path, streams.get(0x70000000)!.handle.position]).toEqual(["C:\\settings.txt", 5]);
+        expect(streams.get(0x70000040)!.handle).toBe((fresh.fds as Map<number, unknown>).get(3));
+        expect(bytes(fresh.captureSavestate())).toBe(bytes(saved));
+    });
+
+    test("a version 4 snapshot loads with every FILE sharing its descriptor", () => {
+        const undo = new Msvcrt().registerSavestate();
+        try {
+            const old = { streams: [[0x70000000, { fd: 3 }]] } as unknown as SaveValue;
+            const migrated = savestateParticipants.migrate("msvcrt", 4, old) as unknown as MsvcrtState;
+            expect(migrated.streams[0]![1].own).toBeNull();
+        } finally {
+            undo();
+        }
     });
 
     test("_close drops both _open_osfhandle mappings so the save and a reused handle value work again", () => {
@@ -288,7 +316,8 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 4, schemaHash: "add3811bd8f9fcc7" });
+        expect(schema!.version).toBe(5);
+        expect(schema!.schemaHash).not.toBe("add3811bd8f9fcc7");
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {
