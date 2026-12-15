@@ -32,6 +32,8 @@ import { Msacm32 } from "../../../src/worker/modules/msacm32";
 import { Msvcp90 } from "../../../src/worker/modules/msvcp90";
 import { Msvcrt } from "../../../src/worker/modules/msvcrt";
 import { Msvfw32 } from "../../../src/worker/modules/msvfw32";
+import { Netapi32 } from "../../../src/worker/modules/netapi32";
+import { Tapi32 } from "../../../src/worker/modules/tapi32";
 import { Ole32 } from "../../../src/worker/modules/ole32";
 import { Quartz } from "../../../src/worker/modules/quartz";
 import { Oleaut32 } from "../../../src/worker/modules/oleaut32";
@@ -74,6 +76,8 @@ export function registerGoldenParticipants() {
     registerDDrawParticipant({ context: () => context, bitmapSurfaces: () => bitmaps, surfaceStates: () => [] });
     registerMssSavestate(createMSSContext(process));
     registerWinsockSavestate(process, getWsaProcessState(process));
+    new Netapi32().initialize(process);
+    new Tapi32().initialize(process);
     new OpenGL32().initialize(process);
     const dsound = new DSound();
     Object.assign(dsound, { process });
