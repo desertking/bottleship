@@ -298,7 +298,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
 
-    const face = gdi.getSelectedFontFace(hdc);
+    const face = () => gdi.getSelectedFontFace(hdc);
     const deltas = installedAdvanceCorrections(ctx, face, state.fontSize, text);
     const textWidth = ctx.measureText(text).width + correctionTotal(deltas);
     const drawRun = (target: OffscreenCanvasRenderingContext2D, px: number, py: number, plain: (t: string, x: number, y: number) => void): void => {

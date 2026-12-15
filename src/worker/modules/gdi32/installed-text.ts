@@ -1,4 +1,4 @@
-import { installedFontAdvances } from './font-resource';
+import { hasInstalledFonts, installedFontAdvances } from './font-resource';
 import { measureTextMetricsCached, fontBaselineDrop, textCacheGeneration, type TextMeasurer } from './text-extent-cache';
 
 // @transient(host advance corrections, rebuilt after font changes)
@@ -6,9 +6,9 @@ const corrections = new Map<string, number>();
 // @transient(text-cache generation the corrections belong to)
 let correctionGeneration = -1;
 
-export function installedAdvanceCorrections(ctx: TextMeasurer, face: string, emPx: number, text: string): number[] | null {
-    if (!text || !(emPx > 0)) return null;
-    const font = installedFontAdvances(face);
+export function installedAdvanceCorrections(ctx: TextMeasurer, face: () => string, emPx: number, text: string): number[] | null {
+    if (!text || !(emPx > 0) || !hasInstalledFonts()) return null;
+    const font = installedFontAdvances(face());
     if (!font) return null;
     if (correctionGeneration !== textCacheGeneration) {
         corrections.clear();
@@ -41,8 +41,8 @@ export function correctionTotal(deltas: number[] | null): number {
     return sum;
 }
 
-export function installedTopShift(ctx: TextMeasurer, face: string): number {
-    if (!installedFontAdvances(face)) return 0;
+export function installedTopShift(ctx: TextMeasurer, face: () => string): number {
+    if (!hasInstalledFonts() || !installedFontAdvances(face())) return 0;
     const drop = fontBaselineDrop(ctx);
     if (drop === undefined) return 0;
     const { ascent } = measureTextMetricsCached(ctx, { ascent: Math.ceil(drop), descent: 0, aveWidth: 0, maxWidth: 0 });

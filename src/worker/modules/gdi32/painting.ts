@@ -635,7 +635,7 @@ function measureTextExtent(hdc: number, text: string, lpSize: number, mem: Uint8
     const gdi = System.getInstance().gdiContext;
     const ctx = gdi.getMeasureContext(hdc);
     const extent = ctx ? measureWholeTextCached(ctx, text) : null;
-    const deltas = ctx ? installedAdvanceCorrections(ctx, gdi.getSelectedFontFace(hdc), gdi.hdcStates.get(hdc)?.fontSize ?? 0, text) : null;
+    const deltas = ctx ? installedAdvanceCorrections(ctx, () => gdi.getSelectedFontFace(hdc), gdi.hdcStates?.get(hdc)?.fontSize ?? 0, text) : null;
     const exact = deltas && ctx ? measureWholeTextWidthCached(ctx, text) : undefined;
     Mem.writeUint32(lpSize, exact !== undefined ? Math.max(0, Math.round(exact + correctionTotal(deltas))) : extent?.width ?? text.length * 8);
     Mem.writeUint32(lpSize + 4, extent?.height ?? 16);
@@ -2305,7 +2305,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
                 ? Array.from({ length: count }, (_, i) => String.fromCharCode(first + i))
                 : decodeAnsiCharRange(first, last, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
         if (!characters) return 0;
-        const face = gdi.getSelectedFontFace(hdc), emPx = gdi.hdcStates.get(hdc)?.fontSize ?? 0;
+        const face = () => gdi.getSelectedFontFace(hdc), emPx = gdi.hdcStates?.get(hdc)?.fontSize ?? 0;
         for (let i = 0; i < count; i++) {
             const ch = characters[i]!;
             let width = 8;

@@ -311,6 +311,10 @@ export function installedFontCoverage(faceName: string): SfntCoverage | null {
     return null;
 }
 
+export function hasInstalledFonts(): boolean {
+    return installedFonts.size > 0;
+}
+
 export function installedFontAdvances(faceName: string): { glyphs: Uint16Array; upm: number; advances: Uint16Array } | null {
     const name = faceName.toLowerCase();
     for (const entry of installedFonts.values()) {
