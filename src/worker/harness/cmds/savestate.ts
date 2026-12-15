@@ -6,7 +6,9 @@ import type { HarnessService } from "../service";
 import { System } from "../../core/system";
 import { leaseRegistry } from "../../core/memory/lease-registry";
 import { sehDispatchInFlight } from "../../core/seh-dispatch";
-import { liveChildProcessCount } from "../../core/child-process";
+import { groupEnabled, holdGroup, standaloneChildren } from "../../savestate/process-group";
+import { target } from "../../savestate/host";
+import { captureSession } from "../../savestate/session";
 import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
 import { d3d9SavestateBlocker } from "../../modules/d3d9/savestate";
@@ -19,7 +21,7 @@ import { dispatchFrameSavestates } from "../../core/thunking/callback-resume";
 
 export function registerSavestateCommands(svc: HarnessService): void {
     svc.register("savestateReadiness", () => readiness());
-    svc.register("savestateSave", async (args) => saveToSlot(String(args[0] ?? "quick"), () => haltAtSafePoint(haltIo()), permanentBlockers));
+    svc.register("savestateSave", async (args) => saveToSlot(String(args[0] ?? "quick"), () => holdGroup(() => haltAtSafePoint(haltIo())), permanentBlockers));
     svc.register("savestateSlots", async () => listSlots());
     svc.register("savestateDelete", async (args) => deleteSlot(String(args[0] ?? "")));
     svc.register("savestateLoadOnNextBoot", async (args) => {
@@ -66,7 +68,7 @@ function readiness(): Readiness {
         activeLeases: () => leaseRegistry.activeLeaseCount(),
         graphicsCaptureBlocker: d3d9SavestateBlocker,
         pendingOverlayWrites: () => system.fileSystem.pendingOverlayWrites(),
-        liveChildProcesses: liveChildProcessCount,
+        liveChildProcesses: standaloneChildren,
         videoSessions: () => videoEngine.unsavedSessionCount(),
     });
 }
@@ -87,7 +89,7 @@ function haltIo(): HaltIo {
 
 function permanentBlockers(): string[] {
     const out: string[] = [];
-    if (liveChildProcessCount() > 0) out.push('a child process is running');
+    if (standaloneChildren() > 0) out.push('a child process is running');
     if (videoEngine.unsavedSessionCount() > 0) out.push('a video is playing');
     return out;
 }
@@ -101,4 +103,27 @@ function toBase64(bytes: Uint8Array): string {
 function inFlightSaved(): boolean {
     const cm = System.getInstance().process?.dispatcher?.callbackManager;
     return dispatchFrameSavestates() && !!cm && cm.inFlightRefusal() === null;
+}
+
+export async function freezeMember(port: MessagePort): Promise<void> {
+    let point: Awaited<ReturnType<typeof haltAtSafePoint>> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        if (!groupEnabled()) throw new Error('member has no group identity');
+        const release = new Promise<void>(ok => { port.onmessage = () => ok(); });
+        const unavailable = permanentBlockers();
+        if (unavailable.length) throw new Error(unavailable.join(', '));
+        point = await haltAtSafePoint(haltIo());
+        const current = point;
+        const result = await captureSession(target('member'), new Set(), () => current.stillReady());
+        current.stillReady();
+        port.postMessage({ snapshot: { bytes: result.bytes, chunks: [...result.pending] } });
+        await Promise.race([release, new Promise<void>(ok => { timer = setTimeout(ok, 30000); })]);
+    } catch (error) {
+        port.postMessage({ error: String(error) });
+    } finally {
+        clearTimeout(timer);
+        point?.release();
+        port.close();
+    }
 }

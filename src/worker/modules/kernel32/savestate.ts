@@ -51,7 +51,7 @@ export function captureKernel32State(): Kernel32State {
     if (process && (pendingReadExCount(process) > 0 || pendingSocketFileIoCount(process) > 0)) {
         throw new Error('kernel32: an overlapped or socket read is pending');
     }
-    if (getVirtualProcessManager().recordCount() > 0) throw new Error('kernel32: child process handles are not part of a v1 savestate');
+    if (getVirtualProcessManager().recordCount() > 0 && !savestateParticipants.all().some(p => p.id === 'process-group')) throw new Error('kernel32: child process handles are not part of a v1 savestate');
     if (changeNotificationCount() > 0) throw new Error('kernel32: open directory change notifications are not part of a v1 savestate');
     return {
         atoms: captureAtoms(),

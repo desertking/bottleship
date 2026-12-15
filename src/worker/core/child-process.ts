@@ -90,7 +90,13 @@ export type InheritedHandleSpec = {
     bytes: Uint8Array;
 });
 
+export interface MemberSnapshot {
+    bytes: Uint8Array;
+    chunks: [string, Uint8Array][];
+}
+
 export interface ChildProcessRequest {
+    resumeMember?: MemberSnapshot;
     processId?: number;
     startSuspended?: boolean;
     imagePath: string;
@@ -122,6 +128,7 @@ export interface ChildBoot extends ChildProcessRequest {
         startImage: boolean;
         dispatchFrame: boolean;
         coldStart?: boolean;
+        group?: 'owner' | 'member';
     };
     namedObjects?: NamedObjectSpec[];
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
@@ -183,6 +190,9 @@ export interface ChildProcessTask {
     terminate(exitCode: number): void;
     cancel(): void;
     promote?(): boolean;
+    freezeMember?(port: MessagePort): void;
+    memberRestored?: Promise<void>;
+    frozen?: MemberSnapshot;
     /** Guest lifetime can end before this worker's descendant VFS broker is released. */
     onGuestExit?: (exitCode: number) => void;
 }
@@ -359,6 +369,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
 ): ChildProcessTask {
     const inherited = bootContext?.();
     const bootId = nextChildBootId++;
+    let restored: (() => void) | undefined;
+    const memberRestored = request.resumeMember ? new Promise<void>(ok => { restored = ok; }) : undefined;
     let readySettled = false, loaded = false, resumeSent = false;
     let resumeRequested = !request.startSuspended;
     let preparation: ChildProcessPreparation | undefined;
@@ -450,6 +462,10 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             child.onmessage = event => {
                 if (done || context.signal.aborted) return;
                 const message = event.data;
+                if (message.type === 'member_restored') {
+                    restored?.();
+                    return;
+                }
                 if (message.type === 'child_ready') {
                     if (message.bootId !== bootId || message.processId !== identity.pid || loaded) return;
                     loaded = true;
@@ -517,6 +533,11 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
         });
     });
     task.ready = ready;
+    if (memberRestored) task.memberRestored = memberRestored;
+    if (inherited?.savestate?.group === 'member') task.freezeMember = port => {
+        if (!worker || !alive || !resumeSent || task.record.session) throw new Error('savestate: child is unavailable');
+        worker.postMessage({ type: 'freeze_member', port }, [port]);
+    };
     task.resume = state => {
         if (!alive || resumeSent) return;
         preparation = state;
@@ -554,4 +575,8 @@ export function liveChildProcessCount(): number {
     let count = unfinished.size;
     for (const task of active) if (!unfinished.has(task.record)) count++;
     return count;
+}
+
+export function runningTasks(): ChildProcessTask[] {
+    return [...active];
 }

@@ -299,7 +299,7 @@ function requireBoot(): BootIdentity {
     return boot;
 }
 
-function target(overlay: string): SavestateTarget {
+export function target(overlay: string): SavestateTarget {
     const identity = requireBoot();
     return {
         guestMemory: () => {

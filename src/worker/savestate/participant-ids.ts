@@ -29,6 +29,7 @@ export const PARTICIPANT_IDS = [
     'avifil32',
     'oleaut32',
     'child-working-directory',
+    'process-group',
     'ddraw',
     'opengl32',
     'd3d9',

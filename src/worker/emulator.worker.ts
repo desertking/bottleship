@@ -1,3 +1,9 @@
+import { registerProcessGroup } from "./savestate/process-group";
+import { target as memberTarget } from "./savestate/host";
+import { checkSavestate, restoreSession } from "./savestate/session";
+import { MemoryChunkStore } from "./savestate/chunk-store";
+import { restoreBootExceptionHandler } from "./core/bootloader";
+import { freezeMember } from "./harness/cmds/savestate";
 import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig, startImageFirst, wwtDeploymentRam } from "../deployment-config";
 import { movementKeysGate } from "../input/controls/move-keys";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
@@ -64,7 +70,8 @@ const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
   resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
 execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => statsOverlay.setExecHealth(snapshot));
 setChildBootContext(() => {
-  const identity = savestatesEnabled() && !childBoot ? currentBootIdentity() : null;
+  const group = (globalThis as { __processGroupSave?: boolean }).__processGroupSave === true;
+  const identity = savestatesEnabled() && (!childBoot || group && childBoot.savestate?.group === 'owner') ? currentBootIdentity() : null;
   const flags = globalThis as { __startImage?: boolean; __savestateDispatchFrame?: boolean; __wwtStagedStart?: boolean };
   const stagedWwt = !wwtOnly && import.meta.env.VITE_WWT_EXPERIMENT === "1" && flags.__wwtStagedStart === true;
   return {
@@ -81,6 +88,7 @@ setChildBootContext(() => {
       gameBase: gameBaseUrl(), startImage: flags.__startImage === true && !lastBundlePayload?.skipStartImage,
       dispatchFrame: flags.__savestateDispatchFrame === true,
       coldStart: lastBundlePayload?.skipStartImage === true,
+      group: group ? childBoot ? 'member' : 'owner' : undefined,
     } }),
   };
 });
@@ -1561,9 +1569,10 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
 async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const inherited = boot.savestate;
   const identity = boot.processIdentity;
-  if (!inherited || !identity || boot.startSuspended || boot.stagedWwt) return;
+  if (!inherited || !identity || boot.stagedWwt || boot.startSuspended && inherited.group !== 'member') return;
+  const member = inherited.group === 'member';
   const sections = childSectionLayout(boot.inheritedHandles);
-  if (!sections) {
+  if (!sections && !member) {
     noteBootError('this child inherited unsupported cross-process handles');
     return;
   }
@@ -1578,6 +1587,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   try {
     registerCoreParticipants(boot.imagePath);
     registerChildWorkingDirectory(process);
+    if (inherited.group) registerProcessGroup();
     const temporaryDirectory = temporaryChildDirectory(boot.imagePath);
     const invocation = (value: string | undefined) => value === undefined ? undefined : childLaunchValue(value, temporaryDirectory);
     await noteBootIdentity({
@@ -1591,8 +1601,8 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         rawCommandLine: invocation(boot.rawCommandLine),
         environment: boot.environment?.map(([key, value]) => [key, invocation(value)]),
         pid: identity.pid, parentPid: identity.parentPid, rootPid: identity.rootPid,
-        startupInfo: boot.startupInfo, namedObjects: boot.namedObjects,
-        ...(sections.length && { sections }),
+        startupInfo: boot.startupInfo, namedObjects: member ? undefined : boot.namedObjects,
+        ...(sections?.length && { sections }),
       },
       entries: [],
       config: EmulatorConfig.getInstance().snapshotForChild(),
@@ -1602,6 +1612,23 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         modules: [...process.modules.keys()],
       },
     });
+    if (member) {
+      if (!boot.resumeMember) return;
+      const snapshot = boot.resumeMember;
+      const store = new MemoryChunkStore();
+      for (const [hash, bytes] of snapshot.chunks) store.chunks.set(hash, bytes);
+      const destination = memberTarget('member');
+      const check = checkSavestate(destination, snapshot.bytes);
+      if (!check.ok) throw new Error('member restore mismatch: ' + check.reasons.join(', '));
+      await restoreSession(destination, check.state, store);
+      restoreBootExceptionHandler(process.getCurrentMemory());
+      libHleManager.rebindWwtEntryFiltersAfterRestore();
+      if (process.v86 instanceof WwtEmulator) await process.loader.replayWwtPeImages(process.v86.cpu, boot.bytes);
+      resumeRestoredServices();
+      boot.resumeMember = undefined;
+      postToParent({ type: 'member_restored' });
+      return;
+    }
     if (inherited.coldStart) return;
     const image = await stageStartImageAtEntry(true);
     flags.__bsStartImage = image;
@@ -1621,6 +1648,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         if (reason) system.reportGuestCrash({ reason: '[STARTIMAGE] the restored child process stopped', eip: 0, threadId: null });
       });
   } catch (error) {
+    if (member && boot.resumeMember) throw error;
     const retry = error instanceof RestoreFailed || (flags.__bsSavestateRestored as { kind?: string })?.kind === 'restored';
     if (fromImage) reportFailure(error instanceof Error ? error.message : String(error), retry);
     if (retry) throw error;
@@ -4318,6 +4346,10 @@ function postQualityState(q: QualityConfig): void {
 onQualityBackendChanged(() => postQualityState(EmulatorConfig.getInstance().quality));
 
 const handleWorkerMessage = (event: MessageEvent): void => {
+  if (event.data?.type === 'freeze_member' && childBoot?.savestate?.group === 'member') {
+    void freezeMember(event.data.port);
+    return;
+  }
   if (event.data?.type === 'child_boot') {
     if (childBoot || System.getInstance().process) return;
     childBoot = event.data as ChildBoot;
@@ -4332,6 +4364,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       const flags = globalThis as Record<string, unknown>;
       flags.__savestates = true;
       flags.__startImage = boot.savestate.startImage;
+      flags.__processGroupSave = !!boot.savestate.group;
       flags.__savestateDispatchFrame = boot.savestate.dispatchFrame;
     }
     childStartupGate = new ChildStartupGate<ChildProcessPreparation>(

@@ -1,3 +1,4 @@
+import { markRestartable } from "../../core/thunking/restartable";
 import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -56,6 +57,27 @@ let serviceGeneration = -1;
 let attachBreakContext: CpuContext | null = null;
 
 function attachBreakAddress(): number { return ((hleImageBase('ntdll') ?? 0x7c900000) + 0x1000) >>> 0; }
+
+export function saveDebugConnections(peers: number[]) {
+    if (events.length || parked.size || rethrowOnce.size) throw new Error('savestate: a debug event is in progress');
+    if ((debuggerPid && !peers.includes(debuggerPid)) || [...debuggees.keys()].some(pid => !peers.includes(pid))) {
+        throw new Error('savestate: debug connection extends outside this group');
+    }
+    return {
+        debuggerPid, attachBreakContext,
+        clients: Array.from(debuggees, ([pid, d]) => ({ pid, process: d.process, threads: [...d.threads] })),
+        foreign: [...foreignThreads],
+    };
+}
+
+export function loadDebugConnections(data: ReturnType<typeof saveDebugConnections>): void {
+    if (debuggerPid || debuggees.size || events.length || eventWaiters.length) throw new Error('savestate: debug session already active');
+    if ((data.debuggerPid || data.clients.length) && !ensureService()) throw new Error('savestate: debug service missing');
+    debuggerPid = data.debuggerPid;
+    attachBreakContext = data.attachBreakContext;
+    for (const client of data.clients) debuggees.set(client.pid, { process: client.process, threads: new Map(client.threads) });
+    for (const [handle, thread] of data.foreign) foreignThreads.set(handle, thread);
+}
 
 export function resetDebugState(): void {
     debuggerPid = 0; parked.clear(); rethrowOnce.clear(); events.length = 0; eventWaiters.length = 0;
@@ -247,8 +269,7 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
         return 1;
     };
 
-    exports['WaitForDebugEvent'] = async (_ctx, _mem, args) => {
-        const out = args[0] >>> 0, timeout = args[1] >>> 0;
+    const waitForEvent = async (out: number, timeout: number) => {
         if (!events.length && timeout !== 0) {
             await new Promise<void>(resolve => {
                 eventWaiters.push(resolve);
@@ -263,6 +284,14 @@ export function installDebugApi(exports: Record<string, ThunkImplementation>): v
         if (out) writeEvent(out, next);
         Logger.verbose(LogCategory.KERNEL32, `WaitForDebugEvent -> code ${next.code} pid ${next.pid} tid ${next.tid} ${next.code === EXCEPTION_DEBUG_EVENT ? `0x${(next.words[0]! >>> 0).toString(16)} at 0x${(next.words[3]! >>> 0).toString(16)}` : ''}`);
         return 1;
+    };
+
+    exports['WaitForDebugEvent'] = (_ctx, _mem, args) => {
+        const timeout = args[1] >>> 0;
+        const pending = waitForEvent(args[0] >>> 0, timeout);
+        return timeout === INFINITE && (globalThis as { __processGroupSave?: boolean }).__processGroupSave === true
+            ? markRestartable(pending, () => !events.length && eventWaiters.length === 1)
+            : pending;
     };
 
     exports['ContinueDebugEvent'] = async (_ctx, _mem, args) => {
