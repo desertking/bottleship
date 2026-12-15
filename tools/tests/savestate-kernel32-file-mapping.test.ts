@@ -93,8 +93,9 @@ test('a copied launcher section survives save before first map and after unmap',
 });
 
 test('the previous resources schema still accepts mappings without a store', () => {
-    expect(savestateParticipants.canMigrate('resources', 2, 3, '1796a780e89b3c64')).toBe(true);
-    expect(savestateParticipants.canMigrate('resources', 2, 3, 'unknown')).toBe(false);
+    expect(savestateParticipants.canMigrate('resources', 2, 4, '1796a780e89b3c64')).toBe(true);
+    expect(savestateParticipants.canMigrate('resources', 2, 4, 'unknown')).toBe(false);
+    expect(savestateParticipants.canMigrate('resources', 3, 4, 'a97ef7f372a71837')).toBe(true);
     const graph = restoreObjectGraph([['kernel32-file-mapping', { size: 64, file: null, name: '', protect: 4 }]]);
     expect(graph.object(0)).toEqual({ kind: 'file_mapping', size: 64, file: null, name: '', protect: 4 });
 });
@@ -231,4 +232,70 @@ test('restores an open registry key with its handle and key path', () => {
     const child = open(handle, name + 100);
     expect(system.resourceProvider.getKernelObject(handle)).toEqual({ kind: 'reg', key: 'HKCU' });
     expect(system.resourceProvider.getKernelObject(child)).toEqual({ kind: 'reg', key: 'HKCU' });
+});
+
+test('recreate an open empty temporary file when the launcher removed it between boots', () => {
+    const path = 'C:\\Temp\\session-1\\empty.tmp';
+    const file = { kind: 'file', path, position: 0, access: 0xc0000000, source: 'overlay' } as VfsFileHandle;
+    const original = system.fileSystem;
+    let exists = true;
+    const created: string[] = [];
+    const ensure: string[] = [];
+    system.fileSystem = {
+        statEntry: () => exists ? { kind: 'file', path, size: 0, source: 'overlay' } : null,
+        getFileSize: () => 0,
+        fileExists: () => exists,
+        openSync: (p: string, access: number, disposition: number) => {
+            if (disposition === 1) {
+                if (exists || p !== path || access !== file.access) return null;
+                created.push(p);
+                exists = true;
+            }
+            return exists ? file : null;
+        },
+        ensureParentDirsSync: (p: string) => ensure.push(p),
+        rehydrateSavestateHandle: (h: VfsFileHandle) => {
+            if (!exists) throw new Error('missing temporary file');
+            return h;
+        },
+    } as unknown as typeof original;
+    try {
+        ram.set(new TextEncoder().encode(path + '\0'), name);
+        const id = call('CreateFileA', name, file.access, 3, 0, 3, 0, 0) as number;
+        expect(id).not.toBe(0xffffffff);
+        const graph = newObjectGraph();
+        const saved = graph.ref(system.resourceProvider.getFileHandle(id), 'file');
+        exists = false;
+        const restored = restoreObjectGraph(graph.objects, graph.blobs).object(saved);
+        expect(restored).toMatchObject({ vfsHandle: file });
+        expect(created).toEqual([path]);
+        expect(ensure).toEqual([path]);
+        restoreObjectGraph(graph.objects, graph.blobs).object(saved);
+        expect(created).toHaveLength(1);
+    } finally {
+        system.fileSystem = original;
+    }
+});
+
+test('never create a missing non-temporary, nonempty or ROM file from a file handle', () => {
+    const original = system.fileSystem;
+    const creates: string[] = [];
+    system.fileSystem = {
+        fileExists: () => false,
+        ensureParentDirsSync: (p: string) => creates.push(p),
+        rehydrateSavestateHandle: () => { throw new Error('ordinary missing file'); },
+    } as unknown as typeof original;
+    try {
+        for (const [path, source, emptyTemporary] of [
+            ['C:\\Data\\missing.tmp', 'overlay', true], ['C:\\Temp\\..\\Data\\missing.tmp', 'overlay', true],
+            ['C:\\Temp\\game.sav', 'overlay', true], ['C:\\Temp\\data.tmp', 'overlay', false],
+            ['C:\\Temp\\app.tmp', 'rom', true],
+        ] as const) {
+            const graph = restoreObjectGraph([['kernel32-file', { path, source, access: 0, position: 0, sequential: false, emptyTemporary }]]);
+            expect(() => graph.object(0)).toThrow('ordinary missing file');
+        }
+        expect(creates).toEqual([]);
+    } finally {
+        system.fileSystem = original;
+    }
 });
