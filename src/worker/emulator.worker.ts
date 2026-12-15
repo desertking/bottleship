@@ -190,7 +190,7 @@ import { A3d } from "./modules/a3d";
 import { Avifil32 } from "./modules/avifil32";
 import { Rpcrt4 } from "./modules/rpcrt4";
 import { Msvfw32 } from "./modules/msvfw32";
-import { createBootloader, createGDT, isPageFaultHandlerEip } from "./core/bootloader";
+import { createBootloader, createGDT, isRecoverableHandlerEip } from "./core/bootloader";
 import { extractAppIcon } from "./modules/kernel32/icon-extractor";
 import {
   EMU_MEMORY_SIZE,
@@ -3975,7 +3975,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
         const switchAtBoundary = (pc: number): void => {
           if (!stage || !stageResult || !v86Inner.running || v86Inner.stopping || isPaused || system.isExiting) return;
-          if (!system.scheduler.hasRunningThread(pc) || isPageFaultHandlerEip(pc) ||
+          if (!system.scheduler.hasRunningThread(pc) || isRecoverableHandlerEip(pc) ||
               process.dispatcher.hasPendingAsyncRestores() || process.dispatcher.asyncParks().length !== 0 ||
               process.dispatcher.writeBufferPendingBytes() !== 0 || process.dispatcher.getSehDispatchDepth() !== 0 ||
               memWriteTrap.isArmed() || !process.dispatcher.callbackManager.canAcceptDeferredCallback()) {
