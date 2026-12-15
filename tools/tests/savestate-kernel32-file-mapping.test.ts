@@ -5,7 +5,7 @@ import { MemoryManager, type Process } from '../../src/worker/core/process';
 import { SystemResourceProvider } from '../../src/worker/core/resources/system-resource-provider';
 import { System } from '../../src/worker/core/system';
 import { Advapi32 } from '../../src/worker/modules/advapi32';
-import { exports as fileIo, resetFileIoState } from '../../src/worker/modules/kernel32/file-io';
+import { adoptInheritedSection, describeInheritableSection, exports as fileIo, resetFileIoState } from '../../src/worker/modules/kernel32/file-io';
 import type { VfsFileHandle } from '../../src/worker/runtime/filesystem/vfs';
 import { registerCoreParticipants } from '../../src/worker/savestate/core-participants';
 import { newObjectGraph, restoreObjectGraph } from '../../src/worker/savestate/object-codecs';
@@ -45,7 +45,7 @@ function roundTrip(migrateFromV1 = false): void {
     if (migrateFromV1) {
         const { fileMappings, ...previous } = state as Record<string, SaveValue>;
         expect(fileMappings).toEqual({ names: [], views: [] });
-        expect(savestateParticipants.canMigrate('resources', 1, 2, 'de537d8b445269ef')).toBe(true);
+        expect(savestateParticipants.canMigrate('resources', 1, participant.version, 'de537d8b445269ef')).toBe(true);
         state = savestateParticipants.migrate('resources', 1, previous);
     }
     const snapshot = encodeValue([state, graph.objects] as SaveValue);
@@ -55,7 +55,7 @@ function roundTrip(migrateFromV1 = false): void {
     addressSpace.restoreState(savedAddressSpace);
     memory.restoreState(savedMemory);
     const [saved, objects] = decodeValue(snapshot) as [SaveValue, Array<[string, SaveValue]>];
-    participant.restore(saved, restoreObjectGraph(objects));
+    participant.restore(saved, restoreObjectGraph(objects, graph.blobs));
 }
 
 beforeEach(() => {
@@ -73,6 +73,43 @@ afterEach(() => {
     resetFileIoState();
     system.process = originalProcess;
     system.resourceProvider = originalProvider;
+});
+
+test('a copied launcher section survives save before first map and after unmap', async () => {
+    const handle = 0x30018;
+    const attributes = { grantedAccess: 6, flags: 1 };
+    const bytes = new Uint8Array(0x20000);
+    bytes.set([42, 43, 44], 0x10000);
+    expect(adoptInheritedSection(handle, bytes.length, 4, bytes, attributes)).toBe(true);
+    roundTrip();
+    expect(system.resourceProvider.getHandleAttributes(handle)).toEqual(attributes);
+    const view = await call('MapViewOfFile', handle, 2, 0, 0x10000, 64) as number;
+    expect(view).toBeGreaterThan(0);
+    expect([...ram.slice(view, view + 3)]).toEqual([42, 43, 44]);
+    ram[view + 1] = 77;
+    expect(await call('UnmapViewOfFile', view)).toMatchObject({ value: 1 });
+    roundTrip();
+    expect([...describeInheritableSection(handle)!.bytes.slice(0x10000, 0x10003)]).toEqual([42, 77, 44]);
+});
+
+test('the previous resources schema still accepts mappings without a store', () => {
+    expect(savestateParticipants.canMigrate('resources', 2, 3, '1796a780e89b3c64')).toBe(true);
+    expect(savestateParticipants.canMigrate('resources', 2, 3, 'unknown')).toBe(false);
+    const graph = restoreObjectGraph([['kernel32-file-mapping', { size: 64, file: null, name: '', protect: 4 }]]);
+    expect(graph.object(0)).toEqual({ kind: 'file_mapping', size: 64, file: null, name: '', protect: 4 });
+});
+
+test('the restored section owns its bytes and rejects truncated backing storage', () => {
+    const bytes = Uint8Array.of(4, 5, 6);
+    const graph = newObjectGraph();
+    const ref = graph.ref({ kind: 'file_mapping', size: 3, file: null, name: '', protect: 4, store: bytes }, 'section');
+    bytes[0] = 10;
+    const restored = restoreObjectGraph(graph.objects, graph.blobs).object(ref) as { store: Uint8Array };
+    expect([...restored.store]).toEqual([4, 5, 6]);
+    restored.store[0] = 12;
+    expect(restoreObjectGraph(graph.objects, graph.blobs).object(ref)).toMatchObject({ store: Uint8Array.of(4, 5, 6) });
+    const bad = new Map([...graph.blobs.keys()].map(hash => [hash, new Uint8Array(1)]));
+    expect(() => restoreObjectGraph(graph.objects, bad).object(ref)).toThrow('section');
 });
 
 test('restores a named pagefile section and both views after the last handle closes', async () => {

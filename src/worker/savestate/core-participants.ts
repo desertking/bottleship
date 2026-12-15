@@ -267,11 +267,11 @@ export function registerCoreParticipants(childExecutable?: string): void {
         restore: moduleImages.restore,
     });
     savestateParticipants.add({
-        id: 'resources', version: 2, order: 10,
+        id: 'resources', version: 3, order: 10,
         schema: schema({
             ...SCHEMAS.resources,
             fileMappings: {
-                mapping: ['file', 'size', 'protect', 'name'],
+                mapping: ['file', 'size', 'protect', 'name', 'store'],
                 file: ['path', 'source', 'access'],
                 names: ['handle', 'mappingRef'],
                 views: ['base', 'mappingRef', 'size', 'offset', 'access', 'writable'],
@@ -282,6 +282,7 @@ export function registerCoreParticipants(childExecutable?: string): void {
                 schemaHash: schemaHash(schema(SCHEMAS.resources)),
                 migrate: s => save({ ...as<ResourceProviderState>(s), fileMappings: { names: [], views: [] } }),
             },
+            2: { schemaHash: '1796a780e89b3c64', migrate: s => s },
         },
         capture: (ctx) => save({
             ...System.getInstance().resourceProvider.captureState(ctx.ref),

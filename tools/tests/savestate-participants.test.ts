@@ -409,7 +409,7 @@ describe("schema pin and mutation", () => {
             "memory-manager": { version: 1, schemaHash: "4a5dbc8ebbd40e94" },
             "kernel32-memory": { version: 2, schemaHash: "4e2a2400e2517640" },
             "thunk-generator": { version: 1, schemaHash: "2673e673145253a5" },
-            "resources": { version: 2, schemaHash: "1796a780e89b3c64" },
+            "resources": { version: 3, schemaHash: "a97ef7f372a71837" },
             "imm32": { version: 1, schemaHash: "5fd012243a1898bc" },
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "xinput1_3": { version: 1, schemaHash: "78d4d081771bd1ad" },

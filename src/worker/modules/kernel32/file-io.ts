@@ -335,14 +335,25 @@ export interface FileMappingState {
 objectCodecs.add<FileMappingObject>({
     tag: 'kernel32-file-mapping',
     matches: (o: unknown): o is FileMappingObject => (o as Partial<FileMappingObject> | null)?.kind === 'file_mapping',
-    capture: ({ file, size, protect, name }) => ({
+    capture: ({ file, size, protect, name, store }, _ref, blob) => ({
         file: file && { path: file.path, source: file.source, access: file.access },
         size, protect, name,
+        ...(store && { store: blob(store.slice()) }),
     }),
-    restore: (d: Omit<FileMappingObject, 'kind' | 'file'> & { file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null }) => ({
-        kind: 'file_mapping', size: d.size, protect: d.protect, name: d.name,
-        file: d.file && System.getInstance().fileSystem.rehydrateSavestateHandle({ kind: 'file', position: 0, ...d.file }),
-    }),
+    restore: (d: Pick<FileMappingObject, 'size' | 'protect' | 'name'> & {
+        file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null;
+        store?: string;
+    }, ctx) => {
+        const store = d.store === undefined ? undefined : ctx.blob(d.store);
+        if (store && (d.file !== null || store.byteLength !== d.size || d.size > SECTION_STORE_LIMIT)) {
+            throw new Error('kernel32: invalid section backing store');
+        }
+        return {
+            kind: 'file_mapping', size: d.size, protect: d.protect, name: d.name,
+            file: d.file && System.getInstance().fileSystem.rehydrateSavestateHandle({ kind: 'file', position: 0, ...d.file }),
+            ...(store && { store: store.slice() }),
+        };
+    },
 });
 
 const fileIoModule = (() => {
