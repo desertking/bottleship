@@ -407,7 +407,7 @@ export class Msvcrt implements IModule {
         for (const [fd, f] of s.files) {
             const handle: VfsFileHandle = { kind: 'file', path: f.path, position: f.position, access: f.access, source: f.source };
             if (f.sequential) handle.sequentialFlag = true;
-            this.fds.set(fd, handle);
+            this.fds.set(fd, System.getInstance().fileSystem.rehydrateSavestateHandle(handle));
         }
         for (const [token, st] of s.streams) {
             const handle = this.fds.get(st.fd);
