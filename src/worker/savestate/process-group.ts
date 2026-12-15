@@ -1,3 +1,4 @@
+import { childSectionLayout } from './child-image-path';
 import { captureChildPaths, restoreChildPaths } from '../modules/kernel32/process/process';
 import { liveChildProcessCount, runningTasks, type ChildProcessRequest, type ChildProcessTask, type MemberSnapshot } from '../core/child-process';
 import { getProcessIdentity } from '../core/process-identity';
@@ -19,6 +20,7 @@ function candidate(): ChildProcessTask | undefined {
     if (!groupEnabled() || liveChildProcessCount() !== 1) return;
     const [task] = runningTasks();
     if (!task?.freezeMember || task.record.session || !task.memberRequest?.processId || task.record.finished) return;
+    if (!childSectionLayout(task.memberRequest.inheritedHandles)) return;
     return task;
 }
 
@@ -31,6 +33,7 @@ export async function holdGroup(halt: () => Promise<SafePoint>): Promise<SafePoi
     const task = candidate();
     if (!task) return safe;
     const channel = new MessageChannel();
+    const deadline = performance.now() + 25000;
     let released = false;
     const release = () => {
         if (released) return;
@@ -44,12 +47,20 @@ export async function holdGroup(halt: () => Promise<SafePoint>): Promise<SafePoi
     try {
         const response = new Promise<MemberSnapshot>((ok, fail) => {
             timer = setTimeout(() => fail(new Error('savestate: child capture timed out')), 15000);
-            channel.port1.onmessage = ({ data }) => data.error ? fail(new Error('savestate: member: ' + data.error)) : ok(data.snapshot);
+            channel.port1.onmessage = ({ data }) => {
+                if (data?.error) return fail(new Error('savestate: member: ' + data.error));
+                const snapshot = data?.snapshot as MemberSnapshot | undefined;
+                if (!(snapshot?.bytes instanceof Uint8Array) || !snapshot.bytes.length || !Array.isArray(snapshot.chunks)) {
+                    return fail(new Error('savestate: invalid member snapshot'));
+                }
+                ok(snapshot);
+            };
         });
         task.freezeMember!(channel.port2);
         task.frozen = await response;
         const stillReady = () => {
             safe.stillReady();
+            if (released || performance.now() >= deadline) throw new Error('savestate: group capture expired');
             if (candidate() !== task || !task.frozen || processIpcState()?.pending) throw new Error('savestate: group changed during capture');
         };
         stillReady();
@@ -93,13 +104,19 @@ async function restoreGroup(saved: ReturnType<typeof captureGroup>, ctx: Restore
     if (!Number.isInteger(saved.nextPid) || saved.nextPid < Atomics.load(counter, 0) || saved.nextPid > 0x7fffffff) {
         throw new Error('savestate: wrong process allocator');
     }
+    for (const { request } of saved.children) {
+        const childId = request.processId;
+        if (!childId || !Number.isInteger(childId) || childId < 1 || childId === pid || childId === parentPid || childId >= saved.nextPid) {
+            throw new Error('savestate: bad child PID');
+        }
+        if (!childSectionLayout(request.inheritedHandles)) throw new Error('savestate: unsupported child handles');
+    }
     Atomics.store(counter, 0, saved.nextPid);
     getVirtualProcessManager().restoreProcessRecords(saved.manager);
     loadDebugConnections(saved.connections);
     restoreChildPaths(saved.paths);
     for (const child of saved.children) {
-        const { processId } = child.request;
-        if (!processId || processId === pid || processId >= saved.nextPid) throw new Error('savestate: bad child PID');
+        const processId = child.request.processId!;
         const resumeMember: MemberSnapshot = {
             bytes: ctx.blob(child.state),
             chunks: child.chunks.map(([hash, ref]) => [hash, ctx.blob(ref)]),

@@ -1573,7 +1573,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   if (!inherited || !identity || boot.stagedWwt || boot.startSuspended && inherited.group !== 'member') return;
   const member = inherited.group === 'member';
   const sections = childSectionLayout(boot.inheritedHandles);
-  if (!sections && !member) {
+  if (!sections) {
     noteBootError('this child inherited unsupported cross-process handles');
     return;
   }
@@ -1603,7 +1603,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         environment: boot.environment?.map(([key, value]) => [key, invocation(value)]),
         pid: identity.pid, parentPid: identity.parentPid, rootPid: identity.rootPid,
         startupInfo: member && boot.startupInfo ? Object.fromEntries(Object.entries(boot.startupInfo).sort(([a],[b]) => a.localeCompare(b))) : boot.startupInfo, namedObjects: member ? undefined : boot.namedObjects,
-        ...(sections?.length && { sections }),
+        ...(sections.length && { sections }),
       },
       entries: [],
       config: EmulatorConfig.getInstance().snapshotForChild(),
