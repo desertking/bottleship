@@ -17,7 +17,7 @@ export function groupEnabled(): boolean {
 function candidate(): ChildProcessTask | undefined {
     if (!groupEnabled() || liveChildProcessCount() !== 1) return;
     const [task] = runningTasks();
-    if (!task?.freezeMember || task.record.session || !task.record.processId || task.record.finished) return;
+    if (!task?.freezeMember || task.record.session || !task.memberRequest?.processId || task.record.finished) return;
     return task;
 }
 
@@ -66,8 +66,8 @@ function captureGroup(ctx: CaptureContext) {
     const tasks = runningTasks();
     if (tasks.length !== liveChildProcessCount() || processIpcState()?.pending) throw new Error('savestate: unstable process group');
     const children = tasks.map(task => {
-        if (!task.frozen || !task.record.processId || task !== candidate()) throw new Error('savestate: missing frozen child');
-        const { imagePath, processId, commandLine, currentDirectory, rawCommandLine, environment, startupInfo, inheritedHandles } = task.record;
+        if (!task.frozen || !task.memberRequest?.processId || task !== candidate()) throw new Error('savestate: missing frozen child');
+        const { imagePath, processId, commandLine, currentDirectory, rawCommandLine, environment, startupInfo, inheritedHandles } = task.memberRequest;
         const request: ChildProcessRequest = { imagePath, processId, commandLine, currentDirectory, rawCommandLine, environment, startupInfo, inheritedHandles };
         return {
             request, state: ctx.blob(task.frozen.bytes),

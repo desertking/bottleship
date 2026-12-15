@@ -1,3 +1,4 @@
+import { writeRamChunks } from "./savestate/ram";
 import { registerProcessGroup } from "./savestate/process-group";
 import { target as memberTarget } from "./savestate/host";
 import { checkSavestate, restoreSession } from "./savestate/session";
@@ -1616,7 +1617,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
       if (!boot.resumeMember) return;
       const snapshot = boot.resumeMember;
       const store = new MemoryChunkStore();
-      for (const [hash, bytes] of snapshot.chunks) store.chunks.set(hash, bytes);
+      await writeRamChunks(new Map(snapshot.chunks), store, false);
       const destination = memberTarget('member');
       const check = checkSavestate(destination, snapshot.bytes);
       if (!check.ok) throw new Error('member restore mismatch: ' + check.reasons.join(', '));

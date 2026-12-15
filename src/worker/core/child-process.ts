@@ -193,6 +193,7 @@ export interface ChildProcessTask {
     freezeMember?(port: MessagePort): void;
     memberRestored?: Promise<void>;
     frozen?: MemberSnapshot;
+    memberRequest?: ChildProcessRequest;
     /** Guest lifetime can end before this worker's descendant VFS broker is released. */
     onGuestExit?: (exitCode: number) => void;
 }
@@ -534,7 +535,11 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
     });
     task.ready = ready;
     if (memberRestored) task.memberRestored = memberRestored;
-    if (inherited?.savestate?.group === 'member') task.freezeMember = port => {
+    if (inherited?.savestate?.group === 'member') {
+        const { resumeMember, ...params } = request;
+        task.memberRequest = params;
+    }
+    if (task.memberRequest) task.freezeMember = port => {
         if (!worker || !alive || !resumeSent || task.record.session) throw new Error('savestate: child is unavailable');
         worker.postMessage({ type: 'freeze_member', port }, [port]);
     };
