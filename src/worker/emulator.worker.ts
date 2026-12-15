@@ -4348,7 +4348,7 @@ onQualityBackendChanged(() => postQualityState(EmulatorConfig.getInstance().qual
 
 const handleWorkerMessage = (event: MessageEvent): void => {
   if (event.data?.type === 'freeze_member' && childBoot?.savestate?.group === 'member') {
-    void freezeMember(event.data.port);
+    void freezeMember(event.data.port, childBoot.bytes);
     return;
   }
   if (event.data?.type === 'child_boot') {

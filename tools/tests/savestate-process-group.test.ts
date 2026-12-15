@@ -41,7 +41,7 @@ test('both processes resume exactly once on release and lose their frozen state'
     const message = new Promise<string>(ok => {
         child.freezeMember = port => {
             port.onmessage = ({ data }) => { port.close(); ok(data); };
-            port.postMessage({ snapshot: { bytes: new Uint8Array([4]), chunks: [] } });
+            port.postMessage({ snapshot: { image: new Uint8Array([1]), bytes: new Uint8Array([4]), chunks: [] } });
         };
     });
     const point = await holdGroup(async () => ({ release() { released++; }, stillReady() {} }));
@@ -76,7 +76,7 @@ test('a late promotion cancels the group and releases both workers', async () =>
         child.freezeMember = port => {
             port.onmessage = ({ data }) => { port.close(); ok(data); };
             child.record.session = true;
-            port.postMessage({ snapshot: { bytes: new Uint8Array([4]), chunks: [] } });
+            port.postMessage({ snapshot: { image: new Uint8Array([1]), bytes: new Uint8Array([4]), chunks: [] } });
         };
     });
     await expect(holdGroup(async () => ({ release() { released++; }, stillReady() {} }))).rejects.toThrow('group changed');

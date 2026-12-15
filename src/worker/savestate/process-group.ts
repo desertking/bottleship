@@ -50,7 +50,7 @@ export async function holdGroup(halt: () => Promise<SafePoint>): Promise<SafePoi
             channel.port1.onmessage = ({ data }) => {
                 if (data?.error) return fail(new Error('savestate: member: ' + data.error));
                 const snapshot = data?.snapshot as MemberSnapshot | undefined;
-                if (!(snapshot?.bytes instanceof Uint8Array) || !snapshot.bytes.length || !Array.isArray(snapshot.chunks)) {
+                if (!(snapshot?.image instanceof Uint8Array) || !snapshot.image.length || !(snapshot.bytes instanceof Uint8Array) || !snapshot.bytes.length || !Array.isArray(snapshot.chunks)) {
                     return fail(new Error('savestate: invalid member snapshot'));
                 }
                 ok(snapshot);
@@ -78,11 +78,11 @@ function captureGroup(ctx: CaptureContext) {
     const tasks = runningTasks();
     if (tasks.length !== liveChildProcessCount() || processIpcState()?.pending) throw new Error('savestate: unstable process group');
     const children = tasks.map(task => {
-        if (!task.frozen || !task.memberRequest?.processId || task !== candidate()) throw new Error('savestate: missing frozen child');
+        if (!task.frozen?.image || !task.memberRequest?.processId || task !== candidate()) throw new Error('savestate: missing frozen child');
         const { imagePath, processId, commandLine, currentDirectory, rawCommandLine, environment, startupInfo, inheritedHandles } = task.memberRequest;
         const request: ChildProcessRequest = { imagePath, processId, commandLine, currentDirectory, rawCommandLine, environment, startupInfo, inheritedHandles };
         return {
-            request, state: ctx.blob(task.frozen.bytes),
+            request, image: ctx.blob(task.frozen.image), state: ctx.blob(task.frozen.bytes),
             chunks: task.frozen.chunks.map(([hash, bytes]) => [hash, ctx.blob(bytes)] as const),
         };
     });
@@ -118,6 +118,7 @@ async function restoreGroup(saved: ReturnType<typeof captureGroup>, ctx: Restore
     for (const child of saved.children) {
         const processId = child.request.processId!;
         const resumeMember: MemberSnapshot = {
+            image: child.image === undefined ? undefined : ctx.blob(child.image),
             bytes: ctx.blob(child.state),
             chunks: child.chunks.map(([hash, ref]) => [hash, ctx.blob(ref)]),
         };
@@ -140,8 +141,9 @@ async function restoreGroup(saved: ReturnType<typeof captureGroup>, ctx: Restore
 
 export function registerProcessGroup(): void {
     savestateParticipants.add({
-        id: 'process-group', version: 1, order: 105,
-        schema: ['pid', 'parentPid', 'nextPid', 'children', 'manager', 'connections', 'paths'],
+        id: 'process-group', version: 2, order: 105,
+        migrations: { 1: { schemaHash: '41e6c1c6f38cddd8', migrate: saved => saved } },
+        schema: ['pid', 'parentPid', 'nextPid', 'children', 'manager', 'connections', 'paths', 'children.image'],
         capture: ctx => captureGroup(ctx) as unknown as SaveValue,
         restore: (state, ctx) => restoreGroup(state as unknown as ReturnType<typeof captureGroup>, ctx),
     });

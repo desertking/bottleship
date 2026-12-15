@@ -91,6 +91,7 @@ export type InheritedHandleSpec = {
 });
 
 export interface MemberSnapshot {
+    image?: Uint8Array;
     bytes: Uint8Array;
     chunks: [string, Uint8Array][];
 }
@@ -364,6 +365,30 @@ export function startChildExecution(
     return task;
 }
 
+async function readChildImage(vfs: VirtualFileSystem, request: ChildProcessRequest, checkActive: () => void): Promise<Uint8Array> {
+    const { imagePath, resumeMember } = request;
+    if (resumeMember?.image) {
+        if (!resumeMember.image.length) throw new ChildStartFailure('Empty child image', ERROR_BAD_EXE_FORMAT);
+        return resumeMember.image;
+    }
+    const file = await vfs.open(imagePath, 0x80000000, 3);
+    checkActive();
+    if (!file) throw missingImageError(vfs, imagePath);
+    const bytes = new Uint8Array(vfs.getFileSize(file.path));
+    // Nothing to load: an empty file is not a Win32 image, and the child would wait
+    // for a readiness it can never signal.
+    if (!bytes.length) throw new ChildStartFailure(`Child image is empty: ${imagePath}`, ERROR_BAD_EXE_FORMAT);
+    let offset = 0;
+    while (offset < bytes.length) {
+        const chunk = await vfs.read(file, bytes.length - offset);
+        checkActive();
+        if (!chunk.length) throw new Error(`Short read of child image: ${imagePath}`);
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return bytes;
+}
+
 export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessRequest,
     createWorker: () => Worker = () => new Worker(self.location.href, { type: 'module', name: 'guest-child' }),
     onSessionRequest?: (record: ChildProcessRecord) => boolean,
@@ -405,21 +430,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             alive = false;
             if (context.signal.aborted) settleReady(new ChildProcessCancelled());
         });
-        const file = await vfs.open(request.imagePath, 0x80000000, 3);
+        const bytes = await readChildImage(vfs, request, () => context.checkActive());
         context.checkActive();
-        if (!file) throw missingImageError(vfs, request.imagePath);
-        const bytes = new Uint8Array(vfs.getFileSize(file.path));
-        // Nothing to load: an empty file is not a Win32 image, and the child would wait
-        // for a readiness it can never signal.
-        if (!bytes.length) throw new ChildStartFailure(`Child image is empty: ${request.imagePath}`, ERROR_BAD_EXE_FORMAT);
-        let offset = 0;
-        while (offset < bytes.length) {
-            const chunk = await vfs.read(file, bytes.length - offset);
-            context.checkActive();
-            if (!chunk.length) throw new Error(`Short read of child image: ${request.imagePath}`);
-            bytes.set(chunk, offset);
-            offset += chunk.length;
-        }
         const io = noteSharedBuffer('child-io', new SharedArrayBuffer(CHILD_IO_BYTES));
         const serve = createChildVfsServer(vfs, io, path => {
             context.record.fileMutations = (context.record.fileMutations ?? 0) + 1;

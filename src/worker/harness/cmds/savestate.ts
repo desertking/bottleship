@@ -105,7 +105,7 @@ function inFlightSaved(): boolean {
     return dispatchFrameSavestates() && !!cm && cm.inFlightRefusal() === null;
 }
 
-export async function freezeMember(port: MessagePort): Promise<void> {
+export async function freezeMember(port: MessagePort, image: Uint8Array): Promise<void> {
     let point: Awaited<ReturnType<typeof haltAtSafePoint>> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -117,7 +117,7 @@ export async function freezeMember(port: MessagePort): Promise<void> {
         const current = point;
         const result = await captureSession(target('member'), new Set(), () => current.stillReady());
         current.stillReady();
-        port.postMessage({ snapshot: { bytes: result.bytes, chunks: [...result.pending] } });
+        port.postMessage({ snapshot: { image, bytes: result.bytes, chunks: [...result.pending] } });
         await Promise.race([release, new Promise<void>(ok => { timer = setTimeout(ok, 30000); })]);
     } catch (error) {
         port.postMessage({ error: String(error) });
