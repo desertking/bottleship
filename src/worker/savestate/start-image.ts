@@ -6,6 +6,7 @@ import { bindingPolicy, decodeSavestate, type BindingPolicy, type CompatibilityK
 import { referencedChunks } from './ram';
 import { savedBlobs } from './blobs';
 import type { SlotStore, Dir } from './slots';
+import { checkPackageFiles, findPackageRefs, stagePackageRefs, validatePackageRefs, type PackageRefs, type PackageRefStats, type StartImagePackage } from './package-refs';
 
 export const START_IMAGE_SLOT = 'startabbild';
 const FAILED_MARK = 'startabbild-failed.json';
@@ -27,6 +28,7 @@ export interface StartImageManifest {
     files?: StartImageFile[];
     independentSaveDirectories?: string[];
     packs?: StartImagePack[];
+    refs?: PackageRefs;
 }
 
 export interface StartImagePack { hash: string; bytes: number; items: Array<[hash: string, offset: number, bytes: number]> }
@@ -39,7 +41,7 @@ export type StartImageOutcome =
     | { kind: 'none'; reason: string }
     | { kind: 'failed'; reason: string }
     | { kind: 'skipped'; reason: string }
-    | { kind: 'staged'; key: string; downloaded: number; reused: number; bytes: number; ms: number };
+    | { kind: 'staged'; key: string; downloaded: number; reused: number; bytes: number; ms: number; referenced?: number };
 
 export function startImageRegistryFits(saved: PersistedRegistryState['keys'], own: PersistedRegistryState['keys']): boolean {
     return Object.entries(own).every(([key, values]) => Object.hasOwn(saved, key) &&
@@ -61,6 +63,7 @@ export interface StartImageIo {
     overlayFits?(files: StartImageFile[], independentSaveDirectories: readonly string[]): Promise<string | null>;
     importFiles?(files: Array<{ path: string; kind: 'file' | 'dir'; bytes?: Uint8Array }>): Promise<void>;
     progress?(done: number, total: number): void;
+    package?: StartImagePackage;
 }
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -114,6 +117,7 @@ function parseManifest(bytes: Uint8Array, key: string): StartImageManifest {
             throw new Error('invalid independent save directory');
         }
     }
+    if (m.refs !== undefined) m.refs = validatePackageRefs(m.refs);
     return m;
 }
 
@@ -207,16 +211,18 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     const misfit = io.verifySlot?.(slot);
     if (misfit) return { kind: 'skipped', reason: misfit };
     const needed = slotChunks(slot);
-    const listed = new Set(m.chunks.map(([h]) => h));
+    const refs = m.refs?.items ?? [];
+    const listed = new Set([...m.chunks.map(([h]) => h), ...refs.map(([h]) => h)]);
     const absent = needed.filter(h => !listed.has(h));
     if (absent.length > 0) throw new Error(`start image manifest omits ${absent.length} chunk(s) the state needs`);
+    if (m.refs) checkPackageFiles(m.refs, io.package);
     if (local) {
         const missing = [];
-        for (const [hash] of m.chunks) if (!(await io.store.chunkStore.has(hash))) missing.push(hash);
+        for (const hash of listed) if (!(await io.store.chunkStore.has(hash))) missing.push(hash);
         if (missing.length === 0) {
             const bytes = m.overlay === overlay ? 0 : await importImageFiles(io, m.files);
             await io.writePending(START_IMAGE_SLOT);
-            return { kind: 'staged', key, downloaded: 0, reused: m.chunks.length, bytes, ms: Math.round(io.now() - t0) };
+            return { kind: 'staged', key, downloaded: 0, reused: listed.size, bytes, ms: Math.round(io.now() - t0), ...(refs.length ? { referenced: 0 } : {}) };
         }
     }
     let downloaded = 0, reused = 0, bytes = 0;
@@ -225,9 +231,16 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     let total = 0;
     for (const pack of Array.isArray(m.packs) ? m.packs : []) { total += pack.bytes; for (const [h] of pack.items) inPacks.add(h); }
     for (const [h, size] of m.chunks) if (!inPacks.has(h)) total += size;
+    for (const [, , , size] of refs) total += size;
     let progressed = 0;
     const advance = (n: number) => { progressed += n; io.progress?.(Math.min(progressed, total), total); };
     io.progress?.(0, total);
+    let referenced = 0;
+    if (m.refs && refs.length > 0) {
+        const staged = await stagePackageRefs(m.refs, io.package!, io.store.chunkStore, FETCH_LANES, advance);
+        referenced = staged.staged;
+        reused += staged.reused;
+    }
     if (Array.isArray(m.packs)) {
         const sizes = new Map(m.chunks);
         await inLanes(m.packs, FETCH_LANES, async (pack) => {
@@ -263,7 +276,7 @@ export async function stageStartImage(io: StartImageIo, key: string, overlay: st
     await io.store.save(START_IMAGE_SLOT, slot, m.chunks.reduce((n, [, s]) => n + s, 0));
     if (!local) bytes += slot.length;
     await io.writePending(START_IMAGE_SLOT);
-    return { kind: 'staged', key, downloaded, reused, bytes, ms: Math.round(io.now() - t0) };
+    return { kind: 'staged', key, downloaded, reused, bytes, ms: Math.round(io.now() - t0), ...(refs.length ? { referenced } : {}) };
 }
 
 export async function markStartImageFailed(gameDir: Dir, key: string, error: string, build = ''): Promise<void> {
@@ -274,23 +287,36 @@ export async function markStartImageFailed(gameDir: Dir, key: string, error: str
 export interface StartImageExport {
     manifest: StartImageManifest;
     slot: Uint8Array;
+    refStats?: PackageRefStats;
 }
 
-export async function exportStartImage(store: SlotStore, slot: string, key: string, gameId: string, overlay: string, now: number): Promise<StartImageExport> {
+export async function exportStartImage(store: SlotStore, slot: string, key: string, gameId: string, overlay: string, now: number,
+    pkg?: StartImagePackage): Promise<StartImageExport> {
     const bytes = await store.read(slot);
     if (!bytes) throw new Error(`savestate: slot ${slot} is empty`);
+    const state = decodeSavestate(bytes);
+    const header = state.header;
+    let refs: PackageRefs | undefined;
+    let refStats: PackageRefStats | undefined;
+    if (pkg) {
+        const found = await findPackageRefs(pkg, header.ram, store.chunkStore, undefined, savedBlobs(state));
+        refStats = found.stats;
+        if (found.refs.items.length > 0) refs = found.refs;
+    }
+    const referenced = new Set(refs?.items.map(([hash]) => hash) ?? []);
     const chunks: Array<[string, number]> = [];
     for (const hash of slotChunks(bytes)) {
+        if (referenced.has(hash)) continue;
         const size = await store.chunkStore.size(hash);
         if (!(size > 0)) throw new Error(`savestate: chunk ${hash} of slot ${slot} is missing`);
         chunks.push([hash, size]);
     }
-    const header = decodeSavestate(bytes).header;
     return {
         manifest: {
             version: MANIFEST_VERSION, key, gameId, overlay: header.overlay ?? overlay, slotHash: await sha256Hex(bytes),
-            slotBytes: bytes.length, chunks, createdAt: now,
+            slotBytes: bytes.length, chunks, createdAt: now, ...(refs ? { refs } : {}),
         },
         slot: bytes,
+        ...(refStats ? { refStats } : {}),
     };
 }

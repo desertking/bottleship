@@ -7,7 +7,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
-import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, prefetchStartImage, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
+import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, noteBootPackage, prefetchStartImage, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerChildWorkingDirectory, registerCoreParticipants } from "./savestate/core-participants";
@@ -2550,6 +2550,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           entries = bundle.archive.listEntries().map((e) => ({ name: e.name, size: e.uncompressedSize, crc32: e.crc32 }));
         } catch { entries = []; }
         savestateStep = "identity";
+        noteBootPackage(bundle.archive);
         await noteBootIdentity({
           gameId, manifest: bundle.manifest, entries,
           config: EmulatorConfig.getInstance().snapshotForChild(), layout,

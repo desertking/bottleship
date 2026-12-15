@@ -1,0 +1,232 @@
+import type { ZipArchive, ZipEntry } from '@bottleship/formats/zip';
+import { isChunkHash, sha256Hex, type ChunkStore } from './chunk-store';
+import { inLanes, RAM_CHUNK_SIZE, rawChunkFile, readChunk, type RamManifest } from './ram';
+
+export interface StartImagePackage {
+    files(): ReadonlyArray<{ name: string; size: number }>;
+    read(name: string, offset: number, length: number): Promise<Uint8Array>;
+}
+
+export const PACKAGE_REFS_VERSION = 1;
+
+export interface PackageRefs {
+    version: number;
+    files: Array<[name: string, size: number]>;
+    items: Array<[hash: string, file: number, offset: number, bytes: number]>;
+}
+
+export interface PackageRefStats { chunks: number; matched: number; bytes: number; indexedFiles: number; indexedBytes: number; ms: number }
+
+const BLOCK = 4096;
+const BASE = 0x01000193;
+const READ_SLICE = 8 << 20;
+const MAX_CANDIDATES = 8;
+const MAX_TRIES = 16;
+const MIN_BLOB_BYTES = 2 * BLOCK;
+export const MAX_REF_BYTES = 256 << 20;
+
+const ROLL_OUT = (() => {
+    let p = 1;
+    for (let i = 0; i < BLOCK - 1; i++) p = Math.imul(p, BASE);
+    return p;
+})();
+
+function blockHash(bytes: Uint8Array, at: number): number {
+    let h = 0;
+    for (let i = at, end = at + BLOCK; i < end; i++) h = (Math.imul(h, BASE) + bytes[i]!) | 0;
+    return h >>> 0;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+    return true;
+}
+
+interface PackageIndex {
+    files: Array<{ name: string; size: number }>;
+    blocks: Uint32Array[];
+    lookup: Map<number, number[]>;
+    indexedBytes: number;
+}
+
+async function indexPackage(pkg: StartImagePackage): Promise<PackageIndex> {
+    const files = [...pkg.files()];
+    const blocks: Uint32Array[] = [];
+    const lookup = new Map<number, number[]>();
+    let indexedBytes = 0;
+    for (const [file, { name, size }] of files.entries()) {
+        const count = size >= RAM_CHUNK_SIZE ? Math.floor(size / BLOCK) : 0;
+        const hashes = new Uint32Array(count);
+        blocks.push(hashes);
+        for (let start = 0; start < count * BLOCK; start += READ_SLICE) {
+            const length = Math.min(READ_SLICE, count * BLOCK - start);
+            const data = await pkg.read(name, start, length);
+            if (data.byteLength !== length) throw new Error(`start image: short read of ${name}`);
+            for (let at = 0; at < length; at += BLOCK) {
+                const block = (start + at) / BLOCK;
+                const h = blockHash(data, at);
+                hashes[block] = h;
+                const first = data[at]!;
+                let varied = false;
+                for (let i = at + 1, end = at + BLOCK; i < end; i++) if (data[i] !== first) { varied = true; break; }
+                if (!varied) continue;
+                const list = lookup.get(h);
+                if (!list) lookup.set(h, [file, block]);
+                else if (list.length < MAX_CANDIDATES * 2) list.push(file, block);
+            }
+        }
+        indexedBytes += count * BLOCK;
+    }
+    return { files, blocks, lookup, indexedBytes };
+}
+
+function blocksAgree(index: PackageIndex, chunk: Uint8Array, file: number, start: number): boolean {
+    const size = index.files[file]!.size;
+    if (start < 0 || start + chunk.byteLength > size) return false;
+    const hashes = index.blocks[file]!;
+    let q = (BLOCK - (start % BLOCK)) % BLOCK;
+    let seen = 0;
+    for (; q + BLOCK <= chunk.byteLength; q += BLOCK) {
+        const block = (start + q) / BLOCK;
+        if (block >= hashes.length || hashes[block] !== blockHash(chunk, q)) return false;
+        seen++;
+    }
+    return seen > 0;
+}
+
+async function bytesAgree(pkg: StartImagePackage, index: PackageIndex, chunk: Uint8Array, file: number, start: number): Promise<boolean> {
+    const data = await pkg.read(index.files[file]!.name, start, chunk.byteLength);
+    return sameBytes(data, chunk);
+}
+
+async function locate(pkg: StartImagePackage, index: PackageIndex, chunk: Uint8Array, predicted: [number, number] | null): Promise<[number, number] | null> {
+    const tried = new Set<string>();
+    const attempt = async (file: number, start: number): Promise<boolean> => {
+        const id = `${file}:${start}`;
+        if (tried.has(id)) return false;
+        tried.add(id);
+        return blocksAgree(index, chunk, file, start) && await bytesAgree(pkg, index, chunk, file, start);
+    };
+    if (predicted && await attempt(predicted[0], predicted[1])) return predicted;
+    if (chunk.byteLength < BLOCK) return null;
+    let h = blockHash(chunk, 0);
+    let tries = 0;
+    for (let p = 0; ; p++) {
+        const list = index.lookup.get(h >>> 0);
+        if (list) {
+            for (let i = 0; i < list.length; i += 2) {
+                const file = list[i]!;
+                const start = list[i + 1]! * BLOCK - p;
+                if (await attempt(file, start)) return [file, start];
+                if (++tries >= MAX_TRIES) return null;
+            }
+        }
+        if (p + BLOCK >= chunk.byteLength) return null;
+        h = (Math.imul((h | 0) - Math.imul(chunk[p]!, ROLL_OUT), BASE) + chunk[p + BLOCK]!) | 0;
+    }
+}
+
+export async function findPackageRefs(pkg: StartImagePackage, ram: RamManifest, store: ChunkStore, now: () => number = () => Date.now(),
+    blobs: ReadonlyArray<readonly [hash: string, length: number]> = []): Promise<{ refs: PackageRefs; stats: PackageRefStats }> {
+    const t0 = now();
+    const index = await indexPackage(pkg);
+    const items: PackageRefs['items'] = [];
+    const used = new Map<number, number>();
+    const done = new Set<string>();
+    let matched = 0;
+    let bytes = 0;
+    if (index.lookup.size > 0) {
+        let last: { index: number; file: number; start: number } | null = null;
+        const ordered: Array<[at: number, hash: string, size: number]> = [...ram.chunks].sort((a, b) => a[0] - b[0])
+            .map(([at, hash]) => [at, hash, Math.min(RAM_CHUNK_SIZE, ram.length - at * RAM_CHUNK_SIZE)]);
+        for (const [hash, length] of blobs) if (length >= MIN_BLOB_BYTES && length <= MAX_REF_BYTES) ordered.push([-2, hash, length]);
+        for (const [at, hash, size] of ordered) {
+            if (done.has(hash)) continue;
+            const chunk = await readChunk(store, hash, size, 'start image: chunk');
+            const predicted: [number, number] | null = last && last.index === at - 1 ? [last.file, last.start + RAM_CHUNK_SIZE] : null;
+            const hit = await locate(pkg, index, chunk, predicted);
+            done.add(hash);
+            if (!hit) { last = null; continue; }
+            last = { index: at, file: hit[0], start: hit[1] };
+            if (!used.has(hit[0])) used.set(hit[0], used.size);
+            items.push([hash, used.get(hit[0])!, hit[1], size]);
+            matched++;
+            bytes += size;
+        }
+    }
+    const files: PackageRefs['files'] = [];
+    for (const [file, slot] of used) files[slot] = [index.files[file]!.name, index.files[file]!.size];
+    items.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return {
+        refs: { version: PACKAGE_REFS_VERSION, files, items },
+        stats: { chunks: done.size, matched, bytes, indexedFiles: index.blocks.filter(b => b.length > 0).length, indexedBytes: index.indexedBytes, ms: Math.round(now() - t0) },
+    };
+}
+
+export function validatePackageRefs(refs: unknown): PackageRefs {
+    const r = refs as Partial<PackageRefs> | null;
+    if (r === null || typeof r !== 'object' || r.version !== PACKAGE_REFS_VERSION) throw new Error('start image package references have an unknown format');
+    if (!Array.isArray(r.files) || !r.files.every(f => Array.isArray(f) && typeof f[0] === 'string' && Number.isSafeInteger(f[1]) && f[1] >= 0)) {
+        throw new Error('start image package references list malformed files');
+    }
+    if (!Array.isArray(r.items) || !r.items.every(item => Array.isArray(item) && isChunkHash(item[0]) &&
+        Number.isInteger(item[1]) && item[1] >= 0 && item[1] < r.files!.length &&
+        Number.isSafeInteger(item[2]) && item[2] >= 0 && Number.isInteger(item[3]) && item[3] > 0 && item[3] <= MAX_REF_BYTES &&
+        item[2] + item[3] <= r.files![item[1]]![1])) {
+        throw new Error('start image package references are malformed');
+    }
+    return r as PackageRefs;
+}
+
+export function checkPackageFiles(refs: PackageRefs, pkg: StartImagePackage | undefined): void {
+    if (refs.items.length === 0) return;
+    if (!pkg) throw new Error('start image refers to the game package, but this boot cannot read it');
+    const sizes = new Map(pkg.files().map(f => [f.name, f.size]));
+    for (const [name, size] of refs.files) {
+        if (sizes.get(name) !== size) throw new Error(`start image refers to ${name}, which the game package does not hold at that size`);
+    }
+}
+
+const REF_GROUP = 32;
+
+export async function stagePackageRefs(refs: PackageRefs, pkg: StartImagePackage, store: ChunkStore, lanes: number,
+    advance: (bytes: number) => void): Promise<{ staged: number; reused: number }> {
+    let staged = 0, reused = 0;
+    const groups: Array<PackageRefs['items']> = [];
+    for (let i = 0; i < refs.items.length; i += REF_GROUP) groups.push(refs.items.slice(i, i + REF_GROUP));
+    await inLanes(groups, lanes, async (group) => {
+        const files: Array<[string, Uint8Array]> = [];
+        let size = 0;
+        for (const [hash, file, offset, bytes] of group) {
+            size += bytes;
+            if (await store.has(hash)) { reused++; continue; }
+            const data = await pkg.read(refs.files[file]![0], offset, bytes);
+            if (data.byteLength !== bytes || await sha256Hex(data) !== hash) {
+                throw new Error(`start image chunk ${hash} does not match ${refs.files[file]![0]} at ${offset}`);
+            }
+            files.push([hash, rawChunkFile(data)]);
+        }
+        if (store.putMany) await store.putMany(files);
+        else for (const [hash, file] of files) await store.put(hash, file);
+        staged += files.length;
+        advance(size);
+    });
+    return { staged, reused };
+}
+
+export function archivePackage(archive: ZipArchive): StartImagePackage {
+    let whole: { entry: ZipEntry; bytes: Promise<Uint8Array> } | null = null;
+    const usable = (entry: ZipEntry) => !entry.isDirectory && entry.audio === undefined;
+    return {
+        files: () => archive.listEntries().filter(usable).map(entry => ({ name: entry.name, size: entry.uncompressedSize })),
+        async read(name, offset, length) {
+            const entry = archive.getEntry(name);
+            if (!entry || !usable(entry)) throw new Error(`start image: ${name} is not in the game package`);
+            if (archive.isRangeReadable(entry)) return archive.readEntryRange(entry, offset, length, true);
+            if (whole?.entry !== entry) whole = { entry, bytes: archive.readEntry(entry) };
+            const bytes = await whole.bytes;
+            return bytes.subarray(offset, Math.min(bytes.byteLength, offset + length));
+        },
+    };
+}

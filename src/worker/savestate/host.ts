@@ -17,7 +17,8 @@ import { coverageModules } from './core-participants';
 import type { CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
-import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
+import { WGB_BLOCK_INDEX_ENTRY, type ZipArchive } from '@bottleship/formats/zip';
+import { archivePackage, type StartImagePackage } from './package-refs';
 import { gameBaseUrl, type DeploymentConfig } from '../../deployment-config';
 import { exportStartImage, markStartImageFailed, prefetchPackedStartImage, stageStartImageCandidates, startImageKey, startImageKeys, startImageRegistryFits, START_IMAGE_SLOT, type StartImageExport, type StartImageFile, type StartImageOutcome } from './start-image';
 
@@ -42,6 +43,15 @@ let bootError = '';
 
 
 export function noteBootError(message: string): void { bootError = message; }
+
+/** @transient(game package of the current boot, read by start image export and staging) */
+let bootPackage: StartImagePackage | null = null;
+
+export function noteBootPackage(archive: ZipArchive | null): void { bootPackage = archive ? archivePackage(archive) : null; }
+
+function startImagePackage(): StartImagePackage | undefined {
+    return (globalThis as { __startImageRefs?: boolean }).__startImageRefs === false ? undefined : bootPackage ?? undefined;
+}
 
 
 const safeJson = (v: unknown): string => {
@@ -701,6 +711,7 @@ export async function stageStartImageAtEntry(
                 build: currentBuildSha(),
                 overlayFits,
                 importFiles: importOverlayFiles,
+                package: bootPackage ?? undefined,
                 progress: (done, total) => { startImageStaging = { done, total }; postStagingProgress(); },
             }, keys, overlay);
         });
@@ -815,7 +826,7 @@ export async function exportStartImageSlot(slot: string): Promise<StartImageExpo
     const game = gameDir();
     const overlay = await overlayDigest();
     const key = await startImageKey(target(overlay).compatibilityKey());
-    return withGameLock(game, async () => exportStartImage(await gameStore(game), checkSlotName(slot), key, identity.gameId, overlay, Date.now()));
+    return withGameLock(game, async () => exportStartImage(await gameStore(game), checkSlotName(slot), key, identity.gameId, overlay, Date.now(), startImagePackage()));
 }
 
 export async function readSavestateChunk(hash: string): Promise<Uint8Array> {

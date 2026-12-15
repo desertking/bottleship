@@ -291,6 +291,13 @@ export async function captureRam(
     return { manifest: snap.manifest, stats: snap.stats };
 }
 
+export function rawChunkFile(bytes: Uint8Array): Uint8Array {
+    const file = new Uint8Array(bytes.byteLength + 1);
+    file[0] = CODEC_RAW;
+    file.set(bytes, 1);
+    return file;
+}
+
 export async function readChunk(store: ChunkStore, hash: string, size: number, what = 'ram: chunk'): Promise<Uint8Array> {
     const file = await store.get(hash);
     if (!file) throw new Error(`${what} ${hash} is missing`);

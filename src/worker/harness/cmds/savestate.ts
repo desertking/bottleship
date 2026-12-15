@@ -31,7 +31,7 @@ export function registerSavestateCommands(svc: HarnessService): void {
     svc.register("startImageStatus", () => startImageStatus());
     svc.register("startImageExport", async (args) => {
         const out = await exportStartImageSlot(String(args[0] ?? "startabbild"));
-        return { manifest: out.manifest, slot: toBase64(out.slot) };
+        return { manifest: out.manifest, slot: toBase64(out.slot), ...(out.refStats ? { refStats: out.refStats } : {}) };
     });
     svc.register("savestateChunk", async (args) => toBase64(await readSavestateChunk(String(args[0] ?? ""))));
     svc.register("startImagePack", async (args) => {
