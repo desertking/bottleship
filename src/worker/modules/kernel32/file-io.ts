@@ -253,17 +253,33 @@ function handleFileTime(fileHandle: { vfsHandle?: VfsFileHandle } | null | undef
     return fileTimeOf(path ? System.getInstance().fileSystem.statEntry(path) : null);
 }
 
+function temporaryOverlayFile(h: Pick<VfsFileHandle, 'path' | 'source'>): boolean {
+    return h.source === 'overlay' && /^[a-z]:\\(?:temp|tmp)\\(?:[^\\/:]+\\)*[^\\/:]+\.tmp$/i.test(h.path) &&
+        h.path.split('\\').every(part => !/[. ]$/.test(part));
+}
+
 objectCodecs.add({
     tag: 'kernel32-file',
     matches: (o: unknown): o is FileHandleWrapper => o instanceof FileHandleWrapper,
     capture: (o: FileHandleWrapper) => {
         const h = o.vfsHandle;
-        return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false };
+        const entry = temporaryOverlayFile(h) ? System.getInstance().fileSystem.statEntry(h.path) : null;
+        const emptyTemporary = entry?.kind === 'file' && entry.source === 'overlay' && entry.size === 0;
+        return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false,
+            ...(emptyTemporary && { emptyTemporary: true }) };
     },
-    restore: (d: { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }) => {
+    restore: (d: { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean; emptyTemporary?: true }) => {
         const handle: VfsFileHandle = { kind: 'file', path: d.path, position: d.position, access: d.access, source: d.source };
         if (d.sequential) handle.sequentialFlag = true;
         const vfs = System.getInstance().fileSystem;
+        if (d.emptyTemporary && temporaryOverlayFile(handle) && !vfs.fileExists(handle.path)) {
+            vfs.ensureParentDirsSync(handle.path);
+            const created = vfs.openSync(handle.path, handle.access, 1);
+            if (!created) throw new Error('kernel32: cannot recreate empty temporary file');
+            created.position = handle.position;
+            if (d.sequential) created.sequentialFlag = true;
+            return new FileHandleWrapper(created, vfs);
+        }
         return new FileHandleWrapper(vfs.rehydrateSavestateHandle(handle), vfs);
     },
 });
