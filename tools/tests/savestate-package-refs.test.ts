@@ -109,9 +109,11 @@ describe('start image package references', () => {
         expect(p.out.manifest.chunks.length + refHashes.size).toBe(p.chunkCount);
         expect(p.out.refStats).toMatchObject({ matched: 7 });
 
-        const v = await visitor(p.served, memoryPackage(p.files));
+        const pkg = memoryPackage(p.files);
+        const v = await visitor(p.served, pkg);
         const outcome = await stageStartImage(v.io, p.key, 'ov');
         expect(outcome).toMatchObject({ kind: 'staged', referenced: 7, downloaded: p.out.manifest.chunks.length });
+        expect(pkg.reads).toBe(1);
         expect(await readChunk(v.chunks, p.blobHash, p.blob.byteLength)).toEqual(p.blob);
         expect(v.fetched.filter(f => f.startsWith('chunks/'))).toHaveLength(p.out.manifest.chunks.length);
         const target = new Uint8Array(p.mem.byteLength).fill(0xcc);

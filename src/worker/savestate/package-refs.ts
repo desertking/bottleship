@@ -188,28 +188,56 @@ export function checkPackageFiles(refs: PackageRefs, pkg: StartImagePackage | un
     }
 }
 
-const REF_GROUP = 32;
+const SPAN_BYTES = 8 << 20;
+const SPAN_GAP = 256 << 10;
+
+type RefItem = PackageRefs['items'][number];
+
+function refSpans(items: readonly RefItem[]): Array<{ file: number; start: number; end: number; items: RefItem[] }> {
+    const sorted = [...items].sort((a, b) => a[1] - b[1] || a[2] - b[2]);
+    const spans: Array<{ file: number; start: number; end: number; items: RefItem[] }> = [];
+    for (const item of sorted) {
+        const [, file, offset, bytes] = item;
+        const last = spans[spans.length - 1];
+        const end = offset + bytes;
+        if (last && last.file === file && offset <= last.end + SPAN_GAP && Math.max(end, last.end) - last.start <= SPAN_BYTES) {
+            last.end = Math.max(last.end, end);
+            last.items.push(item);
+        } else {
+            spans.push({ file, start: offset, end, items: [item] });
+        }
+    }
+    return spans;
+}
 
 export async function stagePackageRefs(refs: PackageRefs, pkg: StartImagePackage, store: ChunkStore, lanes: number,
     advance: (bytes: number) => void): Promise<{ staged: number; reused: number }> {
     let staged = 0, reused = 0;
-    const groups: Array<PackageRefs['items']> = [];
-    for (let i = 0; i < refs.items.length; i += REF_GROUP) groups.push(refs.items.slice(i, i + REF_GROUP));
-    await inLanes(groups, lanes, async (group) => {
-        const files: Array<[string, Uint8Array]> = [];
+    await inLanes(refSpans(refs.items), lanes, async (span) => {
+        const name = refs.files[span.file]![0];
+        const wanted: RefItem[] = [];
         let size = 0;
-        for (const [hash, file, offset, bytes] of group) {
-            size += bytes;
-            if (await store.has(hash)) { reused++; continue; }
-            const data = await pkg.read(refs.files[file]![0], offset, bytes);
-            if (data.byteLength !== bytes || await sha256Hex(data) !== hash) {
-                throw new Error(`start image chunk ${hash} does not match ${refs.files[file]![0]} at ${offset}`);
-            }
-            files.push([hash, rawChunkFile(data)]);
+        for (const item of span.items) {
+            size += item[3];
+            if (await store.has(item[0])) reused++;
+            else wanted.push(item);
         }
-        if (store.putMany) await store.putMany(files);
-        else for (const [hash, file] of files) await store.put(hash, file);
-        staged += files.length;
+        if (wanted.length > 0) {
+            const start = Math.min(...wanted.map(item => item[2]));
+            const end = Math.max(...wanted.map(item => item[2] + item[3]));
+            const data = await pkg.read(name, start, end - start);
+            const files: Array<[string, Uint8Array]> = [];
+            for (const [hash, , offset, bytes] of wanted) {
+                const chunk = data.subarray(offset - start, offset - start + bytes);
+                if (chunk.byteLength !== bytes || await sha256Hex(chunk) !== hash) {
+                    throw new Error(`start image chunk ${hash} does not match ${name} at ${offset}`);
+                }
+                files.push([hash, rawChunkFile(chunk)]);
+            }
+            if (store.putMany) await store.putMany(files);
+            else for (const [hash, file] of files) await store.put(hash, file);
+            staged += files.length;
+        }
         advance(size);
     });
     return { staged, reused };
