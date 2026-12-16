@@ -3,7 +3,7 @@ import { WwtCompiler, WwtTranslationStackOverflow } from "./translator";
 import { notePeAotLookup, peAotKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { compileAbi11Pe, PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
-import { WwtWarmPackage, WwtWarmRecorder } from "./warm-package";
+import { WwtWarmPackage, WwtWarmRecorder, type WwtWarmForwarder, type WarmRecordSink } from "./warm-package";
 import type { PhysxBinding } from "./physx";
 import type { OpcodeAabbBinding } from "./opcode-aabb";
 import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
@@ -191,7 +191,7 @@ export class BottleShipMachine implements WwtMachine {
     private latePeReady = false;
     private latePePending: (() => void)[] = [];
     private warmPackage?: WwtWarmPackage;
-    private warmRecorder?: WwtWarmRecorder;
+    private warmRecorder?: WwtWarmRecorder | WwtWarmForwarder;
     // @transient(recreated by init from the compiler's flags module)
     private flagLinker?: WwtSharedEflags;
     private readonly shareEflags = (globalThis as { __wwtSharedFlagHelper?: boolean }).__wwtSharedFlagHelper === true;
@@ -224,6 +224,12 @@ export class BottleShipMachine implements WwtMachine {
     warmProfile(digest: string): readonly number[] { return this.warmPackage?.profile(digest) ?? []; }
     warmStats() { return this.warmPackage && { ...this.warmPackage.stats }; }
     closeWarmRecording() { return this.warmRecorder?.close(); }
+    recordForeignWarm(...[compiler, key, header, wasm]: Parameters<WarmRecordSink>): boolean {
+        const recorder = this.warmRecorder;
+        if (!(recorder instanceof WwtWarmRecorder)) return false;
+        recorder.foreign(compiler, key, header, wasm);
+        return true;
+    }
 
     settlePeAotWrites(): Promise<void> {
         return this.peAotWrites;

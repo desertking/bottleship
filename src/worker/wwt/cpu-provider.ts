@@ -71,6 +71,7 @@ export interface WwtMachine {
     warmProfile?(digest: string): readonly number[];
     warmStats?(): WarmPackageStats | undefined;
     closeWarmRecording?(): number | undefined;
+    recordForeignWarm?(...args: Parameters<import("./warm-package").WarmRecordSink>): boolean;
     onHotSmc?: (cpu: number, eip: number) => boolean;
     init(): Promise<void>;
     enableMmio(): boolean;

@@ -138,6 +138,7 @@ export interface ChildBoot extends ChildProcessRequest {
     stagedWwt?: boolean;
     wwtFlatRam?: boolean;
     wwtMode?: import("../wwt/mode").WwtMode;
+    wwtWarm?: { url?: string; record: boolean; hot: boolean };
     /** Why the page chose it, so the child labels its own JIT mode the same way. */
     jitReason?: 'default' | 'query' | 'ios-webkit-27' | 'mobile';
     /** The debug flags the parent applied, applied before the child boots: the host replays
@@ -222,8 +223,18 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'stagedWwt' | 'savestate'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'stagedWwt' | 'savestate' | 'wwtWarm'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
+
+export interface WarmRecordMessage {
+    type: 'wwt_warm_record';
+    compiler: string;
+    key: string;
+    header: Parameters<import('../wwt/warm-package').WarmRecordSink>[2];
+    wasm: Uint8Array<ArrayBuffer>;
+}
+let warmRecordSink: ((message: WarmRecordMessage) => void) | undefined;
+export function setChildWarmRecordSink(sink: typeof warmRecordSink): void { warmRecordSink = sink; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
  *  so the child's hive is ours, and only we hold the gameId and the autosave that persist it. */
@@ -488,6 +499,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                 else if (message.type === 'child_io') void serve(message.request);
                 else if (message.type === 'child_registry') applyChildRegistry?.(message.mutation, registryId);
                 else if (message.type === 'start_image_failed') self.postMessage(message);
+                else if (message.type === 'wwt_warm_record') warmRecordSink?.(message as WarmRecordMessage);
+                else if (message.type === 'wwt_warm_activity') self.postMessage(message);
                 else if (message.type === 'child_session' && publishSession) {
                     // An already-exiting child can itself be the VFS broker for a live
                     // descendant. Forward its port without starting either image again.

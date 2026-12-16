@@ -36,7 +36,59 @@ type DemandRecord = DemandInput & {
 };
 
 type PeRecord = { kind: "pe"; key: string; seeds: number[] };
-type RecordHeader = DemandRecord | PeRecord;
+type RecordHeader = (DemandRecord | PeRecord) & { process?: string };
+
+export type WarmRecordSink = (compiler: string, key: string, header: RecordHeader, wasm: Uint8Array<ArrayBuffer>) => void;
+
+export interface WarmRecordForward {
+    sink: WarmRecordSink;
+    process: string;
+}
+
+function isForward(value: unknown): value is WarmRecordForward {
+    return typeof value === "object" && value !== null &&
+        typeof (value as WarmRecordForward).sink === "function" && typeof (value as WarmRecordForward).process === "string";
+}
+
+function demandEntry(address: number, code: Uint8Array, known: number[], flags: number, opt: number,
+    compilerMs: number): [string, DemandRecord] {
+    const record: DemandRecord = { kind: "demand", address, length: code.length, knownHash: knownHash(known), flags, opt,
+        code: sha256HexSync(code), compilerMs };
+    return [`${address}/${demandContext(record, record.knownHash)}/${record.code}`, record];
+}
+
+function peEntry(key: string, seeds: number[]): [string, PeRecord] {
+    return [`${key}/${seeds.join(",")}`, { kind: "pe", key, seeds }];
+}
+
+export class WwtWarmForwarder {
+    private readonly seen = new Set<string>();
+    private closed = false;
+
+    constructor(private readonly target: WarmRecordForward, private readonly compilerHash: string) {}
+
+    private send(key: string, header: RecordHeader, wasm: Uint8Array<ArrayBuffer>): void {
+        if (this.closed || this.seen.has(key) || this.seen.size >= MAX_RECORDS || wasm.length > MAX_MODULE) return;
+        this.seen.add(key);
+        try { this.target.sink(this.compilerHash, key, { ...header, process: this.target.process }, wasm.slice()); }
+        catch { this.closed = true; }
+    }
+
+    demand(address: number, code: Uint8Array, known: number[], flags: number, opt: number,
+        compilerMs: number, wasm: Uint8Array<ArrayBuffer>): void {
+        if (this.closed) return;
+        this.send(...demandEntry(address, code, known, flags, opt, compilerMs), wasm);
+    }
+
+    pe(key: string, seeds: number[], wasm: Uint8Array<ArrayBuffer>): void {
+        this.send(...peEntry(key, seeds), wasm);
+    }
+
+    close(): number {
+        this.closed = true;
+        return 0;
+    }
+}
 
 type WarmFile = { sha256: string; size: number; gzipSize?: number };
 
@@ -491,13 +543,14 @@ export class WwtWarmRecorder {
         },
     };
 
-    private constructor(private readonly handle: SyncAccessHandleLike, compilerHash: string) {
+    private constructor(private readonly handle: SyncAccessHandleLike, private readonly compilerHash: string) {
         const header = encoder.encode(`WWTWARM1 ${compilerHash}\n`);
         this.write(header, 0);
         this.at = this.committedAt = header.length;
     }
 
-    static async open(id: unknown, compilerHash: string): Promise<WwtWarmRecorder | undefined> {
+    static async open(id: unknown, compilerHash: string): Promise<WwtWarmRecorder | WwtWarmForwarder | undefined> {
+        if (isForward(id)) return new WwtWarmForwarder(id, compilerHash);
         if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) return;
         try {
             const root = await navigator.storage.getDirectory();
@@ -569,13 +622,16 @@ export class WwtWarmRecorder {
     demand(address: number, code: Uint8Array, known: number[], flags: number, opt: number,
         compilerMs: number, wasm: Uint8Array<ArrayBuffer>): void {
         if (this.closed) return;
-        const record: DemandRecord = { kind: "demand", address, length: code.length, knownHash: knownHash(known), flags, opt,
-            code: sha256HexSync(code), compilerMs };
-        this.append(`${address}/${demandContext(record, record.knownHash)}/${record.code}`, record, wasm);
+        this.append(...demandEntry(address, code, known, flags, opt, compilerMs), wasm);
     }
 
     pe(key: string, seeds: number[], wasm: Uint8Array<ArrayBuffer>): void {
-        this.append(`${key}/${seeds.join(",")}`, { kind: "pe", key, seeds }, wasm);
+        this.append(...peEntry(key, seeds), wasm);
+    }
+
+    foreign(compiler: string, key: string, header: RecordHeader, wasm: Uint8Array<ArrayBuffer>): void {
+        if (compiler !== this.compilerHash || typeof header?.process !== "string") return;
+        this.append(key, header, wasm);
     }
 
     close(): number {

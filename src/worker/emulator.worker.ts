@@ -22,7 +22,7 @@ import { sha256Hex } from "./savestate/chunk-store";
 import { Process } from "./core/process";
 import { System, type GuestImagePatch } from "./core/system";
 import { applyHostJitMode, isHostJitMode, type HostJitMode } from "../utils/host-jit-policy";
-import { childProcessHistory, stopChildProcesses, setChildSessionPublisher, setChildBootContext, setChildRegistrySink, forwardRegistryToChildren, win32ErrorOf, type ChildBoot, type ChildProcessPreparation } from "./core/child-process";
+import { childProcessHistory, stopChildProcesses, setChildSessionPublisher, setChildBootContext, setChildRegistrySink, setChildWarmRecordSink, forwardRegistryToChildren, win32ErrorOf, type ChildBoot, type ChildProcessPreparation, type WarmRecordMessage } from "./core/child-process";
 import { ChildStartupGate } from "./core/child-startup";
 import { createChildVfsClient } from "./core/child-vfs";
 import { adoptProcessIdentity } from "./core/process-identity";
@@ -81,6 +81,7 @@ setChildBootContext(() => {
     cpuBackend: stagedWwt ? "v86" : cpuBackend,
     stagedWwt,
     wwtMode: activeWwtMode,
+    wwtWarm: childWarm,
     config: EmulatorConfig.getInstance().snapshotForChild(),
     registry: System.getInstance().registry.serialize(),
     namedObjects: namedObjects.snapshot(),
@@ -94,6 +95,14 @@ setChildBootContext(() => {
   };
 });
 setChildRegistrySink((mutation, childId) => System.getInstance().registry.applyMutation(mutation, { from: 'child', id: childId }));
+setChildWarmRecordSink(message => {
+  if (childBoot) {
+    postToParent(message, [message.wasm.buffer]);
+    return;
+  }
+  const active = System.getInstance().process?.v86;
+  if (active instanceof WwtEmulator) active.cpu.recordForeignWarm(message.compiler, message.key, message.header, message.wasm);
+});
 (globalThis as Record<string, unknown>).__childProcesses = childProcessHistory;
 
 // Which guest thread is driving a given VFS read — the shared-cursor question can only
@@ -427,6 +436,8 @@ let pendingBundle: BundleLoadPayload | null = null;
 let peAotLaunchId = 0;
 /** @transient(Periodic deployment telemetry, reset at the next bundle load.) */
 let wwtWarmActivityTimer: ReturnType<typeof setInterval> | undefined;
+/** @transient(warm package settings handed to child processes, set again at every bundle or child boot) */
+let childWarm: ChildBoot['wwtWarm'];
 /** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
 let peAotAttempt = 0;
 let preparedPendingBundle: {
@@ -1567,6 +1578,30 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   }
 };
 
+async function prepareChildWarm(boot: ChildBoot): Promise<void> {
+  childWarm = boot.wwtWarm;
+  const active = System.getInstance().process?.v86;
+  if (!boot.wwtWarm || !(active instanceof WwtEmulator)) return;
+  const recording = boot.wwtWarm.record ? {
+    process: boot.imagePath,
+    sink: (compiler: string, key: string, header: WarmRecordMessage["header"], wasm: Uint8Array<ArrayBuffer>) =>
+      postToParent({ type: "wwt_warm_record", compiler, key, header, wasm } satisfies WarmRecordMessage, [wasm.buffer]),
+  } : undefined;
+  try {
+    await active.cpu.prepareWarmPackage(boot.wwtWarm.url, recording, boot.wwtWarm.hot, false);
+  } catch (error) {
+    Logger.warn(LogCategory.SYSTEM, `WWT warm package for child "${boot.imagePath}": ${String(error)}`);
+    return;
+  }
+  if (boot.wwtWarm.hot) {
+    clearInterval(wwtWarmActivityTimer);
+    wwtWarmActivityTimer = setInterval(() => {
+      const { blocks, stats } = active.cpu.drainWarmActivity();
+      if (blocks?.length || stats) self.postMessage({ type: "wwt_warm_activity", blocks, stats });
+    }, 2000);
+  }
+}
+
 async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const inherited = boot.savestate;
   const identity = boot.processIdentity;
@@ -2127,6 +2162,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const warm = active instanceof WwtEmulator
       ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true || demandAfterImage)
       : undefined;
+    childWarm = active instanceof WwtEmulator ? { url: warmUrl, record: typeof recording === "string", hot: hotEnabled } : undefined;
     const releaseDemandAfterImage = () => {
       if (demandAfterImage && system.process?.v86 === active && active instanceof WwtEmulator) active.cpu.startWarmDemand();
     };
@@ -4193,6 +4229,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         if (boot.environment) process.environment = new Map(boot.environment);
         noteBootError(incompleteInheritance ? 'this child could not adopt every inherited handle' :
           'this child process has no independent savestate boot identity');
+        await prepareChildWarm(boot);
         if (await loadPeData(boot.bytes, true) === 'ok') resolveChildImageReady?.();
       }
 

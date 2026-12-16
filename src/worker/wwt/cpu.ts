@@ -580,6 +580,10 @@ export class WwtCpu {
 
     startWarmDemand(): void { this.machine.startWarmDemand?.(); }
 
+    recordForeignWarm(...args: Parameters<import("./warm-package").WarmRecordSink>): boolean {
+        return this.machine.recordForeignWarm?.(...args) ?? false;
+    }
+
     drainWarmActivity() {
         return { blocks: this.machine.hotBlocks?.drain(), stats: this.machine.warmStats?.() };
     }
