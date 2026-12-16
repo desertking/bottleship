@@ -41,6 +41,20 @@ function rig(pump = true, timerWheel = new TimerWheel(), callback = CB) {
 }
 
 describe("MSS32 AIL timer on the timer pump", () => {
+    test("AIL_set_timer_period is in microseconds", () => {
+        const r = rig();
+        r.call("_AIL_set_timer_frequency@8", r.h, 0);
+        r.call("_AIL_set_timer_period@8", r.h, 69000);
+        r.call("_AIL_start_timer@4", r.h);
+        for (let i = 0; i < 4; i++) r.tick();
+        expect(r.drain()).toHaveLength(1);
+        for (let i = 0; i < 4; i++) { r.tick(); r.drain(); }
+        let fired = 0;
+        for (let i = 0; i < 50; i++) { r.tick(); fired += r.drain().length; }
+        expect(fired).toBeGreaterThanOrEqual(13);
+        expect(fired).toBeLessThanOrEqual(16);
+    });
+
     test("binds timer callbacks to the Miles context after a runtime restart", () => {
         const wheel = new TimerWheel();
         const first = rig(true, wheel);
