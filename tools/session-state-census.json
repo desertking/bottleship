@@ -217,7 +217,8 @@
     "publishSession",
     "registryRelays",
     "sessionFinished",
-    "unfinished"
+    "unfinished",
+    "warmRecordSink"
   ],
   "src/worker/core/child-vfs.ts": [
     "CHILD_VFS_CLOSE_BUDGET_MS",

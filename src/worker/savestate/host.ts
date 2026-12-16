@@ -108,6 +108,38 @@ export async function noteBootIdentity(input: {
         }
     };
     await addLegacyLayout(layout, false);
+    let legacyMprImports = input.legacyMprImports;
+    {
+        const laterExports = new Set([
+            'gdi32:getglyphindicesw',
+            'ntdll:ntqueryinformationprocess', 'ntdll:zwqueryinformationprocess', 'ntdll:zwquerysysteminformation',
+            'mss32:_ail_get_directsound_info@12', 'mss32:_ail_lock_mutex@0', 'mss32:_ail_unlock_mutex@0',
+            'mss32:_ail_quick_load_and_play@12', 'mss32:_ail_register_3d_eos_callback@8', 'mss32:_ail_set_3d_rolloff_factor@8',
+            'mss32:_ail_set_3d_user_data@12', 'mss32:_ail_set_digital_master_room_type@8', 'mss32:_ail_set_sample_reverb_levels@12',
+            'mss32:_ail_set_stream_reverb_levels@12', 'mss32:_ail_stream_loop_count@4',
+            'crt:wcstok', 'crt:_copysign', 'crt:iswascii', 'crt:_resetstkoflw', 'crt:fwprintf', 'crt:swscanf',
+            'crt:??0exception@@qae@xz', 'crt:?what@exception@@ubepbdxz',
+            'crt:?_set_se_translator@@yap6axipau_exception_pointers@@@zp6axi0@z@z', 'crt:_crt_rtc_init',
+            'crt:__security_error_handler',
+        ]);
+        const kept: Array<[number, string]> = [];
+        const priorMprImports = new Map<number, readonly string[]>();
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            const [dll, fn] = name.toLowerCase().split(':', 2);
+            const alias = resolveThunkedDllAlias(dll!);
+            const family = dll === 'msvcr90' || alias === 'msvcrt' ? 'crt' : alias;
+            if (fn !== undefined && laterExports.has(`${family}:${fn}`)) { removed++; continue; }
+            kept.push([id - removed, name]);
+            const imports = legacyMprImports?.get(id);
+            if (imports) priorMprImports.set(id - removed, imports);
+        }
+        if (removed) {
+            thunks = kept;
+            if (legacyMprImports) legacyMprImports = priorMprImports;
+            await addLegacyLayout({ thunks, modules });
+        }
+    }
     {
         const wideCrtExports = new Set([
             '_findfirst64', '_findnext64', '_findfirsti64', '_findnexti64', '_wfindfirst', '_wfindnext',
@@ -145,7 +177,6 @@ export async function noteBootIdentity(input: {
     }
     // Existing snapshots carry their own thunk table. Walk backwards through
     // releases that added static exports and retain each intermediate layout.
-    let legacyMprImports = input.legacyMprImports;
     const beforeCompatibilityExports = [
         'd3dx9:d3dxloadsurfacefromfileinmemory', 'd3dx9:d3dxloadsurfacefromfilea',
         'd3dx9:d3dxloadsurfacefromfilew', 'd3dx9:d3dxplanenormalize',

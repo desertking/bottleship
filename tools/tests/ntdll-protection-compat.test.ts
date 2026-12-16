@@ -72,3 +72,19 @@ test('images saved before the protection exports existed keep a matching boot la
     expect(current.bootLayout).not.toBe(legacy.bootLayout);
     expect(current.legacyLayouts).toContain(legacy.bootLayout);
 });
+
+test('images saved with the wide CRT exports but before the protection and glyph exports keep a matching boot layout', async () => {
+    const input = { gameId: 'app:protection-compat-wide', manifest: {}, entries: [], config: {} };
+    const modules = ['kernel32', 'gdi32', 'mss32', 'msvcrt'];
+    const legacy = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'gdi32:GetGlyphOutlineA'], [11, 'msvcrt:_unlink'], [12, 'msvcrt:_wunlink'], [13, 'msvcrt:wcstok_s'],
+        [14, 'mss32:_AIL_startup@0'], [15, 'kernel32:Sleep'],
+    ], modules } });
+    const current = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'gdi32:GetGlyphOutlineA'], [11, 'gdi32:GetGlyphIndicesW'], [12, 'msvcrt:_unlink'], [13, 'msvcrt:_wunlink'],
+        [14, 'msvcrt:wcstok_s'], [15, 'msvcrt:wcstok'], [16, 'msvcrt:__security_error_handler'], [17, 'mss32:_AIL_startup@0'],
+        [18, 'mss32:_AIL_lock_mutex@0'], [19, 'kernel32:Sleep'],
+    ], modules } });
+    expect(current.bootLayout).not.toBe(legacy.bootLayout);
+    expect(current.legacyLayouts).toContain(legacy.bootLayout);
+});

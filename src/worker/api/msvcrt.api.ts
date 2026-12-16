@@ -361,7 +361,6 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_mkdir", 1),
         makeFunc("_rmdir", 1),
         makeFunc("_unlink", 1),
-        makeFunc("_wunlink", 1),
         makeFunc("_splitpath", 5),
         makeFunc("_stat", 2),
         makeFunc("_fstat", 2),
