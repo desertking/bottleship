@@ -206,7 +206,7 @@ describe("texture coordinate generation", () => {
             delete unit.texGenMask;
         }
         const b = makeRig();
-        expect(savestateParticipants.canMigrate("opengl32", 4, 5, "ca0bccc7148e42a1")).toBe(true);
+        expect(savestateParticipants.canMigrate("opengl32", 4, 6, "ca0bccc7148e42a1")).toBe(true);
         restoreInto(b, savestateParticipants.migrate("opengl32", 4, saved), graph);
         expect(b.call("glIsEnabled", genT)).toBe(1);
         b.call("glActiveTexture", texture1);
@@ -619,8 +619,8 @@ describe("opengl32 savestate participant", () => {
 
     test("the schema is version 5 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(5);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 5, schemaHash: "2ca1f5508ce65350" });
+        expect(r.participant.version).toBe(6);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 6, schemaHash: "76ea0851c46f12f1" });
     });
 });
 

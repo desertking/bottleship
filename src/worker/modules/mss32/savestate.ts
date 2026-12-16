@@ -478,7 +478,7 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState, blob?: (
 
 export function registerMssSavestate(ctx: MSSContext): () => void {
     return savestateParticipants.add({
-        id: 'mss32', version: 4, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        id: 'mss32', version: 5, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
         migrations: {
             1: {
                 schemaHash: '567f198e080fc09e',
@@ -495,6 +495,10 @@ export function registerMssSavestate(ctx: MSSContext): () => void {
                     const preferences = [...old.preferences, ...defaultMssPreferences().slice(old.preferences.length)];
                     return { ...old, preferences } as unknown as SaveValue;
                 },
+            },
+            4: {
+                schemaHash: ['442f568b8d4bbefd', 'e800b1f2fcaa2fb0'],
+                migrate: state => state,
             },
         },
         capture: capture => {
