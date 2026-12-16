@@ -233,6 +233,7 @@ export interface WarmRecordMessage {
     header: Parameters<import('../wwt/warm-package').WarmRecordSink>[2];
     wasm: Uint8Array<ArrayBuffer>;
 }
+/** @transient(worker wiring set once at worker start) */
 let warmRecordSink: ((message: WarmRecordMessage) => void) | undefined;
 export function setChildWarmRecordSink(sink: typeof warmRecordSink): void { warmRecordSink = sink; }
 
