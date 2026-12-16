@@ -113,3 +113,15 @@ test('images whose CRT bound a wide directory export at run time before the desc
     ], modules } });
     expect(current.legacyLayouts).toContain(legacy.bootLayout);
 });
+
+test('images from before the MPR image keep an MPR import that the game still binds late', async () => {
+    const input = { gameId: 'app:mpr-late', manifest: {}, entries: [], config: {} };
+    const legacy = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'kernel32:Sleep'], [11, 'mpr:WNetGetConnectionA'], [12, 'kernel32:lstrcpyA'],
+    ], modules: ['kernel32'] } });
+    const current = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'kernel32:Sleep'], [11, 'mpr:WNetGetConnectionA'], [12, 'mpr:WNetGetConnectionW'], [13, 'mpr:WNetGetConnectionA'],
+        [14, 'kernel32:lstrcpyA'],
+    ], modules: ['kernel32', 'mpr'] } });
+    expect(current.legacyLayouts).toContain(legacy.bootLayout);
+});

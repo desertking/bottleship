@@ -301,22 +301,36 @@ export async function noteBootIdentity(input: {
         'mss32:ail_quick_set_volume', 'mss32:ail_quick_halt', 'mss32:ail_quick_unload',
     ]);
     const earlier: Array<[number, string]> = [];
+    const keptLate: Array<[number, string]> = [];
+    const seenOnce = new Set<string>();
     let added = 0;
+    let addedOnce = 0;
+    let lateMpr = false;
     for (const [id, name] of thunks) {
         const [dll, fn] = name.toLowerCase().split(':', 2);
         const alias = resolveThunkedDllAlias(dll!);
         const key = `${alias}:${fn}`;
-        if (alias === 'mpr' || beforeUpstreamSync.has(key)) added++;
+        const dropped = alias === 'mpr' || beforeUpstreamSync.has(key);
+        if (dropped) added++;
         else earlier.push([id - added, name]);
+        if (dropped && (alias !== 'mpr' || !seenOnce.has(key))) {
+            seenOnce.add(key);
+            addedOnce++;
+        } else {
+            if (dropped) lateMpr = true;
+            keptLate.push([id - addedOnce, name]);
+        }
         for (const legacy of legacyMprImports?.get(id) ?? []) {
             earlier.push([id - --added, legacy]);
         }
     }
     const earlierModules = modules.filter(name => name.toLowerCase().replace(/\.dll$/, '') !== 'mpr');
+    let lateThunks: Array<[number, string]> | null = lateMpr ? keptLate : null;
     if (added || legacyMprImports?.size || earlierModules.length !== modules.length) {
         thunks = earlier;
         modules = earlierModules;
         await addLegacyLayout({ thunks, modules });
+        if (lateThunks) await addLegacyLayout({ thunks: lateThunks, modules });
     }
     for (const exports of [
         ['kernel32:addvectoredexceptionhandler', 'kernel32:removevectoredexceptionhandler',
@@ -330,6 +344,18 @@ export async function noteBootIdentity(input: {
         for (const [id, name] of thunks) {
             if (exports.includes(name.toLowerCase())) removed++;
             else prior.push([id - removed, name]);
+        }
+        if (lateThunks) {
+            const late: Array<[number, string]> = [];
+            let lateRemoved = 0;
+            for (const [id, name] of lateThunks) {
+                if (exports.includes(name.toLowerCase())) lateRemoved++;
+                else late.push([id - lateRemoved, name]);
+            }
+            if (lateRemoved) {
+                lateThunks = late;
+                await addLegacyLayout({ thunks: lateThunks, modules });
+            }
         }
         if (removed === 0) continue;
         thunks = prior;
