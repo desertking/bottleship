@@ -58,6 +58,9 @@ export class Netapi32 implements IModule {
     }
 
     restoreSavestate(s: Netapi32State): void {
+        if (!Array.isArray(s.allocated) || !s.allocated.every(p => p > 0 && p === (p >>> 0))) {
+            throw new Error('savestate: invalid NetAPI buffer list');
+        }
         this.allocated = new Set(s.allocated);
     }
 

@@ -47,6 +47,9 @@ export class Tapi32 implements IModule {
     }
 
     restoreSavestate(s: Tapi32State): void {
+        if ((s.lineApp !== 0 && s.lineApp !== 0x10001) || !Number.isSafeInteger(s.nextCall) || s.nextCall < 0x30000) {
+            throw new Error('savestate: invalid TAPI state');
+        }
         this.lineApp = s.lineApp;
         this.nextCall = s.nextCall;
     }
