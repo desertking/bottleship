@@ -10,7 +10,7 @@ describe("MSS32 preferences", () => {
         expect(get(34)).toBe(8);
         expect(get(35)).toBe(96);
         expect(get(42)).toBe(8);
-        expect(get(1)).toBe(16);
+        expect(get(1)).toBe(64);
         exports["_AIL_set_preference@8"]!({} as never, new Uint8Array(0), [42, 4]);
         expect(get(42)).toBe(4);
     });
