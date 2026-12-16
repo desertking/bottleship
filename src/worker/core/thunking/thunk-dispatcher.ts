@@ -37,6 +37,7 @@ import { thunkChecksumManager } from '../memory/thunk-checksum';
 import { invalidateGuestCode } from '../memory/guest-code';
 import { writeBufRunOf, type WriteBufRunConsumer } from './wbuf-run';
 import { hypercallDataManager } from '../cpu/hypercall-data';
+import { isDebuggerAttached, routeExceptionToDebugger } from '../../modules/kernel32/debug-api';
 import { preemptionManager } from '../cpu/preemption-manager';
 import {
     WBUF_ARG_PAYLOAD, WBUF_ARG_SHADER_CONSTANT, WBUF_ARG_UP_DRAW, WBUF_PAYLOAD_MAX_BYTES, wbufEntryStride,
@@ -7476,6 +7477,15 @@ export class ThunkDispatcher {
             : EXCEPTION_CODE_FOR_VECTOR[vector] ?? 0xC0000005;
         const faultAddr = isGp ? 0xFFFFFFFF : (vector === 0x03 ? (faultingEip - 1) >>> 0 : faultingEip);
 
+        if (isDebuggerAttached() && routeExceptionToDebugger(cpu,
+            { code: exceptionCode, address: isGp ? faultingEip : faultAddr, params: isGp ? [0, 0xFFFFFFFF] : [] },
+            { eip: faultingEip, esp: (esp + 24) >>> 0, eax: savedEax, edx: savedEdx, eflags: view.getUint32(esp + 20, true) },
+            vector === 0x03 ? faultAddr : faultingEip)) {
+            view.setUint32(esp + 12, this.spinLoopAddress, true);
+            preemptionManager.requestImmediateExit();
+            return;
+        }
+
         // Live EAX/EDX hold the OUT scratch; the handler tail POPs the real values
         // back from the frame, so restoring them here only fixes the forensics below.
         cpu.reg32[0] = savedEax | 0;
@@ -7527,14 +7537,15 @@ export class ThunkDispatcher {
 
         if (!this._sehFaultDispatchGuard(esp, faultingEip, faultAddr, view)) return;
 
+        const sehEip = vector === 0x03 ? faultAddr : faultingEip;
         const dispatched = this._tryDispatchAccessViolation(
-            cpu, faultAddr, faultingEip, false, esp, savedEax, savedEdx, view, exceptionCode
+            cpu, faultAddr, sehEip, false, esp, savedEax, savedEdx, view, exceptionCode
         );
         if (dispatched) return;
 
         if (this.unhandledExceptionFilterAddr !== 0) {
             const uefDispatched = this._setupUnhandledExceptionFilterCall(
-                cpu, faultAddr, faultingEip, false, esp, savedEax, savedEdx, view, exceptionCode
+                cpu, faultAddr, sehEip, false, esp, savedEax, savedEdx, view, exceptionCode
             );
             if (uefDispatched) return;
         }

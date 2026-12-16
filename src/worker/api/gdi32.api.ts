@@ -319,5 +319,6 @@ export const gdi32Module: ModuleDescriptor = {
 
         // ICM / color management
         makeFunc("GetICMProfileW", 3),
+        makeFunc("GetGlyphIndicesW", 5),
     ]
 };

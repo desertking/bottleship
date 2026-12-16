@@ -144,7 +144,7 @@ export const D3D9_INDEX_BUFFER_FIELDS: Readonly<Record<string, D3D9FieldPolicy>>
 export const D3D9_TEXTURE_STORE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     capacity: "derive", count: "derive", freeList: "derive", widths: "save", heights: "save", levels: "save",
     pools: "save", handles: "save", formats: "save", data: "save", gpuTextures: "derive", views: "derive",
-    lockedPtrs: "refuse", guestPtrs: "save", pitches: "derive", dirtyFlags: "derive", generations: "derive",
+    lockedPtrs: "derive", guestPtrs: "save", pitches: "derive", dirtyFlags: "derive", generations: "derive",
     dataSerials: "save", guestSerials: "save", rtFlags: "save", cubeFlags: "save", handleToIndex: "derive",
 };
 
@@ -203,9 +203,6 @@ export function d3d9CaptureBlocker(device: D3D9Device, devicePtr: number): strin
     if (d.suppressStateBlockRecording === true) return `d3d9: ${who} is applying a state block`;
     for (const [handle, index] of liveStoreEntries(d.indexBuffers)) {
         if (d.indexBuffers.lockedRange(index) !== null || priv(d.indexBuffers).nestedLocks.has(index)) return `d3d9: index buffer 0x${handle.toString(16)} is locked`;
-    }
-    for (const [handle, index] of liveStoreEntries(d.textures)) {
-        if (d.textures.isLocked(index)) return `d3d9: texture 0x${handle.toString(16)} level 0 is locked`;
     }
     return null;
 }
@@ -337,6 +334,7 @@ export interface SavedTexture {
     guestStale: boolean;
     mips: Array<[number, string]>;
     faces: Array<[string, string]>;
+    locked?: boolean;
 }
 
 /** @transient(copies handed to the blob store; valid for one content serial of the level-0 array they were cut from) */
@@ -395,6 +393,7 @@ export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTe
         data, guestStale: store.guestCopyIsStale(index),
         mips: mips.sort((a, b) => a[0] - b[0]),
         faces: faces.sort((a, b) => (a[0] < b[0] ? -1 : 1)),
+        ...(store.isLocked(index) && { locked: true }),
     };
 }
 
@@ -432,6 +431,7 @@ export function adoptTexture(device: D3D9Device, ptr: number, usage: number, s: 
     }
     priv(store).dataSerials[index] = s.guestStale ? 1 : 0;
     priv(store).guestSerials[index] = 0;
+    if (s.locked) store.restoreLock(index);
 }
 
 export interface SavedShader {

@@ -1,3 +1,10 @@
+import { writeRamChunks } from "./savestate/ram";
+import { registerProcessGroup } from "./savestate/process-group";
+import { target as memberTarget } from "./savestate/host";
+import { checkSavestate, restoreSession } from "./savestate/session";
+import { MemoryChunkStore } from "./savestate/chunk-store";
+import { restoreBootExceptionHandler } from "./core/bootloader";
+import { freezeMember } from "./harness/cmds/savestate";
 import { deploymentWorkerFlags, gameBaseUrl, loadDeploymentConfig, peekDeploymentConfig, startImageFirst, wwtDeploymentRam } from "../deployment-config";
 import { restartSelfInWorker } from "./reexec-policy";
 import { movementKeysGate } from "../input/controls/move-keys";
@@ -11,12 +18,12 @@ import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError,
 import { devices as d3d8Devices } from "./modules/d3d8/shared-state";
 import { RestoreFailed } from "./savestate/session";
 import { registerChildWorkingDirectory, registerCoreParticipants } from "./savestate/core-participants";
-import { childLaunchValue, remapTemporaryChildPath, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
+import { childLaunchValue, childSectionLayout, remapTemporaryChildPath, temporaryChildDirectory, temporaryChildRoot } from "./savestate/child-image-path";
 import { sha256Hex } from "./savestate/chunk-store";
 import { Process } from "./core/process";
 import { System, type GuestImagePatch } from "./core/system";
 import { applyHostJitMode, isHostJitMode, type HostJitMode } from "../utils/host-jit-policy";
-import { childProcessHistory, stopChildProcesses, setChildSessionPublisher, setChildBootContext, setChildRegistrySink, forwardRegistryToChildren, win32ErrorOf, type ChildBoot, type ChildProcessPreparation } from "./core/child-process";
+import { childProcessHistory, stopChildProcesses, setChildSessionPublisher, setChildBootContext, setChildRegistrySink, setChildWarmRecordSink, forwardRegistryToChildren, win32ErrorOf, type ChildBoot, type ChildProcessPreparation, type WarmRecordMessage } from "./core/child-process";
 import { ChildStartupGate } from "./core/child-startup";
 import { createChildVfsClient } from "./core/child-vfs";
 import { adoptProcessIdentity } from "./core/process-identity";
@@ -65,7 +72,8 @@ const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
   resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
 execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => statsOverlay.setExecHealth(snapshot));
 setChildBootContext(() => {
-  const identity = savestatesEnabled() && !childBoot ? currentBootIdentity() : null;
+  const group = (globalThis as { __processGroupSave?: boolean }).__processGroupSave === true;
+  const identity = savestatesEnabled() && (!childBoot || group && childBoot.savestate?.group === 'owner') ? currentBootIdentity() : null;
   const flags = globalThis as { __startImage?: boolean; __savestateDispatchFrame?: boolean; __wwtStagedStart?: boolean };
   const stagedWwt = !wwtOnly && import.meta.env.VITE_WWT_EXPERIMENT === "1" && flags.__wwtStagedStart === true;
   return {
@@ -74,6 +82,7 @@ setChildBootContext(() => {
     cpuBackend: stagedWwt ? "v86" : cpuBackend,
     stagedWwt,
     wwtMode: activeWwtMode,
+    wwtWarm: childWarm,
     config: EmulatorConfig.getInstance().snapshotForChild(),
     registry: System.getInstance().registry.serialize(),
     namedObjects: namedObjects.snapshot(),
@@ -82,10 +91,19 @@ setChildBootContext(() => {
       gameBase: gameBaseUrl(), startImage: flags.__startImage === true && !lastBundlePayload?.skipStartImage,
       dispatchFrame: flags.__savestateDispatchFrame === true,
       coldStart: lastBundlePayload?.skipStartImage === true,
+      group: group ? childBoot ? 'member' : 'owner' : undefined,
     } }),
   };
 });
 setChildRegistrySink((mutation, childId) => System.getInstance().registry.applyMutation(mutation, { from: 'child', id: childId }));
+setChildWarmRecordSink(message => {
+  if (childBoot) {
+    postToParent(message, [message.wasm.buffer]);
+    return;
+  }
+  const active = System.getInstance().process?.v86;
+  if (active instanceof WwtEmulator) active.cpu.recordForeignWarm(message.compiler, message.key, message.header, message.wasm);
+});
 (globalThis as Record<string, unknown>).__childProcesses = childProcessHistory;
 
 // Which guest thread is driving a given VFS read — the shared-cursor question can only
@@ -98,7 +116,7 @@ import { memoryWatch } from "./core/memory/memory-watch";
 import { memWriteTrap } from "./core/memory/mem-write-trap";
 import { Kernel32 } from "./modules/kernel32";
 import { adoptNamedObjects, namedObjects, type NamedObjectSpec } from "./modules/kernel32/named-objects";
-import { adoptInheritedHandles } from "./modules/kernel32/inherited-handles";
+import { adoptInheritedHandles, startNamedObjectSharing } from "./modules/kernel32/inherited-handles";
 import { User32 } from "./modules/user32";
 import { GDI32 } from "./modules/gdi32";
 import { installWindowsFonts } from "./modules/gdi32/installed-fonts";
@@ -183,7 +201,7 @@ import { A3d } from "./modules/a3d";
 import { Avifil32 } from "./modules/avifil32";
 import { Rpcrt4 } from "./modules/rpcrt4";
 import { Msvfw32 } from "./modules/msvfw32";
-import { createBootloader, createGDT, isPageFaultHandlerEip } from "./core/bootloader";
+import { createBootloader, createGDT, isRecoverableHandlerEip } from "./core/bootloader";
 import { extractAppIcon } from "./modules/kernel32/icon-extractor";
 import {
   EMU_MEMORY_SIZE,
@@ -420,6 +438,8 @@ let pendingBundle: BundleLoadPayload | null = null;
 let peAotLaunchId = 0;
 /** @transient(Periodic deployment telemetry, reset at the next bundle load.) */
 let wwtWarmActivityTimer: ReturnType<typeof setInterval> | undefined;
+/** @transient(warm package settings handed to child processes, set again at every bundle or child boot) */
+let childWarm: ChildBoot['wwtWarm'];
 /** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
 let peAotAttempt = 0;
 let preparedPendingBundle: {
@@ -1560,10 +1580,40 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   }
 };
 
+async function prepareChildWarm(boot: ChildBoot): Promise<void> {
+  childWarm = boot.wwtWarm;
+  const active = System.getInstance().process?.v86;
+  if (!boot.wwtWarm || !(active instanceof WwtEmulator)) return;
+  const recording = boot.wwtWarm.record ? {
+    process: boot.imagePath,
+    sink: (compiler: string, key: string, header: WarmRecordMessage["header"], wasm: Uint8Array<ArrayBuffer>) =>
+      postToParent({ type: "wwt_warm_record", compiler, key, header, wasm } satisfies WarmRecordMessage, [wasm.buffer]),
+  } : undefined;
+  try {
+    await active.cpu.prepareWarmPackage(boot.wwtWarm.url, recording, boot.wwtWarm.hot, false);
+  } catch (error) {
+    Logger.warn(LogCategory.SYSTEM, `WWT warm package for child "${boot.imagePath}": ${String(error)}`);
+    return;
+  }
+  if (boot.wwtWarm.hot) {
+    clearInterval(wwtWarmActivityTimer);
+    wwtWarmActivityTimer = setInterval(() => {
+      const { blocks, stats } = active.cpu.drainWarmActivity();
+      if (blocks?.length || stats) self.postMessage({ type: "wwt_warm_activity", blocks, stats });
+    }, 2000);
+  }
+}
+
 async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   const inherited = boot.savestate;
   const identity = boot.processIdentity;
-  if (!inherited || inherited.coldStart || !identity || boot.inheritedHandles?.length || boot.startSuspended) return;
+  if (!inherited || !identity || boot.stagedWwt || boot.startSuspended && inherited.group !== 'member') return;
+  const member = inherited.group === 'member';
+  const sections = childSectionLayout(boot.inheritedHandles);
+  if (!sections) {
+    noteBootError('this child inherited unsupported cross-process handles');
+    return;
+  }
 
   const system = System.getInstance();
   const process = system.process!;
@@ -1575,6 +1625,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
   try {
     registerCoreParticipants(boot.imagePath);
     registerChildWorkingDirectory(process);
+    if (inherited.group) registerProcessGroup();
     const temporaryDirectory = temporaryChildDirectory(boot.imagePath);
     const invocation = (value: string | undefined) => value === undefined ? undefined : childLaunchValue(value, temporaryDirectory);
     await noteBootIdentity({
@@ -1588,7 +1639,8 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         rawCommandLine: invocation(boot.rawCommandLine),
         environment: boot.environment?.map(([key, value]) => [key, invocation(value)]),
         pid: identity.pid, parentPid: identity.parentPid, rootPid: identity.rootPid,
-        startupInfo: boot.startupInfo, namedObjects: boot.namedObjects,
+        startupInfo: member && boot.startupInfo ? Object.fromEntries(Object.entries(boot.startupInfo).sort(([a],[b]) => a.localeCompare(b))) : boot.startupInfo, namedObjects: member ? undefined : boot.namedObjects,
+        ...(sections.length && { sections }),
       },
       entries: [],
       config: EmulatorConfig.getInstance().snapshotForChild(),
@@ -1598,6 +1650,24 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         modules: [...process.modules.keys()],
       },
     });
+    if (member) {
+      if (!boot.resumeMember) return;
+      const snapshot = boot.resumeMember;
+      const store = new MemoryChunkStore();
+      await writeRamChunks(new Map(snapshot.chunks), store, false);
+      const destination = memberTarget('member');
+      const check = checkSavestate(destination, snapshot.bytes);
+      if (!check.ok) throw new Error('member restore mismatch: ' + check.reasons.join(', '));
+      await restoreSession(destination, check.state, store);
+      restoreBootExceptionHandler(process.getCurrentMemory());
+      libHleManager.rebindWwtEntryFiltersAfterRestore();
+      if (process.v86 instanceof WwtEmulator) await process.loader.replayWwtPeImages(process.v86.cpu, boot.bytes);
+      resumeRestoredServices();
+      boot.resumeMember = undefined;
+      postToParent({ type: 'member_restored' });
+      return;
+    }
+    if (inherited.coldStart) return;
     const image = await stageStartImageAtEntry(true);
     flags.__bsStartImage = image;
     fromImage = image.kind === "staged";
@@ -1616,6 +1686,7 @@ async function restoreChildAtEntry(boot: ChildBoot): Promise<void> {
         if (reason) system.reportGuestCrash({ reason: '[STARTIMAGE] the restored child process stopped', eip: 0, threadId: null });
       });
   } catch (error) {
+    if (member && boot.resumeMember) throw error;
     const retry = error instanceof RestoreFailed || (flags.__bsSavestateRestored as { kind?: string })?.kind === 'restored';
     if (fromImage) reportFailure(error instanceof Error ? error.message : String(error), retry);
     if (retry) throw error;
@@ -2093,6 +2164,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const warm = active instanceof WwtEmulator
       ? active.cpu.prepareWarmPackage(warmUrl, recording, hotEnabled, deployment.wwtWarmDeferDemand === true || demandAfterImage)
       : undefined;
+    childWarm = active instanceof WwtEmulator ? { url: warmUrl, record: typeof recording === "string", hot: hotEnabled } : undefined;
     const releaseDemandAfterImage = () => {
       if (demandAfterImage && system.process?.v86 === active && active instanceof WwtEmulator) active.cpu.startWarmDemand();
     };
@@ -3957,7 +4029,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
 
         const switchAtBoundary = (pc: number): void => {
           if (!stage || !stageResult || !v86Inner.running || v86Inner.stopping || isPaused || system.isExiting) return;
-          if (!system.scheduler.hasRunningThread(pc) || isPageFaultHandlerEip(pc) ||
+          if (!system.scheduler.hasRunningThread(pc) || isRecoverableHandlerEip(pc) ||
               process.dispatcher.hasPendingAsyncRestores() || process.dispatcher.asyncParks().length !== 0 ||
               process.dispatcher.writeBufferPendingBytes() !== 0 || process.dispatcher.getSehDispatchDepth() !== 0 ||
               memWriteTrap.isArmed() || !process.dispatcher.callbackManager.canAcceptDeferredCallback()) {
@@ -4120,7 +4192,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         // Inherited handles first: they hold the PARENT's values, and every object this
         // process creates from here on (the named-object adoption below included) must be
         // allocated around them, as a Windows child's own handles are.
-        if (boot.inheritedHandles?.length) adoptInheritedHandles(boot.inheritedHandles);
+        const incompleteInheritance = boot.inheritedHandles?.length &&
+          adoptInheritedHandles(boot.inheritedHandles) !== boot.inheritedHandles.length;
+        if (incompleteInheritance) boot.savestate = undefined;
         // A child is matched on its own image, not on its parent's: it inherits the bundle's
         // whole rule list in its EmulatorConfig and picks the entry that names it.
         system.registry.setRedirectsForImage(EmulatorConfig.getInstance().registryRedirects, boot.imagePath);
@@ -4140,6 +4214,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
           mutex: () => system.scheduler.createMutex(false),
           semaphore: (initialCount, maximumCount) => system.scheduler.createSemaphore(initialCount, maximumCount),
         });
+        startNamedObjectSharing();
         system.fileSystem = createChildVfsClient(boot.io,
           request => self.postMessage({ type: 'child_io', request }), boot.currentDirectory,
           (path, direction) => direction === 'toParent'
@@ -4170,7 +4245,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator, 
         system.executableArgs = boot.commandLine;
         system.executableCommandLine = boot.rawCommandLine ?? null;
         if (boot.environment) process.environment = new Map(boot.environment);
-        noteBootError('this child process has no independent savestate boot identity');
+        noteBootError(incompleteInheritance ? 'this child could not adopt every inherited handle' :
+          'this child process has no independent savestate boot identity');
+        await prepareChildWarm(boot);
         if (await loadPeData(boot.bytes, true) === 'ok') resolveChildImageReady?.();
       }
 
@@ -4325,6 +4402,10 @@ function postQualityState(q: QualityConfig): void {
 onQualityBackendChanged(() => postQualityState(EmulatorConfig.getInstance().quality));
 
 const handleWorkerMessage = (event: MessageEvent): void => {
+  if (event.data?.type === 'freeze_member' && childBoot?.savestate?.group === 'member') {
+    void freezeMember(event.data.port, childBoot.bytes);
+    return;
+  }
   if (event.data?.type === 'child_boot') {
     if (childBoot || System.getInstance().process) return;
     childBoot = event.data as ChildBoot;
@@ -4339,6 +4420,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       const flags = globalThis as Record<string, unknown>;
       flags.__savestates = true;
       flags.__startImage = boot.savestate.startImage;
+      flags.__processGroupSave = !!boot.savestate.group;
       flags.__savestateDispatchFrame = boot.savestate.dispatchFrame;
     }
     childStartupGate = new ChildStartupGate<ChildProcessPreparation>(

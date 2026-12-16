@@ -4,7 +4,7 @@ import { Msvcrt } from '../../src/worker/modules/msvcrt';
 import { CHILD_IO_BYTES, createChildVfsServer } from '../../src/worker/core/child-vfs';
 import {
     runChildProcess, startChildProcess, stopChildProcesses, pendingChildHandoff, ChildNeedsSession, type ChildBoot,
-    setChildSessionPublisher, promoteChildSession, hasChildSession, win32ErrorOf,
+    setChildSessionPublisher, promoteChildSession, hasChildSession, liveChildProcessCount, win32ErrorOf,
 } from '../../src/worker/core/child-process';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import type { ZipArchive, ZipEntry } from '@bottleship/formats/zip';
@@ -47,6 +47,31 @@ async function started(worker: FakeWorker) {
 describe('isolated child lifecycle', () => {
     const request = { imagePath: 'C:\\helper.exe', commandLine: '/generate result.dat', currentDirectory: 'C:\\' };
 
+    test('a restored worker keeps the original file when its temporary path is gone or reused', async () => {
+        for (const drive of [new VirtualFileSystem(), filesystem(new Uint8Array([5, 6, 7]))]) {
+            const worker = new FakeWorker();
+            const image = new Uint8Array([77, 90, 9]);
+            const resumeMember = { image, bytes: new Uint8Array([12]), chunks: [] };
+            const task = startChildProcess(drive, { ...request, resumeMember }, () => worker as unknown as Worker);
+            void task.completion.catch(() => {});
+            await started(worker);
+            expect(worker.boot!.bytes).toEqual(image);
+            expect(worker.boot!.imagePath).toBe(request.imagePath);
+            worker.exit(0);
+            expect(await task.completion).toBe(0);
+        }
+    });
+
+    test('a saved worker without an embedded file still uses the original VFS path', async () => {
+        const worker = new FakeWorker();
+        const resumeMember = { bytes: new Uint8Array([12]), chunks: [] };
+        const task = startChildProcess(filesystem(), { ...request, resumeMember }, () => worker as unknown as Worker);
+        await started(worker);
+        expect(worker.boot!.bytes).toEqual(new Uint8Array([77, 90, 3, 4, 5]));
+        worker.exit(0);
+        expect(await task.completion).toBe(0);
+    });
+
     test('a hidden top-level title does not request the foreground session', async () => {
         const worker = new FakeWorker();
         let offers = 0;
@@ -58,6 +83,17 @@ describe('isolated child lifecycle', () => {
         expect(task.record.needsSession).toBeUndefined();
         worker.exit(0);
         expect(await task.completion).toBe(0);
+    });
+
+    test('a child that is active and unfinished counts once until its cleanup finishes', async () => {
+        const worker = new FakeWorker();
+        const before = liveChildProcessCount();
+        const task = startChildProcess(filesystem(), request, () => worker as unknown as Worker);
+        await started(worker);
+        expect(liveChildProcessCount()).toBe(before + 1);
+        worker.exit(0);
+        await task.completion;
+        expect(liveChildProcessCount()).toBe(before);
     });
 
     test('exit waits for durability and destroys the child worker', async () => {

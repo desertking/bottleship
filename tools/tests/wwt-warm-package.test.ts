@@ -3,7 +3,7 @@ import { sha256Hex } from "../../src/worker/savestate/chunk-store";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { peAotKey } from "../../src/worker/wwt/pe-aot-cache";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
-import { WwtWarmPackage, WwtWarmRecorder } from "../../src/worker/wwt/warm-package";
+import { WwtWarmForwarder, WwtWarmPackage, WwtWarmRecorder } from "../../src/worker/wwt/warm-package";
 
 function frame(header: object, module: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
     const meta = new TextEncoder().encode(JSON.stringify(header));
@@ -68,6 +68,81 @@ test("the recorder batches records, exposes a complete upload, and drops a short
         expect(closed).toBe(true);
     } finally {
         recorder?.close();
+        if (storage) Object.defineProperty(navigator, "storage", storage);
+        else Reflect.deleteProperty(navigator, "storage");
+    }
+});
+
+test("child process records reach the root recording with their image path", async () => {
+    const data = new Uint8Array(1024 * 1024);
+    let size = 0;
+    const handle = {
+        write(bytes: Uint8Array, { at }: { at: number }) {
+            data.set(bytes, at);
+            size = Math.max(size, at + bytes.length);
+            return bytes.length;
+        },
+        read(bytes: Uint8Array, { at }: { at: number }) {
+            const available = data.subarray(at, Math.min(size, at + bytes.length));
+            bytes.set(available);
+            return available.length;
+        },
+        truncate(length: number) { size = length; },
+        flush() {},
+        close() {},
+    };
+    const storage = Object.getOwnPropertyDescriptor(navigator, "storage");
+    Object.defineProperty(navigator, "storage", {
+        configurable: true,
+        value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => handle }) }) },
+    });
+    const compiler = "c".repeat(64);
+    let root: WwtWarmRecorder | undefined;
+    try {
+        root = await WwtWarmRecorder.open("capture", compiler) as WwtWarmRecorder;
+        const patched: string[] = [];
+        const append = root["append"];
+        Object.assign(root, { append(this: WwtWarmRecorder, key: string, header: never, wasm: Uint8Array<ArrayBuffer>) {
+            patched.push(key);
+            append.call(this, key, header, wasm);
+        } });
+        const forwarded: unknown[] = [];
+        const sink = (from: string, key: string, header: Parameters<WwtWarmRecorder["foreign"]>[2], wasm: Uint8Array<ArrayBuffer>) => {
+            forwarded.push(header);
+            root!.foreign(from, key, header, wasm);
+        };
+        const child = await WwtWarmRecorder.open({ sink, process: "C:\\game.dat" }, compiler);
+        const stranger = await WwtWarmRecorder.open({ sink, process: "C:\\other.exe" }, "d".repeat(64));
+        expect(child).toBeInstanceOf(WwtWarmForwarder);
+        const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+        const code = Uint8Array.of(0x90, 0xc3);
+        root.demand(0x401000, code, [0x401000], 0x800010, 0, 2, wasm);
+        child!.demand(0x501000, code, [0x501000], 0x800010, 0, 3, wasm);
+        child!.demand(0x501000, code, [0x501000], 0x800010, 0, 3, wasm);
+        child!.pe(compiler, [7], wasm);
+        stranger!.demand(0x601000, code, [], 0x800010, 0, 1, wasm);
+        root.foreign(compiler, "x", { kind: "pe", key: compiler, seeds: [9] }, wasm);
+        expect(forwarded.length).toBe(3);
+        expect(patched.length).toBe(3);
+        const body = new Uint8Array(root.close() - 74);
+        data.subarray(74, 74 + body.length).forEach((value, index) => { body[index] = value; });
+        const headers: Record<string, unknown>[] = [];
+        for (let at = 0; at < body.length;) {
+            const view = new DataView(body.buffer, at);
+            const json = view.getUint32(0, true);
+            const module = view.getUint32(4, true);
+            headers.push(JSON.parse(new TextDecoder().decode(body.subarray(at + 8, at + 8 + json))));
+            at += 8 + json + module;
+        }
+        const knownHash = (value: number) => sha256Hex(new TextEncoder().encode(String(value)));
+        expect(Object.keys(headers[0]!)).toEqual(["kind", "address", "length", "knownHash", "flags", "opt", "code", "compilerMs"]);
+        expect(headers[0]).toEqual({ kind: "demand", address: 0x401000, length: 2, knownHash: await knownHash(0x401000),
+            flags: 0x800010, opt: 0, code: await sha256Hex(code), compilerMs: 2 });
+        expect(headers[1]).toMatchObject({ kind: "demand", address: 0x501000, process: "C:\\game.dat" });
+        expect(headers[2]).toEqual({ kind: "pe", key: compiler, seeds: [7], process: "C:\\game.dat" });
+        expect(headers.length).toBe(3);
+    } finally {
+        root?.close();
         if (storage) Object.defineProperty(navigator, "storage", storage);
         else Reflect.deleteProperty(navigator, "storage");
     }

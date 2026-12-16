@@ -4,6 +4,7 @@
  * Atomic implementation for message queue operations
  */
 
+import { postThreadMessageToChild } from '../kernel32/inherited-handles';
 import { dispatchFrameSavestates, registerCallbackResume, type CallbackResume } from '../../core/thunking/callback-resume';
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
@@ -2043,6 +2044,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         const lParam = args[3];
         const system = System.getInstance();
         Logger.verbose(LogCategory.USER32, `PostThreadMessageA(tid=${threadId}, msg=0x${msg.toString(16)}, wParam=0x${wParam.toString(16)}, lParam=0x${lParam.toString(16)})`);
+        if (threadId !== 0 && !system.scheduler.isKnownThreadId(threadId) && postThreadMessageToChild(threadId >>> 0, msg, wParam, lParam)) return 1;
         // Tag message with target thread ID so only that thread's GetMessage dequeues it
         system.windowManager.postMessage(0, msg, wParam, lParam, 0, 0, threadId, undefined, 0, false);
         if (threadId !== 0) {

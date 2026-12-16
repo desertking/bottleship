@@ -78,7 +78,7 @@ import {
     detectDeadlock as detectDeadlockDiag,
     buildYieldReport,
 } from './scheduler-diagnostics';
-import { isPageFaultHandlerEip, PF_HALT_TARGET } from '../bootloader';
+import { isRecoverableHandlerEip, PF_HALT_TARGET } from '../bootloader';
 import { grantSrwOnWake, ensureSrwWaitEvent } from '../../modules/kernel32/srw-lock';
 import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../modules/winmm';
 
@@ -1460,7 +1460,7 @@ export class Scheduler {
         }
 
         if (this.handleUnhandledFaultHalt(cpu, "onThunkBoundary")) return;
-        if (isPageFaultHandlerEip(readEip(cpu))) return;
+        if (isRecoverableHandlerEip(readEip(cpu))) return;
 
         // 1. Process pending async restores (highest priority — unblocks spin-loop threads)
         if (this.onPollAsyncRestores?.(cpu, "onThunkBoundary")) return;
@@ -1565,7 +1565,7 @@ export class Scheduler {
         this.sampleDebugWordWatch(cpu);
 
         if (this.handleUnhandledFaultHalt(cpu, "preemptAtTickBoundary")) return;
-        if (isPageFaultHandlerEip(readEip(cpu))) return;
+        if (isRecoverableHandlerEip(readEip(cpu))) return;
 
         // Lazy one-shot: arm the wasm park-exit (see set_park_eip in v86 hypercall.rs).
         // Done here, not in initialize(): wasm exports are not reliably wired that early,
@@ -1802,7 +1802,7 @@ export class Scheduler {
      */
     onTickHook(cpu: V86Cpu): void {
         if (this.handleUnhandledFaultHalt(cpu, "onTickHook")) return;
-        if (isPageFaultHandlerEip(readEip(cpu))) return;
+        if (isRecoverableHandlerEip(readEip(cpu))) return;
 
         // Process pending async restores (highest priority)
         if (this.onPollAsyncRestores?.(cpu, "onTickHook")) return;
@@ -1842,7 +1842,7 @@ export class Scheduler {
     hasRunningThread(eip: number): boolean {
         const c = this.getCurrentThread();
         return c !== null && c.state === ThreadState.RUNNING &&
-            (isValidGuestEip(eip >>> 0) || isPageFaultHandlerEip(eip >>> 0));
+            (isValidGuestEip(eip >>> 0) || isRecoverableHandlerEip(eip >>> 0));
     }
 
     /** Returns true if eip is valid guest code OR inside the spin loop region. */
@@ -4291,6 +4291,47 @@ export class Scheduler {
 
         // Non-running threads have saved context
         return thread.context;
+    }
+
+    /** Park the faulting thread for a debugger: it resumes at `regs` once `event` is signalled. */
+    parkThreadForDebugger(cpu: V86Cpu, regs: { eip: number; esp: number; eax: number; edx: number; eflags: number },
+        event: number, onWake: WaitCompletion): number {
+        const thread = this.getCurrentThread();
+        if (!thread || thread.state !== ThreadState.RUNNING) return 0;
+        const ctx = this.saveCurrentThreadContext(cpu);
+        ctx.eip = regs.eip >>> 0; ctx.esp = regs.esp >>> 0; ctx.eax = regs.eax >>> 0;
+        ctx.edx = regs.edx >>> 0; ctx.eflags = regs.eflags >>> 0;
+        this.blockThread(thread, WaitReason.SINGLE_OBJECT, [event], false, null, false, 0, ctx,
+            false, false, false, undefined, onWake);
+        this.requestSwitch();
+        return thread.id;
+    }
+
+    isKnownThreadId(tid: number): boolean { return this.threads.has(tid >>> 0); }
+
+    debugThreadIds(): number[] {
+        return [...this.threads.values()].filter(t => t.state !== ThreadState.TERMINATED).map(t => t.id);
+    }
+
+    debugThreadInfo(tid: number): { teb: number; start: number } | null {
+        const thread = this.threads.get(tid);
+        return thread ? { teb: thread.tebAddress ?? 0, start: thread.startAddress ?? 0 } : null;
+    }
+
+    debugGetContext(tid: number): CpuContext | null {
+        const thread = this.threads.get(tid);
+        if (!thread) return null;
+        if (thread.state === ThreadState.RUNNING) {
+            const cpu = this.getCpu();
+            return cpu ? saveCpuContext(cpu) : null;
+        }
+        return thread.context;
+    }
+
+    debugSetContext(tid: number, ctx: Partial<CpuContext>, flags: number): boolean {
+        const thread = this.threads.get(tid);
+        if (!thread) return false;
+        return this.setThreadContext(thread.handle, ctx, flags);
     }
 
     setThreadContext(handle: number, ctx: Partial<CpuContext>, flags: number): boolean {

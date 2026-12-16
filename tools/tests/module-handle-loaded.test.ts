@@ -106,9 +106,9 @@ test("PSAPI and K32 enumerate loaded HLE images alongside native images", () => 
     expect(kernel32Process.K32EnumProcessModules(ctx, mem, [0xffffffff, OUT, 8, needed])).toBe(1);
     expect(Mem.readUint32(OUT)).toBe(EXE);
     expect(Mem.readUint32(OUT + 4)).toBe(nativeBase);
-    expect(Mem.readUint32(needed)).toBe(12);
-    expect(enumProcessModules(ctx, mem, [0xffffffff, OUT, 12, needed])).toBe(1);
-    expect(Mem.readUint32(OUT + 8)).toBe(hleBase);
+    expect(Mem.readUint32(needed)).toBe(16);
+    expect(enumProcessModules(ctx, mem, [0xffffffff, OUT, 16, needed])).toBe(1);
+    expect([Mem.readUint32(OUT + 8), Mem.readUint32(OUT + 12)].sort()).toEqual([hleBase, hleImageBase("ntdll")].sort());
 });
 
 describe("GetModuleHandle observes loaded HLE images without loading them", () => {

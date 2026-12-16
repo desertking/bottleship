@@ -9,7 +9,8 @@ import { Logger, LogCategory } from "../../core/logger";
 import { drawTextPrefixOptions, fillTextWithMnemonic, parseMnemonicText } from "../win32-text";
 import { refreshCanvasFromDibSectionRect, writeBackDibSectionRect } from "./bitmap-resolve";
 import type { GDIContext } from './context';
-import { fontBaselineDrop, measureWholeTextWidthCached, textCacheGeneration } from './text-extent-cache';
+import { fontBaselineDrop, fontCellHeight, measureWholeTextWidthCached, textCacheGeneration } from './text-extent-cache';
+import { correctionTotal, installedAdvanceCorrections, installedTopShift } from './installed-text';
 
 const NONANTIALIASED_QUALITY = 3;
 const ANTIALIASED_QUALITY = 4;
@@ -297,7 +298,17 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
 
-    const textWidth = ctx.measureText(text).width;
+    const face = () => gdi.getSelectedFontFace(hdc);
+    const deltas = installedAdvanceCorrections(ctx, face, state.fontSize, text);
+    const textWidth = ctx.measureText(text).width + correctionTotal(deltas);
+    const drawRun = (target: OffscreenCanvasRenderingContext2D, px: number, py: number, plain: (t: string, x: number, y: number) => void): void => {
+        if (!deltas) { plain(text, px, py); return; }
+        let shift = 0;
+        for (let i = 0; i < text.length; i++) {
+            plain(text[i]!, px + (i ? target.measureText(text.slice(0, i)).width : 0) + shift, py);
+            shift += deltas[i]!;
+        }
+    };
 
     // SetTextAlign: resolve TA_* flags to a left/top origin up front so the OPAQUE
     // fill, aliased path, DIB sync and dirty-rect code below all share one space.
@@ -318,6 +329,8 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
         else if (vAlign === TA_BOTTOM) y -= state.fontSize;
         if (updateCp) gdi.setCurrentPosition(hdc, x + textWidth, refY);
     }
+    const glyphY = (align & TA_BASELINE) === 0 ? y + installedTopShift(ctx, face) : y;
+    const cellHeight = Math.max(state.fontSize * 1.7, fontCellHeight(ctx) ?? 0);
 
     // Apply rotation if escapement is set
     // lfEscapement is in tenths of degrees (0.1 degree units)
@@ -333,7 +346,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     const reach = hasRotation ? Math.max(textWidth, state.fontSize * 1.7) + 4 : 0;
     const back = hasRotation
         ? gdi.clipCopyRect(hdc, x - reach, y - reach, reach * 2, reach * 2)
-        : gdi.clipCopyRect(hdc, x - 2, y - 2, textWidth + 4, state.fontSize * 1.7 + 4);
+        : gdi.clipCopyRect(hdc, x - 2, y - 2, textWidth + 4, cellHeight + glyphY - y + 4);
     if (back) refreshCanvasFromDibSectionRect(gdi, hdc, state.hBitmap, ctx, back.x, back.y, back.w, back.h);
 
     const aliased = wantsAliasedText(state, gdi);
@@ -362,7 +375,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
         }
 
         // Draw text at origin (0, 0) after rotation
-        fillTextGdi(ctx, state, text, 0, 0, aliased);
+        drawRun(ctx, 0, glyphY - y, (t, px, py) => fillTextGdi(ctx, state, t, px, py, aliased));
 
         // Restore transform manually (doesn't reset font/fillStyle)
         ctx.setTransform(savedTransform);
@@ -383,7 +396,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
             state.appliedFillStyle = state.textColor;
         }
 
-        fillTextGdi(ctx, state, text, x, y, aliased);
+        drawRun(ctx, x, glyphY, (t, px, py) => fillTextGdi(ctx, state, t, px, py, aliased));
         if (clipped) ctx.restore();
         if (back) writeBackDibSectionRect(state.hBitmap, ctx, back.x, back.y, back.w, back.h);
     }
@@ -391,7 +404,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     // Mark as dirty for ReleaseDC optimization
     // Approximate text bounds for dirty rect tracking
     const width = textWidth;
-    const height = state.fontSize * 1.5; // Safe margin
+    const height = Math.max(state.fontSize * 1.5, cellHeight + glyphY - y); // Safe margin
 
     if (state.textEscapement !== 0) {
         // Rotated text: use bounding box
@@ -431,7 +444,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
                     bitmapCtx.fillRect(0, 0, metrics.width, state.fontSize);
                     bitmapCtx.fillStyle = state.textColor;
                 }
-                fillTextGdi(bitmapCtx, state, text, 0, 0, aliased);
+                drawRun(bitmapCtx, 0, glyphY - y, (t, px, py) => fillTextGdi(bitmapCtx, state, t, px, py, aliased));
                 bitmapCtx.restore();
             } else {
                 if (state.bkMode === 2) {
@@ -440,7 +453,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
                     bitmapCtx.fillRect(x, y, metrics.width, state.fontSize);
                     bitmapCtx.fillStyle = state.textColor;
                 }
-                fillTextGdi(bitmapCtx, state, text, x, y, aliased);
+                drawRun(bitmapCtx, x, glyphY, (t, px, py) => fillTextGdi(bitmapCtx, state, t, px, py, aliased));
             }
             if (mirrorClipped) bitmapCtx.restore();
         }

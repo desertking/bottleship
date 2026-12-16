@@ -491,6 +491,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
     };
 
     // _AIL_set_stream_loop_count@8
+    exports["_AIL_stream_loop_count@4"] = (ctxThunk, mem, args) => ctx.streams.get(args[0])?.loopCount ?? 0;
+
     exports["_AIL_set_stream_loop_count@8"] = (ctxThunk, mem, args) => {
         const streamHandle = args[0];
         const loopCount = args[1];
@@ -709,7 +711,8 @@ function pauseStream(ctx: MSSContext, stream: MSSStream): void {
  *  it is opened, so un-pausing one that never ran is how Miles starts it — an app
  *  that never calls AIL_start_stream is using the documented path, not a shortcut. */
 function unpauseStream(ctx: MSSContext, stream: MSSStream): void {
-    if (!stream.isPlaying && !stream.pendingStart) {
+    const pausedMp3 = stream.isPaused && stream.fileFormat === 'mp3' && stream.startTime === undefined && !!stream.fileData;
+    if ((!stream.isPlaying && !stream.pendingStart) || pausedMp3) {
         startStream(ctx, stream, "_AIL_pause_stream@8(resume)");
         return;
     }

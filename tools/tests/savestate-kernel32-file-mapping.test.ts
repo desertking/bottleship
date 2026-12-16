@@ -5,7 +5,7 @@ import { MemoryManager, type Process } from '../../src/worker/core/process';
 import { SystemResourceProvider } from '../../src/worker/core/resources/system-resource-provider';
 import { System } from '../../src/worker/core/system';
 import { Advapi32 } from '../../src/worker/modules/advapi32';
-import { exports as fileIo, resetFileIoState } from '../../src/worker/modules/kernel32/file-io';
+import { adoptInheritedSection, describeInheritableSection, exports as fileIo, resetFileIoState } from '../../src/worker/modules/kernel32/file-io';
 import type { VfsFileHandle } from '../../src/worker/runtime/filesystem/vfs';
 import { registerCoreParticipants } from '../../src/worker/savestate/core-participants';
 import { newObjectGraph, restoreObjectGraph } from '../../src/worker/savestate/object-codecs';
@@ -45,7 +45,7 @@ function roundTrip(migrateFromV1 = false): void {
     if (migrateFromV1) {
         const { fileMappings, ...previous } = state as Record<string, SaveValue>;
         expect(fileMappings).toEqual({ names: [], views: [] });
-        expect(savestateParticipants.canMigrate('resources', 1, 2, 'de537d8b445269ef')).toBe(true);
+        expect(savestateParticipants.canMigrate('resources', 1, participant.version, 'de537d8b445269ef')).toBe(true);
         state = savestateParticipants.migrate('resources', 1, previous);
     }
     const snapshot = encodeValue([state, graph.objects] as SaveValue);
@@ -55,7 +55,7 @@ function roundTrip(migrateFromV1 = false): void {
     addressSpace.restoreState(savedAddressSpace);
     memory.restoreState(savedMemory);
     const [saved, objects] = decodeValue(snapshot) as [SaveValue, Array<[string, SaveValue]>];
-    participant.restore(saved, restoreObjectGraph(objects));
+    participant.restore(saved, restoreObjectGraph(objects, graph.blobs));
 }
 
 beforeEach(() => {
@@ -73,6 +73,44 @@ afterEach(() => {
     resetFileIoState();
     system.process = originalProcess;
     system.resourceProvider = originalProvider;
+});
+
+test('a copied launcher section survives save before first map and after unmap', async () => {
+    const handle = 0x30018;
+    const attributes = { grantedAccess: 6, flags: 1 };
+    const bytes = new Uint8Array(0x20000);
+    bytes.set([42, 43, 44], 0x10000);
+    expect(adoptInheritedSection(handle, bytes.length, 4, bytes, attributes)).toBe(true);
+    roundTrip();
+    expect(system.resourceProvider.getHandleAttributes(handle)).toEqual(attributes);
+    const view = await call('MapViewOfFile', handle, 2, 0, 0x10000, 64) as number;
+    expect(view).toBeGreaterThan(0);
+    expect([...ram.slice(view, view + 3)]).toEqual([42, 43, 44]);
+    ram[view + 1] = 77;
+    expect(await call('UnmapViewOfFile', view)).toMatchObject({ value: 1 });
+    roundTrip();
+    expect([...describeInheritableSection(handle)!.bytes.slice(0x10000, 0x10003)]).toEqual([42, 77, 44]);
+});
+
+test('the previous resources schema still accepts mappings without a store', () => {
+    expect(savestateParticipants.canMigrate('resources', 2, 4, '1796a780e89b3c64')).toBe(true);
+    expect(savestateParticipants.canMigrate('resources', 2, 4, 'unknown')).toBe(false);
+    expect(savestateParticipants.canMigrate('resources', 3, 4, 'a97ef7f372a71837')).toBe(true);
+    const graph = restoreObjectGraph([['kernel32-file-mapping', { size: 64, file: null, name: '', protect: 4 }]]);
+    expect(graph.object(0)).toEqual({ kind: 'file_mapping', size: 64, file: null, name: '', protect: 4 });
+});
+
+test('the restored section owns its bytes and rejects truncated backing storage', () => {
+    const bytes = Uint8Array.of(4, 5, 6);
+    const graph = newObjectGraph();
+    const ref = graph.ref({ kind: 'file_mapping', size: 3, file: null, name: '', protect: 4, store: bytes }, 'section');
+    bytes[0] = 10;
+    const restored = restoreObjectGraph(graph.objects, graph.blobs).object(ref) as { store: Uint8Array };
+    expect([...restored.store]).toEqual([4, 5, 6]);
+    restored.store[0] = 12;
+    expect(restoreObjectGraph(graph.objects, graph.blobs).object(ref)).toMatchObject({ store: Uint8Array.of(4, 5, 6) });
+    const bad = new Map([...graph.blobs.keys()].map(hash => [hash, new Uint8Array(1)]));
+    expect(() => restoreObjectGraph(graph.objects, bad).object(ref)).toThrow('section');
 });
 
 test('restores a named pagefile section and both views after the last handle closes', async () => {
@@ -194,4 +232,70 @@ test('restores an open registry key with its handle and key path', () => {
     const child = open(handle, name + 100);
     expect(system.resourceProvider.getKernelObject(handle)).toEqual({ kind: 'reg', key: 'HKCU' });
     expect(system.resourceProvider.getKernelObject(child)).toEqual({ kind: 'reg', key: 'HKCU' });
+});
+
+test('recreate an open empty temporary file when the launcher removed it between boots', () => {
+    const path = 'C:\\Temp\\session-1\\empty.tmp';
+    const file = { kind: 'file', path, position: 0, access: 0xc0000000, source: 'overlay' } as VfsFileHandle;
+    const original = system.fileSystem;
+    let exists = true;
+    const created: string[] = [];
+    const ensure: string[] = [];
+    system.fileSystem = {
+        statEntry: () => exists ? { kind: 'file', path, size: 0, source: 'overlay' } : null,
+        getFileSize: () => 0,
+        fileExists: () => exists,
+        openSync: (p: string, access: number, disposition: number) => {
+            if (disposition === 1) {
+                if (exists || p !== path || access !== file.access) return null;
+                created.push(p);
+                exists = true;
+            }
+            return exists ? file : null;
+        },
+        ensureParentDirsSync: (p: string) => ensure.push(p),
+        rehydrateSavestateHandle: (h: VfsFileHandle) => {
+            if (!exists) throw new Error('missing temporary file');
+            return h;
+        },
+    } as unknown as typeof original;
+    try {
+        ram.set(new TextEncoder().encode(path + '\0'), name);
+        const id = call('CreateFileA', name, file.access, 3, 0, 3, 0, 0) as number;
+        expect(id).not.toBe(0xffffffff);
+        const graph = newObjectGraph();
+        const saved = graph.ref(system.resourceProvider.getFileHandle(id), 'file');
+        exists = false;
+        const restored = restoreObjectGraph(graph.objects, graph.blobs).object(saved);
+        expect(restored).toMatchObject({ vfsHandle: file });
+        expect(created).toEqual([path]);
+        expect(ensure).toEqual([path]);
+        restoreObjectGraph(graph.objects, graph.blobs).object(saved);
+        expect(created).toHaveLength(1);
+    } finally {
+        system.fileSystem = original;
+    }
+});
+
+test('never create a missing non-temporary, nonempty or ROM file from a file handle', () => {
+    const original = system.fileSystem;
+    const creates: string[] = [];
+    system.fileSystem = {
+        fileExists: () => false,
+        ensureParentDirsSync: (p: string) => creates.push(p),
+        rehydrateSavestateHandle: () => { throw new Error('ordinary missing file'); },
+    } as unknown as typeof original;
+    try {
+        for (const [path, source, emptyTemporary] of [
+            ['C:\\Data\\missing.tmp', 'overlay', true], ['C:\\Temp\\..\\Data\\missing.tmp', 'overlay', true],
+            ['C:\\Temp\\game.sav', 'overlay', true], ['C:\\Temp\\data.tmp', 'overlay', false],
+            ['C:\\Temp\\app.tmp', 'rom', true],
+        ] as const) {
+            const graph = restoreObjectGraph([['kernel32-file', { path, source, access: 0, position: 0, sequential: false, emptyTemporary }]]);
+            expect(() => graph.object(0)).toThrow('ordinary missing file');
+        }
+        expect(creates).toEqual([]);
+    } finally {
+        system.fileSystem = original;
+    }
 });

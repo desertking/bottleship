@@ -8,7 +8,13 @@ const IDT_ADDRESS = GDT_ADDRESS + 32;
 const IDT_SIZE = 256 * 8;
 const BOOT_HANDLER_SIZE = 25;
 const BOOT_HANDLERS_START = IDT_ADDRESS + IDT_SIZE;
-const PF_HANDLER_START = BOOT_HANDLERS_START + 3 * BOOT_HANDLER_SIZE;
+const UD_HANDLER_START = BOOT_HANDLERS_START + BOOT_HANDLER_SIZE;
+const GP_HANDLER_START = UD_HANDLER_START + BOOT_HANDLER_SIZE;
+const PF_HANDLER_START = GP_HANDLER_START + BOOT_HANDLER_SIZE;
+const DE_HANDLER_START = PF_HANDLER_START + 3 * BOOT_HANDLER_SIZE;
+const HANDLERS_END = DE_HANDLER_START + 4 * BOOT_HANDLER_SIZE;
+const HANDLER_LENGTH = createRecoverableFaultHandler(0, false).length;
+const DUMMY_ERROR_HANDLER_LENGTH = createRecoverableFaultHandler(0, true).length;
 
 /**
  * Marker ids for the deliberately-raised trap vectors. The low 16 bits of a 0xDEADxxxx id
@@ -26,10 +32,9 @@ export const TRAP_MARKER = {
  * save registers or push the dummy error code now expected by the dispatcher.
  */
 export function restoreBootExceptionHandler(memory: Uint8Array): void {
-    const divideHandler = PF_HANDLER_START + 3 * BOOT_HANDLER_SIZE;
     const previous = [0xb8, 0, 0, 0xad, 0xde, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xcf];
-    if (!previous.every((byte, i) => memory[divideHandler + i] === byte)) return;
-    writeGuestCode(memory, createRecoverableFaultHandler(0xdead0000, true), divideHandler);
+    if (!previous.every((byte, i) => memory[DE_HANDLER_START + i] === byte)) return;
+    writeGuestCode(memory, createRecoverableFaultHandler(0xdead0000, true), DE_HANDLER_START);
 }
 
 /** Vector each trap marker came from, for the dispatcher's NT-status mapping. */
@@ -225,12 +230,12 @@ export function createBootloader(
     // Calculate handler positions
     const handlerSize = BOOT_HANDLER_SIZE;
     const hGenericOff = BOOT_HANDLERS_START - loadAddress;
-    const hUdOff = hGenericOff + handlerSize;
-    const hGpOff = hUdOff + handlerSize;
+    const hUdOff = UD_HANDLER_START - loadAddress;
+    const hGpOff = GP_HANDLER_START - loadAddress;
     const hPfOff = PF_HANDLER_START - loadAddress;
     const hInt2eOff = hPfOff + handlerSize;
     const hInt80Off = hInt2eOff + handlerSize;
-    const hDeOff = hInt80Off + handlerSize; // #DE (divide error) - recoverable
+    const hDeOff = DE_HANDLER_START - loadAddress; // #DE (divide error) - recoverable
     // Trap vectors a guest raises DELIBERATELY: INT 3 is how anti-debug code probes for a
     // debugger, INTO how compiled overflow checks report. Both must reach the guest's SEH
     // as EXCEPTION_BREAKPOINT / EXCEPTION_INT_OVERFLOW; the generic halt handler would
@@ -437,10 +442,14 @@ function createRecoverablePfHandler(): Uint8Array {
  * Absolute address of the halt sequence (CLI;HLT;JMP$-1) inside the #PF handler.
  * Used by thunk dispatcher to redirect IRET on unrecoverable page faults.
  */
-export const PF_HALT_TARGET = PF_HANDLER_START + 19;
+export const PF_HALT_TARGET = PF_HANDLER_START + HANDLER_LENGTH;
 
-export function isPageFaultHandlerEip(eip: number): boolean {
-    return eip >= PF_HANDLER_START && eip < PF_HALT_TARGET;
+export function isRecoverableHandlerEip(eip: number): boolean {
+    if (eip >= HANDLERS_END || eip < UD_HANDLER_START) return false;
+    if (eip >= DE_HANDLER_START) return (eip - DE_HANDLER_START) % BOOT_HANDLER_SIZE < DUMMY_ERROR_HANDLER_LENGTH;
+    if (eip >= PF_HANDLER_START) return eip < PF_HALT_TARGET;
+    if (eip >= GP_HANDLER_START) return eip < GP_HANDLER_START + HANDLER_LENGTH;
+    return eip < UD_HANDLER_START + DUMMY_ERROR_HANDLER_LENGTH;
 }
 
 function setIDTEntry(

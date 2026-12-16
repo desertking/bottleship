@@ -30,7 +30,7 @@ import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
 import { startProcessRuntime } from './runtime-child';
-import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
+import { applyInheritFlag, collectInheritedHandles, startNamedObjectSharing, terminateForeignProcess, watchProcessExit } from '../inherited-handles';
 import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
@@ -133,8 +133,19 @@ export function resetProcessApiState(): void {
     childImagePathsByPid.clear();
 }
 
-export function captureProcessApiState(): { priorityClass: number; executionState: number } {
-    if (childImageByPid.size > 0 || childImagePathsByPid.size > 0 || virtualProcessMemoryByPid.size > 0) throw new Error('kernel32: child process images are not part of a v1 savestate');
+export function captureChildPaths() {
+    if (virtualProcessMemoryByPid.size > 0) throw new Error('savestate: pending virtual memory changes');
+    return [...childImagePathsByPid];
+}
+
+export function restoreChildPaths(paths: Array<[number, string]>): void {
+    childImageByPid.clear();
+    childImagePathsByPid.clear();
+    for (const [pid, path] of paths) childImagePathsByPid.set(pid, path);
+}
+
+export function captureProcessApiState(group = false): { priorityClass: number; executionState: number } {
+    if (!group && (childImageByPid.size > 0 || childImagePathsByPid.size > 0 || virtualProcessMemoryByPid.size > 0)) throw new Error('kernel32: child process images are not part of a v1 savestate');
     return { priorityClass: currentPriorityClass, executionState: threadExecutionState };
 }
 
@@ -960,6 +971,7 @@ const finishVirtualProcess = (
         applicationName, commandLine, currentDirectory, creationFlags: dwCreationFlags,
         runtimeBacked: !!childRequest, imagePath: childRequest?.imagePath,
     });
+    if (childRequest && childBackend === 'worker') startNamedObjectSharing();
     if (inheritance) {
         // The child's table is filled from the parent's BEFORE its own process/thread
         // handles exist, so those two are never among what it inherits.
@@ -2549,6 +2561,7 @@ export const exports: Record<string, ThunkImplementation> = {
         Logger.verbose(LogCategory.KERNEL32,
             `OpenProcess(access=0x${dwDesiredAccess.toString(16)}, inherit=${bInheritHandle}, pid=${dwProcessId})`);
         const handle = manager.openProcessById(dwProcessId >>> 0);
+        if (handle !== 0 && manager.foreignProcessOf(handle)) watchProcessExit(dwProcessId >>> 0);
         if (handle !== 0) {
             if (bInheritHandle) System.getInstance().resourceProvider.setHandleFlags(handle >>> 0, 1, 1);
             Logger.log(

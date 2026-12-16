@@ -219,6 +219,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("strcat_s", 3),
         makeFunc("strtok_s", 3),
         makeFunc("wcstok_s", 3),
+        makeFunc("wcstok", 2),
         makeFunc("_lock_file", 1, { returnType: "void" }),
         makeFunc("_unlock_file", 1, { returnType: "void" }),
         makeFunc("vsprintf_s", 4),
@@ -360,6 +361,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_mkdir", 1),
         makeFunc("_rmdir", 1),
         makeFunc("_unlink", 1),
+        makeFunc("_wunlink", 1),
         makeFunc("_splitpath", 5),
         makeFunc("_stat", 2),
         makeFunc("_fstat", 2),
@@ -440,6 +442,9 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_hypot", 0, { returnType: "f64", params: [
             { name: "x", type: "f64" }, { name: "y", type: "f64" },
         ] }),
+        makeFunc("_copysign", 0, { returnType: "f64", params: [
+            { name: "x", type: "f64" }, { name: "y", type: "f64" },
+        ] }),
         makeFunc("tan", 2),
         makeFunc("sinh", 2),
         makeFunc("cosh", 2),
@@ -505,6 +510,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("isxdigit", 1),
         makeFunc("isleadbyte", 1),
         makeFunc("iswalpha", 1),
+        makeFunc("iswascii", 1),
         makeFunc("iswdigit", 1),
         makeFunc("iswpunct", 1),
 
@@ -515,6 +521,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_expand", 2),
         makeFunc("__expand", 2),
         makeFunc("_heapmin", 0),
+        makeFunc("_resetstkoflw", 0),
         makeFunc("__heapmin", 0),
         makeFunc("_heapadd", 2),
         makeFunc("__heapadd", 2),
@@ -542,6 +549,8 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("strftime", 4),
         makeFunc("_snwprintf", 16),
         makeFunc("swprintf", 16),
+        makeFunc("fwprintf", 16),
+        makeFunc("swscanf", 16),
         makeFunc("swprintf_s", 16),
         makeFunc("_snwprintf_s", 16),
 
@@ -686,6 +695,11 @@ export const msvcrtModule: ModuleDescriptor = {
         makeThiscall("??0exception@@QAE@ABQBD@Z", 4),
         makeThiscall("??0exception@@QAE@ABV0@@Z", 4),
         makeThiscall("??1exception@@UAE@XZ", 0),
+        makeThiscall("??0exception@@QAE@XZ", 0),
+        makeThiscall("?what@exception@@UBEPBDXZ", 0),
+        makeFunc("?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", 1),
+        makeFunc("_CRT_RTC_INIT", 5),
+        makeFunc("__security_error_handler", 2, { returnType: "void" }),
         makeThiscall("?what@exception@std@@UBEPBDXZ", 0),
         makeThiscall("?_type_info_dtor_internal_method@type_info@@QAEXXZ", 0),
     ]

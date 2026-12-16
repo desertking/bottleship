@@ -96,3 +96,51 @@ test('runtime-backed process stays active beyond the fake child auto-exit timer'
     expect(manager.getExitCodeThread(proc.threadHandle)).toBe(259);
     expect(signalled(proc.processHandle)).toBe(false);
 });
+
+test('restoring frozen processes retains handle aliases and attaches a fresh runtime', () => {
+    const proc = child();
+    const before = manager.bindRuntime(proc.processId, { terminate() {}, cancel() {} });
+    const ph = track(manager.duplicateHandle(proc.processHandle)!);
+    const th = track(manager.duplicateHandle(proc.threadHandle)!);
+    resources.unregisterKernelObject(proc.processHandle);
+    resources.unregisterKernelObject(proc.threadHandle);
+    expect(() => manager.captureProcessRecords([])).toThrow('frozen group');
+    const saved = structuredClone(manager.captureProcessRecords([proc.processId]));
+    expect(() => manager.restoreProcessRecords(saved)).toThrow('busy');
+    manager.reset();
+    manager.restoreProcessRecords(saved);
+    const after = manager.bindRuntime(proc.processId, { terminate() {}, cancel() {} });
+    const reopened = track(manager.openProcessById(proc.processId));
+    before(45);
+    expect(manager.getExitCodeProcess(ph)).toBe(259);
+    expect(manager.getExitCodeThread(th)).toBe(259);
+    after(36);
+    expect(manager.getExitCodeProcess(ph)).toBe(36);
+    expect(manager.getExitCodeProcess(reopened)).toBe(36);
+    expect(manager.getExitCodeThread(th)).toBe(36);
+    for (const handle of [ph, th, reopened]) expect(signalled(handle)).toBe(true);
+});
+
+test('reject invalid process and thread references before publishing the group', () => {
+    const proc = child();
+    manager.bindRuntime(proc.processId, { terminate() {}, cancel() {} });
+    const saved = manager.captureProcessRecords([proc.processId]);
+    manager.reset();
+    expect(() => manager.restoreProcessRecords({ ...saved, aliases: [[proc.processHandle, -1]] })).toThrow('invalid process');
+    expect(() => manager.restoreProcessRecords({ ...saved, localThreads: [[proc.threadId, 42]] })).toThrow('invalid process');
+    resources.unregisterKernelObject(proc.threadHandle);
+    expect(() => manager.restoreProcessRecords(saved)).toThrow('missing process event');
+    expect(manager.recordCount()).toBe(0);
+});
+
+test('a process with no live worker cannot be part of a frozen group', () => {
+    const proc = child();
+    expect(() => manager.captureProcessRecords([proc.processId])).toThrow('frozen group');
+    const complete = manager.bindRuntime(proc.processId, { terminate() {}, cancel() {} });
+    complete(42);
+    const saved = manager.captureProcessRecords([]);
+    manager.reset();
+    manager.restoreProcessRecords(saved);
+    expect(manager.getExitCodeProcess(proc.processHandle)).toBe(42);
+    expect(manager.getExitCodeThread(proc.threadHandle)).toBe(42);
+});

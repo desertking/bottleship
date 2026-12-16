@@ -656,9 +656,9 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
     // leaves the voice allocated, "configured" into nothing, and silent while every status
     // the guest can read says PLAYING.
     //
-    // `format` is the DIG_F_* bitmask AIL_WAV_info emits (this module's own convention,
-    // and what _AIL_decompress_ADPCM@12 already reads); WAVE_FORMAT_IMA_ADPCM (17) is
-    // accepted too since it cannot collide with a DIG_F value (0..7). DIG_F says only
+    // `format` is the WAVE format tag AIL_WAV_info emits, as real Miles does; the DIG_F_*
+    // bitmask older callers pass is accepted too. WAVE_FORMAT_IMA_ADPCM (17) cannot collide
+    // with a DIG_F value (0..7), and MS ADPCM (2) is told from DIG_F_STEREO_8 by its 4 bits. DIG_F says only
     // "ADPCM or not" — which ADPCM flavour comes from the AIL_WAV_info that described
     // this same buffer, exactly as decompress_ADPCM resolves it.
     const setSampleInfo: ThunkImplementation = (ctxThunk, mem, args) => {
@@ -688,7 +688,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             return 0;
         }
 
-        const isAdpcm = (info.format & DIG_F_ADPCM_MASK) !== 0 || info.format === 17;
+        const isAdpcm = (info.format & DIG_F_ADPCM_MASK) !== 0 || info.format === 17 || (info.format === 2 && info.bits === 4);
         const channels = info.channels > 0 ? info.channels : ((info.format & DIG_F_STEREO_MASK) ? 2 : 1);
         const bits = info.bits > 0 ? info.bits : (isAdpcm ? 4 : ((info.format & DIG_F_16BITS_MASK) ? 16 : 8));
         const formatTag = isAdpcm

@@ -39,3 +39,18 @@ test("running-context requests share source restoration", async () => {
     finishReady();
     await Promise.all([first, second]);
 });
+
+test("a stream refused by autoplay is resumed by the next unlock, not dropped", async () => {
+    const engine = new AudioEngine();
+    let played = 0;
+    const element = { play: async () => { played++; }, paused: true };
+    Object.assign(engine, {
+        ensureContext: () => ({ state: "running" }),
+        ensureReady: async () => {},
+    });
+    (engine as any).encodedSources.set(7, { element });
+    (engine as any).pausedEncodedSources.add(7);
+    await engine.resumeIfNotPaused();
+    expect(played).toBe(1);
+    expect((engine as any).pausedEncodedSources.size).toBe(0);
+});

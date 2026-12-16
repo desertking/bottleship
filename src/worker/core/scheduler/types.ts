@@ -144,6 +144,7 @@ export const enum WaitCompletionKind {
     WAIT_ON_ADDRESS = 1,
     OVERLAPPED_RESULT = 2,
     RERUN_FROM_STUB = 3,
+    DEBUG_CONTINUE = 4,
 }
 
 export interface WaitCompletion {

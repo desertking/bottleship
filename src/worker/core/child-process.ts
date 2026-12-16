@@ -83,9 +83,21 @@ export type InheritedHandleSpec = {
     id: number;
     manualReset: boolean;
     signaled: boolean;
+} | {
+    kind: 'section';
+    size: number;
+    protect: number;
+    bytes: Uint8Array;
 });
 
+export interface MemberSnapshot {
+    image?: Uint8Array;
+    bytes: Uint8Array;
+    chunks: [string, Uint8Array][];
+}
+
 export interface ChildProcessRequest {
+    resumeMember?: MemberSnapshot;
     processId?: number;
     startSuspended?: boolean;
     imagePath: string;
@@ -117,6 +129,7 @@ export interface ChildBoot extends ChildProcessRequest {
         startImage: boolean;
         dispatchFrame: boolean;
         coldStart?: boolean;
+        group?: 'owner' | 'member';
     };
     namedObjects?: NamedObjectSpec[];
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
@@ -125,6 +138,7 @@ export interface ChildBoot extends ChildProcessRequest {
     stagedWwt?: boolean;
     wwtFlatRam?: boolean;
     wwtMode?: import("../wwt/mode").WwtMode;
+    wwtWarm?: { url?: string; record: boolean; hot: boolean };
     /** Why the page chose it, so the child labels its own JIT mode the same way. */
     jitReason?: 'default' | 'query' | 'ios-webkit-27' | 'mobile';
     /** The debug flags the parent applied, applied before the child boots: the host replays
@@ -178,6 +192,10 @@ export interface ChildProcessTask {
     terminate(exitCode: number): void;
     cancel(): void;
     promote?(): boolean;
+    freezeMember?(port: MessagePort): void;
+    memberRestored?: Promise<void>;
+    frozen?: MemberSnapshot;
+    memberRequest?: ChildProcessRequest;
     /** Guest lifetime can end before this worker's descendant VFS broker is released. */
     onGuestExit?: (exitCode: number) => void;
 }
@@ -205,8 +223,18 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'stagedWwt' | 'savestate'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'stagedWwt' | 'savestate' | 'wwtWarm'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
+
+export interface WarmRecordMessage {
+    type: 'wwt_warm_record';
+    compiler: string;
+    key: string;
+    header: Parameters<import('../wwt/warm-package').WarmRecordSink>[2];
+    wasm: Uint8Array<ArrayBuffer>;
+}
+let warmRecordSink: ((message: WarmRecordMessage) => void) | undefined;
+export function setChildWarmRecordSink(sink: typeof warmRecordSink): void { warmRecordSink = sink; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
  *  so the child's hive is ours, and only we hold the gameId and the autosave that persist it. */
@@ -348,12 +376,38 @@ export function startChildExecution(
     return task;
 }
 
+async function readChildImage(vfs: VirtualFileSystem, request: ChildProcessRequest, checkActive: () => void): Promise<Uint8Array> {
+    const { imagePath, resumeMember } = request;
+    if (resumeMember?.image) {
+        if (!resumeMember.image.length) throw new ChildStartFailure('Empty child image', ERROR_BAD_EXE_FORMAT);
+        return resumeMember.image;
+    }
+    const file = await vfs.open(imagePath, 0x80000000, 3);
+    checkActive();
+    if (!file) throw missingImageError(vfs, imagePath);
+    const bytes = new Uint8Array(vfs.getFileSize(file.path));
+    // Nothing to load: an empty file is not a Win32 image, and the child would wait
+    // for a readiness it can never signal.
+    if (!bytes.length) throw new ChildStartFailure(`Child image is empty: ${imagePath}`, ERROR_BAD_EXE_FORMAT);
+    let offset = 0;
+    while (offset < bytes.length) {
+        const chunk = await vfs.read(file, bytes.length - offset);
+        checkActive();
+        if (!chunk.length) throw new Error(`Short read of child image: ${imagePath}`);
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return bytes;
+}
+
 export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessRequest,
     createWorker: () => Worker = () => new Worker(self.location.href, { type: 'module', name: 'guest-child' }),
     onSessionRequest?: (record: ChildProcessRecord) => boolean,
 ): ChildProcessTask {
     const inherited = bootContext?.();
     const bootId = nextChildBootId++;
+    let restored: (() => void) | undefined;
+    const memberRestored = request.resumeMember ? new Promise<void>(ok => { restored = ok; }) : undefined;
     let readySettled = false, loaded = false, resumeSent = false;
     let resumeRequested = !request.startSuspended;
     let preparation: ChildProcessPreparation | undefined;
@@ -387,21 +441,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             alive = false;
             if (context.signal.aborted) settleReady(new ChildProcessCancelled());
         });
-        const file = await vfs.open(request.imagePath, 0x80000000, 3);
+        const bytes = await readChildImage(vfs, request, () => context.checkActive());
         context.checkActive();
-        if (!file) throw missingImageError(vfs, request.imagePath);
-        const bytes = new Uint8Array(vfs.getFileSize(file.path));
-        // Nothing to load: an empty file is not a Win32 image, and the child would wait
-        // for a readiness it can never signal.
-        if (!bytes.length) throw new ChildStartFailure(`Child image is empty: ${request.imagePath}`, ERROR_BAD_EXE_FORMAT);
-        let offset = 0;
-        while (offset < bytes.length) {
-            const chunk = await vfs.read(file, bytes.length - offset);
-            context.checkActive();
-            if (!chunk.length) throw new Error(`Short read of child image: ${request.imagePath}`);
-            bytes.set(chunk, offset);
-            offset += chunk.length;
-        }
         const io = noteSharedBuffer('child-io', new SharedArrayBuffer(CHILD_IO_BYTES));
         const serve = createChildVfsServer(vfs, io, path => {
             context.record.fileMutations = (context.record.fileMutations ?? 0) + 1;
@@ -445,6 +486,10 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             child.onmessage = event => {
                 if (done || context.signal.aborted) return;
                 const message = event.data;
+                if (message.type === 'member_restored') {
+                    restored?.();
+                    return;
+                }
                 if (message.type === 'child_ready') {
                     if (message.bootId !== bootId || message.processId !== identity.pid || loaded) return;
                     loaded = true;
@@ -454,6 +499,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                 else if (message.type === 'child_io') void serve(message.request);
                 else if (message.type === 'child_registry') applyChildRegistry?.(message.mutation, registryId);
                 else if (message.type === 'start_image_failed') self.postMessage(message);
+                else if (message.type === 'wwt_warm_record') warmRecordSink?.(message as WarmRecordMessage);
+                else if (message.type === 'wwt_warm_activity') self.postMessage(message);
                 else if (message.type === 'child_session' && publishSession) {
                     // An already-exiting child can itself be the VFS broker for a live
                     // descendant. Forward its port without starting either image again.
@@ -512,6 +559,15 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
         });
     });
     task.ready = ready;
+    if (memberRestored) task.memberRestored = memberRestored;
+    if (inherited?.savestate?.group === 'member') {
+        const { resumeMember, ...params } = request;
+        task.memberRequest = params;
+    }
+    if (task.memberRequest) task.freezeMember = port => {
+        if (!worker || !alive || !resumeSent || task.record.session) throw new Error('savestate: child is unavailable');
+        worker.postMessage({ type: 'freeze_member', port }, [port]);
+    };
     task.resume = state => {
         if (!alive || resumeSent) return;
         preparation = state;
@@ -546,5 +602,11 @@ export function runChildProcess(vfs: VirtualFileSystem, request: ChildProcessReq
 
 /** Child process workers that are booting, running, or not yet reaped. */
 export function liveChildProcessCount(): number {
-    return active.size + unfinished.size;
+    let count = unfinished.size;
+    for (const task of active) if (!unfinished.has(task.record)) count++;
+    return count;
+}
+
+export function runningTasks(): ChildProcessTask[] {
+    return [...active];
 }

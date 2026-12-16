@@ -34,6 +34,9 @@ const STILL_ACTIVE = 259;
 import type { SharedEventChange, SharedEventIdentity } from '../../core/scheduler/sync-objects';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { Mem } from '../../core/memory/mem-accessor';
+import { namedObjects } from './named-objects';
+import { startDebugService } from './debug-api';
+import { adoptInheritedSection, describeInheritableSection } from './file-io';
 
 /**
  * SECURITY_ATTRIBUTES.bInheritHandle, as the HANDLE_FLAG_INHERIT bit for a new handle.
@@ -55,7 +58,13 @@ export function applyInheritFlag(handle: number, lpAttributes: number): void {
 
 const TOPIC = 'kernel32.inherited-handles';
 
+interface NamedEventEntry { name: string; ownerPid: number; id: number; manualReset: boolean; signaled: boolean; kind?: 'mutex'; }
+
 type Message =
+    | { op: 'hello' }
+    | { op: 'threadMessage'; msg: number; wParam: number; lParam: number }
+    | { op: 'name'; entry: NamedEventEntry }
+    | { op: 'names'; entries: NamedEventEntry[] }
     | { op: 'subscribe'; id: number }
     | { op: 'change'; id: number; change: SharedEventChange }
     | { op: 'state'; ownerPid: number; id: number; signaled: boolean }
@@ -77,6 +86,133 @@ let service: { ipc: ProcessIpc; generation: number } | null = null;
 const reportedUncarried = new Set<string>();
 
 const proxyKey = (ownerPid: number, id: number): string => `${ownerPid}:${id}`;
+
+const NAMED_ID = 0x40000000;
+// @transient(cross-worker relay state: a savestate does not cover child processes)
+const remoteNames = new Map<string, NamedEventEntry>();
+// @transient(cross-worker relay state: a savestate does not cover child processes)
+const remoteMutexNames = new Map<string, NamedEventEntry>();
+// @transient(cross-worker relay state: a savestate does not cover child processes)
+const namePeers = new Set<number>();
+
+function isChildProcess(ipc: ProcessIpc): boolean { return ipc.pid !== ipc.rootPid; }
+
+function ownNamedEntries(): NamedEventEntry[] {
+    const syncObjects = System.getInstance().scheduler.syncObjects;
+    const out: NamedEventEntry[] = [];
+    for (const saved of namedObjects.captureState()) {
+        if (saved.kind === 'mutex') {
+            out.push({ name: saved.name, ownerPid: currentProcessId, id: 0, manualReset: false, signaled: false, kind: 'mutex' });
+            continue;
+        }
+        if (saved.kind !== 'event') continue;
+        const event = System.getInstance().resourceProvider.getKernelObject(saved.handle) as KernelEventObject | null;
+        if (!event || event.kind !== 'event') continue;
+        const share = syncObjects.shareOf(event);
+        if (share && share.ownerPid !== currentProcessId) {
+            out.push({ name: saved.name, ownerPid: share.ownerPid, id: share.id, manualReset: event.manualReset, signaled: event.signaled });
+        } else {
+            out.push({ name: saved.name, ownerPid: currentProcessId, id: share?.id ?? (NAMED_ID | saved.handle), manualReset: event.manualReset, signaled: event.signaled });
+        }
+    }
+    return out;
+}
+
+function proxyNamedEvent(handle: number, entry: NamedEventEntry): void {
+    const ipc = getProcessIpc();
+    const syncObjects = System.getInstance().scheduler.syncObjects;
+    const event = syncObjects.shareEvent(handle);
+    if (!event || syncObjects.shareOf(event)) return;
+    syncObjects.markShared(event, { ownerPid: entry.ownerPid, id: entry.id });
+    proxies.set(proxyKey(entry.ownerPid, entry.id), event);
+    if (event.signaled !== entry.signaled) applyState(event, entry.signaled, 'state');
+    ipc.post(entry.ownerPid, TOPIC, { op: 'subscribe', id: entry.id } satisfies Message);
+}
+
+function learnName(entry: NamedEventEntry): void {
+    if (entry.ownerPid === currentProcessId) return;
+    if (entry.kind === 'mutex') {
+        if (namedObjects.peek('mutex', entry.name) === undefined) remoteMutexNames.set(entry.name, entry);
+        return;
+    }
+    Logger.verbose(LogCategory.KERNEL32, `Named objects: event "${entry.name}" is owned by process ${entry.ownerPid}`);
+    const local = namedObjects.peek('event', entry.name);
+    if (local !== undefined) proxyNamedEvent(local, entry);
+    else remoteNames.set(entry.name, entry);
+}
+
+/** Learn of `pid`'s end through process IPC, so a handle to it signals when it exits. */
+export function watchProcessExit(pid: number): void {
+    const ipc = ensureService();
+    if (ipc?.hasExited(pid)) getVirtualProcessManager().foreignProcessExited(pid, undefined);
+}
+
+/** PostThreadMessage to the primary thread of a child process another worker runs. */
+export function postThreadMessageToChild(threadId: number, msg: number, wParam: number, lParam: number): boolean {
+    const pid = getVirtualProcessManager().workerChildOfThread(threadId);
+    if (pid === null || !ensureService()) return false;
+    return getProcessIpc().post(pid, TOPIC, { op: 'threadMessage', msg, wParam, lParam } satisfies Message);
+}
+
+/** Begin sharing named events with the other processes of this session (no-op for a lone process). */
+export function startNamedObjectSharing(): void {
+    startDebugService();
+    const ipc = ensureService();
+    const sent = !!ipc && isChildProcess(ipc) && ipc.post(ipc.rootPid, TOPIC, { op: 'hello' } satisfies Message);
+    Logger.log(LogCategory.KERNEL32, `Named objects: sharing ${ipc ? 'ready' : 'unavailable'}${sent ? `, hello sent to ${ipc!.rootPid}` : ''}`);
+}
+
+/** A named event this process just created, made known to the other processes. */
+export function announceNamedEvent(name: string, handle: number, manualReset: boolean, signaled: boolean): void {
+    const ipc = getProcessIpc();
+    if (!isChildProcess(ipc) && namePeers.size === 0) return;
+    if (!ensureService()) return;
+    remoteNames.delete(name);
+    const entry: NamedEventEntry = { name, ownerPid: currentProcessId, id: NAMED_ID | handle, manualReset, signaled };
+    Logger.verbose(LogCategory.KERNEL32, `Named objects: announce event "${name}" to ${isChildProcess(ipc) ? `root ${ipc.rootPid}` : `${namePeers.size} peer(s)`}`);
+    if (isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'name', entry } satisfies Message);
+    else for (const pid of namePeers) if (!ipc.post(pid, TOPIC, { op: 'name', entry } satisfies Message)) namePeers.delete(pid);
+}
+
+/** A named mutex this process just created, made known to the other processes (its name only). */
+export function announceNamedMutex(name: string): void {
+    const ipc = getProcessIpc();
+    if (!isChildProcess(ipc) && namePeers.size === 0) return;
+    if (!ensureService()) return;
+    remoteMutexNames.delete(name);
+    const entry: NamedEventEntry = { name, ownerPid: currentProcessId, id: 0, manualReset: false, signaled: false, kind: 'mutex' };
+    if (isChildProcess(ipc)) ipc.post(ipc.rootPid, TOPIC, { op: 'name', entry } satisfies Message);
+    else for (const pid of namePeers) if (!ipc.post(pid, TOPIC, { op: 'name', entry } satisfies Message)) namePeers.delete(pid);
+}
+
+/**
+ * Open a named mutex another process created. Only the name crosses processes: the handle
+ * names a local, unowned mutex, which is what existence checks between a launcher and its
+ * game rely on. Ownership is not shared yet.
+ */
+export function openRemoteNamedMutex(name: string, create: () => number): number | undefined {
+    const entry = remoteMutexNames.get(name);
+    if (!entry) return undefined;
+    if (getProcessIpc().hasExited(entry.ownerPid)) { remoteMutexNames.delete(name); return undefined; }
+    const handle = create();
+    if (!handle) return undefined;
+    remoteMutexNames.delete(name);
+    namedObjects.register('mutex', name, handle);
+    return handle;
+}
+
+/** Open a named event another process owns, as a local handle that follows the owner's state. */
+export function openRemoteNamedEvent(name: string, create: (manualReset: boolean, signaled: boolean) => number): number | undefined {
+    const entry = remoteNames.get(name);
+    if (!entry) return undefined;
+    if (getProcessIpc().hasExited(entry.ownerPid)) { remoteNames.delete(name); return undefined; }
+    const handle = create(entry.manualReset, entry.signaled);
+    if (!handle) return undefined;
+    remoteNames.delete(name);
+    namedObjects.register('event', name, handle, { manualReset: entry.manualReset, initialState: entry.signaled });
+    proxyNamedEvent(handle, entry);
+    return handle;
+}
 
 /** Apply a state another process decided, without relaying it back out. */
 function applyState(event: KernelEventObject, signaled: boolean, change: SharedEventChange | 'state'): void {
@@ -117,7 +253,40 @@ function onLocalChange(_event: KernelEventObject, share: SharedEventIdentity, ch
 function serve(payload: unknown, source: number): unknown {
     const message = payload as Message;
     switch (message?.op) {
+        case 'threadMessage': {
+            const system = System.getInstance();
+            const main = system.scheduler.debugThreadIds().find(tid => system.scheduler.isMainThread(tid));
+            if (main === undefined) return false;
+            system.windowManager.postMessage(0, message.msg >>> 0, message.wParam >>> 0, message.lParam >>> 0, 0, 0, main, undefined, 0, false);
+            system.scheduler.wakeMessageWaiters(main);
+            return true;
+        }
+        case 'hello': {
+            namePeers.add(source);
+            Logger.log(LogCategory.KERNEL32, `Named objects: process ${source} joined`);
+            const entries = [...ownNamedEntries(), ...[...remoteNames.values(), ...remoteMutexNames.values()].filter(entry => entry.ownerPid !== source)];
+            getProcessIpc().post(source, TOPIC, { op: 'names', entries } satisfies Message);
+            return true;
+        }
+        case 'name': {
+            learnName(message.entry);
+            const ipc = getProcessIpc();
+            if (!isChildProcess(ipc)) for (const pid of namePeers) if (pid !== source) ipc.post(pid, TOPIC, message);
+            return true;
+        }
+        case 'names': {
+            for (const entry of message.entries) learnName(entry);
+            return true;
+        }
         case 'subscribe': {
+            if (!owned.has(message.id) && (message.id & NAMED_ID)) {
+                const syncObjects = System.getInstance().scheduler.syncObjects;
+                const event = syncObjects.shareEvent(message.id & ~NAMED_ID);
+                if (event && !syncObjects.shareOf(event)) {
+                    syncObjects.markShared(event, { ownerPid: currentProcessId, id: message.id });
+                    owned.set(message.id, { event, subscribers: new Set() });
+                }
+            }
             const entry = owned.get(message.id);
             if (!entry) return false;
             entry.subscribers.add(source);
@@ -128,7 +297,7 @@ function serve(payload: unknown, source: number): unknown {
             const entry = owned.get(message.id);
             if (!entry) return false;
             applyState(entry.event, message.change === 'set', message.change);
-            broadcast(message.id, entry, source);
+            broadcast(message.id, entry);
             return true;
         }
         case 'state': {
@@ -158,6 +327,9 @@ function ensureService(): ProcessIpc | null {
         ipc.onProcessExit((pid, exitCode) => {
             getVirtualProcessManager().foreignProcessExited(pid, exitCode);
             for (const entry of owned.values()) entry.subscribers.delete(pid);
+            namePeers.delete(pid);
+            for (const [name, entry] of remoteNames) if (entry.ownerPid === pid) remoteNames.delete(name);
+            for (const [name, entry] of remoteMutexNames) if (entry.ownerPid === pid) remoteMutexNames.delete(name);
         });
     }
     service = { ipc, generation: ipc.guestGeneration };
@@ -215,6 +387,13 @@ export function collectInheritedHandles(childPid: number, exclude: readonly numb
                 manualReset: event.manualReset, signaled: event.signaled });
             continue;
         }
+        if (object?.kind === 'file_mapping') {
+            const section = describeInheritableSection(handle);
+            if (section) {
+                specs.push({ handle, access, kind: 'section', ...section });
+                continue;
+            }
+        }
         const kind = object?.kind ?? 'unknown';
         if (!reportedUncarried.has(kind)) {
             reportedUncarried.add(kind);
@@ -223,7 +402,7 @@ export function collectInheritedHandles(childPid: number, exclude: readonly numb
                 `(only process, thread and event handles cross workers); the child will see ERROR_INVALID_HANDLE for it`);
         }
     }
-    if (specs.length) ensureService();
+    ensureService();
     return specs;
 }
 
@@ -252,6 +431,8 @@ export function adoptInheritedHandles(specs: readonly InheritedHandleSpec[]): nu
                 proxies.set(key, event);
                 ipc?.post(spec.ownerPid, TOPIC, { op: 'subscribe', id: spec.id } satisfies Message);
             }
+        } else if (spec.kind === 'section') {
+            ok = adoptInheritedSection(spec.handle, spec.size, spec.protect, spec.bytes, attributes);
         } else {
             ok = manager.adoptForeign(spec.handle, spec, spec.access);
             if (ok) system.resourceProvider.setHandleAttributes(spec.handle, attributes);
@@ -263,7 +444,7 @@ export function adoptInheritedHandles(specs: readonly InheritedHandleSpec[]): nu
         else Logger.warn(LogCategory.KERNEL32, `Inherited ${spec.kind} handle 0x${spec.handle.toString(16)} could not be installed (value in use)`);
     }
     Logger.log(LogCategory.KERNEL32, `Adopted ${adopted}/${specs.length} inherited handles: ` +
-        specs.map(s => `0x${s.handle.toString(16)}=${s.kind}${s.kind === 'event' ? '' : `(pid ${s.pid})`}`).join(', '));
+        specs.map(s => `0x${s.handle.toString(16)}=${s.kind}${s.kind === 'process' || s.kind === 'thread' ? `(pid ${s.pid})` : ''}`).join(', '));
     return adopted;
 }
 
@@ -287,4 +468,5 @@ export async function terminateForeignProcess(pid: number, ownerPid: number, exi
  */
 export function resetInheritedHandleState(): void {
     owned.clear(); proxies.clear(); reportedUncarried.clear();
+    remoteNames.clear(); remoteMutexNames.clear(); namePeers.clear();
 }

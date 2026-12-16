@@ -1,3 +1,4 @@
+import { registerProcessGroup } from "../../../src/worker/savestate/process-group";
 import { System } from "../../../src/worker/core/system";
 import type { Process } from "../../../src/worker/core/process";
 import { WwtEmulator } from "../../../src/worker/wwt/emulator";
@@ -80,6 +81,9 @@ export function registerGoldenParticipants() {
     registerDDrawParticipant({ context: () => context, bitmapSurfaces: () => bitmaps, surfaceStates: () => [] });
     registerMssSavestate(createMSSContext(process));
     registerWinsockSavestate(process, getWsaProcessState(process));
+    registerProcessGroup();
+    new Netapi32().initialize(process);
+    new Tapi32().initialize(process);
     new OpenGL32().initialize(process);
     const dsound = new DSound();
     Object.assign(dsound, { process });

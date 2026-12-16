@@ -19,7 +19,8 @@ import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss, getStockObje
 import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
 import { drawStretchedBitmap, patBlt, STRETCH_BLACKONWHITE, STRETCH_HALFTONE } from './gdi-blit';
 import { extTextOut } from './ext-text-out';
-import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths } from './text-extent-cache';
+import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, measureWholeTextWidthCached, prefixWidths } from './text-extent-cache';
+import { correctionTotal, installedAdvanceCorrections } from './installed-text';
 import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
 // Track GetPixel HDC usage for profiling
@@ -630,7 +631,9 @@ function measureTextExtent(hdc: number, text: string, lpSize: number, mem: Uint8
     const gdi = System.getInstance().gdiContext;
     const ctx = gdi.getMeasureContext(hdc);
     const extent = ctx ? measureWholeTextCached(ctx, text) : null;
-    Mem.writeUint32(lpSize, extent?.width ?? text.length * 8);
+    const deltas = ctx ? installedAdvanceCorrections(ctx, () => gdi.getSelectedFontFace(hdc), gdi.hdcStates?.get(hdc)?.fontSize ?? 0, text) : null;
+    const exact = deltas && ctx ? measureWholeTextWidthCached(ctx, text) : undefined;
+    Mem.writeUint32(lpSize, exact !== undefined ? Math.max(0, Math.round(exact + correctionTotal(deltas))) : extent?.width ?? text.length * 8);
     Mem.writeUint32(lpSize + 4, extent?.height ?? 16);
 }
 
@@ -2298,10 +2301,11 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
                 ? Array.from({ length: count }, (_, i) => String.fromCharCode(first + i))
                 : decodeAnsiCharRange(first, last, fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
         if (!characters) return 0;
+        const face = () => gdi.getSelectedFontFace(hdc), emPx = gdi.hdcStates?.get(hdc)?.fontSize ?? 0;
         for (let i = 0; i < count; i++) {
             const ch = characters[i]!;
             let width = 8;
-            try { width = Math.round(dcCtx.measureText(ch).width); } catch (_) { /* keep fallback */ }
+            try { width = Math.round(dcCtx.measureText(ch).width + correctionTotal(installedAdvanceCorrections(dcCtx, face, emPx, ch))); } catch (_) { /* keep fallback */ }
             Mem.writeUint32(out + i * 4, width);
         }
         return 1;

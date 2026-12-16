@@ -300,6 +300,48 @@ export class VirtualProcessManager {
         }
     }
 
+    captureProcessRecords(children: number[]) {
+        this.pruneStaleHandles();
+        const threads = [...new Set([...this.threadsByTid.values(), ...this.threadsByHandle.values()])];
+        const live = [...this.processesByPid.values()].filter(p => !p.terminated && !p.foreign && !p.isCurrentProcess);
+        if (live.length !== children.length || live.some(p => !p.runtime || !children.includes(p.pid))) {
+            throw new Error('savestate: live processes differ from the frozen group');
+        }
+        if (threads.some(t => t.autoExitTimerId !== null || !t.terminated && !t.started)) {
+            throw new Error('savestate: pending virtual thread startup');
+        }
+        return {
+            nextTid: this.nextTid, currentProcessHandle: this.currentProcessHandle,
+            processes: [...this.processesByPid.values()].map(({ runtime, ...data }) => data),
+            aliases: Array.from(this.processesByHandle, ([h, process]) => [h, process.pid] as const),
+            threads: threads.map(({ autoExitTimerId, startupPreparation, ...data }) => data),
+            threadAliases: Array.from(this.threadsByHandle, ([h, t]) => [h, threads.indexOf(t)] as const),
+            localThreads: Array.from(this.threadsByTid, ([tid, t]) => [tid, threads.indexOf(t)] as const),
+        };
+    }
+
+    restoreProcessRecords(state: ReturnType<VirtualProcessManager['captureProcessRecords']>): void {
+        if ([...this.processesByPid.values()].some(p => p.runtime)) throw new Error('savestate: process manager is busy');
+        const byPid = new Map<number, VirtualProcessRecord>(state.processes.map(p => [p.pid, { ...p }]));
+        const threads = state.threads.map(t => ({ ...t, autoExitTimerId: null }));
+        const alias = <T>(record: T | undefined): T => {
+            if (!record) throw new Error('savestate: invalid process or thread reference');
+            return record;
+        };
+        const processes = new Map(state.aliases.map(([h, pid]) => [h, alias(byPid.get(pid))]));
+        const handles = new Map(state.threadAliases.map(([h, i]) => [h, alias(threads[i])]));
+        const locals = new Map(state.localThreads.map(([tid, i]) => [tid, alias(threads[i])]));
+        if ([...processes.keys(), ...handles.keys()].some(h => !this.isLiveEventHandle(h))) {
+            throw new Error('savestate: missing process event');
+        }
+        this.processesByPid = byPid;
+        this.processesByHandle = processes;
+        this.threadsByHandle = handles;
+        this.threadsByTid = locals;
+        this.currentProcessHandle = state.currentProcessHandle;
+        this.nextTid = state.nextTid;
+    }
+
     recordCount(): number {
         return this.processesByHandle.size + this.threadsByHandle.size;
     }
@@ -376,9 +418,26 @@ export class VirtualProcessManager {
             return this.createProcessAliasHandle(process);
         }
 
-        const process = this.processesByPid.get(pid >>> 0);
+        let process = this.processesByPid.get(pid >>> 0);
+        const parentPid = getProcessIdentity().parentPid >>> 0;
+        if (!process && parentPid && (pid >>> 0) === parentPid) {
+            process = {
+                handle: 0, pid: parentPid, parentPid: 0, imageName: '', commandLine: '', currentDirectory: 'C:\\',
+                terminated: false, exitCode: STILL_ACTIVE, primaryThreadHandle: 0, primaryThreadId: 0,
+                isCurrentProcess: false, foreign: { ownerPid: parentPid },
+            };
+            this.processesByPid.set(parentPid, process);
+        }
         if (!process) return 0;
         return this.createProcessAliasHandle(process);
+    }
+
+    /** The child process running the thread with this id in another worker, or null. */
+    workerChildOfThread(threadId: number): number | null {
+        const thread = this.threadsByTid.get(threadId >>> 0);
+        if (!thread || thread.terminated) return null;
+        const process = this.processesByPid.get(thread.processPid);
+        return process && !process.isCurrentProcess && !process.terminated && process.runtime ? process.pid : null;
     }
 
     openThreadById(threadId: number): number {

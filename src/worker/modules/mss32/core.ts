@@ -134,6 +134,23 @@ export function createCoreExports(ctx: MSSContext): Record<string, ThunkImplemen
     };
 
     // _AIL_get_preference@4
+    exports["_AIL_get_DirectSound_info@12"] = (ctxThunk, mem, args) => {
+        for (const out of [args[1] >>> 0, args[2] >>> 0]) {
+            if (out && MemoryGuard.isValidRange(mem, out, 4)) new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(out, 0, true);
+        }
+        return 0;
+    };
+
+    exports["_AIL_lock_mutex@0"] = () => 0;
+    exports["_AIL_unlock_mutex@0"] = () => 0;
+    exports["_AIL_quick_load_and_play@12"] = () => 0;
+    exports["_AIL_register_3D_EOS_callback@8"] = () => 0;
+    exports["_AIL_set_3D_rolloff_factor@8"] = () => 0;
+    exports["_AIL_set_3D_user_data@12"] = () => 0;
+    exports["_AIL_set_digital_master_room_type@8"] = () => 0;
+    exports["_AIL_set_sample_reverb_levels@12"] = () => 0;
+    exports["_AIL_set_stream_reverb_levels@12"] = () => 0;
+
     exports["_AIL_get_preference@4"] = (ctxThunk, mem, args) => {
         const idx = args[0] >>> 0;
         Logger.verbose(LogCategory.SYSTEM, `MSS32: _AIL_get_preference@4 called: number=${idx}`);

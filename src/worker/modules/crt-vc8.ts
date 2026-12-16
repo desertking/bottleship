@@ -219,6 +219,12 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
     };
     exports["strtok_s"] = secureTokenizer(false);
     exports["wcstok_s"] = secureTokenizer(true);
+    let wcstokContext = 0;
+    exports["wcstok"] = (c, m, a) => {
+        if (!wcstokContext) wcstokContext = host.malloc(4);
+        if (!wcstokContext) return 0;
+        return secureTokenizer(true)(c, m, [a[0] ?? 0, a[1] ?? 0, wcstokContext]);
+    };
 
     exports["vsprintf_s"] = (_c, _m, a) => {
         const dst = (a[0] ?? 0) >>> 0;

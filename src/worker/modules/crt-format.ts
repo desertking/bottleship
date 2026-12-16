@@ -89,6 +89,16 @@ export interface FormatCLazyOptions {
  * Float specifiers consume a C-promoted double (TWO 32-bit va_list slots) via
  * `reader.nextDouble()`.
  */
+function readGuestWString(addr: number, maxChars: number): string {
+    let out = "";
+    for (let i = 0; i < maxChars; i++) {
+        const unit = Mem.readUint16(addr + i * 2);
+        if (!unit) break;
+        out += String.fromCharCode(unit);
+    }
+    return out;
+}
+
 export function formatCLazy(
     format: string,
     reader: VaListReader | ArrayVaListReader,
@@ -96,7 +106,7 @@ export function formatCLazy(
     opts?: FormatCLazyOptions
 ): string {
     const wideCtx = opts?.wide === true;
-    const readWString = opts?.readWString;
+    const readWString = opts?.readWString ?? readGuestWString;
     let result = "";
     const isDigit = (ch: string): boolean => ch >= "0" && ch <= "9";
 

@@ -7,12 +7,13 @@ import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
 import type { MSSContext, MSSQuickAudio } from "./context";
+import { defaultMssPreferences } from "./context";
 import type { MSSListener3D, MSSSample, MSSSequence, MSSStream, MSSStreamSource, MSSTimer, MSSWaveOut, RedbookHandle } from "./types";
 import { convertToFloat, decodeStreamFile, parseWav, DIG_F_ADPCM_MASK } from "./audio-decode";
 import { decodeRawSampleImage } from "./raw-sample-cache";
 import { getBytesPerSecond, isEncodedFormat } from "./helpers";
 import {
-    armStreamingRing, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
+    armStreamingRing, playStream, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
     resetMssRingBuffers, restorePcmRing, streamingRingBytes, streamingRingFreeBytes,
 } from "./playback-engine";
 import { restoreStreamingSource, refillChainRunning } from "./stream-engine";
@@ -112,6 +113,7 @@ export interface MssSampleState {
 
 export interface MssStreamState {
     fields: StreamFields;
+    mp3?: { data: Uint8Array | string; length: number };
     loaded: boolean;
     source: SourceFields | null;
     playFrame: number;
@@ -157,7 +159,7 @@ export const MSS_SCHEMA = {
         sampleId: true, status: true, volume: true, pan: true,
     }),
     sampleState: stateKeys<MssSampleState>({ fields: true, image: true, decode: true, decoded: true, playFrame: true, ended: true }),
-    streamState: stateKeys<MssStreamState>({ fields: true, loaded: true, source: true, playFrame: true, ended: true }),
+    streamState: stateKeys<MssStreamState>({ fields: true, mp3: true, loaded: true, source: true, playFrame: true, ended: true }),
 };
 
 const STREAM_READ_ACCESS = 0x80000000;
@@ -256,9 +258,16 @@ function streamName(s: MSSStream): string {
     return s.filename ? `"${s.filename}"` : `${s.id} (memory image)`;
 }
 
-function captureStream(ctx: MSSContext, s: MSSStream): MssStreamState {
+function captureStream(ctx: MSSContext, s: MSSStream, blob?: (bytes: Uint8Array) => string): MssStreamState {
     const src = s.source ?? null;
     if (src?.busy) throw new Error(`mss32: stream ${streamName(s)} is being refilled; try saving again`);
+    if (!src && s.fileFormat === 'mp3' && s.fileData?.length && !s.decodedData?.length && !s.pendingStart) {
+        const bytes = s.fileData.slice();
+        return {
+            fields: pickDefined(s, MSS_STREAM_FIELDS), loaded: true, source: null, playFrame: 0, ended: false,
+            mp3: { data: blob ? blob(bytes) : bytes, length: bytes.length },
+        };
+    }
     if (!src && s.isPlaying && isEncodedFormat(s.fileFormat)) {
         throw new Error(`mss32: stream ${streamName(s)} plays ${s.fileFormat} data through the host decoder, which is not part of a v1 savestate`);
     }
@@ -295,8 +304,16 @@ async function openStreamFile(s: MSSStream): Promise<VfsFileHandle> {
     return handle;
 }
 
-async function restoreStream(ctx: MSSContext, st: MssStreamState): Promise<MSSStream> {
+async function restoreStream(ctx: MSSContext, st: MssStreamState, blob?: (key: string) => Uint8Array): Promise<MSSStream> {
     const s: MSSStream = { ...st.fields, fileData: null, decodedData: null, source: null };
+    if (st.mp3) {
+        const data = typeof st.mp3.data === 'string' ? blob?.(st.mp3.data) : st.mp3.data;
+        if (!st.loaded || st.source || s.fileFormat !== 'mp3' || !data?.length || data.length !== st.mp3.length) {
+            throw new Error('mss32: invalid MP3 stream image');
+        }
+        s.fileData = data.slice();
+        return s;
+    }
     if (st.source) {
         let vfsHandle: VfsFileHandle | null = null;
         if (st.source.kind === 'vfs') {
@@ -327,7 +344,7 @@ async function restoreStream(ctx: MSSContext, st: MssStreamState): Promise<MSSSt
     return s;
 }
 
-export function captureMssSavestate(ctx: MSSContext): MssState {
+export function captureMssSavestate(ctx: MSSContext, blob?: (bytes: Uint8Array) => string): MssState {
     if (ctx.insideAilServe || ctx.serveDepth > 0) throw new Error('mss32: AIL_serve is running; try saving again');
     const queued = ctx.pendingTimerCallbacks.length + ctx.pendingEOSCallbacks.length + ctx.pendingEOBCallbacks.length + ctx.pendingStreamCallbacks.length;
     if (queued > 0) throw new Error(`mss32: ${queued} Miles callback(s) are queued for AIL_serve; try saving again`);
@@ -354,7 +371,7 @@ export function captureMssSavestate(ctx: MSSContext): MssState {
         listener3D: ctx.listener3D ? { ...ctx.listener3D } : null,
         samples: [...ctx.samples.values()].map(s => captureSample(s, mem)),
         quickAudio: [...ctx.quickAudio.values()].map(q => ({ ...q })),
-        streams: [...ctx.streams.values()].map(s => captureStream(ctx, s)),
+        streams: [...ctx.streams.values()].map(s => captureStream(ctx, s, blob)),
         timers: [...ctx.timers.values()].map(t => pickDefined(t, MSS_TIMER_FIELDS)),
         sequences: [...ctx.sequences.values()].map(q => ({ ...q })),
         redbook: [...ctx.redbookHandles.values()].map(rb => ({ id: rb.id, volume: rb.volume })),
@@ -374,12 +391,12 @@ export function captureMssSavestate(ctx: MSSContext): MssState {
     };
 }
 
-export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise<void> {
+export async function restoreMssSavestate(ctx: MSSContext, s: MssState, blob?: (key: string) => Uint8Array): Promise<void> {
     resetMssRingBuffers();
     Object.assign(ctx, s.scalars);
     ctx.startupTime = s.startupAgeMs < 0 ? 0 : performance.now() - s.startupAgeMs;
     ctx.updateInterval = s.heartbeat;
-    ctx.preferences = [...s.preferences];
+    ctx.preferences = [...s.preferences, ...defaultMssPreferences().slice(s.preferences.length)];
     ctx.provider3DNamePtrs = [...s.provider3DNamePtrs];
     ctx.listener3D = s.listener3D ? { ...s.listener3D } : null;
     ctx.listenerSab = null;
@@ -426,15 +443,18 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
     ctx.streams = new Map();
     ctx.streamsById = new Map();
     for (const st of s.streams) {
-        const stream = await restoreStream(ctx, st);
+        const stream = await restoreStream(ctx, st, blob);
         ctx.streams.set(stream.handle, stream);
         ctx.streamsById.set(stream.id, stream);
+    }
+    for (const stream of ctx.streams.values()) {
+        if (stream.fileFormat === 'mp3' && stream.fileData && stream.isPlaying && !stream.isPaused) playStream(ctx, stream);
     }
 }
 
 export function registerMssSavestate(ctx: MSSContext): () => void {
     return savestateParticipants.add({
-        id: 'mss32', version: 3, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        id: 'mss32', version: 4, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
         migrations: {
             1: {
                 schemaHash: '567f198e080fc09e',
@@ -444,14 +464,22 @@ export function registerMssSavestate(ctx: MSSContext): () => void {
                 schemaHash: 'e39bd4aa60f1e2fa',
                 migrate: state => ({ ...(state as Record<string, SaveValue>), quickAudio: [] }),
             },
+            3: {
+                schemaHash: '1ed07c699b5ae2a7',
+                migrate: state => {
+                    const old = state as unknown as MssState;
+                    const preferences = [...old.preferences, ...defaultMssPreferences().slice(old.preferences.length)];
+                    return { ...old, preferences } as unknown as SaveValue;
+                },
+            },
         },
-        capture: () => {
+        capture: capture => {
             try {
-                return captureMssSavestate(ctx) as unknown as SaveValue;
+                return captureMssSavestate(ctx, bytes => capture.blob(bytes)) as unknown as SaveValue;
             } catch (e) {
                 throw e instanceof CaptureRefusal ? e : new CaptureRefusal(e instanceof Error ? e.message : String(e));
             }
         },
-        restore: (saved) => restoreMssSavestate(ctx, saved as unknown as MssState),
+        restore: (saved, reader) => restoreMssSavestate(ctx, saved as unknown as MssState, key => reader.blob(key)),
     });
 }

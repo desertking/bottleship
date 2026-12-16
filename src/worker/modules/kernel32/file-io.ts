@@ -4,6 +4,7 @@
  * Atomic implementation for file operations
  */
 
+import { applyInheritFlag } from './inherited-handles';
 import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
 import { type HleDispatcher, ThunkImplementation, ThunkResult, DeferredWrite } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory, LogLevel } from '../../core/logger';
@@ -252,17 +253,33 @@ function handleFileTime(fileHandle: { vfsHandle?: VfsFileHandle } | null | undef
     return fileTimeOf(path ? System.getInstance().fileSystem.statEntry(path) : null);
 }
 
+function temporaryOverlayFile(h: Pick<VfsFileHandle, 'path' | 'source'>): boolean {
+    return h.source === 'overlay' && /^[a-z]:\\(?:temp|tmp)\\(?:[^\\/:]+\\)*[^\\/:]+\.tmp$/i.test(h.path) &&
+        h.path.split('\\').every(part => !/[. ]$/.test(part));
+}
+
 objectCodecs.add({
     tag: 'kernel32-file',
     matches: (o: unknown): o is FileHandleWrapper => o instanceof FileHandleWrapper,
     capture: (o: FileHandleWrapper) => {
         const h = o.vfsHandle;
-        return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false };
+        const entry = temporaryOverlayFile(h) ? System.getInstance().fileSystem.statEntry(h.path) : null;
+        const emptyTemporary = entry?.kind === 'file' && entry.source === 'overlay' && entry.size === 0;
+        return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false,
+            ...(emptyTemporary && { emptyTemporary: true }) };
     },
-    restore: (d: { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }) => {
+    restore: (d: { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean; emptyTemporary?: true }) => {
         const handle: VfsFileHandle = { kind: 'file', path: d.path, position: d.position, access: d.access, source: d.source };
         if (d.sequential) handle.sequentialFlag = true;
         const vfs = System.getInstance().fileSystem;
+        if (d.emptyTemporary && temporaryOverlayFile(handle) && !vfs.fileExists(handle.path)) {
+            vfs.ensureParentDirsSync(handle.path);
+            const created = vfs.openSync(handle.path, handle.access, 1);
+            if (!created) throw new Error('kernel32: cannot recreate empty temporary file');
+            created.position = handle.position;
+            if (d.sequential) created.sequentialFlag = true;
+            return new FileHandleWrapper(created, vfs);
+        }
         return new FileHandleWrapper(vfs.rehydrateSavestateHandle(handle), vfs);
     },
 });
@@ -287,6 +304,35 @@ interface FileMappingObject {
     file: VfsFileHandle | null;
     protect: number;
     name: string;
+    store?: Uint8Array;
+}
+
+const SECTION_STORE_LIMIT = 64 * 1024 * 1024;
+// @transient(alias of the module's live view table, set when the exports are built)
+let liveSectionViews: Map<number, FileMappingView> | null = null;
+
+function rememberSectionView(base: number, view: FileMappingView): void {
+    const mapping = view.mapping;
+    if (mapping.file !== null || mapping.size > SECTION_STORE_LIMIT) return;
+    const bytes = Mem.readBytes(base, view.size);
+    if (!bytes) return;
+    mapping.store ??= new Uint8Array(mapping.size);
+    mapping.store.set(new Uint8Array(bytes).subarray(0, Math.max(0, mapping.size - view.offset)), view.offset);
+}
+
+/** The contents of an inheritable pagefile-backed section, for a child that inherits the handle. */
+export function describeInheritableSection(handle: number): { size: number; protect: number; bytes: Uint8Array } | null {
+    const mapping = System.getInstance().resourceProvider.getKernelObject(handle) as FileMappingObject | null;
+    if (!mapping || mapping.kind !== 'file_mapping' || mapping.file !== null || mapping.size > SECTION_STORE_LIMIT) return null;
+    for (const [base, view] of liveSectionViews ?? []) if (view.mapping === mapping) rememberSectionView(base, view);
+    return { size: mapping.size, protect: mapping.protect, bytes: new Uint8Array(mapping.store ?? new Uint8Array(mapping.size)) };
+}
+
+/** Install an inherited pagefile-backed section at the parent's handle value, with the parent's contents. */
+export function adoptInheritedSection(handle: number, size: number, protect: number, bytes: Uint8Array,
+    attributes: { grantedAccess: number; flags: number }): boolean {
+    const mapping: FileMappingObject = { kind: 'file_mapping', size, file: null, protect, name: '', store: new Uint8Array(bytes) };
+    return System.getInstance().resourceProvider.registerKernelObjectAt(handle, mapping, attributes);
 }
 
 interface FileMappingView {
@@ -305,14 +351,25 @@ export interface FileMappingState {
 objectCodecs.add<FileMappingObject>({
     tag: 'kernel32-file-mapping',
     matches: (o: unknown): o is FileMappingObject => (o as Partial<FileMappingObject> | null)?.kind === 'file_mapping',
-    capture: ({ file, size, protect, name }) => ({
+    capture: ({ file, size, protect, name, store }, _ref, blob) => ({
         file: file && { path: file.path, source: file.source, access: file.access },
         size, protect, name,
+        ...(store && { store: blob(store.slice()) }),
     }),
-    restore: (d: Omit<FileMappingObject, 'kind' | 'file'> & { file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null }) => ({
-        kind: 'file_mapping', size: d.size, protect: d.protect, name: d.name,
-        file: d.file && System.getInstance().fileSystem.rehydrateSavestateHandle({ kind: 'file', position: 0, ...d.file }),
-    }),
+    restore: (d: Pick<FileMappingObject, 'size' | 'protect' | 'name'> & {
+        file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null;
+        store?: string;
+    }, ctx) => {
+        const store = d.store === undefined ? undefined : ctx.blob(d.store);
+        if (store && (d.file !== null || store.byteLength !== d.size || d.size > SECTION_STORE_LIMIT)) {
+            throw new Error('kernel32: invalid section backing store');
+        }
+        return {
+            kind: 'file_mapping', size: d.size, protect: d.protect, name: d.name,
+            file: d.file && System.getInstance().fileSystem.rehydrateSavestateHandle({ kind: 'file', position: 0, ...d.file }),
+            ...(store && { store: store.slice() }),
+        };
+    },
 });
 
 const fileIoModule = (() => {
@@ -358,6 +415,7 @@ const fileIoModule = (() => {
 
     const namedFileMappings = new Map<string, { handle: number; mapping: FileMappingObject }>();
     const fileMappingViews = new Map<number, FileMappingView>();
+    liveSectionViews = fileMappingViews;
 
     function mappingIsLive(mapping: FileMappingObject): boolean {
         if (System.getInstance().resourceProvider.kernelObjectReferenceCount(mapping) > 0) return true;
@@ -1145,6 +1203,7 @@ const fileIoModule = (() => {
 
         const mapping: FileMappingObject = { kind: 'file_mapping', size: size || 0x1000, file, protect, name };
         const handle = resourceProvider.registerKernelObject(mapping);
+        applyInheritFlag(handle, args[1] >>> 0);
         if (name && handle) namedFileMappings.set(name, { handle, mapping });
         scheduler.setLastError(handle ? 0 : ERROR_NO_SYSTEM_RESOURCES);
         return handle;
@@ -1209,6 +1268,9 @@ const fileIoModule = (() => {
             Mem.writeBytes(base + wrote, zeroChunk.subarray(0, chunkSize));
         }
 
+        if (mapping.file === null && mapping.store) {
+            Mem.writeBytes(base, mapping.store.subarray(Math.min(offset, mapping.store.length), Math.min(offset + size, mapping.store.length)));
+        }
         if (mapping.file !== null) {
             {
                 const vfs = System.getInstance().fileSystem;
@@ -1255,6 +1317,7 @@ const fileIoModule = (() => {
             // Persist dirty bytes back to the backing file BEFORE freeing the view
             // memory (flushMappedView reads the guest pages at lpBaseAddress).
             await flushMappedView(lpBaseAddress, view);
+            rememberSectionView(lpBaseAddress, view);
             const process = System.getInstance().process;
             if (process) {
                 process.memory.free(lpBaseAddress);
