@@ -88,3 +88,16 @@ test('images saved with the wide CRT exports but before the protection and glyph
     expect(current.bootLayout).not.toBe(legacy.bootLayout);
     expect(current.legacyLayouts).toContain(legacy.bootLayout);
 });
+
+test('a Miles export bound at run time in older images keeps its late slot when the descriptor now lists it', async () => {
+    const input = { gameId: 'app:protection-compat-miles', manifest: {}, entries: [], config: {} };
+    const modules = ['kernel32', 'mss32'];
+    const legacy = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'mss32:_AIL_startup@0'], [11, 'kernel32:Sleep'], [12, 'mss32:_AIL_set_3D_user_data@12'],
+    ], modules } });
+    const current = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'mss32:_AIL_startup@0'], [11, 'mss32:_AIL_set_3D_user_data@12'], [12, 'kernel32:Sleep'],
+        [13, 'mss32:_AIL_set_3D_user_data@12'],
+    ], modules } });
+    expect(current.legacyLayouts).toContain(legacy.bootLayout);
+});
