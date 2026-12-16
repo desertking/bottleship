@@ -6,21 +6,31 @@ Both CPU modes run PE code with BottleShip’s PE loader, Win32 HLE and graphics
 
 | Mode | Shipped compiler in `public/wwt-provider/` | Selection |
 | --- | --- | --- |
-| Fast | `wwt_abi11.wasm`, WebWindows ABI 11 with BottleShip fixes for preemption and flat data segments | Default, or `wwtMode=fast` |
+| Fast | `wwt_abi11.wasm`, WebWindows ABI 11 with BottleShip’s compiler changes | Default, or `wwtMode=fast` |
 | Protected | `wwt_wasm.wasm`, BottleShip’s extended compiler | `wwtMode=protected` |
 
-The WebWindows + Wine reference uses unmodified WebWindows commit `5c845c1b45659cfb5ed00a0da5d3870025c022f3` and Rust 1.99.0. Its compiler SHA-256 is `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. BottleShip builds its fast compiler from the same commit and adds [a patch for scheduler preemption, flat data segments and exact x87 integer copies](abi11-osr-preempt.patch). The compiler checks the deadline at a synthetic loop latch before setting the OSR resume token. It also retains the original block identity for back edges when OSR moves the function entry. Backward direct jumps out of a translated region also check the deadline before dispatch. Each check resumes the guest at the corresponding x86 address. The compiler accepts selector `0x10` for ES and DS when SS uses the flat data segment from BottleShip’s boot GDT.
+## Source revisions
 
+<<<<<<< HEAD
 The fast and protected compilers apply the upstream instruction coverage on top of the local x87 and masked-store implementations.
 
 To reproduce `wwt_abi11.wasm`, initialize the v86 submodule, install Clang with its wasm32 target, and select Rust 1.99.0 for x86-64 Linux and install its `wasm32-unknown-unknown` target. Use Python 3.12 or newer. The script checks the source archive SHA-256, builds the unmodified compiler with the upstream lockfile and profile, and compares it with the Wine reference before applying the BottleShip patches and rebuilding.
+=======
+The optional `vendor/webwindows` submodule points to the [BottleShip WebWindows fork](https://github.com/jenissimo/WebWindows). The Git history preserves each former patch as a separate commit. The `main` branch tracks upstream. The `bottleship/fast` and `bottleship/protected` branches carry the two compiler variants.
+
+The fast source is pinned by the submodule entry in the BottleShip commit. The protected source is pinned in [source.py](source.py) and lives in the same repository. Both build scripts export the committed source to a temporary directory, including the applicable Cargo lockfile. Make compiler changes in the fork, then update the corresponding pin and Wasm together in BottleShip.
+
+The default BottleShip build uses the checked-in providers. Initialize the submodule when rebuilding either provider.
+>>>>>>> upstream/develop
 
 ```sh
+git submodule update --init vendor/webwindows
 rustup toolchain install 1.99.0 --target wasm32-unknown-unknown
-RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c845c1b45659cfb5ed00a0da5d3870025c022f3.tar.gz public/wwt-provider
-sha256sum public/wwt-provider/wwt_abi11.wasm
+RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py public/wwt-provider
+RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build.py public/wwt-provider
 ```
 
+<<<<<<< HEAD
 The shipped fast compiler SHA-256 is `959d6bb10f39b97a8f30db0522dc75e14720094c16400edd9dab03ccb1fc5c9d`.
 
 Set `__wwtCompactX87Compare=true` before launch to try the compact status-bit
@@ -87,6 +97,11 @@ bun run build
 ```
 
 `--offline` uses the Cargo cache. `--vendor DIRECTORY` accepts an existing cargo-vendor tree. Set `BS_WWT_PROVIDER_DIR` to package a protected compiler from a separate output directory. The production build takes ABI 11 from the pinned file in the repository. The editable Rust sources for the graphics and hypercall Wasm modules are in `tools/build-wwt-hypercall`.
+=======
+Use Python 3.12 or newer and Rust 1.99.0 on x86-64 Linux for a byte-for-byte rebuild. For a shallow or single-branch submodule clone, fetch the needed branch history before building. Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `BS_WWT_PROVIDER_DIR` to package a protected compiler from a separate output directory. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from its optional submodule. The editable Rust sources for the graphics and hypercall Wasm modules are in `tools/build-wwt-hypercall`.
+
+The fast build first verifies the compiler from the unmodified [WebWindows revision `5c845c1b`](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3) against the Wine reference SHA-256 `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. The WWT source workflow compares both rebuilt BottleShip providers with the checked-in binaries.
+>>>>>>> upstream/develop
 
 The staged CPU probe uses a separate protected provider with relocatable guest
 RAM and an experimental v86 binary that exports shared memory. Build the
@@ -121,7 +136,7 @@ for the relocated layout.
 
 Pass `?wwtAot=on` on the game URL to compile its linked PE32 images as they load. To select modules, use filenames separated by commas, for example `wwtAot=core.dll,engine.dll`. Compiled modules live in local OPFS. Their keys cover the actual relocated image, patched imports and native hooks, compiler binary, translation options and guest RAM configuration. Missing addresses use demand translation. The first run includes compilation and browser module installation. The next run reads the matching modules from disk.
 
-On a fresh browser profile, fast mode attempts to translate eligible read-only PE code at load time using the upstream compiler’s static entry points. Each uncached linked translation runs in a separate worker and has a 30-second budget. The [PE progress patch](abi11-pe-progress.patch) reports decoded instructions and functions processed in each stage. Optimization and Wasm generation report the number of functions planned for that stage. BottleShip supplies the `bottleship.pe_progress` host import when instantiating the compiler. The regular `wwt_translate_pe` export runs without reporting progress. If it runs out of time, the guest starts and translates code on demand. It records additional entry points reached during play in OPFS. On later launches the cache can reuse a linked module while a background worker adds newly learned entries. A translation that outlives the foreground budget can publish its compiled module and entry coverage together for the next launch. Protected mode defaults to `wwtAot=auto`, which learns entry points on the first run and loads linked AOT code on subsequent runs. Both the profile and generated code stay in this browser's OPFS. Modules with no saved hints continue learning. Use `wwtAot=off` for demand translation only, or `wwtLinkage=page-local` to request page-local code in auto mode. Without OPFS, demand translation remains available.
+On a fresh browser profile, fast mode attempts to translate eligible read-only PE code at load time using the upstream compiler’s static entry points. Each uncached linked translation runs in a separate worker and has a 30-second budget. The [PE progress code](https://github.com/jenissimo/WebWindows/commit/e1de33d) reports decoded instructions and functions processed in each stage. Optimization and Wasm generation report the number of functions planned for that stage. BottleShip supplies the `bottleship.pe_progress` host import when instantiating the compiler. The regular `wwt_translate_pe` export runs without reporting progress. If it runs out of time, the guest starts and translates code on demand. It records additional entry points reached during play in OPFS. On later launches the cache can reuse a linked module while a background worker adds newly learned entries. A translation that outlives the foreground budget can publish its compiled module and entry coverage together for the next launch. Protected mode defaults to `wwtAot=auto`, which learns entry points on the first run and loads linked AOT code on subsequent runs. Both the profile and generated code stay in this browser's OPFS. Modules with no saved hints continue learning. Use `wwtAot=off` for demand translation only, or `wwtLinkage=page-local` to request page-local code in auto mode. Without OPFS, demand translation remains available.
 
 A training session with `wwtAot=learn` records dynamically reached addresses in local OPFS. Play the desired workload once, then run with `wwtAot=on`. The compiler uses the recorded entry points for matching game binaries. Hints are stored as relative offsets keyed by the original file SHA-256 and can be reused across loads at different bases.
 

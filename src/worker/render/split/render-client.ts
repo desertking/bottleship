@@ -12,6 +12,7 @@ import type { RemoteTwinScreen, SplitDevice, SplitProfile, SplitRemote, SplitScr
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { gpuLightingSupported } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { System } from "../../core/system";
+import { gammaService } from "../../core/gamma-service";
 import type { SplitReplayStats } from "./replay";
 import { Logger, type LogCategory } from "../../core/logger";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
@@ -253,6 +254,15 @@ export class SplitRenderClient implements SplitRemote {
 
     /** The render worker picks the internal scale from the present target and quality, both
      *  owned here; it gets them again whenever either changes, ahead of the batch they affect. */
+    private sentGammaGeneration = 0;
+
+    private syncGammaRamp(): void {
+        const generation = gammaService.getGeneration();
+        if (generation === this.sentGammaGeneration) return;
+        this.worker.postMessage({ type: "gamma", ramp: gammaService.captureRamp() });
+        this.sentGammaGeneration = generation;
+    }
+
     private syncPresentTarget(): void {
         const backend = System.getInstance().services.render.getBackend() as WebGPUBackend | null;
         const size = backend?.getCanvasSize();
@@ -346,6 +356,7 @@ export class SplitRenderClient implements SplitRemote {
     /** Submit an API packet in the same order as twin calls. */
     packet(api: string, slot: number, command: unknown, transfer: Transferable[] = []): Promise<unknown> {
         this.syncPresentTarget();
+        this.syncGammaRamp();
         return this.request("packet", { api, slot, command }, transfer);
     }
 

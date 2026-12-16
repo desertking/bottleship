@@ -1,7 +1,16 @@
+<<<<<<< HEAD
 interface ClockSetup {
     buffer: SharedArrayBuffer;
     address: number;
     control: SharedArrayBuffer;
+=======
+import { publishWwtWallTick } from "./wall-clock-tick";
+
+interface ClockControl {
+    buffer: SharedArrayBuffer;
+    address: number;
+    origin: number;
+>>>>>>> upstream/develop
 }
 
 const CLOCK_RUN = 0;
@@ -21,9 +30,10 @@ let origin = 0;
 let generation = 0;
 
 function update(): void {
-    Atomics.store(cell, 0, Math.min(0xffffffff, Math.max(0, performance.now() - origin)));
+    publishWwtWallTick(cell, performance.now() - origin);
 }
 
+<<<<<<< HEAD
 function tick(): void {
     const current = Atomics.load(control, CLOCK_GENERATION);
     if (current !== generation) {
@@ -45,5 +55,21 @@ self.onmessage = ({ data }: MessageEvent<ClockSetup>) => {
     update();
     self.postMessage("ready");
     setInterval(tick, TICK_MS);
+=======
+self.onmessage = ({ data }: MessageEvent<ClockControl | { origin: number } | "resume" | "pause">) => {
+    if (typeof data !== "string") {
+        if ("buffer" in data) cell = new Uint32Array(data.buffer, data.address, 1);
+        origin = data.origin - performance.timeOrigin;
+        Atomics.store(cell, 0, 0);
+        update();
+        self.postMessage("ready");
+    } else if (data === "resume") {
+        update();
+        interval ??= setInterval(update, 1);
+    } else {
+        clearInterval(interval);
+        interval = undefined;
+    }
+>>>>>>> upstream/develop
 };
 export {};

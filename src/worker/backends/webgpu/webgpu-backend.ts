@@ -79,6 +79,7 @@ export class WebGPUBackend implements RenderBackend {
     // Unified present / post-process chain (gamma, user color grade, FXAA, scaling, post-FX).
     // Owns what the old per-backend gamma pipeline used to. Created in initialize().
     private postFx: PostFxChain | null = null;
+    private gammaLut: Float32Array | null = null;
 
 
     /** Set while a replacement device is being requested — the retry is single-flight. */
@@ -200,6 +201,7 @@ export class WebGPUBackend implements RenderBackend {
         if (!this.device || !this.format) return;
         this.postFx = new PostFxChain(this.device, () => EmulatorConfig.getInstance().quality);
         this.postFx.setFormat(this.format);
+        this.postFx.updateGammaLut(this.gammaLut);
     }
 
     /**
@@ -1079,7 +1081,7 @@ export class WebGPUBackend implements RenderBackend {
      */
     updateGammaLUT(red: Float32Array, green: Float32Array, blue: Float32Array, isIdentity: boolean): void {
         if (isIdentity) {
-            this.postFx?.updateGammaLut(null);
+            this.clearGammaLUT();
             return;
         }
 
@@ -1094,7 +1096,7 @@ export class WebGPUBackend implements RenderBackend {
             Logger.warn(LogCategory.SYSTEM,
                 `[GAMMA] Degenerate all-zero ramp (max r/g/b=${maxR.toFixed(3)}/${maxG.toFixed(3)}/${maxB.toFixed(3)}); ` +
                 `suspected uninitialized guest brightness — passing through (faithful HW behavior would be a black screen).`);
-            this.postFx?.updateGammaLut(null);
+            this.clearGammaLUT();
             return;
         }
 
@@ -1110,9 +1112,15 @@ export class WebGPUBackend implements RenderBackend {
             if (!(v >= 0)) data[i] = 0;      // NaN or negative → 0
             else if (v > 1) data[i] = 1;
         }
+        this.gammaLut = data;
         this.postFx?.updateGammaLut(data);
         Logger.log(LogCategory.SYSTEM,
             `[GAMMA] ramp applied (r255=${maxR.toFixed(3)} g255=${maxG.toFixed(3)} b255=${maxB.toFixed(3)})`);
+    }
+
+    clearGammaLUT(): void {
+        this.gammaLut = null;
+        this.postFx?.updateGammaLut(null);
     }
 
     private getSampler(): GPUSampler {

@@ -441,12 +441,13 @@ test("unscaled GM8 collision follows the guest's column-major byte masks", () =>
 
 test("clock reads republish the guest clock as real time passes, not on the ticker cell", async () => {
     let refreshes = 0;
+    const ticks: number[] = [];
     let next = 0x50000;
     const machine = {
         memory, guestLimit: guestSize, storeMap,
         abi: { cpu: { GPR: 32, RETIRED_INSNS: 128, SIZE: 512 } },
         // A browser worker steps this cell every 3-5 ms; a polling guest must not wait on it.
-        wallClock: { now: () => 7 },
+        wallClock: { now: () => 7, publish: (now: number) => ticks.push(now) },
         refreshWallTimers: () => { refreshes++; },
         nativeAlloc(size: number, align: number) {
             const address = Math.ceil(next / align) * align;
@@ -459,8 +460,16 @@ test("clock reads republish the guest clock as real time passes, not on the tick
     });
     const offset = 0x100 + 11;
     bytes[timed.pageAddress + offset] = 3;
+    const native = 0x80000;
+    const direct = timed.directInteger!;
+    set32(native + 32, 11);
+    set32(native + 40, 0xb077);
+    set32(native + 48, stack);
+    expect(direct.dispatch(direct.configAddress, native)).toBe(0);
+    expect(get32(native + 128)).toBe(0);
     set32(timed.pageAddress + 8, 1);
     cpu.reg32[4] = stack;
+    set32(stack + 4, 0x20000);
     // A polling guest costs at most one publish per republish interval, not one per read.
     const begin = performance.now();
     for (let i = 0; i < 1000; i++) timed.dispatch(11);
@@ -472,6 +481,8 @@ test("clock reads republish the guest clock as real time passes, not on the tick
     while (performance.now() < until) { /* real time passes, the ticker cell does not */ }
     timed.dispatch(11);
     expect(refreshes).toBe(before + 1);
+    expect(ticks).toHaveLength(refreshes);
+    expect(ticks.at(-1)!).toBeGreaterThan(ticks[0]);
 });
 
 test("critical-section release, try-enter and exchange-add stay in Wasm without waiters", () => {

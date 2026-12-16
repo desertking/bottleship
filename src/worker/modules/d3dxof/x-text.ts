@@ -4,7 +4,20 @@ import { packXMembers, type XDataObject } from './x-data';
 
 export type { XDataObject } from './x-data';
 
-type Token = { kind: 'word' | 'number' | 'string' | 'punct'; value: string };
+export function xGuidKey(id: Uint8Array): string {
+    return Array.from(id, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function guidBytes(text: string): Uint8Array {
+    const hex = text.replace(/-/g, '');
+    const raw = Uint8Array.from(hex.match(/../g)!, h => parseInt(h, 16));
+    const out = new Uint8Array(16);
+    out.set([raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6]], 0);
+    out.set(raw.subarray(8), 8);
+    return out;
+}
+
+type Token = { kind: 'word' | 'number' | 'string' | 'punct' | 'guid'; value: string; bytes?: Uint8Array };
 
 /** Text lexer and template-directed value parser for uncompressed .x data objects. */
 export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>): XDataObject[] {
@@ -19,11 +32,16 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         if (skip) { at += skip[0].length; continue; }
         const c = source[at];
         if ('{}[],;'.includes(c)) { tokens.push({kind:'punct',value:c}); at++; continue; }
+        if (c === '<') {
+            const guid = /^<([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})>/.exec(tail);
+            if (!guid) throw new XBinaryFormatError(`invalid GUID at ${at}`);
+            tokens.push({kind:'guid',value:guid[1]}); at += guid[0].length; continue;
+        }
         if (c === '"') {
             let end = at + 1;
             while (end < source.length && source[end] !== '"') end++;
             if (end === source.length) throw new XBinaryFormatError('unterminated string');
-            tokens.push({kind:'string',value:source.slice(at+1,end)}); at = end+1; continue;
+            tokens.push({kind:'string',value:source.slice(at+1,end),bytes:Uint8Array.from(bytes.subarray(at+1,end))}); at = end+1; continue;
         }
         const number = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(tail);
         if (number) { tokens.push({kind:'number',value:number[0]}); at += number[0].length; continue; }
@@ -47,7 +65,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         },
         string: () => {
             separators();
-            const t=tokens[pos++]; return t?.kind === 'string' ? t.value : fail();
+            const t=tokens[pos++]; return t?.kind === 'string' ? {value:t.value,bytes:t.bytes} : fail();
         },
     };
     const object = (depth: number): XDataObject => {
@@ -57,18 +75,25 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         if (!schema) return fail();
         const name = tokens[pos]?.kind === 'word' ? word() : null;
         take('{');
+        let id: Uint8Array | null = null;
+        if (tokens[pos]?.kind === 'guid') id = guidBytes(tokens[pos++].value);
         const packed = packXMembers(schema, templates, reader);
         separators();
         const children: XDataObject['children'] = [];
         while (tokens[pos]?.value !== '}') {
             if (pos >= tokens.length) fail();
             if (tokens[pos].value === '{') {
-                pos++; const reference=word(); take('}'); children.push({reference});
+                pos++;
+                const reference = tokens[pos]?.kind === 'word' ? word() : '';
+                const refId = tokens[pos]?.kind === 'guid' ? guidBytes(tokens[pos++].value) : undefined;
+                if (!reference && !refId) fail();
+                take('}');
+                children.push(refId ? {reference, id: refId} : {reference});
             } else children.push(object(depth+1));
             separators();
         }
         take('}');
-        return {type,name,...packed,children};
+        return {type,name,id,...packed,children};
     };
     while (pos < tokens.length) { separators(); if (pos < tokens.length) objects.push(object(0)); }
     return objects;

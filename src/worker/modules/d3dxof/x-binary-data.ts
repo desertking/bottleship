@@ -4,6 +4,16 @@ import { packXMembers, type XDataObject } from './x-data';
 
 const isPunct = (token: XBinaryToken | undefined, code: number) => token?.kind === 'punct' && token.code === code;
 
+let windows1252: Map<string, number> | null = null;
+function windows1252Bytes(value: string): Uint8Array {
+    if (!windows1252) {
+        windows1252 = new Map();
+        const decoded = new TextDecoder('windows-1252').decode(Uint8Array.from({ length: 256 }, (_, i) => i));
+        for (let i = 0; i < 256; i++) windows1252.set(decoded[i]!, i);
+    }
+    return Uint8Array.from(value, ch => windows1252!.get(ch) ?? 0x3f);
+}
+
 export function readXBinaryData(tokens: XBinaryToken[], templates: Map<string, XTemplate>): XDataObject[] {
     let pos = 0;
     let index = 0;
@@ -33,7 +43,7 @@ export function readXBinaryData(tokens: XBinaryToken[], templates: Map<string, X
             if (index !== 0) fail();
             separators();
             const t=tokens[pos++];
-            return t?.kind === 'string' || t?.kind === 'name' ? t.value : fail();
+            return t?.kind === 'string' ? {value:t.value,bytes:windows1252Bytes(t.value)} : t?.kind === 'name' ? t.value : fail();
         },
     };
     const template = () => {
@@ -49,7 +59,8 @@ export function readXBinaryData(tokens: XBinaryToken[], templates: Map<string, X
         const schema = templates.get(type.toLowerCase());
         if (!schema) return fail();
         const objectName = tokens[pos]?.kind === 'name' ? name() : null;
-        if (tokens[pos]?.kind === 'guid') pos++;
+        const idToken = tokens[pos];
+        const id = idToken?.kind === 'guid' ? (pos++, Uint8Array.from(idToken.value)) : null;
         take(10);
         index = 0;
         const packed = packXMembers(schema, templates, reader);
@@ -63,15 +74,17 @@ export function readXBinaryData(tokens: XBinaryToken[], templates: Map<string, X
             if (isPunct(t,11)) break;
             if (isPunct(t,10)) {
                 pos++;
-                const reference = name();
-                if (tokens[pos]?.kind === 'guid') pos++;
+                const reference = tokens[pos]?.kind === 'name' ? name() : '';
+                const refToken = tokens[pos];
+                const refId = refToken?.kind === 'guid' ? (pos++, Uint8Array.from(refToken.value)) : undefined;
+                if (!reference && !refId) fail();
                 take(11);
-                children.push({reference});
+                children.push(refId ? {reference, id: refId} : {reference});
             } else if (t.kind === 'name') children.push(object(depth+1));
             else fail();
         }
         take(11);
-        return {type,name:objectName,...packed,children};
+        return {type,name:objectName,id,...packed,children};
     };
     const objects: XDataObject[] = [];
     for (;;) {

@@ -1,5 +1,6 @@
 import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow } from "./translator";
+<<<<<<< HEAD
 import { notePeAotLookup, peAotKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { compileAbi11Pe, PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotSource, PeAotStatus } from "./pe-aot-progress";
@@ -8,6 +9,12 @@ import type { PhysxBinding } from "./physx";
 import type { OpcodeAabbBinding } from "./opcode-aabb";
 import { WwtDemandCompiler, type DemandCompileResult } from "./demand-compiler";
 import { WwtDemandReuse } from "./demand-reuse";
+=======
+import { notePeAotLookup, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
+import { PeAotCompiler } from "./pe-aot-compiler";
+import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
+>>>>>>> upstream/develop
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 import { WwtSharedEflags } from "./shared-eflags";
@@ -39,6 +46,7 @@ const LARGE_PE_COMPILE_BUDGET_MS = 360_000;
 const LARGE_PE_EXECUTABLE_BYTES = 1 << 20;
 type WasmFn = (...args: number[]) => number;
 
+<<<<<<< HEAD
 export interface PreparedDemand {
     address: number;
     bytes: Uint8Array;
@@ -46,6 +54,15 @@ export interface PreparedDemand {
 }
 
 interface LinkedPeModule {
+=======
+interface CodeSnapshot {
+    readonly address: number;
+    readonly bytes: Uint8Array;
+}
+
+interface LinkedModule {
+    readonly sourceSnapshots?: ReadonlyMap<number, readonly CodeSnapshot[]>;
+>>>>>>> upstream/develop
     sourcePages: Uint32Array;
     entries: Uint32Array;
     firstSlot: number;
@@ -94,11 +111,15 @@ export class BottleShipMachine implements WwtMachine {
     private translationGeneration = 0;
     private runningKernel = false;
     private restartAfterSmc: number | undefined;
+<<<<<<< HEAD
     private readonly demandBySource = new Map<number, Set<DemandTranslation>>();
+=======
+    private preciseFast = false;
+>>>>>>> upstream/develop
     private hotSmcPage = -1;
     private hotSmcHits = 0;
     onHotSmc?: WwtMachine["onHotSmc"];
-    private linkedPeBySource = new Map<number, Set<LinkedPeModule>>();
+    private linkedBySource = new Map<number, Set<LinkedModule>>();
     readonly zeroL2;
     readonly storeMap;
     readonly tickAddr;
@@ -159,6 +180,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly guestWords: Uint32Array;
     private readonly nativeEnd: number;
     private readonly allocatedL2 = new Map<number, number>();
+<<<<<<< HEAD
     private readonly lookupEpoch?: WebAssembly.Global<"i32">;
     private readonly unitIndirectTarget?: WebAssembly.Global<"i32">;
     private readonly jumpAliases = new Map<number, number>();
@@ -170,6 +192,11 @@ export class BottleShipMachine implements WwtMachine {
         (globalThis as { __wwtDemandSuperblocks?: boolean }).__wwtDemandSuperblocks === true;
     private readonly splitDemandBudget =
         (globalThis as { __wwtSplitDemandBudget?: boolean }).__wwtSplitDemandBudget === true;
+=======
+    private readonly entriesByPage = new Map<number, Set<number>>();
+    // Direct-JMP entries that take their target's slot, keyed by the target's page.
+    private readonly aliasesByTargetPage = new Map<number, Map<number, number>>();
+>>>>>>> upstream/develop
     private aliasDepth = 0;
     private readonly unitAdmission: Uint32Array | undefined;
     private readonly functionUnits: WebAssembly.Table | undefined;
@@ -396,6 +423,7 @@ export class BottleShipMachine implements WwtMachine {
         return this.words[this.l1At(address >>> 12) / 4 + (address & (PAGE - 1))];
     }
 
+<<<<<<< HEAD
     setPhysx(binding: PhysxBinding): void {
         if (this.physx) this.physx.stats.active = false;
         for (const page of new Set(binding.splits.map(pc => pc >>> 12))) {
@@ -442,6 +470,14 @@ export class BottleShipMachine implements WwtMachine {
         const binding = this.physx;
         const decide = binding?.stats.active ? binding.entries.get(pc) : undefined;
         if (decide) this.wrapEntry(slot, decide);
+=======
+    private activatePreciseFast(): boolean {
+        if (this.preciseFast || !this.wallClock || this.abi.fault.SMC_RESUME === undefined) return false;
+        this.preciseFast = true;
+        console.info("[WWT SMC] Enabled precise code-write tracking");
+        this.invalidateTranslationPages(0, Math.ceil(this.guestLimit / PAGE));
+        return true;
+>>>>>>> upstream/develop
     }
 
     private flushSmc(cpu: number): boolean {
@@ -452,18 +488,48 @@ export class BottleShipMachine implements WwtMachine {
         if (!end) return false;
         const first = this.words[(cpu + SMC_FIRST_PAGE) >>> 2];
         this.words[endWord] = 0;
-        this.invalidateTranslationPages(first, end);
-        return true;
+        if (!this.wallClock) {
+            this.invalidateTranslationPages(first, end);
+            return true;
+        }
+        let invalidated = false;
+        for (let page = first; page < end; page++) {
+            if (this.sourcePageChanged(page)) {
+                invalidated = this.invalidateTranslationPages(page, page + 1) || invalidated;
+            }
+        }
+        return invalidated;
+    }
+
+    private sourcePageChanged(page: number): boolean {
+        const modules = this.linkedBySource.get(page);
+        if (!modules) return true;
+        for (const module of modules) {
+            const snapshots = module.sourceSnapshots?.get(page);
+            if (!snapshots) return true;
+            for (const { address, bytes } of snapshots) {
+                for (let i = 0; i < bytes.length; i++) {
+                    if (this.bytes[address + i] !== bytes[i]) return true;
+                }
+            }
+        }
+        return false;
     }
 
     private resumePreempt(cpu: number, eip: number): number {
         const generation = this.translationGeneration;
         const wroteCode = this.flushSmc(cpu);
+<<<<<<< HEAD
         if (this.onPreempt?.(cpu, eip) ?? true) {
             this.preemptedEntry = eip;
             return 1;
         }
         if (!wroteCode && (!this.runningKernel || generation === this.translationGeneration)) return 0;
+=======
+        const precise = this.preciseFast;
+        if (this.onPreempt?.(cpu, eip) ?? true) return 1;
+        if (!wroteCode && this.preciseFast === precise) return 0;
+>>>>>>> upstream/develop
         this.restartAfterSmc = eip;
         return 1;
     }
@@ -488,23 +554,31 @@ export class BottleShipMachine implements WwtMachine {
         const generation = this.translationGeneration;
         const wroteCode = this.flushSmc(cpu);
         if (fault === this.abi.fault.SMC_RESUME) {
+            if (this.wallClock && !wroteCode) return 0;
             this.restartAfterSmc = eip >>> 0;
             return this.yieldAddress;
         }
+<<<<<<< HEAD
         this.translationStats.guestFaults++;
+=======
+        const precise = this.preciseFast;
+>>>>>>> upstream/develop
         const next = this.onFault?.(cpu, fault, eip >>> 0, info >>> 0);
         if (next === undefined) throw new Error(`Unhandled WWT exception 0x${(code >>> 0).toString(16)} at 0x${(eip >>> 0).toString(16)}`);
-        if (wroteCode && next !== this.yieldAddress && next !== this.stopAddress) {
+        // A caller resumed by an inline return would go on in code compiled for the old
+        // mode, without the code-write checks the new one needs.
+        if ((wroteCode || this.preciseFast !== precise) && next !== this.yieldAddress && next !== this.stopAddress) {
             this.restartAfterSmc = next;
             return this.yieldAddress;
         }
         return next;
     }
 
-    private unlinkPeModule(module: LinkedPeModule): void {
+    private unlinkModule(module: LinkedModule): void {
         for (const page of module.sourcePages) {
-            const dependencies = this.linkedPeBySource.get(page)!;
+            const dependencies = this.linkedBySource.get(page)!;
             dependencies.delete(module);
+<<<<<<< HEAD
             if (!dependencies.size) {
                 this.linkedPeBySource.delete(page);
                 if (this.abi.fault.SMC_CHECK !== undefined) this.clearUnusedCodePage(page);
@@ -521,6 +595,33 @@ export class BottleShipMachine implements WwtMachine {
         if (this.compiler.codePageBits) {
             const previous = (page - 1) & (PAGE_COUNT - 1);
             this.bytes[this.storeMap + previous] &= ~STORE_MAP_CODE_NEXT;
+=======
+            if (!dependencies.size) this.linkedBySource.delete(page);
+        }
+        for (const page of module.entryPages) {
+            this.dropAliasesTargeting(page);
+            const l2 = this.l1At(page);
+            const entries = this.entriesByPage.get(page);
+            if (l2 === this.zeroL2 || !entries) continue;
+            for (const pc of entries) {
+                const index = l2 / 4 + (pc & (PAGE - 1));
+                const slot = this.words[index];
+                if (slot < module.firstSlot || slot >= module.firstSlot + module.slotCount) continue;
+                this.words[index] = 0;
+                entries.delete(pc);
+                this.traps?.remove(pc);
+            }
+            if (!entries.size) {
+                this.setL1(page, this.zeroL2);
+                this.entriesByPage.delete(page);
+            }
+        }
+        if (this.wallClock) for (const page of module.sourcePages) {
+            if (!this.linkedBySource.has(page) && this.l1At(page) === this.zeroL2) {
+                this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
+                this.writableCodePages.delete(page);
+            }
+>>>>>>> upstream/develop
         }
         this.writableCodePages.delete(page);
     }
@@ -611,14 +712,20 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     invalidateTranslationPages(first: number, end: number): boolean {
+<<<<<<< HEAD
         this.clearFunctionAdmissions(first, end);
         this.invalidatePhysx(first, end);
         this.invalidateOpcodeAabb(first, end);
         let invalidated = this.jumpAliases.size > 0 && this.removeJumpAliases(pc => (pc >>> 12) >= first && (pc >>> 12) < end);
         for (let page = first; page < end && this.linkedPeBySource.size; page++) {
             const dependencies = this.linkedPeBySource.get(page);
+=======
+        let invalidated = false;
+        for (let page = first; page < end && this.linkedBySource.size; page++) {
+            const dependencies = this.linkedBySource.get(page);
+>>>>>>> upstream/develop
             if (dependencies) for (const module of dependencies) {
-                this.unlinkPeModule(module);
+                this.unlinkModule(module);
                 invalidated = true;
             }
         }
@@ -639,7 +746,9 @@ export class BottleShipMachine implements WwtMachine {
         // A region can inline or directly link any entry in its source window.
         // A separate translation rooted anywhere in that window can publish entries.
         const fullReset = first === 0 && end >= Math.ceil(this.guestLimit / PAGE);
-        const reach = this.abi.fault.SMC_RESUME === undefined && !this.wallClock ? 0 : this.regionWindow / PAGE;
+        const preciseFast = this.wallClock && this.abi.fault.SMC_RESUME !== undefined;
+        const reach = preciseFast || (this.abi.fault.SMC_RESUME === undefined && !this.wallClock)
+            ? 0 : this.regionWindow / PAGE;
         first = Math.max(0, first - Math.max(1, reach));
         end = Math.min(PAGE_COUNT, end + reach);
         if (this.jumpAliases.size) invalidated = this.removeJumpAliases(() => true) || invalidated;
@@ -651,7 +760,7 @@ export class BottleShipMachine implements WwtMachine {
             const entries = this.entriesByPage.get(page);
             if (entries && this.traps) for (const pc of entries) this.traps.remove(pc);
             this.entriesByPage.delete(page);
-            if (this.wallClock) {
+            if (this.wallClock && !this.linkedBySource.has(page)) {
                 this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
                 this.writableCodePages.delete(page);
             }
@@ -666,9 +775,9 @@ export class BottleShipMachine implements WwtMachine {
         if (this.wallClock) throw new Error("This device needs MMIO. Select protected WWT mode.");
         if (this.guestMmio) return false;
         this.guestMmio = true;
-        while (this.linkedPeBySource.size) {
-            const modules = this.linkedPeBySource.values().next().value!;
-            this.unlinkPeModule(modules.values().next().value!);
+        while (this.linkedBySource.size) {
+            const modules = this.linkedBySource.values().next().value!;
+            this.unlinkModule(modules.values().next().value!);
         }
         // Generated modules enter through L1. Clearing every root removes
         // future entries into the old code. WwtCpu also unwinds active
@@ -746,6 +855,32 @@ export class BottleShipMachine implements WwtMachine {
         this.table.set(slot, wrapped.exports.enter as WasmFn);
     }
 
+<<<<<<< HEAD
+=======
+    private dropAliasesTargeting(page: number): boolean {
+        const pages = [page];
+        let invalidated = false;
+        while (pages.length) {
+            const target = pages.pop()!;
+            const aliases = this.aliasesByTargetPage.get(target);
+            if (!aliases) continue;
+            this.aliasesByTargetPage.delete(target);
+            for (const [pc, slot] of aliases) {
+                const source = pc >>> 12;
+                const l2 = this.l1At(source);
+                const index = l2 / 4 + (pc & (PAGE - 1));
+                if (l2 === this.zeroL2 || this.words[index] !== slot) continue;
+                this.words[index] = 0;
+                this.entriesByPage.get(source)?.delete(pc);
+                // A direct jump can reuse an entry which is itself an alias.
+                if (source !== target) pages.push(source);
+                invalidated = true;
+            }
+        }
+        return invalidated;
+    }
+
+>>>>>>> upstream/develop
     /**
      * A miss on a direct JMP reuses its target's translation. Translated, the JMP is an
      * exit from its own region whenever the target lies outside it, and an exit returns the
@@ -753,7 +888,13 @@ export class BottleShipMachine implements WwtMachine {
      * bodies redirected to inline stubs are exactly that shape, on the hottest calls.
      */
     private aliasJump(cpu: number, address: number): number {
+<<<<<<< HEAD
         if (!this.wallClock || this.aliasDepth !== 0 || (address & (PAGE - 1)) > PAGE - 5) return 0;
+=======
+        if (!this.wallClock || this.aliasDepth >= 4 || (address & (PAGE - 1)) > PAGE - 5) return 0;
+        // Writable jumps need their own decoded source range.
+        if (this.abi.fault.SMC_RESUME !== undefined && this.isWritableCodePage(address >>> 12)) return 0;
+>>>>>>> upstream/develop
         const b = this.bytes;
         let target: number;
         if (b[address] === 0xe9) {
@@ -772,9 +913,15 @@ export class BottleShipMachine implements WwtMachine {
         }
         if (slot <= 1 || this.jumpAliases.has(target)) return 0;
         this.installEntry(address, slot);
+<<<<<<< HEAD
         this.jumpAliases.set(address, slot);
         this.jumpAliasPages.set(address >>> 12, (this.jumpAliasPages.get(address >>> 12) ?? 0) + 1);
         this.markCodePage(address >>> 12);
+=======
+        let aliases = this.aliasesByTargetPage.get(target >>> 12);
+        if (!aliases) this.aliasesByTargetPage.set(target >>> 12, aliases = new Map());
+        aliases.set(address, slot);
+>>>>>>> upstream/develop
         this.translationStats.jumpAliases++;
         return slot;
     }
@@ -1124,6 +1271,7 @@ export class BottleShipMachine implements WwtMachine {
         if (!(globalThis as { __wwtNoJumpAlias?: boolean }).__wwtNoJumpAlias) {
             const alias = this.aliasJump(cpu, address);
             if (alias) return alias;
+            if (this.restartAfterSmc !== undefined) return 1;
         }
         let codeEnd = this.codeEnd?.(address) ?? this.guestLimit;
         if (this.physx?.stats.active) {
@@ -1293,7 +1441,13 @@ export class BottleShipMachine implements WwtMachine {
                 }
             }
             try {
+<<<<<<< HEAD
                 ({ wasm, built, module: compiled } = this.compileDemand(input, address, inputEntries, this.regionOpt));
+=======
+                wasm = this.compiler.translate(this.bytes.subarray(address, end), address, known,
+                    this.guestLimit, this.guestMmio, this.regionOpt, this.preciseFast);
+                break;
+>>>>>>> upstream/develop
             } catch (error) {
                 if (foreground) {
                     foreground = false;
@@ -1328,8 +1482,23 @@ export class BottleShipMachine implements WwtMachine {
             }
             break;
         }
+<<<<<<< HEAD
         // ABI 11 publishes CODE when an entry first installs an L2 for its page.
         // A demand window contains potential input, including unused writable pages.
+=======
+        const built = performance.now();
+        const module = new WebAssembly.Module(wasm);
+        const preciseCapable = this.wallClock && this.abi.fault.SMC_RESUME !== undefined;
+        const ranges = preciseCapable ? this.demandCodeRanges(module, address.toString(16)) : undefined;
+        if (ranges && !this.preciseFast && this.hasWritableSource(ranges) && this.activatePreciseFast()) {
+            // The miss may be inside older translated callers. Unwind first so no
+            // unchecked continuation can execute after the new code becomes reachable.
+            this.restartAfterSmc = address;
+            this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.yieldAddress;
+            return 1;
+        }
+        this.installCompiledModule(module, address.toString(16), undefined, undefined, this.wallClock !== undefined, ranges);
+>>>>>>> upstream/develop
         if (!this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
                 this.markCodePage(page);
@@ -1346,15 +1515,49 @@ export class BottleShipMachine implements WwtMachine {
         return slot;
     }
 
+    private demandCodeRanges(module: WebAssembly.Module, name: string): Uint32Array {
+        const [dependencies] = WebAssembly.Module.customSections(module, "wwt.smc_ranges");
+        if (!dependencies || dependencies.byteLength % 8) {
+            throw new Error(`Invalid demand-code dependencies in ${name}`);
+        }
+        const ranges = new Uint32Array(dependencies);
+        for (let i = 0; i < ranges.length; i += 2) {
+            if (ranges[i] >= ranges[i + 1] || ranges[i + 1] > this.guestLimit) {
+                throw new Error(`Invalid demand-code range in ${name}`);
+            }
+        }
+        return ranges;
+    }
+
+    private hasWritableSource(ranges: Uint32Array): boolean {
+        let last = -1;
+        for (let i = 0; i < ranges.length; i += 2) {
+            const end = (ranges[i + 1] - 1) >>> 12;
+            for (let page = Math.max(last + 1, ranges[i] >>> 12); page <= end; page++) {
+                if (this.isWritableCodePage(page)) return true;
+            }
+            last = end;
+        }
+        return false;
+    }
+
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
+<<<<<<< HEAD
         onStatus?: (status: PeAotStatus) => void, cacheOnly = false, refreshOnly = false): Promise<boolean> {
         const guestMmio = this.guestMmio;
         if (this.guestOffset || (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage)))) {
+=======
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true): Promise<void> {
+        const guestMmio = this.guestMmio;
+        const preciseSmc = this.preciseFast;
+        if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
+>>>>>>> upstream/develop
             onStatus?.({ phase: "fallback", reason: "ineligible" });
             return false;
         }
         const policy = this.wallClock ? "upstream-linked-v1" : fullImage ? "linked-smc-v2" : "page-local-v2";
+<<<<<<< HEAD
         const flags = this.compiler.flags(this.guestLimit, guestMmio);
         const modeKeyFor = (modeFlags: number) => `${this.compiler.cacheId}/${this.guestLimit}/${modeFlags}/${policy}-opt1`;
         const modeKey = modeKeyFor(flags);
@@ -1424,15 +1627,66 @@ export class BottleShipMachine implements WwtMachine {
             });
         }
         if (refreshOnly) return false;
+=======
+        const modeKey = `${this.compiler.cacheId}/${this.guestLimit}/${this.compiler.flags(this.guestLimit, guestMmio, preciseSmc)}/${policy}-opt1`;
+        const started = performance.now();
+        let translateMs = 0;
+        let translated = false;
+        const key = await peAotCacheKey(file, modeKey);
+        const cached = allowCompile ? await readPeAot(key) : null;
+        const background = allowCompile && !!this.wallClock && typeof Worker !== "undefined";
+        const plan = planPeAot(cached?.seeds ?? null, profile, background);
+        let layerModule: WebAssembly.Module | undefined;
+        const baked = plan !== "use" ? await bundle?.read(key).catch(() => undefined) : undefined;
+        if (baked && planPeAot(baked.seeds, profile, false) === "use") {
+            layerModule = await WebAssembly.compile(baked.bytes).catch(() => undefined);
+        }
+        if (!allowCompile && !layerModule) {
+            onStatus?.({ phase: "fallback", reason: "ineligible" });
+            return;
+        }
+        notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
+        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, preciseSmc };
+        const store = async (wasm: Uint8Array<ArrayBuffer>) => {
+            await writePeAot(key, wasm, profile);
+            await bundle?.record(key);
+        };
+>>>>>>> upstream/develop
         let bytes: Uint8Array<ArrayBuffer>;
-        if (plan !== "rebuild") {
+        if (layerModule) {
+            bytes = baked!.bytes;
+        } else if (plan !== "rebuild") {
             bytes = cached!.bytes;
+<<<<<<< HEAD
             const cachedKey = portableModule ? warmKey : key;
             if (cachedKey) recorder?.pe(cachedKey, cached!.seeds, bytes);
         } else {
             if (background) {
                 onStatus?.({ phase: "fallback", reason: "cold-cache" });
                 return false;
+=======
+            void bundle?.record(key);
+            if (plan === "use-and-refresh") {
+                const refresh = this.peCompiler.refresh(request, key, store);
+                if (refresh) this.peAotWrites.push(refresh);
+            }
+        } else {
+            const start = performance.now();
+            if (this.wallClock && typeof Worker !== "undefined") {
+                onStatus?.({ phase: "starting" });
+                bytes = await this.peCompiler.compile(request, ({ startedAt, work }) => onStatus?.({ phase: "compiling", startedAt, work }), {
+                    key,
+                    publish: wasm => {
+                        const write = store(wasm);
+                        this.peAotWrites.push(write);
+                        return write;
+                    },
+                    trackBackground: task => this.peAotWrites.push(task),
+                });
+            } else {
+                onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
+                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage, preciseSmc);
+>>>>>>> upstream/develop
             }
             const start = performance.now();
             onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
@@ -1445,8 +1699,13 @@ export class BottleShipMachine implements WwtMachine {
         const source: PeAotSource = portableModule ? "server" : translated ? "compiler" : "cache";
         onStatus?.({ phase: "finalizing", source });
         const compiling = performance.now();
+<<<<<<< HEAD
         const compiled = portableModule ?? await WebAssembly.compile(bytes);
         if (this.guestMmio !== guestMmio || !verifyCurrent()) {
+=======
+        const compiled = layerModule ?? await WebAssembly.compile(bytes);
+        if (this.guestMmio !== guestMmio || this.preciseFast !== preciseSmc || !verifyCurrent()) {
+>>>>>>> upstream/develop
             onStatus?.({ phase: "fallback", reason: "image-changed" });
             return false;
         }
@@ -1460,7 +1719,7 @@ export class BottleShipMachine implements WwtMachine {
         const report = { name, policy, seeds: (translated ? profile : cached!.seeds).length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,
             installMs: performance.now() - installing,
-            wasmBytes: bytes.length, entries: module.entries };
+            wasmBytes: bytes.length, entries: module.entries, ...(layerModule ? { baked: true } : {}) };
         console.info("[WWT AOT] " + JSON.stringify(report));
         onStatus?.({ phase: "ready", source });
         return true;
@@ -1573,12 +1832,16 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
+<<<<<<< HEAD
         fullImage?: WwtPeImageBounds, keepExisting = false, requiredEntry?: number, functionRegion = false,
         replaceEntry?: number): WwtModule & { entries: number } {
         if (this.guestOffset && !WebAssembly.Module.imports(module).some(entry =>
             entry.module === "env" && entry.name === "guest_offset" && entry.kind === "global")) {
             throw new Error(`WWT module ${name} does not support relocated guest RAM`);
         }
+=======
+        fullImage?: WwtPeImageBounds, keepExisting = false, ranges?: Uint32Array): WwtModule & { entries: number } {
+>>>>>>> upstream/develop
         const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
         if (!section) throw new Error(`Missing i386 function map in ${name}`);
         const map = new Uint32Array(section);
@@ -1590,6 +1853,7 @@ export class BottleShipMachine implements WwtMachine {
             throw new Error(`AOT address outside executable sections in ${name}`);
         }
         let sourcePages: Uint32Array | undefined;
+        let sourceSnapshots: Map<number, CodeSnapshot[]> | undefined;
         if (fullImage) {
             let [dependencies] = WebAssembly.Module.customSections(module, "wwt.smc_pages");
             if (this.wallClock && fullImage.executableRanges) {
@@ -1624,6 +1888,25 @@ export class BottleShipMachine implements WwtMachine {
                 throw new Error(`Cannot link writable executable pages in ${name}`);
             }
             sourcePages = pages;
+        } else if (ranges) {
+            // A demand input window may contain data. Track only what the compiler decoded.
+            if (this.preciseFast) sourceSnapshots = new Map();
+            const pages = new Set<number>();
+            for (let i = 0; i < ranges.length; i += 2) {
+                const start = ranges[i], finish = ranges[i + 1];
+                for (let address = start; address < finish;) {
+                    const page = address >>> 12;
+                    const end = Math.min(finish, (page + 1) * PAGE);
+                    pages.add(page);
+                    if (sourceSnapshots && this.isWritableCodePage(page)) {
+                        let snapshots = sourceSnapshots.get(page);
+                        if (!snapshots) sourceSnapshots.set(page, snapshots = []);
+                        snapshots.push({ address, bytes: this.bytes.slice(address, end) });
+                    }
+                    address = end;
+                }
+            }
+            sourcePages = Uint32Array.from(pages);
         }
         const demandSource = !fullImage && this.abi.fault.SMC_CHECK !== undefined
             ? this.readDemandSource(module, map.subarray(1), name) : undefined;
@@ -1667,12 +1950,21 @@ export class BottleShipMachine implements WwtMachine {
             }
         }
         if (sourcePages?.length && map[0]) {
+<<<<<<< HEAD
             const linked: LinkedPeModule = { sourcePages, firstSlot: base, entries: map.subarray(1) };
+=======
+            const linked: LinkedModule = { sourcePages, sourceSnapshots, firstSlot: base, slotCount: map[0],
+                entryPages: new Set(map.subarray(1).map(pc => pc >>> 12)) };
+>>>>>>> upstream/develop
             for (const page of sourcePages) {
-                let dependencies = this.linkedPeBySource.get(page);
-                if (!dependencies) this.linkedPeBySource.set(page, dependencies = new Set());
+                let dependencies = this.linkedBySource.get(page);
+                if (!dependencies) this.linkedBySource.set(page, dependencies = new Set());
                 dependencies.add(linked);
+<<<<<<< HEAD
                 if (!this.wallClock || this.abi.fault.SMC_CHECK !== undefined) this.markCodePage(page);
+=======
+                if (!this.wallClock || keepExisting) this.markCodePage(page);
+>>>>>>> upstream/develop
             }
         }
         return {instance, entries: map[0]};
@@ -1757,10 +2049,15 @@ export class BottleShipMachine implements WwtMachine {
         if (!this.wallClock) return false;
         let invalidated = false;
         for (let page = first; page < end; page++) {
-            if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedPeBySource.has(page)) continue;
+            if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedBySource.has(page)) continue;
             const writable = this.isWritableCodePage(page);
+<<<<<<< HEAD
             if (writable && (this.linkedPeBySource.has(page) ||
                 [...(this.demandBySource.get(page) ?? [])].some(translation => translation.functionRegion))) {
+=======
+            if (writable && this.activatePreciseFast()) return true;
+            if (writable && (this.preciseFast || this.linkedBySource.has(page))) {
+>>>>>>> upstream/develop
                 invalidated = this.invalidateTranslationPages(page, page + 1) || invalidated;
             }
             if (writable && (this.bytes[this.storeMap + page] & STORE_MAP_CODE)) this.writableCodePages.add(page);

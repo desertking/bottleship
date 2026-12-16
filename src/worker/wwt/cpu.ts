@@ -11,6 +11,7 @@ import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe } from "./pe-aot";
 import { PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { WwtHotBlocks } from "./hot-blocks";
@@ -184,11 +185,16 @@ export class WwtCpu {
     is_jumping = false;
     private readonly data: DataView;
     private readonly hostState: DataView;
+<<<<<<< HEAD
     private fpuLazyCpu = 0;
     private readonly eagerFpuSync = (globalThis as { __wwtEagerFpuSync?: boolean }).__wwtEagerFpuSync === true;
     private guestStateCpu = -1;
     private guestStateView?: DataView;
     private readonly guestData: DataView;
+=======
+    private guestStateCpu = -1;
+    private guestStateView?: DataView;
+>>>>>>> upstream/develop
     private readonly words: Int32Array;
     private readonly bytes: Uint8Array;
     private readonly cycleBudget: Uint32Array;
@@ -231,12 +237,19 @@ export class WwtCpu {
         this.bytes = new Uint8Array(buffer);
         this.words = new Int32Array(buffer);
         this.data = new DataView(buffer);
+<<<<<<< HEAD
         this.hostState = new DataView(buffer, cpuStateBase, REGISTER_BYTES);
         const guestOffset = machine.guestOffset ?? 0;
         this.mem8 = new Uint8Array(buffer, guestOffset, memorySize);
         this.mem16 = new Uint16Array(buffer, guestOffset, memorySize >>> 1);
         this.mem32s = new Int32Array(buffer, guestOffset, memorySize >>> 2);
         this.guestData = guestOffset ? new DataView(buffer, guestOffset, memorySize) : this.data;
+=======
+        this.hostState = new DataView(buffer, cpuStateBase, PAGE);
+        this.mem8 = new Uint8Array(buffer, 0, memorySize);
+        this.mem16 = new Uint16Array(buffer, 0, memorySize >>> 1);
+        this.mem32s = new Int32Array(buffer, 0, memorySize >>> 2);
+>>>>>>> upstream/develop
         this.pageLimit = memorySize / PAGE;
         const views = cpuViewsForBuffer(buffer, cpuStateBase);
         this.reg32 = views.reg32;
@@ -329,6 +342,7 @@ export class WwtCpu {
     }
 
     private peAotGeneration = 0;
+<<<<<<< HEAD
     private deferredPeImages?: Array<{ name: string; base: number; size: number; file: Uint8Array; fromLoader: boolean }>;
     private peImageQueue = Promise.resolve();
     private peAotCanStart = false;
@@ -342,6 +356,9 @@ export class WwtCpu {
     private inbandTimers = true;
     timerFiredByKind?: () => readonly number[];
     onTimerDeadline?: () => number;
+=======
+    bundlePeAot?: BundlePeAot;
+>>>>>>> upstream/develop
     private wallDeadline = 0;
     private timerSliceMs = 0;
     private relocatedClock?: { baseMs: number; baseTsc: bigint };
@@ -400,11 +417,15 @@ export class WwtCpu {
 
     reset(): void {
         this.peAotGeneration++;
+<<<<<<< HEAD
         this.startBackgroundPeAot();
         this.peAotCanStart = false;
         this.peImageQueue = Promise.resolve();
         this.deferredPeImages = undefined;
         this.machine.hotBlocks?.clearImages();
+=======
+        this.bundlePeAot = undefined;
+>>>>>>> upstream/develop
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
         this.bytes.fill(0, this.cpuStateBase, this.cpuStateBase + PAGE);
@@ -806,6 +827,7 @@ export class WwtCpu {
         if (ranges.length === 0) return false;
         const reportFailure = (error: unknown) => console.warn(`[WWT AOT] ${name}: ${String(error)}`);
         const generation = this.peAotGeneration;
+        const bundle = this.bundlePeAot;
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         if (opcodeAabbMachine) {
             try {
@@ -835,8 +857,13 @@ export class WwtCpu {
                 this.profileRecorder ??= new PeProfileRecorder();
                 this.profileRecorder.watch(digest, base, ranges);
             }
+<<<<<<< HEAD
             if (learnOnly) return false;
             const publish = cacheOnly || background ? undefined : this.beginPeAot?.(name);
+=======
+            if (learnOnly && (selector === "learn" || !bundle?.hasLayer)) return;
+            const publish = this.beginPeAot?.(name);
+>>>>>>> upstream/develop
             if (publish) {
                 onStatus = status => {
                     if (this.peAotGeneration === generation) publish(status);
@@ -850,7 +877,11 @@ export class WwtCpu {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
+<<<<<<< HEAD
             }, profile, imageBounds, onStatus, cacheOnly, refreshOnly);
+=======
+            }, profile, imageBounds, onStatus, bundle, !learnOnly);
+>>>>>>> upstream/develop
         } catch (error) {
             reportFailure(error);
             onStatus?.(error instanceof PeAotCompileTimeoutError
@@ -895,6 +926,12 @@ export class WwtCpu {
     private cpuWord(cpu: number, offset: number): number { return this.words[(cpu + offset) >>> 2]; }
     private setCpuWord(cpu: number, offset: number, value: number): void { this.words[(cpu + offset) >>> 2] = value; }
 
+<<<<<<< HEAD
+=======
+    // A CPU state above 2 GiB makes absolute typed-array and DataView offsets
+    // non-int32, and V8 then deoptimizes the per-exit sync code for good. Views
+    // based at the state blocks keep every offset small.
+>>>>>>> upstream/develop
     private guestState(cpu: number): DataView {
         if (cpu !== this.guestStateCpu || !this.guestStateView) {
             this.guestStateView = new DataView(this.data.buffer, cpu, this.machine.abi.cpu.SIZE);
@@ -906,7 +943,11 @@ export class WwtCpu {
     private readFpuSlot(index: number): number {
         const at = FPU_ST_OFFSET + index * F80_SIZE;
         const exponent = this.hostState.getUint16(at + 8, true);
+<<<<<<< HEAD
         return exponent === RELAXED_TAG && this.hostState.getUint16(at + 10, true) === 0
+=======
+        return exponent === RELAXED_TAG
+>>>>>>> upstream/develop
             ? this.hostState.getFloat64(at, true)
             : decodeF80(this.hostState.getUint32(at, true), this.hostState.getUint32(at + 4, true), exponent);
     }
@@ -914,7 +955,10 @@ export class WwtCpu {
     private applyHostState(cpu: number): void {
         const A = this.machine.abi.cpu;
         const g = this.guestState(cpu);
+<<<<<<< HEAD
         const h = this.hostState;
+=======
+>>>>>>> upstream/develop
         this.words.set(this.reg32, (cpu + A.GPR) >>> 2);
         this.setCpuWord(cpu, A.EIP, this.instruction_pointer[0]);
         this.setCpuWord(cpu, A.FS_BASE, this.segment_offsets[4]);
@@ -946,6 +990,7 @@ export class WwtCpu {
         g.setUint16(A.FPU_CW, this.fpu_control_word[0], true);
         g.setUint16(A.FPU_SW, this.fpu_status_word[0] & ~0x3800, true);
         g.setUint8(A.FPU_TAG, ~this.fpu_stack_empty[0]);
+<<<<<<< HEAD
         let i64Valid = this.exactX87Integers[64];
         const extHi = A.FPU_EXT_HI;
         const extLo = A.FPU_EXT_LO;
@@ -984,6 +1029,17 @@ export class WwtCpu {
             this.bytes.copyWithin(cpu + A.FPU_I64, source, source + 64);
             g.setUint8(A.FPU_I64_VALID, i64Valid);
         }
+=======
+        let i64Valid = A.FPU_I64_VALID !== undefined ? g.getUint8(A.FPU_I64_VALID) : 0;
+        for (let i = 0; i < 8; i++) {
+            const at = A.FPU_ST + i * 8;
+            const value = this.readFpuSlot(i);
+            if ((i64Valid & (1 << i)) !== 0 &&
+                !Object.is(g.getFloat64(at, true), value)) i64Valid &= ~(1 << i);
+            g.setFloat64(at, value, true);
+        }
+        if (A.FPU_I64_VALID !== undefined) g.setUint8(A.FPU_I64_VALID, i64Valid & g.getUint8(A.FPU_TAG));
+>>>>>>> upstream/develop
         this.setCpuWord(cpu, A.MXCSR, this.mxcsr[0]);
         this.bytes.copyWithin(cpu + A.XMM, this.reg_xmm.byteOffset, this.reg_xmm.byteOffset + 128);
         this.bytes.set(this.independentMmxRegisters, cpu + A.MMX);
@@ -1002,6 +1058,7 @@ export class WwtCpu {
         this.segment_offsets[4] = this.cpuWord(cpu, A.FS_BASE);
         this.segment_offsets[5] = this.cpuWord(cpu, A.GS_BASE);
         for (let segment = 0; segment < 6; segment++) this.sreg[segment] = g.getUint16(A.SEG_SEL + 2 * segment, true);
+<<<<<<< HEAD
         if (lazyFpu) {
             if (this.fpuLazyCpu !== cpu) this.materializeFpu();
             this.fpuLazyCpu = cpu;
@@ -1021,10 +1078,16 @@ export class WwtCpu {
     private publishGuestFpu(cpu: number, A: BottleShipMachine["abi"]["cpu"], g: DataView, h: DataView): void {
         this.fpu_stack_ptr[0] = this.cpuWord(cpu, A.FPU_TOP) & 7;
         this.fpu_control_word[0] = g.getUint16(A.FPU_CW, true);
+=======
+        this.fpu_stack_ptr[0] = this.cpuWord(cpu, A.FPU_TOP) & 7;
+        this.fpu_control_word[0] = g.getUint16(A.FPU_CW, true);
+        this.precisionControlExits[(this.fpu_control_word[0] >> 8) & 3]++;
+>>>>>>> upstream/develop
         this.fpu_status_word[0] = g.getUint16(A.FPU_SW, true);
         this.fpu_stack_empty[0] = ~g.getUint8(A.FPU_TAG);
         for (let i = 0; i < 8; i++) {
             const at = FPU_ST_OFFSET + i * F80_SIZE;
+<<<<<<< HEAD
             const hi = A.FPU_EXT_HI === undefined ? 0 : this.cpuWord(cpu, A.FPU_EXT_HI + i * 4);
             if (hi && A.FPU_EXT_LO !== undefined) {
                 const source = A.FPU_EXT_LO + i * 8;
@@ -1043,6 +1106,10 @@ export class WwtCpu {
             this.exactX87Integers[64] = valid;
             const source = cpu + A.FPU_I64;
             if (valid) this.bytes.copyWithin(this.exactX87Integers.byteOffset, source, source + 64);
+=======
+            h.setFloat64(at, g.getFloat64(A.FPU_ST + i * 8, true), true);
+            h.setUint16(at + 8, RELAXED_TAG, true);
+>>>>>>> upstream/develop
         }
         this.mxcsr[0] = this.cpuWord(cpu, A.MXCSR);
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);

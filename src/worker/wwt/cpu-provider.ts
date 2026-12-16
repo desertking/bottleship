@@ -1,10 +1,12 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import type { WarmPackageStats } from "./warm-package";
 
+<<<<<<< HEAD
 export const WWT_ABI11_SHA256 = "7568ae2cf49bc9f88829b445da57c3399821f0479413c9bc172e91c7217e6cd3";
 const WWT_COMPACT_ABI11_SHA256 = "e4023cf766bedfbcb7bda588f32096559067e0d36882a2dbf34d829fa588c2ac";
 const WWT_INDIRECT_CACHE_ABI11_SHA256 = "af5a3cef6e50d4b23878cb7994d67ec4b84c1ce3f46231f31170424083e52b55";
@@ -13,6 +15,9 @@ export const WWT_FUNCTION_REGIONS_ABI11_SHA256 = "64aadb790ddaec4bead9bc9bd0f355
 const WWT_CODE_PAGE_BITS_ABI11_SHA256 = "77cf32333f3e8cd50c981e2be4bd159c8a8ad1348f8256be50945671bb0d7b48";
 
 const WWT_R_PACKAGE_SHA256 = "4b9e181e8ade44af83d82858c21cc4975471b7dba61864b757f428b3ae96a938";
+=======
+export const WWT_ABI11_SHA256 = "043ffc56f5426370ee55d3187ff1b1ca3aeb85288f284a5609f794c741435fc8";
+>>>>>>> upstream/develop
 
 export interface WwtAbi {
     version: number;
@@ -84,7 +89,11 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
+<<<<<<< HEAD
         onStatus?: (status: PeAotStatus) => void, cacheOnly?: boolean, refreshOnly?: boolean): Promise<boolean>;
+=======
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean): Promise<void>;
+>>>>>>> upstream/develop
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

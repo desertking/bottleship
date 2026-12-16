@@ -5,14 +5,15 @@ export interface XDataObject {
     type: string;
     name: string | null;
     data: Uint8Array;
-    strings: { offset: number; value: string }[];
+    id: Uint8Array | null;
+    strings: { offset: number; value: string; bytes?: Uint8Array }[];
     members: { name: string; offset: number; size: number }[];
-    children: (XDataObject | { reference: string })[];
+    children: (XDataObject | { reference: string; id?: Uint8Array })[];
 }
 
 export interface XValueSource {
     number(type: string): number;
-    string(): string;
+    string(): string | { value: string; bytes?: Uint8Array };
 }
 
 const scalarTypes = ['WORD','DWORD','SWORD','SDWORD','CHAR','UCHAR','FLOAT','DOUBLE'];
@@ -43,7 +44,8 @@ export function packXMembers(schema: XTemplate, templates: Map<string, XTemplate
             const type = member.type.toUpperCase();
             for (let i=0;i<count;i++) {
                 if (type === 'LPSTR' || type === 'CSTRING') {
-                    strings.push({offset:values.length,value:source.string()}); write(0,4);
+                    const text = source.string();
+                    strings.push(typeof text === 'string' ? {offset:values.length,value:text} : {offset:values.length,...text}); write(0,4);
                 } else if (scalarTypes.includes(type)) {
                     const value = source.number(type);
                     const size = type === 'DOUBLE' ? 8 : type === 'WORD' || type === 'SWORD' ? 2 : type === 'CHAR' || type === 'UCHAR' ? 1 : 4;

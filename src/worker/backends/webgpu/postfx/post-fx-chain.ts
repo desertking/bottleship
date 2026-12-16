@@ -340,8 +340,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
 
         if (effects.length === 0) {
             // Fast path: single passthrough blit. Byte-identical to the legacy opaque present.
-            // Passthrough only samples the texture. The common buffer is required by
-            // the bind group layout, but this shader never reads its contents.
+            this.writeCommonSlot(0, srcW || outW || 1, srcH || outH || 1, outW, outH, outAspect, performance.now() / 1000, q, null);
             const cache = this.passthroughGroups[opts.nearest ? 1 : 0];
             let bg = cache.get(srcView);
             if (!bg) {

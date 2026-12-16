@@ -9,6 +9,7 @@ export interface PeAotCompileRequest {
     profile: number[];
     guestLimit: number;
     lateBound?: { targets: number[]; retained?: Uint32Array };
+    preciseSmc?: boolean;
 }
 
 export interface PeAotCompileUpdate {

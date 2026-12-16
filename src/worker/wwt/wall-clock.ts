@@ -1,3 +1,5 @@
+import { publishWwtWallTick } from "./wall-clock-tick";
+
 export const WWT_WALL_QUANTUM_MS = 20;
 
 // The upstream i386 preemption check compares unsigned millisecond values.
@@ -9,6 +11,7 @@ export class WwtWallClock {
     private error?: Error;
     private resetting = false;
     private running = false;
+    private origin = 0;
     private readonly cell: Uint32Array;
     private readonly controlBuffer = new SharedArrayBuffer(16);
     private readonly control = new Int32Array(this.controlBuffer, 0, 2);
@@ -35,7 +38,13 @@ export class WwtWallClock {
                     this.error = new Error(event.message || "WWT clock worker failed");
                     reject(this.error);
                 };
+<<<<<<< HEAD
                 worker.postMessage({ buffer: this.cell.buffer, address: this.address, control: this.controlBuffer });
+=======
+                this.origin = performance.now();
+                worker.postMessage({ buffer: this.cell.buffer, address: this.address,
+                    origin: performance.timeOrigin + this.origin });
+>>>>>>> upstream/develop
             });
         } catch (error) {
             this.dispose();
@@ -63,7 +72,15 @@ export class WwtWallClock {
 
     now(): number { return Atomics.load(this.cell, 0); }
 
+<<<<<<< HEAD
     reset(at = 0): void {
+=======
+    publish(now: number): void {
+        if (this.worker && !this.resetting) publishWwtWallTick(this.cell, now - this.origin);
+    }
+
+    reset(): void {
+>>>>>>> upstream/develop
         if (this.resetting) return;
         const offset = at < EPOCH_END ? at : 0;
         if (!this.worker) {
@@ -71,10 +88,15 @@ export class WwtWallClock {
             return;
         }
         this.resetting = true;
+<<<<<<< HEAD
         this.resetAt[1] = offset;
         Atomics.add(this.control, 1, 1);
         Atomics.notify(this.control, 1);
         Atomics.notify(this.control, 0);
+=======
+        this.origin = performance.now();
+        this.worker.postMessage({ origin: performance.timeOrigin + this.origin });
+>>>>>>> upstream/develop
     }
 
     dispose(): void {

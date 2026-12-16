@@ -351,11 +351,12 @@ describe("dinput", () => {
     test("restores both released version-one schemas and rejects unknown schemas", () => {
         const unregister = new DInput().registerSavestate();
         try {
-            expect(savestateParticipants.canMigrate("dinput", 1, 2, "d7eaf2cafce58a42")).toBe(true);
-            expect(savestateParticipants.canMigrate("dinput", 1, 2, "444accd3b36d124d")).toBe(true);
-            expect(savestateParticipants.canMigrate("dinput", 1, 2, "0000000000000000")).toBe(false);
+            const from = (schemaHash: string) => savestateParticipants.migrationFor("dinput", { version: 1, schemaHash });
+            expect(from("d7eaf2cafce58a42")).toBeDefined();
+            expect(from("444accd3b36d124d")).toBeDefined();
+            expect(from("0000000000000000")).toBeUndefined();
             const state = savestateParticipants.all().find(x => x.id === "dinput")!.capture({} as never);
-            expect(savestateParticipants.migrate("dinput", 1, state)).toEqual(state);
+            expect(from("d7eaf2cafce58a42")!.migrate(state)).toEqual(state);
         } finally {
             unregister();
         }
@@ -408,13 +409,31 @@ describe("dinput", () => {
             deviceType: "joystick", dataFormat: "joystick", isDI8: true, dataSize: 80, acquired: false, inputLost: true,
             exclusive: true, lastMouseX: 11, lastMouseY: 12, notifyEvent: 0x4c, isActionMapped: true,
             actionMap: [{ dwSemantic: 1, dwObjID: 2, uAppData: 3, lastValue: 0 }], actionMapGuid: "{map}", seq: 99,
-            mousePollPrevButtons: 3, customFormat: [{ sourceOffset: 0, offset: 12, width: 4 }],
+            mousePollPrevButtons: 3, axisRanges: [-10000, 10000, -500, 500, 0, 65535, 0, 255],
+            customFormat: [{ sourceOffset: 0, offset: 12, width: 4 }],
         };
         expect(Object.keys(values).sort()).toEqual(SAVED_INPUT_DEVICE_KEYS.filter(k => k !== "base").sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof SavedInputDevice, unknown]>) {
             const saved = { ...DirectInputDeviceObject.captureObject(device()), [field]: value } as SavedInputDevice;
             const back = DirectInputDeviceObject.restoreObject(structuredClone(saved));
             expect({ field, value: bytes(DirectInputDeviceObject.captureObject(back)[field]) }).toEqual({ field, value: bytes(value) });
+        }
+    });
+
+    test("version 1 input devices restore with the default joystick range", () => {
+        const input = new DInput();
+        const unregister = input.registerSavestate();
+        try {
+            const v1 = { version: 1, schemaHash: "d7eaf2cafce58a42" };
+            expect(savestateParticipants.migrationFor("dinput", v1)).toBeDefined();
+            const saved = DirectInputDeviceObject.captureObject(device());
+            saved.deviceType = "joystick";
+            delete saved.axisRanges;
+            const back = DirectInputDeviceObject.restoreObject(saved);
+            expect(back.axisRanges).toBeNull();
+            expect(back.bufferedValue(0, 0)).toBe(32768);
+        } finally {
+            unregister();
         }
     });
 

@@ -13,5 +13,11 @@ export const powrprofModule: ModuleDescriptor = {
             { name: "outputBuffer", type: "ptr" },
             { name: "outputLength", type: "u32" },
         ],
+    }, {
+        name: "GetPwrCapabilities",
+        params: [{ name: "capabilities", type: "ptr", direction: "out" }],
+        returnType: "u32",
+        callingConvention: "stdcall",
+        onUnimplemented: "zero",
     }],
 };

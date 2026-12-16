@@ -12,6 +12,8 @@ import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship
 import { physxMode } from "./wwt/physx";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
+import { bundlePeAot } from "./wwt/pe-aot-layer";
+import { offerDesktopMode } from "./core/desktop-mode";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { checkStartImageAfterLoad, currentBootIdentity, lastLoad, noteBootError, noteBootIdentity, noteBootPackage, prefetchStartImage, restorePendingAtEntry, savestatesEnabled, stageStartImageAtEntry, startImageStatus, type BootLayout, type BundleEntryKey } from "./savestate/host";
@@ -131,6 +133,7 @@ import { Oleaut32 } from "./modules/oleaut32";
 import { Oledlg } from "./modules/oledlg";
 import { DDraw } from "./modules/ddraw";
 import { getOverlayCompositePlan } from "./modules/user32/dialog-overlay";
+import { getGdiMenuLayer } from "./modules/user32/menu-bar";
 import { dropVideoPlaneDirty, getVideoPlanePlan, isVideoPlaneDirty, notifyVideoPlaneComposited } from "./video/video-plane-policy";
 import { getVirtualScreenRect } from "./modules/user32/shared-state";
 import { guestViewOnPlane, setGuestView, setPresentRectListener } from "./backends/webgpu/shared/present-geometry";
@@ -430,6 +433,7 @@ const resetHleReady = (): void => {
 };
 
 type BundleLoadPayload = {
+  desktop?: { width: number; height: number };
   data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy; launchId?: number; wwtWarm?: string; skipStartImage?: boolean;
 };
 let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
@@ -718,6 +722,7 @@ const gdiPresentOnce = () => {
     // canvas is actually cleared instead of staying stale/black.
     const gdiCanvas = (gdi.hasOverlayContent() || gdiDirty) ? gdi.getOverlayCanvas() : null;
     const videoDirty = isVideoPlaneDirty();
+    const menu = gdiCanvas ? getGdiMenuLayer(gdiCanvas.width, gdiCanvas.height) : null;
 
     // One-shot diagnostic for GDI present loop
     if (!gdiPresentDiagLogged && (gdiDirty || (gdiCanvas !== null))) {
@@ -729,7 +734,7 @@ const gdiPresentOnce = () => {
     // When a 3D renderer is active, only composite if GDI/video has fresh content.
     // Note: Never clear the canvas when a 3D renderer (D3D/OpenGL) is active —
     // the renderer owns the canvas. GDI overlay should blend on top, not replace.
-    const shouldComposite = !renderActive || gdiDirty || videoDirty;
+    const shouldComposite = !renderActive || gdiDirty || videoDirty || menu?.changed;
     const shouldClear = !renderActive; // Only clear for GDI-only games (no 3D renderer)
 
     if (shouldComposite) {
@@ -741,7 +746,7 @@ const gdiPresentOnce = () => {
       // background hides the whole movie (Max Payne's movies\intro.mpg: black screen).
       const videoWillComposite = videoPlan.onScreen && (videoDirty || gdiDirty);
 
-      if (gdiCanvas && (gdiDirty || videoWillComposite)) {
+      if (gdiCanvas && (gdiDirty || videoWillComposite || menu?.changed)) {
         backend.composite(gdiCanvas, shouldClear);
         if (gdiDirty) {
           gdi.clearOverlayDirty();
@@ -754,6 +759,8 @@ const gdiPresentOnce = () => {
         notifyVideoPlaneComposited(videoPlan);
         composedAny = true;
       }
+
+      if (composedAny && menu?.canvas) backend.composite(menu.canvas, false);
 
       if (composedAny) {
         system.services.render.notifyPresent("gdi");
@@ -2425,6 +2432,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const emulatorConfig = EmulatorConfig.getInstance();
     emulatorConfig.reset();
     emulatorConfig.applyFromManifest(bundle.manifest);
+    offerDesktopMode(emulatorConfig, payload.desktop);
     system.process?.applyOsEnvironment();
     // Overlap package IO with image loading. A slow lookup must not hold up guest
     // startup. A matching pack that finishes later uses the running-guest replay path.
@@ -2592,6 +2600,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const physxWwt = requestedPhysx === "scan" && system.process?.v86 instanceof WwtEmulator ? system.process.v86.cpu : undefined;
     const deferPe = startupWwt ?? physxWwt;
     deferPe?.deferStartupPeAot();
+    if (system.process?.v86 instanceof WwtEmulator) {
+      const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
+      system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
+    }
     if (await loadPeData(bundle.entrypointBytes, true, peAotLaunchId, !startupWwt) === "failed") {
       await deferPe?.finishStartupPeAot(false);
       aotController?.abort();
@@ -4803,7 +4815,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     // this only replaces the manifest's boot args, and only for this load.
     bootArgsOverride = typeof message.args === "string" ? message.args : null;
     loadBundle({ data: message.data, url: message.url, blob: message.blob, blobs: message.blobs,
-      preload: message.preload, io: message.io, launchId: message.launchId,
+      desktop: message.desktop, preload: message.preload, io: message.io, launchId: message.launchId,
       wwtWarm: typeof message.wwtWarm === "string" ? message.wwtWarm : undefined,
       skipStartImage: message.skipStartImage === true });
   }
@@ -4871,6 +4883,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       manifest: message.manifest,
       registry: message.registry,
       editedFiles: message.editedFiles,
+      bakeAot: message.bakeAot === true,
+      aotSidecar: message.aotSidecar instanceof Blob ? message.aotSidecar : undefined,
       destination,
       onProgress: (percent, label) => {
         self.postMessage({ type: "wgb_finalize_progress", percent, label });

@@ -7,6 +7,8 @@ import { TimerWheel } from "../../src/worker/core/scheduler/timer-wheel";
 import { TimerKind, ThreadState, WaitReason, type Thread } from "../../src/worker/core/scheduler/types";
 import { Scheduler, THREAD_FIELDS } from "../../src/worker/core/scheduler/scheduler";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
+import { PageTableManager } from "../../src/worker/core/memory/page-table-manager";
+import { MEM_PAGETABLE_BASE } from "../../src/worker/core/cpu/emulator-config";
 import { MemoryManager } from "../../src/worker/core/process";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { ResourceTable } from "../../src/worker/core/resource-table";
@@ -135,6 +137,41 @@ describe("capture → restore → capture is byte-identical", () => {
         for (const name of Object.keys(CPU_FIELDS)) if (name !== 'memory_size') (b as unknown as Record<string, Int32Array>)[name].fill(0);
         restoreCpu(b, structuredClone(saved));
         expect(bytes(captureCpu(b))).toEqual(bytes(saved));
+    });
+
+    test("restoring the CPU also restores the page table manager's paging mode", async () => {
+        const mem = new Uint8Array(MEM_PAGETABLE_BASE + 0x2000);
+        const page = 0x8000;
+        const pte = MEM_PAGETABLE_BASE + 0x1000 + (page >>> 12) * 4;
+        const view = new DataView(mem.buffer);
+        view.setUint32(pte, page | 0x06, true);
+        const savedCpu = fakeCpu();
+        const liveCpu = fakeCpu();
+        liveCpu.cr.fill(0);
+        savedCpu.cr[0] = 0x80010001;
+        savedCpu.cr[3] = MEM_PAGETABLE_BASE;
+        const pageTableManager = new PageTableManager(() => mem, () => null);
+        const addressSpace = new AddressSpace(() => mem);
+        const system = System.getInstance();
+        const previous = system.process;
+        registerCoreParticipants();
+        const cpu = savestateParticipants.all().find(p => p.id === "cpu")!;
+        system.process = { v86: { cpu: liveCpu }, pageTableManager, addressSpace } as never;
+        try {
+            expect(pageTableManager.isPagingEnabled()).toBe(false);
+            const restore = restoreObjectGraph([]);
+            await cpu.restore(captureCpu(savedCpu), restore);
+            expect(pageTableManager.isPagingEnabled()).toBe(true);
+            expect(pageTableManager.isRangeAccessible(page, 0x1000, true)).toBe(false);
+            pageTableManager.commitPages(page, 0x1000);
+            expect(pageTableManager.isRangeAccessible(page, 0x1000, true)).toBe(true);
+
+            savedCpu.cr[0] = 1;
+            await cpu.restore(captureCpu(savedCpu), restore);
+            expect(pageTableManager.isPagingEnabled()).toBe(false);
+        } finally {
+            system.process = previous;
+        }
     });
 
     test("timer wheel keeps ids, deadlines, kinds and order", () => {
@@ -430,12 +467,12 @@ describe("schema pin and mutation", () => {
             "gdi32": { version: 5, schemaHash: "a56014f5aafdcd73" },
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 4, schemaHash: "414ee254f906410a" },
-            "opengl32": { version: 5, schemaHash: "bb8044ebb5fc4461" },
+            "opengl32": { version: 5, schemaHash: "2ca1f5508ce65350" },
             "d3d9": { version: 5, schemaHash: "fc11edafec1d259b" },
             "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
-            "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
+            "dinput": { version: 3, schemaHash: "f296a7d6f3e0cd3a" },
             "winmm": { version: 10, schemaHash: "7d2fb78fe0e4f443" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },
         });

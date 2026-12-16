@@ -1397,7 +1397,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (type === D3DTS_VIEW || type === D3DTS_PROJECTION
             || (type >= D3DTS_TEXTURE0 && type < D3DTS_TEXTURE0 + 8)
             || (type >= D3DTS_WORLD && type < D3DTS_WORLD + 256)) {
-            return FFP_IDENTITY;
+            return identityMatrix();
         }
         return null;
     }

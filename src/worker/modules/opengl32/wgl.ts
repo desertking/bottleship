@@ -229,6 +229,7 @@ export function createWglExports(
             'glCompressedTexSubImage2DARB': 'glCompressedTexSubImage2D',
             'glCompressedTexSubImage3DARB': 'glCompressedTexSubImage3D',
             'glGetCompressedTexImageARB': 'glGetCompressedTexImage',
+            'glDrawRangeElementsEXT': 'glDrawRangeElements',
         };
 
         const mapped = aliasMap[name];
