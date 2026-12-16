@@ -2359,10 +2359,10 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
      * device to restore onto.
      */
     exports["IDirectDraw7_RestoreAllSurfaces"] = (ctx, mem, args) => {
-        // A WebGPU device loss never marks surfaces lost (surface-device-loss.ts), so there is
-        // nothing to refuse while the host device recovers: the guest gets DD_OK and its surfaces
-        // are recreated lazily once the device is back.
-        if (!gpuDeviceUsable()) return DD_OK;
+        if (!gpuDeviceUsable()) {
+            Logger.warn(LogCategory.DDRAW, `RestoreAllSurfaces refused — no GPU device yet (still recovering)`);
+            return DDERR_SURFACELOST;
+        }
         const restored = restoreAllLostSurfaces();
         if (restored > 0) {
             Logger.log(LogCategory.DDRAW,
