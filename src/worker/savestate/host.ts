@@ -153,11 +153,14 @@ export async function noteBootIdentity(input: {
         ]);
         const crt = (dll: string) => dll === 'msvcr90' || resolveThunkedDllAlias(dll) === 'msvcrt';
         const previous: Array<[number, string]> = [];
+        const once = new Set<string>();
         let removed = 0;
         for (const [id, name] of thunks) {
             const [dll, fn] = name.toLowerCase().split(':', 2);
-            if (fn !== undefined && crt(dll!) && wideCrtExports.has(fn)) removed++;
-            else previous.push([id - removed, name]);
+            if (fn !== undefined && crt(dll!) && wideCrtExports.has(fn) && !once.has(`${dll}:${fn}`)) {
+                once.add(`${dll}:${fn}`);
+                removed++;
+            } else previous.push([id - removed, name]);
         }
         if (removed) {
             thunks = previous;

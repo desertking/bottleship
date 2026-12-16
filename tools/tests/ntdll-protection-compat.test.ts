@@ -101,3 +101,15 @@ test('a Miles export bound at run time in older images keeps its late slot when 
     ], modules } });
     expect(current.legacyLayouts).toContain(legacy.bootLayout);
 });
+
+test('images whose CRT bound a wide directory export at run time before the descriptor listed it keep a matching boot layout', async () => {
+    const input = { gameId: 'app:wide-crt-runtime', manifest: {}, entries: [], config: {} };
+    const modules = ['kernel32', 'msvcrt'];
+    const legacy = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'msvcrt:_unlink'], [11, 'kernel32:Sleep'], [12, 'msvcrt:_wchdir'],
+    ], modules } });
+    const current = await noteBootIdentity({ ...input, layout: { thunks: [
+        [10, 'msvcrt:_unlink'], [11, 'msvcrt:_wchdir'], [12, 'kernel32:Sleep'], [13, 'msvcrt:_wchdir'],
+    ], modules } });
+    expect(current.legacyLayouts).toContain(legacy.bootLayout);
+});
