@@ -151,6 +151,10 @@ export function restoreBoundHleModules(names: readonly string[]): void {
 // @transient(constant table)
 const ALWAYS_MAPPED = new Set(["ntdll", "kernel32"]);
 
+export function isAlwaysMappedHleModule(dllName: string): boolean {
+    return ALWAYS_MAPPED.has(canonicalHleModuleName(dllName));
+}
+
 export function isHleModuleLoaded(dllName: string): boolean {
     const raw = normalizeDllBaseName(dllName);
     const key = slotByName.has(raw) ? raw : canonicalHleModuleName(dllName);

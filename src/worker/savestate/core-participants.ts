@@ -1,6 +1,6 @@
 import { System } from '../core/system';
 import { dispatchFrameSavestates } from '../core/thunking/callback-resume';
-import { loadedHleModules, restoreHleImageExportIndexes } from '../core/hle-module-images';
+import { isAlwaysMappedHleModule, loadedHleModules, restoreHleImageExportIndexes } from '../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { TimeService, type ClockState } from '../runtime/time';
 import type { AddressSpace, RegionEntry } from '../core/memory/address-space';
@@ -376,7 +376,7 @@ export function checkLoadedModules(saved: readonly string[], now: readonly strin
     const have = new Set(now);
     const want = new Set(saved);
     const missing = saved.filter(m => !have.has(m));
-    const extra = now.filter(m => !want.has(m));
+    const extra = now.filter(m => !want.has(m) && !isAlwaysMappedHleModule(m));
     if (missing.length || extra.length) {
         throw new Error(`savestate: the restored session loads different modules (missing ${missing.join(', ') || 'none'}, extra ${extra.join(', ') || 'none'})`);
     }
