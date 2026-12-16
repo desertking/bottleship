@@ -199,7 +199,7 @@ export class AudioEngine {
     this.autoResumeArmed = true;
     const onGesture = () => {
       if (this.userPaused) return;
-      if (this.context && this.context.state === "running") return;
+      if (this.context && this.context.state === "running" && this.pausedEncodedSources.size === 0) return;
       void this.resumeIfNotPaused();
     };
     // Capture phase + passive: fire before app handlers, never block the gesture.
@@ -916,6 +916,11 @@ export class AudioEngine {
       await element.play();
       // Note: onStatusChange will be called from playEncoded wrapper
     } catch (err) {
+      if ((err as { name?: string } | null)?.name === "NotAllowedError" && this.encodedSources.get(payload.id)?.element === element) {
+        this.pausedEncodedSources.add(payload.id);
+        console.warn("BottleShip: Audio stream waits for a user gesture", { id: payload.id });
+        return;
+      }
       const error = err instanceof Error ? err.message : String(err);
       console.error("BottleShip: Audio element play failed", { id: payload.id, error, err });
       // Cleanup on error
