@@ -726,7 +726,7 @@ export class DSound implements IModule {
 
             const system = System.getInstance();
             if (!system.process || system.isExiting) return DS_OK;
-            if (system.process.dispatcher.hasActiveAsyncThunks()) return DS_OK;
+            if (system.process.dispatcher.hasActiveAsyncThunkForThread(system.scheduler?.getCurrentThreadId?.() ?? null)) return DS_OK;
             const callbackManager = system.process.dispatcher.callbackManager;
             if (!callbackManager) return DS_OK;
 
@@ -836,7 +836,7 @@ export class DSound implements IModule {
 
             const system = System.getInstance();
             if (!system.process || system.isExiting) return DS_OK;
-            if (system.process.dispatcher.hasActiveAsyncThunks()) return DS_OK;
+            if (system.process.dispatcher.hasActiveAsyncThunkForThread(system.scheduler?.getCurrentThreadId?.() ?? null)) return DS_OK;
             const callbackManager = system.process.dispatcher.callbackManager;
             if (!callbackManager) return DS_OK;
 
