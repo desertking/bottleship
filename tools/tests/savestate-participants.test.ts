@@ -431,11 +431,12 @@ describe("schema pin and mutation", () => {
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 4, schemaHash: "414ee254f906410a" },
             "opengl32": { version: 5, schemaHash: "bb8044ebb5fc4461" },
+            "opengl32-attrib": { version: 1, schemaHash: "ca7c18ecc8f58a3c" },
             "d3d9": { version: 5, schemaHash: "fc11edafec1d259b" },
             "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
-            "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
+            "dinput": { version: 2, schemaHash: "444accd3b36d124d" },
             "winmm": { version: 10, schemaHash: "7d2fb78fe0e4f443" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },
         });
