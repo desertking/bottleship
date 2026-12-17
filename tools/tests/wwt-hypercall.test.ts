@@ -529,3 +529,14 @@ test("critical-section release, try-enter and exchange-add stay in Wasm without 
     expect(portable.dispatch(32)).toBe(true);
     expect([cpu.reg32[0] >>> 0, get32(addend)]).toEqual([0xfffffffe, 3]);
 });
+
+test("native fabs replaces the full marker when reusing an extended slot", () => {
+    bind(12, 40, []);
+    view.setFloat64(stack + 4, -3.25, true);
+    const slot = cpuStateBase + FPU_ST_OFFSET + 7 * 16;
+    view.setUint16(slot + 10, 1, true);
+    bytes[cpuStateBase + 816] = 0xff;
+    expect(portable.dispatch(12)).toBe(true);
+    expect(view.getFloat64(slot, true)).toBe(3.25);
+    expect(get32(slot + 8)).toBe(0x7ffe);
+});

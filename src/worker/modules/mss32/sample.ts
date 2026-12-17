@@ -692,7 +692,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         const channels = info.channels > 0 ? info.channels : ((info.format & DIG_F_STEREO_MASK) ? 2 : 1);
         const bits = info.bits > 0 ? info.bits : (isAdpcm ? 4 : ((info.format & DIG_F_16BITS_MASK) ? 16 : 8));
         const formatTag = isAdpcm
-            ? (ctx.wavFormatByDataPtr.get(info.dataPtr) ?? 17)
+            ? (ctx.wavFormatByDataPtr.get(info.dataPtr) ?? (info.format === 2 ? 2 : 17))
             : (bits === 32 ? 3 : 1);
         // block_size describes an ADPCM block and is meaningless for PCM, where the frame
         // size is fixed by channels x bits. Apps leave it uninitialized on the PCM path —
@@ -710,7 +710,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         sampleObj.fileData = mem.slice(info.dataPtr, info.dataPtr + info.dataLen);
         sampleObj.fileDataAllocated = false;
         sampleObj.fileDataAddress = info.dataPtr;
-        sampleObj.fileFormat = "wav";
+        sampleObj.fileFormat = "sample-info";
         sampleObj.sampleRate = info.rate > 0 ? info.rate : 22050;
         sampleObj.channels = channels;
         sampleObj.bitsPerSample = bits;

@@ -1034,8 +1034,7 @@ export class WwtCpu {
                 h.setUint16(at + 10, 1, true);
             } else {
                 h.setFloat64(at, g.getFloat64(A.FPU_ST + i * 8, true), true);
-                h.setUint16(at + 8, RELAXED_TAG, true);
-                h.setUint16(at + 10, 0, true);
+                h.setUint32(at + 8, RELAXED_TAG, true);
             }
         }
         if (A.FPU_I64_VALID !== undefined && A.FPU_I64 !== undefined) {
