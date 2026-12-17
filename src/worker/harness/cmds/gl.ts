@@ -20,20 +20,22 @@ import { debugDumpPath } from "./screen";
 import { encodePngBase64 } from "./textures";
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType,
-    CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1,
+    CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1, CI_CULL_FACE, CI_FRONT_FACE,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
-    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK,
+    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_COPY_TEX_ID,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
     CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK, CI_STENCIL_FAIL,
     CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, CF_ALPHA_REF,
-    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING,
+    DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG, DF_GPU_LIGHTING, DF_ELEMENTS_INDEXED,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
 } from "../../modules/opengl32/context";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
 import type { OpenGLContext, GLTextureObject } from "../../modules/opengl32/context";
 import { armGLWorkDigest, readGLWorkDigest, offGLWorkDigest, type GLWorkOptions } from "../../modules/opengl32/work-digest";
+
+import { vertexDedupReport } from "../../modules/opengl32/vertex-dedup";
 
 function glCtx(): OpenGLContext {
     const mod = getModule("opengl32") as { getContext?: () => OpenGLContext | null } | undefined;
@@ -108,6 +110,7 @@ export function describeGLDrawPacket(I: Int32Array, F: Float32Array, i: number, 
 }
 
 export function registerGlCommands(svc: HarnessService): void {
+    svc.register("glVertexDedup", () => vertexDedupReport(glCtx()));
     /** Absolute GL guest-present window; engine demo frames are an independent oracle. */
     svc.register("glWorkDigest", (args) => {
         const opts = (args[0] ?? {}) as GLWorkOptions & { phase?: "arm" | "read" | "off" };
@@ -118,7 +121,7 @@ export function registerGlCommands(svc: HarnessService): void {
         return { ...readGLWorkDigest(ctx), currentFrame: ctx.frameId };
     });
     svc.register("glFrame", async (args) => {
-        const opts = (args[0] ?? {}) as GLFrameCaptureOptions & { timeoutMs?: number };
+        const opts = (args[0] ?? {}) as GLFrameCaptureOptions & { timeoutMs?: number; sampleTextures?: number[] };
         const ctx = glCtx(); // fail fast when the title is not GL
         armGLFrameCapture(opts, ctx);
         const deadline = Date.now() + (opts.timeoutMs ?? 3000);
@@ -130,6 +133,19 @@ export function registerGlCommands(svc: HarnessService): void {
         if (!cap) { cancelGLFrameCapture(); throw new HarnessError("no present within timeout (frame loop stalled?)", HarnessErrorCode.TIMEOUT); }
 
         const { i32: I, f32: F, verts } = cap;
+        const sampleTextures = new Set((opts.sampleTextures ?? []).slice(0, 8));
+        const sampledDraws = new Set<number>();
+        if (sampleTextures.size) {
+            for (let k = 0; k < cap.count && sampledDraws.size < 29; k++) {
+                const i = k * CMD_I32;
+                if (I[i + CI_TYPE] !== GLDrawCommandType.DRAW) continue;
+                if (sampleTextures.has(I[i + CI_TEX_ID0]) || sampleTextures.has(I[i + CI_TEX_ID1])) {
+                    sampledDraws.add(k - 1); sampledDraws.add(k); sampledDraws.add(k + 1);
+                }
+            }
+        }
+        let vertexBudget = 4096;
+        const samples: unknown[] = [];
         const commands: unknown[] = [];
         for (let k = 0; k < cap.count; k++) {
             const i = k * CMD_I32;
@@ -145,8 +161,22 @@ export function registerGlCommands(svc: HarnessService): void {
                 commands.push({ k, cmd: "CLEAR", mask: "0x" + (I[i + CI_CLEAR_MASK] >>> 0).toString(16), color: [F[f], F[f + 1], F[f + 2], F[f + 3]].map(round) });
                 continue;
             }
+            if (type === GLDrawCommandType.COPY_TEX_IMAGE) {
+                commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID] });
+                continue;
+            }
             const off = I[i + CI_VERT_OFFSET];
             const n = I[i + CI_VERT_COUNT];
+            if (sampledDraws.has(k) && n > 0 && n <= vertexBudget) {
+                vertexBudget -= n;
+                const start = off / VERT_FLOATS * 2;
+                samples.push({
+                    k, vertexCount: n, stride: VERT_FLOATS, cullFace: I[i + CI_CULL_FACE], frontFace: I[i + CI_FRONT_FACE],
+                    vertices: Array.from(verts.subarray(off, off + n * VERT_FLOATS)),
+                    textureDirections: cap.cubeDirections ? Array.from(cap.cubeDirections.subarray(start, start + n * 2)) : null,
+                });
+            }
+
             const gpuLighting = (I[i + CI_FLAGS] & DF_GPU_LIGHTING) !== 0;
             const fogOverwritesNormal = !gpuLighting && (I[i + CI_FLAGS] & DF_FOG) !== 0;
             // Vertices reach the arena in CLIP space; /w gives the NDC the GPU sees.
@@ -170,6 +200,9 @@ export function registerGlCommands(svc: HarnessService): void {
             const py = (ny: number) => round(cap.drawableH - (vp[1] + (ny + 1) * 0.5 * vpH));
             commands.push({
                 k, cmd: "DRAW", mode: I[i + CI_MODE], verts: n,
+                ...(cap.indices && cap.indexRanges && (I[i + CI_FLAGS] & DF_ELEMENTS_INDEXED) ? {
+                    elementIndices: Array.from(cap.indices.subarray(cap.indexRanges[k * 2], cap.indexRanges[k * 2] + cap.indexRanges[k * 2 + 1])),
+                } : {}),
                 tex0: I[i + CI_TEX_ID0], tex1: I[i + CI_TEX_ID1],
                 env0: decodeTexEnv(I[i + CI_TEXENV0], I[i + CI_COMBINE0_RGB], I[i + CI_COMBINE0_ALPHA], F, f + CF_ENV_COLOR0),
                 env1: decodeTexEnv(I[i + CI_TEXENV1], I[i + CI_COMBINE1_RGB], I[i + CI_COMBINE1_ALPHA], F, f + CF_ENV_COLOR1),
@@ -195,6 +228,7 @@ export function registerGlCommands(svc: HarnessService): void {
             render: space ? [space.renderW, space.renderH] : null,
             internalScale: space ? Math.round(space.scale * 1000) / 1000 : null,
             count: cap.count, commands,
+            ...(sampleTextures.size ? { samples } : {}),
             drawEmissions: cap.drawEmissions,
             emissionCoverage: cap.emissionCoverage,
         };

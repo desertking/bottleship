@@ -211,8 +211,6 @@ export function createWglExports(
             Logger.verbose(LogCategory.GDI32, `wglGetProcAddress("${name}") -> 0x${addr.toString(16)}`);
             return addr;
         }
-
-        // Map ARB extensions to core GL 1.3 functions
         const aliasMap: Record<string, string> = {
             'glActiveTextureARB': 'glActiveTexture',
             'glClientActiveTextureARB': 'glClientActiveTexture',
@@ -229,6 +227,7 @@ export function createWglExports(
             'glCompressedTexSubImage2DARB': 'glCompressedTexSubImage2D',
             'glCompressedTexSubImage3DARB': 'glCompressedTexSubImage3D',
             'glGetCompressedTexImageARB': 'glGetCompressedTexImage',
+            'glDrawRangeElementsEXT': 'glDrawRangeElements',
         };
 
         const mapped = aliasMap[name];

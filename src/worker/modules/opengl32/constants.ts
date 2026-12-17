@@ -524,6 +524,7 @@ export const GL_ALPHA_SCALE = 0x0D1C;
 
 // Cube map
 export const GL_TEXTURE_CUBE_MAP = 0x8513;
+export const GL_MAX_CUBE_MAP_TEXTURE_SIZE = 0x851C;
 export const GL_NORMAL_MAP = 0x8511;
 export const GL_REFLECTION_MAP = 0x8512;
 

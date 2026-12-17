@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { OpenGL32 } from "../../src/worker/modules/opengl32/index";
-import { emitDrawCommandFlat } from "../../src/worker/modules/opengl32/immediate";
-import { VERT_FLOATS } from "../../src/worker/modules/opengl32/context";
+import { arenaReserve, emitArenaDraw, emitDrawCommandFlat } from "../../src/worker/modules/opengl32/immediate";
+import { DF_ELEMENTS_INDEXED, GLDrawCommandType, VERT_FLOATS } from "../../src/worker/modules/opengl32/context";
 import { GL_LIGHT0, GL_LIGHTING, GL_QUADS, GL_TRIANGLES } from "../../src/worker/modules/opengl32/constants";
 
 const G = globalThis as Record<string, unknown>;
@@ -27,7 +27,7 @@ function fakeObj(kind: string, extra: Record<string, unknown> = {}): any {
     });
 }
 
-function frame(trim: boolean, direct = true, mixedLighting = false): string[] {
+function frame(trim: boolean, direct = true, mixedLighting = false, indexBindings?: string[]): string[] {
     G.__glTrimPassState = trim;
     G.__noGlDirectVertexUpload = !direct;
     ids = 0;
@@ -58,7 +58,10 @@ function frame(trim: boolean, direct = true, mixedLighting = false): string[] {
             else if (a[0] === 1) lightingBound = !!a[1];
         }
         else if (name === "setVertexBuffer") state.vbOff = String(a[2] ?? 0);
-        else if (name === "setIndexBuffer") state.ib = idOf(a[0]);
+        else if (name === "setIndexBuffer") {
+            state.ib = idOf(a[0]);
+            indexBindings?.push(state.ib);
+        }
         else if (name === "setScissorRect") state.sc = JSON.stringify(a);
         else if (name === "draw") recordDraw(false, a[2] ?? 0, a[0]);
         else if (name === "drawIndexed") recordDraw(true, a[3] ?? 0, a[0]);
@@ -88,7 +91,23 @@ function frame(trim: boolean, direct = true, mixedLighting = false): string[] {
     const ctx = gl.getContext() as any;
     ctx.renderMode = 0x1C00;
     ctx.polygonModeFront = 0x1B02;
-    if (mixedLighting) {
+    if (indexBindings) {
+        const emitElements = () => {
+            const base = arenaReserve(ctx, 3);
+            ctx.vertArena.data.fill(.25, base, base + 3 * VERT_FLOATS);
+            const offset = ctx.commands.appendIndices(Uint32Array.of(0, 1, 2), 3, 0);
+            emitArenaDraw(ctx, GL_TRIANGLES, base, 3, false, DF_ELEMENTS_INDEXED);
+            ctx.commands.setIndexRange(ctx.commands.count - 1, offset, 3);
+        };
+        emitElements();
+        emitElements();
+        emitDrawCommandFlat(ctx, GL_TRIANGLES, new Float32Array(3 * VERT_FLOATS), 3);
+        emitElements();
+        emitDrawCommandFlat(ctx, GL_QUADS, new Float32Array(4 * VERT_FLOATS), 4);
+        emitElements();
+        ctx.commands.alloc(GLDrawCommandType.CLEAR);
+        emitElements();
+    } else if (mixedLighting) {
         ctx.executor = e;
         ctx.enableFlags.add(GL_LIGHT0);
         for (const [mode, count, lit] of [
@@ -136,4 +155,14 @@ test("trimmed draws preserve CPU and GPU lighting pipelines, buffer offsets, and
         expect(draws[1][0]).toBe(draws[2][0]);
         expect(draws[0][0]).not.toBe(draws[1][0]);
     }
+});
+
+test("consecutive elements reuse the binding and rebind after indexed quads or a clear", () => {
+    const trimmed: string[] = [], untrimmed: string[] = [];
+    expect(frame(true, true, false, trimmed)).toEqual(frame(false, true, false, untrimmed));
+    expect(untrimmed).toHaveLength(6);
+    expect(trimmed).toHaveLength(4);
+    expect(trimmed[0]).toBe(trimmed[2]);
+    expect(trimmed[0]).toBe(trimmed[3]);
+    expect(trimmed[0]).not.toBe(trimmed[1]);
 });

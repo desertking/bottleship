@@ -4,6 +4,7 @@
  */
 
 export interface OpenGLPipelineConfig {
+    cubeMask?: number;
     gpuLighting?: boolean;
     listMesh?: boolean;
     topology: "triangle-list" | "line-list" | "line-strip" | "point-list";
@@ -32,5 +33,5 @@ export interface OpenGLPipelineConfig {
 }
 
 export function pipelineConfigKey(cfg: OpenGLPipelineConfig): string {
-    return `${+!!cfg.gpuLighting}|${+!!cfg.listMesh}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
+    return `${cfg.cubeMask ?? 0}|${+!!cfg.gpuLighting}|${+!!cfg.listMesh}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
 }

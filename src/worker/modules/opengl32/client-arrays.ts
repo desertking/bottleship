@@ -1,3 +1,5 @@
+import { needsTextureSideband, reserveCubeDirections } from "./cube-coordinates";
+import { getIndexRangeScanner, type RangeScanner } from "./index-range";
 /**
  * Client vertex arrays — the gather behind glDrawArrays / glDrawElements /
  * glArrayElement, and EXT_compiled_vertex_array's lock cache.
@@ -12,10 +14,15 @@
  */
 
 import {
-    OpenGLContext, GLArrayPointer, VERT_FLOATS, mat4Multiply, hasTexGen,
+    OpenGLContext, GLArrayPointer, type GLVertexArena, VERT_FLOATS, mat4Multiply, hasTexGen,
 } from "./context";
 import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { Logger, LogCategory } from "../../core/logger";
+import type { GLBufferObject } from "./buffer-objects";
+import {
+    BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
+    bufferViews, getAttributeBuffer,
+} from "./buffer-context";
 import {
     GL_FLOAT, GL_DOUBLE, GL_INT, GL_SHORT, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
     GL_UNSIGNED_INT, GL_BYTE, GL_FOG,
@@ -47,6 +54,7 @@ export interface GuestViews {
     f32: Float32Array | null;
     u16: Uint16Array | null;
     u32: Uint32Array | null;
+    indexRangeScanner?: RangeScanner;
 }
 
 /** @transient(cache key of the guest-memory views, rebuilt whenever the buffer differs) */
@@ -168,6 +176,15 @@ function arrayOutOfRange(
     return bad;
 }
 
+function bufferArrayOutOfRange(
+    buf: GLBufferObject, arr: GLArrayPointer, comps: number, lo: number, hi: number,
+): boolean {
+    if (buf.mapped || comps <= 0) return true;
+    const stride = arrayStride(arr, comps);
+    const end = arr.pointer + hi * stride + comps * elemSize(arr.type);
+    return end > buf.size;
+}
+
 /**
  * True when every enabled array covers indices [lo,hi]. Call once per draw, before
  * gathering; a false answer must fail the draw with GL_INVALID_OPERATION.
@@ -178,17 +195,21 @@ export function validateClientArrayRange(ctx: OpenGLContext, lo: number, hi: num
     const limit = toPlainGuestMemory(ctx.process.getCurrentMemory()).length;
     const space = (ctx.process as unknown as { addressSpace?: RegionSpace }).addressSpace;
 
+    const checkArray = (arr: GLArrayPointer, comps: number, slot: number): boolean => {
+        if (!arr.enabled) return false;
+        const buf = slot >= 0 ? getAttributeBuffer(ctx, slot) : null;
+        if (buf !== null) return bufferArrayOutOfRange(buf, arr, comps, lo, hi);
+        return arr.pointer !== 0 && arrayOutOfRange(arr, comps, lo, hi, limit, space);
+    };
+
     let bad = "";
-    if (ctx.vertexArray.enabled && ctx.vertexArray.pointer
-        && arrayOutOfRange(ctx.vertexArray, ctx.vertexArray.size, lo, hi, limit, space)) bad = "vertex";
-    else if (ctx.colorArray.enabled && ctx.colorArray.pointer
-        && arrayOutOfRange(ctx.colorArray, ctx.colorArray.size, lo, hi, limit, space)) bad = "color";
-    else if (ctx.normalArray.enabled && ctx.normalArray.pointer
-        && arrayOutOfRange(ctx.normalArray, 3, lo, hi, limit, space)) bad = "normal";
+    if (checkArray(ctx.vertexArray, ctx.vertexArray.size, BUFFER_SLOT_VERTEX)) bad = "vertex";
+    else if (checkArray(ctx.colorArray, ctx.colorArray.size, BUFFER_SLOT_COLOR)) bad = "color";
+    else if (checkArray(ctx.normalArray, 3, BUFFER_SLOT_NORMAL)) bad = "normal";
     else {
         for (let unit = 0; unit < ctx.texCoordArrays.length; unit++) {
             const arr = ctx.texCoordArrays[unit];
-            if (arr.enabled && arr.pointer && arrayOutOfRange(arr, arr.size, lo, hi, limit, space)) {
+            if (checkArray(arr, arr.size, unit < 2 ? BUFFER_SLOT_TC0 + unit : -1)) {
                 bad = `texcoord${unit}`;
                 break;
             }
@@ -210,10 +231,34 @@ let _indexScratch = new Uint32Array(8192);
 let _idxMin = 0;
 /** @transient(index range of the draw in flight) */
 let _idxMax = 0;
+/** @transient(aggregate diagnostic for direct SIMD range reads) */
+let simdIndexWords = 0;
 
 /** Lowest / highest index of the most recent decode — the range a lock must cover. */
 export function lastIndexMin(): number { return _idxMin; }
 export function lastIndexMax(): number { return _idxMax; }
+export function getSimdIndexWords(): number { return simdIndexWords; }
+export function decodeDrawIndicesSimd(
+    memory: WebAssembly.Memory | undefined,
+    views: GuestViews,
+    ptr: number,
+    type: number,
+    count: number,
+): Uint32Array | null {
+    if (type !== GL_UNSIGNED_INT || count < 128 || ptr <= 0 || (ptr & 3) || !views.u32) return null;
+    const start = ptr >>> 2;
+    const end = start + count;
+    const address = views.u8.byteOffset + ptr;
+    if (end > views.u32.length || address + count * 4 > 0x8000_0000) return null;
+    const scan = views.indexRangeScanner ?? getIndexRangeScanner(memory, views.u8);
+    if (!scan) return null;
+    views.indexRangeScanner = scan;
+    const result = scan(address, count);
+    _idxMin = Number(result & 0xffff_ffffn);
+    _idxMax = Number(result >> 32n) >>> 0;
+    simdIndexWords += count;
+    return views.u32.subarray(start, end);
+}
 
 function ensureIndexScratch(n: number): Uint32Array {
     if (_indexScratch.length < n) {
@@ -531,7 +576,7 @@ export function cvaLock(ctx: OpenGLContext, first: number, count: number): void 
     for (let slot = 0; slot < CVA_ATTRIBS; slot++) {
         const arr = ctxArray(ctx, slot);
         const a = cva.attribs[slot];
-        a.covered = arr.enabled && arr.pointer !== 0;
+        a.covered = arr.enabled && arr.pointer !== 0 && getAttributeBuffer(ctx, slot) === null;
         a.size = arr.size; a.type = arr.type; a.stride = arr.stride; a.pointer = arr.pointer;
         a.first = 0; a.end = 0;
     }
@@ -552,6 +597,7 @@ export function cvaUnlock(ctx: OpenGLContext): void {
 function cvaUsable(ctx: OpenGLContext, slot: number, lo: number, hi: number): boolean {
     const cva = ctx.cva;
     if (!cva.active) return false;
+    if (getAttributeBuffer(ctx, slot) !== null) return false;
     if (lo < cva.first || hi >= cva.first + cva.count) return false;
     const a = cva.attribs[slot];
     if (!a.covered) return false;
@@ -725,8 +771,9 @@ export function gatherSelectionPositions(ctx: OpenGLContext, idx: Uint32Array, c
         selectionPositions = new Float32Array(length);
     }
     const arr = ctx.vertexArray;
-    if (arr.enabled && arr.pointer) {
-        gatherPosition(guestViews(ctx), arr, idx, count, selectionPositions, 0, 4);
+    const buf = getAttributeBuffer(ctx, BUFFER_SLOT_VERTEX);
+    if (arr.enabled && (arr.pointer !== 0 || buf !== null)) {
+        gatherPosition(buf ? bufferViews(buf) : guestViews(ctx), arr, idx, count, selectionPositions, 0, 4);
     } else {
         for (let i = 0; i < need; i += 4) {
             selectionPositions[i] = selectionPositions[i + 1] = selectionPositions[i + 2] = 0;
@@ -759,24 +806,26 @@ export function gatherVertices(
     const fog = ctx.enableFlags.has(GL_FOG);
     let space = VertexSpace.OBJECT;
     const posArr = ctx.vertexArray;
+    const posBuf = getAttributeBuffer(ctx, BUFFER_SLOT_VERTEX);
     if (allowClipCache && !hasTexGen(ctx) && !fog && !ctx.enableFlags.has(0x0b50 /* GL_LIGHTING */) && cvaUsable(ctx, CVA_POS, lo, hi)) {
         refreshCvaMvp(ctx);
         cvaFill(ctx, v, CVA_POS, lo, hi);
         gatherFromCache(ctx, CVA_POS, idx, count, dst, dstBase, SLOT_POS);
         space = VertexSpace.CLIP;
-    } else if (posArr.enabled && posArr.pointer) {
-        gatherPosition(v, posArr, idx, count, dst, dstBase);
+    } else if (posArr.enabled && (posArr.pointer !== 0 || posBuf !== null)) {
+        gatherPosition(posBuf ? bufferViews(posBuf) : v, posArr, idx, count, dst, dstBase);
     } else {
         fillConst4(dst, dstBase, count, SLOT_POS, 0, 0, 0, 1);
     }
 
     const colArr = ctx.colorArray;
-    if (colArr.enabled && colArr.pointer) {
+    const colBuf = getAttributeBuffer(ctx, BUFFER_SLOT_COLOR);
+    if (colArr.enabled && (colArr.pointer !== 0 || colBuf !== null)) {
         if (cvaUsable(ctx, CVA_COLOR, lo, hi)) {
             cvaFill(ctx, v, CVA_COLOR, lo, hi);
             gatherFromCache(ctx, CVA_COLOR, idx, count, dst, dstBase, SLOT_COLOR);
         } else {
-            gatherColor(v, colArr, idx, count, dst, dstBase);
+            gatherColor(colBuf ? bufferViews(colBuf) : v, colArr, idx, count, dst, dstBase);
         }
     } else {
         const c = ctx.currentColor;
@@ -784,12 +833,13 @@ export function gatherVertices(
     }
 
     const nrmArr = ctx.normalArray;
-    if (nrmArr.enabled && nrmArr.pointer) {
+    const nrmBuf = getAttributeBuffer(ctx, BUFFER_SLOT_NORMAL);
+    if (nrmArr.enabled && (nrmArr.pointer !== 0 || nrmBuf !== null)) {
         if (cvaUsable(ctx, CVA_NORMAL, lo, hi)) {
             cvaFill(ctx, v, CVA_NORMAL, lo, hi);
             gatherFromCache(ctx, CVA_NORMAL, idx, count, dst, dstBase, SLOT_NORMAL);
         } else {
-            gatherNormal(v, nrmArr, idx, count, dst, dstBase);
+            gatherNormal(nrmBuf ? bufferViews(nrmBuf) : v, nrmArr, idx, count, dst, dstBase);
         }
     } else {
         fillConst3(dst, dstBase, count, SLOT_NORMAL, ctx.currentNormal);
@@ -810,14 +860,132 @@ function gatherUnit(
     unit: number, cvaSlot: number, dstSlot: number, lo: number, hi: number,
 ): void {
     const arr = ctx.texCoordArrays[unit];
-    if (arr.enabled && arr.pointer) {
+    const buf = getAttributeBuffer(ctx, BUFFER_SLOT_TC0 + unit);
+    if (arr.enabled && (arr.pointer !== 0 || buf !== null)) {
         if (cvaUsable(ctx, cvaSlot, lo, hi)) {
             cvaFill(ctx, v, cvaSlot, lo, hi);
             gatherFromCache(ctx, cvaSlot, idx, count, dst, dstBase, dstSlot);
         } else {
-            gatherTexCoord(v, arr, idx, count, dst, dstBase, dstSlot);
+            gatherTexCoord(buf ? bufferViews(buf) : v, arr, idx, count, dst, dstBase, dstSlot);
         }
     } else {
         fillConst2(dst, dstBase, count, dstSlot, 0, 0);
     }
+}
+export function gatherCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number,
+    dst: Float32Array, dstBase: number): Float32Array | null {
+    if (!needsTextureSideband(ctx)) return null;
+    const out = new Float32Array(count * 2);
+    writeCubeDirections(ctx, idx, count, dst, dstBase, out, 0);
+    return out;
+}
+
+function writeCubeDirections(ctx: OpenGLContext, idx: Uint32Array, count: number,
+    dst: Float32Array, dstBase: number, out: Float32Array, offset: number): void {
+    let gv: GuestViews | null = null;
+    for (let unit = 0; unit < 2; unit++) {
+        const arr = ctx.texCoordArrays[unit];
+        const current = ctx.currentTexCoord[unit];
+        const buf = getAttributeBuffer(ctx, BUFFER_SLOT_TC0 + unit);
+        const enabled = arr.enabled && (arr.pointer !== 0 || buf !== null);
+        let at = offset + unit;
+        if (enabled && arr.size > 2) {
+            const views = buf ? bufferViews(buf) : (gv ??= guestViews(ctx));
+            const step = arrayStride(arr, arr.size);
+            const pointer = arr.pointer + elemSize(arr.type) * 2;
+            for (let i = 0; i < count; i++, at += 2) {
+                out[at] = readComp(views, pointer + idx[i] * step, arr.type);
+            }
+        } else {
+            const r = enabled ? 0 : current[2];
+            for (let i = 0; i < count; i++, at += 2) out[at] = r;
+        }
+        if (!enabled && (ctx.textureUnits[unit].enabledCube || ctx.textureUnits[unit].enabled2d)) {
+            let base = dstBase + SLOT_TC0 + unit * 2;
+            for (let i = 0; i < count; i++, base += VERT_FLOATS) {
+                dst[base] = current[0];
+                dst[base + 1] = current[1];
+            }
+        }
+    }
+}
+export function gatherArenaTextureSideband(ctx: OpenGLContext, idx: Uint32Array, count: number, base: number): void {
+    if (!needsTextureSideband(ctx)) return;
+    const arena = ctx.vertArena;
+    const offset = base / VERT_FLOATS * 2;
+    const out = reserveCubeDirections(arena, offset + count * 2);
+    writeCubeDirections(ctx, idx, count, arena.data, base, out, offset);
+    arena.cubeQ = gatherCubeQValues(ctx, idx, count, arena, offset);
+}
+export function gatherCubeQ(ctx: OpenGLContext, idx: Uint32Array, count: number): Float32Array | null {
+    if (!needsTextureSideband(ctx)) return null;
+    return gatherCubeQValues(ctx, idx, count);
+}
+
+function gatherCubeQValues(ctx: OpenGLContext, idx: Uint32Array, count: number,
+    arena?: GLVertexArena, offset = 0): Float32Array | null {
+    const end = offset + count * 2;
+    let out = arena?.cubeQ ?? null;
+    if (out) {
+        if (out.length < end) {
+            const grown = new Float32Array(Math.max(end, out.length * 2)).fill(1);
+            grown.set(out);
+            out = grown;
+        }
+        out.fill(1, offset, end);
+    }
+    let gv: GuestViews | null = null;
+    for (let unit = 0; unit < 2; unit++) {
+        const arr = ctx.texCoordArrays[unit];
+        const buf = getAttributeBuffer(ctx, BUFFER_SLOT_TC0 + unit);
+        if (arr.enabled && (arr.pointer !== 0 || buf !== null)) {
+            if (arr.size < 4) continue;
+            const views = buf ? bufferViews(buf) : (gv ??= guestViews(ctx));
+            const step = arrayStride(arr, arr.size);
+            const pointer = arr.pointer + elemSize(arr.type) * 3;
+            for (let i = 0; i < count; i++) {
+                const q = readComp(views, pointer + idx[i] * step, arr.type);
+                if (q !== 1) (out ??= newQSideband(end, !!arena))[offset + i * 2 + unit] = q;
+            }
+        } else {
+            const q = ctx.currentTexCoord[unit][3];
+            if (q === 1) continue;
+            out ??= newQSideband(end, !!arena);
+            for (let at = offset + unit; at < end; at += 2) out[at] = q;
+        }
+    }
+    return out;
+}
+
+function newQSideband(end: number, arena: boolean): Float32Array {
+    return new Float32Array(arena ? Math.max(end, 256) : end).fill(1);
+}
+export function gatherTexCoordRQ(
+    ctx: OpenGLContext,
+    unit: number,
+    idx: Uint32Array,
+    count: number,
+): Float32Array | null {
+    const arr = ctx.texCoordArrays[unit];
+    if (!arr) return null;
+    const buf = getAttributeBuffer(ctx, BUFFER_SLOT_TC0 + unit);
+    if (!arr.enabled || (arr.pointer === 0 && buf === null)) return null;
+    const out = new Float32Array(count * 2);
+    if (arr.size <= 2) {
+        for (let i = 0; i < count; i++) {
+            out[i * 2] = 0;
+            out[i * 2 + 1] = 1;
+        }
+        return out;
+    }
+    const views = buf ? bufferViews(buf) : guestViews(ctx);
+    const step = arrayStride(arr, arr.size);
+    const rPtr = arr.pointer + elemSize(arr.type) * 2;
+    const qPtr = arr.size >= 4 ? arr.pointer + elemSize(arr.type) * 3 : 0;
+    for (let i = 0; i < count; i++) {
+        const off = idx[i] * step;
+        out[i * 2] = readComp(views, rPtr + off, arr.type);
+        out[i * 2 + 1] = arr.size >= 4 ? readComp(views, qPtr + off, arr.type) : 1;
+    }
+    return out;
 }

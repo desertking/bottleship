@@ -1,0 +1,149 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Deferred third S/T/Q mixed-frame pixel parity</title>
+<script type="module">
+import { OpenGL32 } from "../../src/worker/modules/opengl32/index.ts";
+import * as GL from "../../src/worker/modules/opengl32/constants.ts";
+import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context.ts";
+import { takeDeferredVboFrame, getDeferredVboGeometryStats, configureDeferredGeometryContext } from "../../src/worker/modules/opengl32/deferred-vbo-geometry.ts";
+import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets.ts";
+
+window.compareDeferredThirdTexturePixels = async () => {
+    const adapter = await navigator.gpu.requestAdapter();
+    const device = await adapter.requestDevice();
+    const width = 32, height = 32;
+    const canvas = new OffscreenCanvas(width, height);
+    const gpu = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    gpu.configure({ device, format });
+    const backend = {
+        getDevice: () => device, getQueue: () => device.queue, getContext: () => gpu,
+        getFormat: () => format, drawTexture: () => {},
+    };
+    const validationErrors = [];
+    device.addEventListener("uncapturederror", event => validationErrors.push(event.error.message));
+    const flags = ["__openglThirdTextureUnit", "__openglVboEnabled", "__openglDeferredVboGeometry", "__openglDeferredThirdTexture", "__openglExpandVboTrianglesOnWorker"];
+    const prior = flags.map(name => globalThis[name]);
+    const results = [];
+    try {
+        for (const [arm, deferred] of [["native", false], ["deferred", true]]) {
+            for (const name of flags) globalThis[name] = true;
+            const mem = new Uint8Array(65536);
+            const floats = new Float32Array(mem.buffer);
+            const gl = new OpenGL32();
+            gl.initialize({ getCurrentMemory: () => mem, dispatcher: {}, getModule: () => gl });
+            const ctx = gl.getContext();
+
+
+            configureDeferredGeometryContext(ctx, () => true);
+            const call = (name, ...args) => gl.exports[name](null, mem, args);
+            function texture(unit, pixels) {
+                call("glActiveTexture", GL.GL_TEXTURE0 + unit);
+                call("glEnable", GL.GL_TEXTURE_2D);
+                call("glBindTexture", GL.GL_TEXTURE_2D, unit + 1);
+                call("glTexParameteri", GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST);
+                call("glTexParameteri", GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
+                call("glTexParameteri", GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE);
+                mem.set(pixels, 4096);
+                call("glTexImage2D", GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, pixels.length / 4, 1, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, 4096);
+            }
+            function plane(coord, x, constant) {
+                call("glTexGeni", coord, GL.GL_TEXTURE_GEN_MODE, GL.GL_OBJECT_LINEAR);
+                floats.set([x, 0, 0, constant], 8192 / 4);
+                call("glTexGenfv", coord, GL.GL_OBJECT_PLANE, 8192);
+                call("glEnable", GL.GL_TEXTURE_GEN_S + coord - GL.GL_S);
+            }
+            call("glClear", GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT);
+            texture(0, [128, 128, 255, 255]);
+            plane(GL.GL_Q, 0, 1);
+            texture(1, [255, 128, 128, 255]);
+            plane(GL.GL_Q, 0, 2);
+            texture(2, [255, 0, 0, 255, 0, 255, 0, 255]);
+            plane(GL.GL_S, 0, .75);
+            plane(GL.GL_T, 0, .5);
+            floats.set([-1,-1,0, 1,-1,0, 0,0,0, 0,0,0, -1,1,0, 1,1,0], 1024 / 4);
+            call("glBindBuffer", 0x8892, 1);
+            call("glBufferData", 0x8892, 72, 1024, 0x88e4);
+            call("glVertexPointer", 3, GL.GL_FLOAT, 0, 0);
+            call("glEnableClientState", GL.GL_VERTEX_ARRAY);
+            new Uint16Array(mem.buffer, 512, 6).set([0,1,4, 1,5,4]);
+            function draw(x, y, useWorker) {
+                ctx.executor = { supportsDeferredVboGeometry: deferred && useWorker };
+                call("glViewport", x, y, 16, 16);
+                call("glDrawElements", GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_SHORT, 512);
+            }
+            plane(GL.GL_Q, 0, 2);
+            draw(0, 0, true);
+            plane(GL.GL_Q, 0, 1);
+            draw(16, 0, false);
+            plane(GL.GL_S, 0, .65);
+            plane(GL.GL_Q, .9, 1);
+            draw(0, 16, true);
+            call("glDisable", GL.GL_TEXTURE_2D);
+            draw(16, 16, true);
+            const counters = getDeferredVboGeometryStats(ctx);
+            if (counters.acceptedDraws !== (deferred ? 3 : 0)
+                || counters.acceptedExpandedDraws !== (deferred ? 3 : 0)
+                || counters.acceptedThirdDraws !== (deferred ? 2 : 0)
+                || counters.acceptedThirdVertices !== (deferred ? 12 : 0)) {
+                throw new Error(JSON.stringify({ arm, counters }));
+            }
+            const transfer = takeDeferredVboFrame(ctx);
+            const packet = {
+                type: "frame", width, height, present: false, audit: true,
+                count: ctx.commands.count,
+                i32: ctx.commands.i32.slice(0, ctx.commands.count * CMD_I32),
+                f32: ctx.commands.f32.slice(0, ctx.commands.count * CMD_F32),
+                vertices: ctx.vertArena.data.slice(0, ctx.vertArena.used),
+                changed: [...ctx.textures.values()], removed: [],
+                indices: ctx.commands.indices.slice(0, ctx.commands.indexUsed),
+                indexRanges: ctx.commands.indexRanges.slice(0, ctx.commands.count * 2),
+                cubeDirections: ctx.vertArena.cubeDirections ?? undefined,
+                cubeQ: ctx.vertArena.cubeQ ?? undefined,
+                thirdTexCoords: ctx.vertArena.thirdTexCoords?.slice(0, ctx.vertArena.thirdTexCoordUsed),
+                thirdTextures: ctx.commands.thirdTextures ? [...ctx.commands.thirdTextures] : undefined,
+                deferredMode: deferred, deferredGeometry: transfer ?? undefined,
+            };
+            const wire = structuredClone(packet, { transfer: transfer ? [transfer.buffer] : [] });
+            if (transfer && transfer.buffer.byteLength !== 0) throw new Error("Untransferred frame ownership");
+            const slot = deferred ? 672 : 671;
+            device.pushErrorScope("validation");
+            try {
+                const reply = await replayOpenGLPacket(backend, null, slot, wire);
+                if (!reply.value?.submitted || reply.value.audit?.encodedDraws !== 4
+                    || reply.value.thirdTextureDraws !== 3
+                    || (deferred && (reply.value.deferredReply?.completedDraws !== 3 || reply.value.deferredReply?.errors))) {
+                    throw new Error(JSON.stringify({ arm, reply }));
+                }
+                const reading = await replayOpenGLPacket(backend, null, slot, { type: "read", x: 0, y: 0, width, height });
+                const rgba = reading.value;
+                const sample = (x, y) => Array.from(rgba.slice((y * width + x) * 4, (y * width + x + 1) * 4));
+                const samples = [[8,8,[128,0,0,255]], [24,8,[0,64,0,255]],
+                    [6,24,[0,64,0,255]], [12,24,[128,0,0,255]], [24,24,[128,64,128,255]]]
+                    .map(([x,y,expected]) => ({ x, y, expected, actual: sample(x,y) }));
+                for (const item of samples) {
+                    if (item.actual.some((v, i) => Math.abs(v - item.expected[i]) > 1)) throw new Error(JSON.stringify({ arm, item }));
+                }
+                results.push({ arm, counters, samples, rgba: Array.from(rgba),
+                    workerDraws: reply.value.deferredReply?.completedDraws ?? 0 });
+            } finally {
+                await replayOpenGLPacket(backend, null, slot, { type: "drop" });
+                const scoped = await device.popErrorScope();
+                if (scoped) throw new Error(scoped.message);
+            }
+        }
+        const mismatches = results[0].rgba.reduce((n, value, i) => n + (value !== results[1].rgba[i] ? 1 : 0), 0);
+        if (mismatches || validationErrors.length) throw new Error(JSON.stringify({ mismatches, validationErrors }));
+        return results[0].samples.map((sample, i) => ({
+            q: i === 0 ? 2 : i === 1 ? 1 : i === 4 ? "third-disabled" : "1 + .9*x",
+            x: sample.x, y: sample.y, native: sample.actual, deferred: results[1].samples[i].actual,
+            expected: sample.expected, workerDraws: results[1].workerDraws,
+            fullFramePixels: results[0].rgba.length / 4, bitmismatches: mismatches, validationErrors,
+            adapter: adapter.info, acceptedThirdDraws: results[1].counters.acceptedThirdDraws,
+        }));
+    } finally {
+        flags.forEach((name, i) => globalThis[name] = prior[i]);
+        device.destroy();
+    }
+};
+</script>

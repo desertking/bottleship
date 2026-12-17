@@ -1,11 +1,13 @@
+import { hasPendingDeferredGeometry } from "./deferred-vbo-geometry";
 /** Bounded, opt-in completed-present work evidence; no game logic or GPU completion claim. */
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
-    CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
+    DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1, CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, DF_GPU_LIGHTING, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
     encodedDraws: number; encodedVertices: number; submissions: number; fallback: boolean;
+    vertexUploadBytes?: number; vertexUploadReusedBytes?: number;
 }
 export interface GLCounterSample { value: number | null; unavailable: string | null; }
 export interface GLWorkFrame extends GLWorkExecutorAudit {
@@ -52,8 +54,9 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
     }
     for (let c = 0; c < s.count; c++) {
         const i = c * CMD_I32, f = c * CMD_F32, type = I[i + CI_TYPE]!;
-        if (type < 0 || type > 3) throw new Error('unknown command type');
-        types[type]++; h?.add(type);
+        if (type < 0 || type > 4) throw new Error('unknown command type');
+        if (type < 4) types[type]++;
+        h?.add(type);
         words += CMD_I32 + CMD_F32;
         if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
         if (type === GLDrawCommandType.DRAW) {
@@ -75,22 +78,33 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             }
             if (!Number.isSafeInteger(n) || n < 0 || off < 0 || off % VERT_FLOATS !== 0 || off + n * VERT_FLOATS > arena.used || arena.used > arena.data.length) throw new Error('invalid draw vertex extent');
             const gpuLighting = (I[i + CI_FLAGS]! & DF_GPU_LIGHTING) !== 0;
-            draws++; vertices += n; words += n * (gpuLighting ? VERT_FLOATS : 16);
+            const indexed = !!(I[i + CI_FLAGS] & DF_ELEMENTS_INDEXED);
+            const indexOffset = indexed ? s.indexRanges[c * 2] : 0;
+            const logicalCount = indexed ? s.indexRanges[c * 2 + 1] : n;
+            if (indexed && (!Number.isInteger(indexOffset) || !Number.isInteger(logicalCount) || indexOffset < 0 || logicalCount < 0 || indexOffset + logicalCount > s.indexUsed)) throw new Error('invalid draw index extent');
+            const sideband = I[i + CI_FLAGS] & (DF_CUBE0 | DF_CUBE1 | DF_PROJECTIVE0 | DF_PROJECTIVE1);
+            draws++; vertices += logicalCount; words += logicalCount * ((gpuLighting ? VERT_FLOATS : 16) + (sideband && arena.cubeDirections ? 2 : 0));
             if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
             if (!h) continue;
             // Arena offsets are storage, not work. Referenced data follows in draw order.
-            for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(I[i + k]!);
+            for (let k = 1; k < CMD_I32; k++) if (k !== CI_VERT_OFFSET) h.add(k === CI_FLAGS ? I[i + k] & ~(DF_ELEMENTS_INDEXED | DF_VERTEX_REUSED) : k === CI_VERT_COUNT ? logicalCount : I[i + k]!);
             for (let k = 0; k < CMD_F32; k++) h.add(fb![f + k]!);
-            for (let v = 0; v < n; v++) {
-                const b = off + v * VERT_FLOATS;
+            const sb = sideband && arena.cubeDirections ? new Uint32Array(arena.cubeDirections.buffer, arena.cubeDirections.byteOffset, arena.cubeDirections.length) : null;
+            for (let v = 0; v < logicalCount; v++) {
+                const vertex = indexed ? s.indices[indexOffset + v] : v;
+                if (vertex >= n) throw new Error('invalid draw index value');
+                const b = off + vertex * VERT_FLOATS;
                 for (let k = 0; k < VERT_FLOATS; k++) {
                     if (!gpuLighting && (k === 9 || k === 10)) continue;
                     h.add(!gpuLighting && k === 8 && !(I[i + CI_FLAGS]! & DF_FOG) ? 0 : vb![b + k]!);
                 }
+                if (sb) { h.add(sb[b / VERT_FLOATS * 2]); h.add(sb[b / VERT_FLOATS * 2 + 1]); }
             }
         } else if (h && type === GLDrawCommandType.CLEAR) {
             h.add(I[i + 1]!); h.add(I[i + 2]!);
             for (let k = 0; k < 5; k++) h.add(fb![f + k]!);
+        } else if (h && type === GLDrawCommandType.COPY_TEX_IMAGE) {
+            for (let k = 1; k <= 11; k++) h.add(I[i + k]!);
         } else if (h) {
             const first = type === GLDrawCommandType.SCISSOR ? CI_SCISSOR_X : CI_VP_X;
             for (let k = first; k < first + 4; k++) h.add(I[i + k]!);
@@ -163,7 +177,11 @@ export class GLWorkWindow {
 }
 /** @transient(harness observer, never guest/save state) */
 let active: { ctx: OpenGLContext; window: GLWorkWindow } | null = null;
+export function isGLWorkDigestArmed(ctx: OpenGLContext): boolean {
+    return !!active && active.ctx === ctx && active.window.status === "armed";
+}
 export function armGLWorkDigest(ctx: OpenGLContext, opts: GLWorkOptions = {}) {
+    if (hasPendingDeferredGeometry(ctx)) throw new Error("Deferred geometry already accepted; arm work digest on a subsequent native frame");
     if (active?.window.status === 'armed') throw new Error('work digest already armed; explicitly off first');
     const window = new GLWorkWindow(ctx.frameId, opts);
     active = { ctx, window }; return window.read();

@@ -1,5 +1,7 @@
+import { recordDenseBufferCensus } from "./buffer-census";
+import { setImmediateCubeDirection } from "./cube-coordinates";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { OpenGLContext } from "./context";
+import { OpenGLContext, VERT_FLOATS, DF_ELEMENTS_INDEXED } from "./context";
 import { selectDraw } from "./selection";
 import { createArraySelectionCache, selectionListsEnabled } from "./selection-geometry";
 import { immediateMaterialIndex } from "./lighting";
@@ -7,15 +9,23 @@ import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
 import {
-    guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
+    gatherArenaTextureSideband, gatherCubeDirections, gatherCubeQ, guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch, gatherSelectionPositions,
     cvaLock, cvaUnlock, VertexSpace, validateClientArrayRange,
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
 import {
+    BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
+    captureArrayBuffer, isBufferFeatureActive, recordBufferDrawStats,
+} from "./buffer-context";
+import { isDeferredGeometryEnabled, recordDeferredDrawFallback, tryEnqueueDeferredVboDraw } from "./deferred-vbo-geometry";
+import {
+    ArrayImmediateHandlers, decodeElementIndices, executeVboArrayElement, indexElemSize,
+} from "./array-list-recording";
+import {
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_POLYGON, GL_QUADS, GL_QUAD_STRIP,
     GL_INVALID_VALUE, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_SELECT,
-    GL_FLOAT, GL_UNSIGNED_BYTE,
+    GL_FLOAT, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT, GL_UNSIGNED_INT, GL_RENDER, GL_SMOOTH, GL_FILL, GL_LIGHTING,
     GL_V2F, GL_V3F, GL_C4UB_V2F, GL_C4UB_V3F, GL_C3F_V3F, GL_N3F_V3F, GL_C4F_N3F_V3F,
     GL_T2F_V3F, GL_T4F_V4F, GL_T2F_C4UB_V3F, GL_T2F_C3F_V3F, GL_T2F_N3F_V3F,
     GL_T2F_C4F_N3F_V3F, GL_T4F_C4F_N3F_V4F,
@@ -69,16 +79,36 @@ const INTERLEAVED_FORMATS: Record<number, InterleavedFormat> = {
     [GL_T4F_C4F_N3F_V4F]: { st: 4, sc: 4, colorType: GL_FLOAT,         hasNormal: true,  sv: 4, pc: 16, pn: 32, pv: 44, stride: 60 },
 };
 
-export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+export function createArrayExports(
+    ctx: OpenGLContext,
+    getImmediateHandlers?: () => ArrayImmediateHandlers,
+): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const selectListArray = createArraySelectionCache();
+    let denseIndices = new Uint32Array(0);
 
     // idx must come from the index scratch so that [min,max] describes it.
-    function draw(mode: number, idx: Uint32Array, count: number, args: number[]): void {
-        if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
+    function draw(mode: number, idx: Uint32Array, count: number, args: number[], elements = false, clientIndexBytes = 0): void {
+        const min = lastIndexMin(), max = lastIndexMax(), denseCount = max - min + 1;
+        const indexCount = count - count % 3;
+        const supportsIndexed = !(globalThis as { __noGlIndexedElements?: boolean }).__noGlIndexedElements && elements && mode === GL_TRIANGLES && ctx.renderMode === GL_RENDER &&
+            ctx.shadeModel === GL_SMOOTH && ctx.polygonModeFront === GL_FILL && ctx.polygonModeBack === GL_FILL &&
+            !ctx.enableFlags.has(GL_LIGHTING) && denseCount > 0;
+        const preferIndexed = supportsIndexed && denseCount * 80 + indexCount * 4 < indexCount * 80 * 0.75;
+        const allowSparseWorker = !preferIndexed && supportsIndexed && denseCount * 10 <= indexCount * 11 &&
+            (globalThis as { __openglDeferSparseVboTriangles?: boolean }).__openglDeferSparseVboTriangles !== false;
+        const expandOnWorker = !preferIndexed && !allowSparseWorker && supportsIndexed &&
+            (globalThis as { __openglExpandVboTrianglesOnWorker?: boolean }).__openglExpandVboTrianglesOnWorker !== false;
+        const enqueued = (preferIndexed || allowSparseWorker || expandOnWorker) && isDeferredGeometryEnabled(ctx) &&
+            tryEnqueueDeferredVboDraw(ctx, mode, idx, indexCount, min, max, false, allowSparseWorker, expandOnWorker);
+        if (!enqueued && !validateClientArrayRange(ctx, min, max)) {
             ctx.error = GL_INVALID_OPERATION;
             return;
         }
+        recordBufferDrawStats(ctx, count, clientIndexBytes, elements);
+        if (preferIndexed) recordDenseBufferCensus(ctx, min, denseCount, indexCount);
+        if (enqueued) return;
+        recordDeferredDrawFallback(ctx);
 
         const selecting = ctx.renderMode === GL_SELECT;
         if (selecting && !(globalThis as { __noGlSelectionPositionGather?: boolean }).__noGlSelectionPositionGather) {
@@ -88,19 +118,32 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             }
             return;
         }
+        if (preferIndexed) {
+            if (denseIndices.length < denseCount) denseIndices = new Uint32Array(Math.max(denseCount, denseIndices.length * 2));
+            for (let i = 0; i < denseCount; i++) denseIndices[i] = min + i;
+            const base = arenaReserve(ctx, denseCount);
+            const space = gatherVertices(ctx, denseIndices, denseCount, ctx.vertArena.data, base, true);
+            gatherArenaTextureSideband(ctx, denseIndices, denseCount, base);
+            const offset = ctx.commands.appendIndices(idx, indexCount, min);
+            emitArenaDraw(ctx, mode, base, denseCount, space === VertexSpace.CLIP, DF_ELEMENTS_INDEXED);
+            ctx.commands.setIndexRange(ctx.commands.count - 1, offset, indexCount);
+            return;
+        }
 
         const direct = passThroughCount(mode, count);
         if (direct >= 0) {
             if (direct === 0) return;
             const base = arenaReserve(ctx, direct);
             const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, !selecting);
+            gatherArenaTextureSideband(ctx, idx, direct, base);
             emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
             return;
         }
 
         const scratch = ensureGatherScratch(count);
         const space = gatherVertices(ctx, idx, count, scratch, 0, !selecting);
-        emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
+        const directions = gatherCubeDirections(ctx, idx, count, scratch, 0);
+        emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP, false, directions, directions ? gatherCubeQ(ctx, idx, count) : null);
     }
 
     exports['glVertexPointer'] = (_c, _m, args): number => {
@@ -108,6 +151,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         ctx.vertexArray.type = args[1] >>> 0;
         ctx.vertexArray.stride = args[2] | 0;
         ctx.vertexArray.pointer = args[3] >>> 0;
+        captureArrayBuffer(ctx, BUFFER_SLOT_VERTEX);
         return 0;
     };
 
@@ -116,6 +160,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         ctx.normalArray.stride = args[1] | 0;
         ctx.normalArray.pointer = args[2] >>> 0;
         ctx.normalArray.size = 3;
+        captureArrayBuffer(ctx, BUFFER_SLOT_NORMAL);
         return 0;
     };
 
@@ -124,6 +169,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         ctx.colorArray.type = args[1] >>> 0;
         ctx.colorArray.stride = args[2] | 0;
         ctx.colorArray.pointer = args[3] >>> 0;
+        captureArrayBuffer(ctx, BUFFER_SLOT_COLOR);
         return 0;
     };
 
@@ -134,6 +180,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.texCoordArrays[unit].type = args[1] >>> 0;
             ctx.texCoordArrays[unit].stride = args[2] | 0;
             ctx.texCoordArrays[unit].pointer = args[3] >>> 0;
+            if (unit < 2) captureArrayBuffer(ctx, BUFFER_SLOT_TC0 + unit);
         }
         return 0;
     };
@@ -166,7 +213,11 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glArrayElement'] = (_c, _m, args): number => {
+    exports['glArrayElement'] = (sysCtx, mem, args): number => {
+        if (isBufferFeatureActive(ctx) && getImmediateHandlers) {
+            executeVboArrayElement(ctx, args[0] | 0, getImmediateHandlers(), sysCtx, mem);
+            return 0;
+        }
         const idx = sequentialIndices(args[0] | 0, 1);
         if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
             ctx.error = GL_INVALID_OPERATION;
@@ -175,6 +226,11 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const base = immediateReserveVertex(ctx);
         // The immediate buffer is transformed at glEnd, so object space is mandatory here.
         gatherVertices(ctx, idx, 1, ctx.immediateFlatBuf, base, false);
+        const directions = gatherCubeDirections(ctx, idx, 1, ctx.immediateFlatBuf, base);
+        if (directions) {
+            const q = gatherCubeQ(ctx, idx, 1);
+            setImmediateCubeDirection(ctx, base / VERT_FLOATS, directions[0], directions[1], q?.[0] ?? 1, q?.[1] ?? 1);
+        }
         ctx.immediateFlatBuf[base+15] = immediateMaterialIndex(ctx);
         return 0;
     };
@@ -193,10 +249,10 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const count = args[1] | 0;
         const type = args[2] >>> 0;
         const indicesPtr = args[3] >>> 0;
-        if (count <= 0 || !indicesPtr) return 0;
-        const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
-        if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        draw(mode, idx, count, args);
+        if (count <= 0) return 0;
+        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr, true);
+        if (!idx) return 0;
+        draw(mode, idx, count, args, true, clientIndexBytes);
         return 0;
     };
 
@@ -214,10 +270,10 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const type = args[4] >>> 0;
         const indicesPtr = args[5] >>> 0;
         if (end < start) { ctx.error = GL_INVALID_VALUE; return 0; }
-        if (count <= 0 || !indicesPtr) return 0;
-        const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
-        if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        draw(mode, idx, count, args);
+        if (count <= 0) return 0;
+        const { idx, clientIndexBytes } = decodeElementIndices(ctx, count, type, indicesPtr, true);
+        if (!idx) return 0;
+        draw(mode, idx, count, args, true, clientIndexBytes);
         return 0;
     };
 
@@ -236,11 +292,13 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (stride < 0) { ctx.error = GL_INVALID_VALUE; return 0; }
         if (stride === 0) stride = fmt.stride;
 
-        const tc = ctx.texCoordArrays[ctx.clientActiveTextureUnit];
+        const unit = ctx.clientActiveTextureUnit;
+        const tc = ctx.texCoordArrays[unit];
         if (tc) {
             tc.enabled = fmt.st > 0;
             if (fmt.st > 0) {
                 tc.size = fmt.st; tc.type = GL_FLOAT; tc.stride = stride; tc.pointer = pointer;
+                if (unit < 2) captureArrayBuffer(ctx, BUFFER_SLOT_TC0 + unit);
             }
         }
 
@@ -250,6 +308,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.colorArray.type = fmt.colorType;
             ctx.colorArray.stride = stride;
             ctx.colorArray.pointer = pointer + fmt.pc;
+            captureArrayBuffer(ctx, BUFFER_SLOT_COLOR);
         }
 
         ctx.normalArray.enabled = fmt.hasNormal;
@@ -258,6 +317,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.normalArray.type = GL_FLOAT;
             ctx.normalArray.stride = stride;
             ctx.normalArray.pointer = pointer + fmt.pn;
+            captureArrayBuffer(ctx, BUFFER_SLOT_NORMAL);
         }
 
         ctx.vertexArray.enabled = true;
@@ -265,6 +325,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         ctx.vertexArray.type = GL_FLOAT;
         ctx.vertexArray.stride = stride;
         ctx.vertexArray.pointer = pointer + fmt.pv;
+        captureArrayBuffer(ctx, BUFFER_SLOT_VERTEX);
         return 0;
     };
     exports['glEdgeFlagPointer'] = (): number => 0;

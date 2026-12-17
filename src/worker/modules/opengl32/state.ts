@@ -20,10 +20,11 @@ import {
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1, COMBINER_WORD_DEFAULT,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
-    DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR,
+    DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR, DF_STENCIL_TEST,
 } from "./context";
 import {
     GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_VALUE,
     GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_TEXTURE_2D,
@@ -159,6 +160,54 @@ function readF32x3(mem: Uint8Array, ptr: number, out: Float32Array): void {
 function getTexGenState(ctx: OpenGLContext, coord: number): GLTexGenState | null {
     return ctx.textureUnits[ctx.activeTextureUnit].texGen[coord - GL_S] ?? null;
 }
+export function applyTexGenPlaneFromMemory(
+    ctx: OpenGLContext,
+    coord: number,
+    pname: number,
+    mem: Uint8Array,
+    offset: number,
+): boolean {
+    const tg = getTexGenState(ctx, coord >>> 0);
+    if (!tg) {
+        ctx.error = GL_INVALID_ENUM;
+        return false;
+    }
+    const p = pname >>> 0;
+    if (p === GL_OBJECT_PLANE) {
+        readF32x4(mem, offset, tg.objectPlane);
+        return true;
+    }
+    if (p === GL_EYE_PLANE) {
+        readF32x4(mem, offset, tg.eyePlane);
+        return true;
+    }
+    ctx.error = GL_INVALID_ENUM;
+    return false;
+}
+export function applyTexGenPlaneBits(
+    ctx: OpenGLContext,
+    coord: number,
+    pname: number,
+    bits: readonly number[],
+    bitsOffset = 0,
+): boolean {
+    const tg = getTexGenState(ctx, coord >>> 0);
+    if (!tg) {
+        ctx.error = GL_INVALID_ENUM;
+        return false;
+    }
+    const p = pname >>> 0;
+    const dst = p === GL_OBJECT_PLANE ? tg.objectPlane
+        : p === GL_EYE_PLANE ? tg.eyePlane : null;
+    if (!dst) {
+        ctx.error = GL_INVALID_ENUM;
+        return false;
+    }
+    for (let i = 0; i < 4; i++) {
+        dst[i] = bitsToF32(bits[bitsOffset + i]);
+    }
+    return true;
+}
 
 // ---- Known enable caps ----
 
@@ -180,14 +229,14 @@ for (let i = 0; i < 8; i++) KNOWN_CAPS.add(GL_LIGHT0 + i);
 // ---- Export factory ----
 
 /**
- * A scissored glClear(GL_COLOR_BUFFER_BIT) as a solid quad over the scissor rect.
+ * Clear colour and/or stencil inside the scissor rectangle using a solid quad.
  * WebGPU can only clear a whole attachment via loadOp, so the region has to be drawn.
  * The quad carries the CLEAR's semantics, not the app's current draw state: no blending,
- * no depth test or write, no alpha test, no cull, no texture — only the colour mask,
- * which glClear does honour. Viewport = the scissor rect, so clip-space -1..1 covers
- * exactly the region GL would have cleared.
+ * no depth test or write, no alpha test, no cull and no texture. The write masks
+ * restrict the affected colour channels and stencil bits. The viewport covers
+ * the scissor rectangle.
  */
-function emitScissorColorClear(ctx: OpenGLContext): void {
+function emitScissorClear(ctx: OpenGLContext, mask: number): void {
     // Same rule pushGLDrawCommand applies: nothing rasterizes outside GL_RENDER.
     if (ctx.renderMode !== GL_RENDER) return;
     const base = arenaReserve(ctx, 6);
@@ -206,10 +255,13 @@ function emitScissorColorClear(ctx: OpenGLContext): void {
     arena.used = base + 6 * VERT_FLOATS;
 
     let flags = DF_SCISSOR;
-    if (ctx.colorMaskR) flags |= DF_COLOR_MASK_R;
-    if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
-    if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
-    if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
+    if (mask & GL_COLOR_BUFFER_BIT) {
+        if (ctx.colorMaskR) flags |= DF_COLOR_MASK_R;
+        if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
+        if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
+        if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
+    }
+    if (mask & GL_STENCIL_BUFFER_BIT) flags |= DF_STENCIL_TEST;
 
     const stream = ctx.commands;
     const idx = stream.alloc(GLDrawCommandType.DRAW);
@@ -227,6 +279,15 @@ function emitScissorColorClear(ctx: OpenGLContext): void {
     I[i + CI_VERT_OFFSET] = base;
     I[i + CI_VERT_COUNT] = 6;
     I[i + CI_FLAGS] = flags;
+    if (flags & DF_STENCIL_TEST) {
+        I[i + CI_STENCIL_FUNC] = GL_ALWAYS;
+        I[i + CI_STENCIL_REF] = ctx.clearStencil & 0xff;
+        I[i + CI_STENCIL_MASK] = 0xff;
+        I[i + CI_STENCIL_FAIL] = GL_KEEP;
+        I[i + CI_STENCIL_ZFAIL] = GL_KEEP;
+        I[i + CI_STENCIL_ZPASS] = GL_REPLACE;
+        I[i + CI_STENCIL_WRITE_MASK] = ctx.stencilWriteMask & 0xff;
+    }
     I[i + CI_SCISSOR_X] = ctx.scissorX;
     I[i + CI_SCISSOR_Y] = ctx.scissorY;
     I[i + CI_SCISSOR_W] = ctx.scissorW;
@@ -273,6 +334,18 @@ export function adoptDrawableExtent(ctx: OpenGLContext, width: number, height: n
 }
 
 export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+    function setTexGenMode(coord: number, value: number): number {
+        if (ctx.immediateMode) { ctx.error = GL_INVALID_OPERATION; return 0; }
+        const state = getTexGenState(ctx, coord), mode = Math.trunc(value);
+        if (!state || ![GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_NORMAL_MAP, GL_REFLECTION_MAP].includes(mode)
+            || (mode === GL_SPHERE_MAP && coord !== 0x2000 && coord !== 0x2001)
+            || ((mode === GL_NORMAL_MAP || mode === GL_REFLECTION_MAP) && coord === 0x2003)) {
+            ctx.error = GL_INVALID_ENUM; return 0;
+        }
+        state.mode = mode;
+        return 0;
+    }
+
     function validPixelStore(pname: number, param: number): boolean {
         const alignment = pname === GL_PACK_ALIGNMENT || pname === GL_UNPACK_ALIGNMENT;
         if ((alignment && param !== 1 && param !== 2 && param !== 4 && param !== 8)
@@ -472,6 +545,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return 0;
             }
             ctx.enableFlags.add(cap);
+            if (cap === 0x8513) ctx.textureUnits[ctx.activeTextureUnit].enabledCube = true;
             if (cap === GL_COLOR_MATERIAL) applyColorMaterial(ctx);
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = true;
@@ -491,6 +565,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return 0;
             }
             ctx.enableFlags.delete(cap);
+            if (cap === 0x8513) ctx.textureUnits[ctx.activeTextureUnit].enabledCube = false;
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = false;
             }
@@ -499,7 +574,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Depth
         glDepthFunc: (_c, _m, args) => { ctx.depthFunc = args[0] >>> 0; return 0; },
-        glDepthMask: (_c, _m, args) => { ctx.depthMask = args[0] !== 0; return 0; },
+        glDepthMask: (_c, _m, args) => { ctx.depthMask = (args[0] & 0xff) !== 0; return 0; },
         glDepthRange: (_c, _m, args) => {
             ctx.depthRangeNear = bitsToF64(args[0], args[1]);
             ctx.depthRangeFar = bitsToF64(args[2], args[3]);
@@ -553,25 +628,23 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             // code may clear after the visible scene; emitting that clear here
             // would erase it even though its non-rendering draws are suppressed.
             if (ctx.renderMode !== GL_RENDER) return 0;
-            // GL clears only the SCISSOR BOX when GL_SCISSOR_TEST is on; WebGPU's loadOp
-            // clears the whole attachment. A mid-frame panel clear then wipes everything
-            // drawn before it — Serious Sam's NETRICSA briefing came out as one flat green
-            // screen because its LAST panel clear erased the whole frame. Emit the colour
-            // part as a solid quad over the scissor rect instead; depth/stencil bits (if
-            // any) still go through the plain clear below.
-            const clearMask = args[0] | 0;
-            if ((clearMask & GL_COLOR_BUFFER_BIT) !== 0 && ctx.enableFlags.has(GL_SCISSOR_TEST)
-                && ctx.scissorW > 0 && ctx.scissorH > 0) {
-                emitScissorColorClear(ctx);
-                const rest = clearMask & ~GL_COLOR_BUFFER_BIT;
-                if (rest === 0) return 0;
-                args = [rest, ...args.slice(1)];
+            let clearMask = args[0] | 0;
+            if (ctx.enableFlags.has(GL_SCISSOR_TEST)) {
+                if (ctx.scissorW <= 0 || ctx.scissorH <= 0) return 0;
+                const scissoredMask = clearMask & (GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                if (scissoredMask) {
+                    if ((scissoredMask & GL_COLOR_BUFFER_BIT) || (ctx.stencilWriteMask & 0xff)) {
+                        emitScissorClear(ctx, scissoredMask);
+                    }
+                    clearMask &= ~scissoredMask;
+                }
             }
+            if (!clearMask) return 0;
             const stream = ctx.commands;
             const idx = stream.alloc(GLDrawCommandType.CLEAR);
             const i = idx * CMD_I32;
             const f = idx * CMD_F32;
-            stream.i32[i + CI_CLEAR_MASK] = args[0] | 0;
+            stream.i32[i + CI_CLEAR_MASK] = clearMask;
             stream.i32[i + CI_CLEAR_STENCIL] = ctx.clearStencil | 0;
             stream.f32[f + CF_CLEAR_R] = ctx.clearR;
             stream.f32[f + CF_CLEAR_G] = ctx.clearG;
@@ -596,13 +669,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         },
 
         glClearStencil: (_c, _m, args) => { ctx.clearStencil = args[0] | 0; return 0; },
-
-        // Color mask
         glColorMask: (_c, _m, args) => {
-            ctx.colorMaskR = args[0] !== 0;
-            ctx.colorMaskG = args[1] !== 0;
-            ctx.colorMaskB = args[2] !== 0;
-            ctx.colorMaskA = args[3] !== 0;
+            ctx.colorMaskR = (args[0] & 0xff) !== 0;
+            ctx.colorMaskG = (args[1] & 0xff) !== 0;
+            ctx.colorMaskB = (args[2] & 0xff) !== 0;
+            ctx.colorMaskA = (args[3] & 0xff) !== 0;
             return 0;
         },
 
@@ -1285,34 +1356,16 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // TexGen
         glTexGeni: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                const mode = args[2] >>> 0;
-                if (mode !== GL_OBJECT_LINEAR && mode !== GL_EYE_LINEAR && mode !== GL_SPHERE_MAP &&
-                    mode !== GL_NORMAL_MAP && mode !== GL_REFLECTION_MAP) {
-                    ctx.error = GL_INVALID_ENUM; return 0;
-                }
-                tg.mode = mode;
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
+            if ((args[1] >>> 0) !== GL_TEXTURE_GEN_MODE) { ctx.error = GL_INVALID_ENUM; return 0; }
+            return setTexGenMode(args[0] >>> 0, args[2] | 0);
         },
         glTexGenf: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                tg.mode = args[2] >>> 0;
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
+            if ((args[1] >>> 0) !== GL_TEXTURE_GEN_MODE) { ctx.error = GL_INVALID_ENUM; return 0; }
+            return setTexGenMode(args[0] >>> 0, bitsToF32(args[2]));
         },
         glTexGend: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                tg.mode = args[2] >>> 0;
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
+            if ((args[1] >>> 0) !== GL_TEXTURE_GEN_MODE) { ctx.error = GL_INVALID_ENUM; return 0; }
+            return setTexGenMode(args[0] >>> 0, bitsToF64(args[2], args[3]));
         },
         glTexGenfv: (_c, _m, args) => {
             const tg = getTexGenState(ctx, args[0] >>> 0);
@@ -1321,7 +1374,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const ptr = args[2] >>> 0;
             const mem = getMem();
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = readU32(mem, ptr);
+                return setTexGenMode(args[0] >>> 0, readF32(mem, ptr));
             } else if (pname === GL_OBJECT_PLANE) {
                 readF32x4(mem, ptr, tg.objectPlane);
             } else if (pname === GL_EYE_PLANE) {
@@ -1337,7 +1390,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const mem = getMem();
             const view = new DataView(mem.buffer, mem.byteOffset);
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = view.getInt32(ptr, true);
+                return setTexGenMode(args[0] >>> 0, view.getInt32(ptr, true));
             } else if (pname === GL_OBJECT_PLANE) {
                 for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getInt32(ptr + i * 4, true);
             } else if (pname === GL_EYE_PLANE) {
@@ -1353,7 +1406,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const mem = getMem();
             const view = new DataView(mem.buffer, mem.byteOffset);
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = view.getFloat64(ptr, true) | 0;
+                return setTexGenMode(args[0] >>> 0, view.getFloat64(ptr, true));
             } else if (pname === GL_OBJECT_PLANE) {
                 for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getFloat64(ptr + i * 8, true);
             } else if (pname === GL_EYE_PLANE) {

@@ -1,3 +1,6 @@
+import { uploadCubeTexture, type CubeTextureResource } from "./opengl-cube-texture";
+import { thirdTextureShaderCode } from "./opengl-third-texture-shader";
+import { cubeShaderCode } from "./opengl-cube-shader";
 /**
  * OpenGL Backend Executor
  *
@@ -29,6 +32,8 @@ import {
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
+    CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
+    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -39,8 +44,8 @@ import {
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR, DF_THIRD_TEXTURE, type GLThirdTextureDraw,
+    MAX_VERTEX_REUSE_RANGES, DF_VERTEX_REUSED, DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_LIST_MESH, MAX_LIGHTING_BYTES, DF_PROJECTIVE0, DF_PROJECTIVE1,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
@@ -104,6 +109,7 @@ import { statsOverlay } from "../../../core/stats-overlay";
 type OpenGLTopology = "triangle-list" | "line-list" | "line-strip" | "point-list";
 
 interface CachedTexture {
+    cube?: CubeTextureResource;
     id: number;
     texture: GPUTexture;
     view: GPUTextureView;
@@ -181,6 +187,8 @@ export function openglVertexLayout(direct: boolean): GPUVertexBufferLayout {
         };
 }
 const UNIFORM_BLOCK_SIZE = 144;
+const THIRD_TEXTURE_UNIFORM_SIZE = 176;
+const THIRD_TEXTURE_VARIANT = 16;
 
 export function quadIndexPattern(quads: number): Uint32Array {
     const out = new Uint32Array(quads * 6);
@@ -197,6 +205,7 @@ export function gpuLightingSupported(limits: GPUSupportedLimits | undefined): bo
 }
 
 export class OpenGLBackendExecutor {
+    readonly supportsGpuCopyTexImage = true;
     private readonly backend: WebGPUBackend;
 
     private offscreenTexture: GPUTexture | null = null;
@@ -230,6 +239,15 @@ export class OpenGLBackendExecutor {
     private targetFormat: GPUTextureFormat | null = null;
     private colorSeed: { rgba: Uint8Array; width: number; height: number } | null = null;
 
+    private readonly cubePipelines = new Map<number, { bind: GPUBindGroupLayout; pipeline: GPUPipelineLayout; shader: GPUShaderModule }>();
+    private cubeVertexBuffer: GPUBuffer | null = null;
+    private cubeVertexBufferSize = 0;
+    private thirdTexCoordBuffer?: GPUBuffer;
+    private renderedThirdTextureDraws = 0;
+
+    getRenderedThirdTextureDraws(): number {
+        return this.renderedThirdTextureDraws;
+    }
     private shaderModule: GPUShaderModule | null = null;
     private bindGroupLayout: GPUBindGroupLayout | null = null;
     private pipelineLayout: GPUPipelineLayout | null = null;
@@ -248,6 +266,16 @@ export class OpenGLBackendExecutor {
     private readonly pipelineWords = new Float64Array(15);
 
     private readonly textureCache = new Map<number, CachedTexture>();
+    private copyTexBindGroupLayout: GPUBindGroupLayout | null = null;
+    private copyTexPipeline: GPURenderPipeline | null = null;
+    private copyTexSamplerLinear: GPUSampler | null = null;
+    private copyTexSamplerNearest: GPUSampler | null = null;
+    private copyTexUniformBuffer: GPUBuffer | null = null;
+    private copyTexUniformStaging = new Uint8Array(4096);
+    private copyTexUniformCursor = 0;
+    private copyTexBindGroup: GPUBindGroup | null = null;
+    private copyTexBindGroupView: GPUTextureView | null = null;
+    private copyTexBindGroupNearest = false;
     private readonly samplerCache = new Map<string, GPUSampler>();
     private readonly bindGroupCache = new Map<string, GPUBindGroup>();
 
@@ -259,7 +287,12 @@ export class OpenGLBackendExecutor {
     private vertexBufferSize = 0;
     private quadIndexBuffer: GPUBuffer | null = null;
     private quadIndexCapacity = 0;
+    private elementIndexBuffer: GPUBuffer | null = null;
+    private elementIndexBytes = 0;
     private vertexUploadCursor = 0;
+    private vertexReuseActive = false;
+    private vertexRanges: Map<number, { bytes: number; offset: number }> | null = null;
+    private vertexReusedBytes = 0;
     private frameArena: Float32Array | null = null;
     private pendingVertexSrc: Float32Array | null = null;
     private pendingVertexSrcByte = 0;
@@ -276,10 +309,11 @@ export class OpenGLBackendExecutor {
     private uniformStride = 256;
     private uniformCapacity = 0;
     private uniformCursor = 0;
-    private readonly uniformScratchBuffer = new ArrayBuffer(UNIFORM_BLOCK_SIZE);
+    private readonly uniformScratchBuffer = new ArrayBuffer(THIRD_TEXTURE_UNIFORM_SIZE);
     private readonly uniformScratchF32 = new Float32Array(this.uniformScratchBuffer);
     private readonly uniformScratchU32 = new Uint32Array(this.uniformScratchBuffer);
     private readonly uniformScratchU8 = new Uint8Array(this.uniformScratchBuffer);
+    private readonly uniformBaseU8 = this.uniformScratchU8.subarray(0, UNIFORM_BLOCK_SIZE);
     private uniformStaging = new Uint8Array(0);
     private uniformStagingHi = 0;
     private uniformStagingActive = false;
@@ -307,6 +341,8 @@ export class OpenGLBackendExecutor {
                 this.depthTexture = null;
                 this.depthView = null;
                 this.targetFormat = null;
+                this.cubePipelines.clear(); this.cubeVertexBuffer = null; this.cubeVertexBufferSize = 0;
+                this.thirdTexCoordBuffer = undefined;
                 this.shaderModule = null;
                 this.bindGroupLayout = null;
                 this.pipelineLayout = null;
@@ -328,6 +364,8 @@ export class OpenGLBackendExecutor {
                 this.defaultSampler = null;
                 this.vertexBuffer = null;
                 this.vertexBufferSize = 0;
+                this.elementIndexBuffer = null;
+                this.elementIndexBytes = 0;
                 this.quadIndexBuffer = null;
                 this.quadIndexCapacity = 0;
                 this.vertexUploadCursor = 0;
@@ -442,7 +480,34 @@ export class OpenGLBackendExecutor {
         if (input.commands.lightingUsed > 0) this.uploadLighting(device, queue, input.commands);
         if (input.commands.listInstanceCount > 0) this.uploadListInstances(device, queue, input.commands);
         this.ensureVertexBufferCapacity(device, this.estimateVertexBytes(input.commands));
+        if (input.cubeDirections?.length) {
+            if (!this.cubeVertexBuffer || this.cubeVertexBufferSize < input.cubeDirections.byteLength) {
+                this.cubeVertexBuffer?.destroy();
+                this.cubeVertexBufferSize = this.nextPow2(input.cubeDirections.byteLength);
+                this.cubeVertexBuffer = device.createBuffer({ size: this.cubeVertexBufferSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+            }
+            queue.writeBuffer(this.cubeVertexBuffer, 0, input.cubeDirections.buffer, input.cubeDirections.byteOffset, input.cubeDirections.byteLength);
+        }
+        const thirdCoords = input.thirdTexCoords;
+        if (thirdCoords?.length) {
+            if (!this.thirdTexCoordBuffer || this.thirdTexCoordBuffer.size < thirdCoords.byteLength) {
+                this.thirdTexCoordBuffer?.destroy();
+                this.thirdTexCoordBuffer = device.createBuffer({
+                    size: this.nextPow2(thirdCoords.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+                });
+            }
+            queue.writeBuffer(this.thirdTexCoordBuffer, 0, thirdCoords.buffer, thirdCoords.byteOffset, thirdCoords.byteLength);
+        }
         this.ensureQuadIndexCapacity(device, queue, this.maxIndexedQuads(input.commands));
+        if (input.commands.indexUsed) {
+            const bytes = input.commands.indexUsed * 4;
+            if (bytes > this.elementIndexBytes || !this.elementIndexBuffer) {
+                this.elementIndexBuffer?.destroy();
+                this.elementIndexBytes = Math.max(bytes, this.elementIndexBytes * 2, 1024);
+                this.elementIndexBuffer = device.createBuffer({ size: this.elementIndexBytes, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+            }
+            queue.writeBuffer(this.elementIndexBuffer, 0, input.commands.indices.buffer, input.commands.indices.byteOffset, bytes);
+        }
 
         if (!this.offscreenView || !this.depthView || !this.uniformBuffer || !this.vertexBuffer) {
             Logger.warn(LogCategory.SYSTEM,
@@ -451,6 +516,7 @@ export class OpenGLBackendExecutor {
         }
 
         this.uniformCursor = 0;
+        this.copyTexUniformCursor = 0;
         this.vertexUploadCursor = 0;
         this.frameArena = input.vertArena;
         this.pendingVertexSrc = null;
@@ -477,14 +543,14 @@ export class OpenGLBackendExecutor {
         const wholeVertexBuffer = trimState && (this.directVertices || input.commands.lightingUsed === 0);
         let passPipeline: GPURenderPipeline | null = null;
         let passVertexBound: GPUBuffer | null = null;
-        let passIndexBound = false;
+        let passIndexBound: GPUBuffer | null = null;
         let vpX = NaN, vpY = NaN, vpWl = NaN, vpHl = NaN, vpMin = NaN, vpMax = NaN;
 
         const beginDrawPass = (): GPURenderPassEncoder => {
             if (renderPass) return renderPass;
             passPipeline = null;
             passVertexBound = null;
-            passIndexBound = false;
+            passIndexBound = null;
             vpX = NaN;
             renderPass = encoder.beginRenderPass({
                 colorAttachments: [{
@@ -558,6 +624,18 @@ export class OpenGLBackendExecutor {
 
                     const tex0 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID0]);
                     const tex1 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID1]);
+                    const cubeMask = (tex0?.cube ? 1 : 0) | (tex1?.cube ? 2 : 0)
+                        | (tex0 && (flags & DF_PROJECTIVE0) ? 4 : 0) | (tex1 && (flags & DF_PROJECTIVE1) ? 8 : 0);
+                    if (cubeMask && (!input.cubeDirections || !this.cubeVertexBuffer || gpuLighting || list
+                        || !this.isTriangleLikeMode(I[i + CI_MODE]) || I[i + CI_POLYGON_MODE] !== GL_FILL
+                        || (I[i + CI_VERT_OFFSET] / VERT_FLOATS + vertexCount) * 2 > input.cubeDirections.length)) break;
+                    const third = (flags & DF_THIRD_TEXTURE) !== 0 ? stream.thirdTextures?.get(c) : undefined;
+                    if ((flags & DF_THIRD_TEXTURE) !== 0 && (!third || !this.thirdTexCoordBuffer || !thirdCoords
+                        || gpuLighting || list || third.coordOffset + vertexCount * 3 > thirdCoords.length)) {
+                        throw new Error("OpenGL third-texture probe: missing coordinate range");
+                    }
+                    const tex2 = third ? this.resolveTexture(device, queue, input.textures, third.texture) : null;
+                    const variantMask = cubeMask | (tex2 ? THIRD_TEXTURE_VARIANT : 0);
                     const useTex0 = !!tex0;
                     const useTex1 = !!tex1;
 
@@ -577,7 +655,7 @@ export class OpenGLBackendExecutor {
 
                     const format0 = tex0 ? baseInternalFormat(tex0.internalFormat) : BaseFormat.RGBA;
                     const format1 = tex1 ? baseInternalFormat(tex1.internalFormat) : BaseFormat.RGBA;
-                    this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, useTex0, useTex1, format0, format1);
+                    this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, useTex0, useTex1, format0, format1, tex2 ? third : undefined, tex2 ? baseInternalFormat(tex2.internalFormat) : undefined);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
                     const offsetFill = topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
@@ -590,6 +668,7 @@ export class OpenGLBackendExecutor {
                     const pw = this.pipelineWords;
                     pw[0] = flags & (DF_BLEND | DF_DEPTH_TEST | DF_DEPTH_MASK | DF_COLOR_MASK_R | DF_COLOR_MASK_G
                         | DF_COLOR_MASK_B | DF_COLOR_MASK_A | DF_STENCIL_TEST | DF_GPU_LIGHTING | DF_LIST_MESH);
+                    pw[0] += variantMask * 1048576;
                     pw[1] = I[i + CI_BLEND_SRC]; pw[2] = I[i + CI_BLEND_DST]; pw[3] = I[i + CI_DEPTH_FUNC];
                     pw[4] = cullEnabled ? 1 : 0; pw[5] = cullFace; pw[6] = I[i + CI_FRONT_FACE];
                     pw[7] = I[i + CI_STENCIL_FUNC]; pw[8] = I[i + CI_STENCIL_MASK]; pw[9] = I[i + CI_STENCIL_WRITE_MASK];
@@ -603,6 +682,7 @@ export class OpenGLBackendExecutor {
                     }
                     const pipeline = reuse ? this.lastPipeline! : this.getOrCreatePipeline(device, {
                         gpuLighting,
+                        cubeMask: variantMask,
                         listMesh: !!list,
                         topology,
                         blendEnabled: (flags & DF_BLEND) !== 0,
@@ -633,7 +713,10 @@ export class OpenGLBackendExecutor {
                         this.lastPipelineTopology = topology;
                         this.lastPipelineWords.set(pw);
                     }
-                    const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
+                    const sampler2 = tex2
+                        ? this.getOrCreateSampler(device, tex2.wrapS, tex2.wrapT, tex2.minFilter, tex2.magFilter)
+                        : undefined;
+                    const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1, variantMask, sampler2, tex2?.view);
                     const pass = beginDrawPass();
                     if (!this.applyScissor(pass, I, i, flags, guestW, guestH, scale, renderW, renderH)) break;
 
@@ -676,28 +759,47 @@ export class OpenGLBackendExecutor {
                         pass.setVertexBuffer(1, this.listInstanceBuffer!);
                         pass.draw(vertexCount, list.instances, 0, list.firstInstance);
                     } else {
-                        if (!wholeVertexBuffer) {
+                        if (cubeMask) pass.setVertexBuffer(1, this.cubeVertexBuffer!, I[i + CI_VERT_OFFSET] / VERT_FLOATS * 8, vertexCount * 8);
+                        if (tex2) pass.setVertexBuffer(cubeMask ? 2 : 1, this.thirdTexCoordBuffer!, third!.coordOffset * 4, vertexCount * 12);
+                        if (!wholeVertexBuffer || variantMask) {
                             pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared!.byteLength);
                             passVertexBound = null;
                         } else if (passVertexBound !== this.vertexBuffer) {
                             pass.setVertexBuffer(0, this.vertexBuffer!);
                             passVertexBound = this.vertexBuffer;
                         }
-                        const firstVertex = wholeVertexBuffer ? vertexOffset / stride : 0;
-                        if ((flags & DF_QUADS_INDEXED) !== 0) {
+                        const firstVertex = wholeVertexBuffer && !variantMask ? vertexOffset / stride : 0;
+                        if ((flags & DF_ELEMENTS_INDEXED) !== 0) {
+                            const range = (i / CMD_I32) * 2;
+                            const offset = input.commands.indexRanges[range], count = input.commands.indexRanges[range + 1];
+                            const indexBuffer = this.elementIndexBuffer;
+                            if (!indexBuffer || !Number.isInteger(offset) || count <= 0 || offset < 0 || offset + count > input.commands.indexUsed) break;
+                            if (!trimState || passIndexBound !== indexBuffer) {
+                                pass.setIndexBuffer(indexBuffer, "uint32");
+                                passIndexBound = indexBuffer;
+                            }
+                            pass.drawIndexed(count, 1, offset, firstVertex, 0);
+                        } else if ((flags & DF_QUADS_INDEXED) !== 0) {
                             const quads = vertexCount >> 2;
                             if (quads === 0 || quads > this.quadIndexCapacity) break;
-                            if (!trimState || !passIndexBound) {
-                                pass.setIndexBuffer(this.quadIndexBuffer!, "uint32");
-                                passIndexBound = true;
+                            const indexBuffer = this.quadIndexBuffer!;
+                            if (!trimState || passIndexBound !== indexBuffer) {
+                                pass.setIndexBuffer(indexBuffer, "uint32");
+                                passIndexBound = indexBuffer;
                             }
                             pass.drawIndexed(quads * 6, 1, 0, firstVertex, 0);
                         } else {
                             pass.draw(vertexCount, 1, firstVertex, 0);
                         }
                     }
-                    if (audit) { audit.encodedDraws++; audit.encodedVertices += vertexCount * (list?.instances ?? 1); }
+                    if (audit) { audit.encodedDraws++; audit.encodedVertices += ((flags & DF_ELEMENTS_INDEXED) ? stream.indexRanges[c * 2 + 1] : vertexCount) * (list?.instances ?? 1); }
+                    if (tex2) this.renderedThirdTextureDraws++;
                     drawsIssued++;
+                    break;
+                }
+                case GLDrawCommandType.COPY_TEX_IMAGE: {
+                    endPass();
+                    this.encodeCopyTexImage(device, queue, encoder, input.textures, I, i, colorHasContent);
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:
@@ -710,6 +812,7 @@ export class OpenGLBackendExecutor {
         endPass();
         this.flushVertexUploads(queue);
         this.flushUniformUploads(queue);
+        this.flushCopyTexUniforms(queue);
         this.frameArena = null;
 
         // Compatibility path:
@@ -772,7 +875,11 @@ export class OpenGLBackendExecutor {
         queue.submit([encoder.finish()]);
         if (this.listBufferBytes > LIST_BUFFER_BUDGET) this.trimListBuffers();
         this.offscreenBatchPending = !presentToCanvas;
-        if (audit) audit.submissions++;
+        if (audit) {
+            audit.submissions++;
+            audit.vertexUploadBytes = this.vertexUploadCursor;
+            audit.vertexUploadReusedBytes = this.vertexReusedBytes;
+        }
 
         Logger.verbose(
             LogCategory.SYSTEM,
@@ -849,7 +956,13 @@ export class OpenGLBackendExecutor {
     }
 
     destroy(): void {
+        this.elementIndexBuffer?.destroy();
+        this.elementIndexBuffer = null;
+        this.elementIndexBytes = 0;
         releaseReadbackStaging(this);
+        this.cubePipelines.clear(); this.cubeVertexBuffer?.destroy(); this.cubeVertexBuffer = null; this.cubeVertexBufferSize = 0;
+        this.thirdTexCoordBuffer?.destroy();
+        this.thirdTexCoordBuffer = undefined;
         for (const tex of this.textureCache.values()) {
             tex.texture.destroy();
         }
@@ -913,6 +1026,14 @@ export class OpenGLBackendExecutor {
         this.listBufferBytes = 0;
         this.listInstanceBuffer?.destroy();
         this.listInstanceBuffer = null;
+        this.copyTexUniformBuffer?.destroy();
+        this.copyTexUniformBuffer = null;
+        this.copyTexBindGroupLayout = null;
+        this.copyTexPipeline = null;
+        this.copyTexSamplerLinear = null;
+        this.copyTexSamplerNearest = null;
+        this.copyTexBindGroup = null;
+        this.copyTexBindGroupView = null;
     }
 
     private ensureStaticResources(device: GPUDevice): void {
@@ -1060,8 +1181,21 @@ export class OpenGLBackendExecutor {
 
     private countDrawCommands(stream: GLCommandStream): number {
         let count = 0;
+        this.vertexRanges?.clear(); this.vertexReuseActive = false; this.vertexReusedBytes = 0;
         for (let c = 0; c < stream.count; c++) {
-            if (stream.i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.DRAW) count++;
+            if (stream.i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.DRAW) {
+                count++;
+                if (stream.i32[c * CMD_I32 + CI_FLAGS] & DF_VERTEX_REUSED) {
+                    this.vertexReuseActive = true;
+                    const first = stream.i32[c * CMD_I32 + CI_VERT_OFFSET];
+                    const ranges = this.vertexRanges ??= new Map();
+                    if (!ranges.has(first) && ranges.size < MAX_VERTEX_REUSE_RANGES) {
+                        ranges.set(first, {
+                            bytes: stream.i32[c * CMD_I32 + CI_VERT_COUNT] * ARENA_BYTE_STRIDE, offset: -1,
+                        });
+                    }
+                }
+            }
         }
         return count;
     }
@@ -1093,6 +1227,9 @@ export class OpenGLBackendExecutor {
             switch (I[i + CI_TYPE]) {
                 case GLDrawCommandType.CLEAR:
                     parts.push(`CLEAR(m=0x${(I[i + CI_CLEAR_MASK] >>> 0).toString(16)})`);
+                    break;
+                case GLDrawCommandType.COPY_TEX_IMAGE:
+                    parts.push(`COPY_TEX(${I[i + CI_COPY_TEX_ID]})`);
                     break;
                 case GLDrawCommandType.VIEWPORT:
                     parts.push(`VP(${I[i + CI_VP_W]}x${I[i + CI_VP_H]})`);
@@ -1247,9 +1384,16 @@ export class OpenGLBackendExecutor {
 
     private uploadVertices(queue: GPUQueue, vertices: Float32Array, first: number, byteLength: number): number {
         if (!this.vertexBuffer) return -1;
+        const range = this.vertexReuseActive && vertices === this.frameArena ? this.vertexRanges?.get(first) : undefined;
+        const reusable = range && range.bytes === byteLength;
+        if (reusable && range.offset >= 0) {
+            this.vertexReusedBytes += byteLength;
+            return range.offset;
+        }
         const offset = this.vertexUploadCursor;
         this.vertexUploadCursor += byteLength;
         if (this.vertexUploadCursor > this.vertexBufferSize) return -1;
+        if (reusable) range.offset = offset;
         const srcByte = vertices.byteOffset + first * 4;
         if (!this.coalesceVertexUploads || vertices !== this.frameArena) {
             this.flushVertexUploads(queue);
@@ -1417,12 +1561,33 @@ export class OpenGLBackendExecutor {
     private resolveTexture(device: GPUDevice, queue: GPUQueue, textures: Map<number, GLTextureObject>, texId: number): CachedTexture | null {
         if (!texId) return null;
         const src = textures.get(texId);
-        if (!src || !src.data || src.width <= 0 || src.height <= 0) return null;
+        if (src?.target === 0x8513) {
+            const previous = this.textureCache.get(texId);
+            const cube = uploadCubeTexture(device, queue, src, previous?.cube);
+            if (!cube) return null;
+            if (previous?.view !== cube.view) this.bindGroupCache.clear();
+            const cached: CachedTexture = { ...src, cube, texture: cube.texture, view: cube.view, version: src.gpuVersion };
+            this.textureCache.set(texId, cached);
+            return cached;
+        }
+        if (!src || src.width <= 0 || src.height <= 0) return null;
+
+        let cached = this.textureCache.get(texId);
+        if (!src.data) {
+            if (cached && cached.width === src.width && cached.height === src.height) {
+                cached.wrapS = src.wrapS;
+                cached.wrapT = src.wrapT;
+                cached.minFilter = src.minFilter;
+                cached.magFilter = src.magFilter;
+                cached.internalFormat = src.internalFormat;
+                return cached;
+            }
+            return null;
+        }
 
         const expectedBytes = src.width * src.height * 4;
         if (src.data.length < expectedBytes) return null;
 
-        let cached = this.textureCache.get(texId);
         const recreate = !cached || cached.width !== src.width || cached.height !== src.height;
         if (recreate) {
             if (cached) {
@@ -1431,7 +1596,7 @@ export class OpenGLBackendExecutor {
             const texture = device.createTexture({
                 size: { width: src.width, height: src.height, depthOrArrayLayers: 1 },
                 format: "rgba8unorm",
-                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
             });
             cached = {
                 id: texId,
@@ -1468,6 +1633,190 @@ export class OpenGLBackendExecutor {
         cached.magFilter = src.magFilter;
         cached.internalFormat = src.internalFormat;
         return cached;
+    }
+
+    private ensureCopyTexResources(device: GPUDevice): void {
+        if (!this.copyTexBindGroupLayout) {
+            this.copyTexBindGroupLayout = device.createBindGroupLayout({
+                entries: [
+                    { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 } },
+                    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+                    { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+                ],
+            });
+        }
+        if (!this.copyTexPipeline) {
+            const module = device.createShaderModule({
+                code: `
+struct CopyTexUniforms { uvRect: vec4<f32>, mode: u32 };
+@group(0) @binding(0) var<uniform> u: CopyTexUniforms;
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+@group(0) @binding(2) var srcSampler: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32(vid & 1u) * 2.0 - 1.0;
+    let y = 1.0 - f32(vid >> 1u) * 2.0;
+    let uCoord = select(u.uvRect.x, u.uvRect.z, (vid & 1u) != 0u);
+    let vCoord = select(u.uvRect.y, u.uvRect.w, (vid >> 1u) != 0u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(uCoord, vCoord);
+    return out;
+}
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let c = textureSample(srcTex, srcSampler, uv);
+    switch u.mode {
+        case 1u: { return vec4<f32>(c.r, c.g, c.b, 1.0); }
+        case 2u: { return vec4<f32>(0.0, 0.0, 0.0, c.a); }
+        case 3u: { return vec4<f32>(c.r, c.r, c.r, 1.0); }
+        case 4u: { return vec4<f32>(c.r, c.r, c.r, c.a); }
+        case 5u: { return vec4<f32>(c.r, c.r, c.r, c.r); }
+        default: { return c; }
+    }
+}`,
+            });
+            this.copyTexPipeline = device.createRenderPipeline({
+                layout: device.createPipelineLayout({ bindGroupLayouts: [this.copyTexBindGroupLayout] }),
+                vertex: { module, entryPoint: "vs" },
+                fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+                primitive: { topology: "triangle-strip", cullMode: "none" },
+            });
+        }
+        if (!this.copyTexSamplerLinear) {
+            this.copyTexSamplerLinear = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+        }
+        if (!this.copyTexSamplerNearest) {
+            this.copyTexSamplerNearest = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+        }
+        if (!this.copyTexUniformBuffer) {
+            this.copyTexUniformBuffer = device.createBuffer({
+                size: this.copyTexUniformStaging.byteLength,
+                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            });
+            this.copyTexBindGroup = null;
+        }
+    }
+
+    private flushCopyTexUniforms(queue: GPUQueue): void {
+        const used = Math.min(this.copyTexUniformCursor, this.copyTexUniformBuffer?.size ?? 0);
+        if (used <= 0 || !this.copyTexUniformBuffer) return;
+        queue.writeBuffer(this.copyTexUniformBuffer, 0, this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset, used);
+    }
+
+    private encodeCopyTexImage(
+        device: GPUDevice,
+        queue: GPUQueue,
+        encoder: GPUCommandEncoder,
+        textures: Map<number, GLTextureObject>,
+        I: Int32Array,
+        i: number,
+        colorHasContent: boolean,
+    ): void {
+        const texId = I[i + CI_COPY_TEX_ID] >>> 0;
+        const replacing = I[i + CI_COPY_TEX_REPLACING] !== 0;
+        const internalFormat = I[i + CI_COPY_TEX_FORMAT] >>> 0;
+        const x = I[i + CI_COPY_TEX_X] | 0;
+        const y = I[i + CI_COPY_TEX_Y] | 0;
+        const width = I[i + CI_COPY_TEX_W] | 0;
+        const height = I[i + CI_COPY_TEX_H] | 0;
+        const dstX = I[i + CI_COPY_TEX_DST_X] | 0;
+        const dstY = I[i + CI_COPY_TEX_DST_Y] | 0;
+        const texW = I[i + CI_COPY_TEX_TEX_W] | 0;
+        const texH = I[i + CI_COPY_TEX_TEX_H] | 0;
+        if (texW <= 0 || texH <= 0) return;
+
+        const src = textures.get(texId);
+        let cached = replacing ? this.textureCache.get(texId) : (this.resolveTexture(device, queue, textures, texId) ?? this.textureCache.get(texId));
+        if (!cached || cached.width !== texW || cached.height !== texH) {
+            const texture = device.createTexture({
+                size: { width: texW, height: texH, depthOrArrayLayers: 1 },
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+            });
+            cached = {
+                id: texId,
+                texture,
+                view: texture.createView(),
+                width: texW,
+                height: texH,
+                version: src?.gpuVersion ?? 0,
+                wrapS: src?.wrapS ?? GL_REPEAT,
+                wrapT: src?.wrapT ?? GL_REPEAT,
+                minFilter: src?.minFilter ?? GL_LINEAR,
+                magFilter: src?.magFilter ?? GL_LINEAR,
+                internalFormat,
+            };
+            this.textureCache.set(texId, cached);
+            this.bindGroupCache.clear();
+        } else if (replacing) {
+            cached.version = src?.gpuVersion ?? cached.version;
+            cached.internalFormat = internalFormat;
+        }
+        if (src) src.dirty = false;
+
+        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : (this.offscreenSize?.width ?? 0);
+        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : (this.offscreenSize?.height ?? 0);
+        const left = Math.max(x, 0);
+        const bottom = Math.max(y, 0);
+        const clippedW = Math.min(x + width, guestW) - left;
+        const clippedH = Math.min(y + height, guestH) - bottom;
+        const format = baseInternalFormat(internalFormat);
+        const canDraw = clippedW > 0 && clippedH > 0 && guestW > 0 && guestH > 0 && !!this.offscreenView && colorHasContent;
+        if (!replacing && !canDraw) return;
+
+        const pass = encoder.beginRenderPass({
+            colorAttachments: [{
+                view: cached.view,
+                loadOp: replacing ? "clear" : "load",
+                clearValue: { r: 0, g: 0, b: 0, a: format === BaseFormat.RGB || format === BaseFormat.LUMINANCE ? 1 : 0 },
+                storeOp: "store",
+            }],
+        });
+        if (canDraw) {
+            this.ensureCopyTexResources(device);
+            const offset = this.copyTexUniformCursor;
+            this.copyTexUniformCursor += 256;
+            if (this.copyTexUniformCursor > this.copyTexUniformStaging.byteLength) {
+                const grown = new Uint8Array(this.copyTexUniformStaging.byteLength * 2);
+                grown.set(this.copyTexUniformStaging);
+                this.copyTexUniformStaging = grown;
+                this.flushCopyTexUniforms(queue);
+                this.copyTexUniformBuffer = device.createBuffer({
+                    size: this.copyTexUniformStaging.byteLength,
+                    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                });
+                this.copyTexBindGroup = null;
+            }
+            const f32 = new Float32Array(this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset + offset, 8);
+            const u32 = new Uint32Array(this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset + offset, 8);
+            f32[0] = left / guestW;
+            f32[1] = (guestH - bottom) / guestH;
+            f32[2] = (left + clippedW) / guestW;
+            f32[3] = (guestH - (bottom + clippedH)) / guestH;
+            u32[4] = format;
+
+            const useNearest = this.renderScale === 1;
+            if (!this.copyTexBindGroup || this.copyTexBindGroupView !== this.offscreenView || this.copyTexBindGroupNearest !== useNearest) {
+                this.copyTexBindGroup = device.createBindGroup({
+                    layout: this.copyTexBindGroupLayout!,
+                    entries: [
+                        { binding: 0, resource: { buffer: this.copyTexUniformBuffer!, offset: 0, size: 32 } },
+                        { binding: 1, resource: this.offscreenView! },
+                        { binding: 2, resource: useNearest ? this.copyTexSamplerNearest! : this.copyTexSamplerLinear! },
+                    ],
+                });
+                this.copyTexBindGroupView = this.offscreenView!;
+                this.copyTexBindGroupNearest = useNearest;
+            }
+            const vx = (replacing ? 0 : dstX) + (left - x);
+            const vy = (replacing ? 0 : dstY) + (bottom - y);
+            pass.setPipeline(this.copyTexPipeline!);
+            pass.setBindGroup(0, this.copyTexBindGroup, [offset]);
+            pass.setViewport(vx, vy, clippedW, clippedH, 0, 1);
+            pass.setScissorRect(vx, vy, clippedW, clippedH);
+            pass.draw(4);
+        }
+        pass.end();
     }
 
     private resolveFallbackPresentTexture(
@@ -1559,21 +1908,26 @@ export class OpenGLBackendExecutor {
         view0: GPUTextureView,
         sampler1: GPUSampler,
         view1: GPUTextureView,
+        cubeMask = 0,
+        sampler2?: GPUSampler,
+        view2?: GPUTextureView,
     ): GPUBindGroup {
-        const layout = this.bindGroupLayout!;
+        const layout = cubeMask ? this.cubePipeline(device, cubeMask).bind : this.bindGroupLayout!;
         const uniformBuffer = this.uniformBuffer!;
-        const key = `${this.getWeakId(this.samplerIds, sampler0)}|${this.getWeakId(this.textureViewIds, view0)}|${this.getWeakId(this.samplerIds, sampler1)}|${this.getWeakId(this.textureViewIds, view1)}`;
+        let key = `${cubeMask}|${this.getWeakId(this.samplerIds, sampler0)}|${this.getWeakId(this.textureViewIds, view0)}|${this.getWeakId(this.samplerIds, sampler1)}|${this.getWeakId(this.textureViewIds, view1)}`;
+        if (sampler2 && view2) key += `|${this.getWeakId(this.samplerIds, sampler2)}|${this.getWeakId(this.textureViewIds, view2)}`;
         const cached = this.bindGroupCache.get(key);
         if (cached) return cached;
 
         const bindGroup = device.createBindGroup({
             layout,
             entries: [
-                { binding: 0, resource: { buffer: uniformBuffer, size: UNIFORM_BLOCK_SIZE } },
+                { binding: 0, resource: { buffer: uniformBuffer, size: sampler2 ? THIRD_TEXTURE_UNIFORM_SIZE : UNIFORM_BLOCK_SIZE } },
                 { binding: 1, resource: sampler0 },
                 { binding: 2, resource: view0 },
                 { binding: 3, resource: sampler1 },
                 { binding: 4, resource: view1 },
+                ...(sampler2 && view2 ? [{ binding: 5, resource: sampler2 }, { binding: 6, resource: view2 }] : []),
             ],
         });
         this.bindGroupCache.set(key, bindGroup);
@@ -1582,6 +1936,30 @@ export class OpenGLBackendExecutor {
             this.bindGroupCache.set(key, bindGroup);
         }
         return bindGroup;
+    }
+
+    private cubePipeline(device: GPUDevice, mask: number) {
+        const cached = this.cubePipelines.get(mask);
+        if (cached) return cached;
+        const third = (mask & THIRD_TEXTURE_VARIANT) !== 0;
+        const bind = device.createBindGroupLayout({ entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: third ? THIRD_TEXTURE_UNIFORM_SIZE : UNIFORM_BLOCK_SIZE } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: mask & 1 ? "cube" : "2d" } },
+            { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+            { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: mask & 2 ? "cube" : "2d" } },
+            ...(third ? [
+                { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" as const } },
+                { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" as const } },
+            ] : []),
+        ] });
+        let shaderCode = this.buildShaderCode();
+        if (mask & 15) shaderCode = cubeShaderCode(shaderCode, mask & 15);
+        if (third) shaderCode = thirdTextureShaderCode(shaderCode);
+        const value = { bind, pipeline: device.createPipelineLayout({ bindGroupLayouts: [bind] }),
+            shader: device.createShaderModule({ code: shaderCode }) };
+        this.cubePipelines.set(mask, value);
+        return value;
     }
 
     private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig): GPURenderPipeline {
@@ -1626,12 +2004,22 @@ export class OpenGLBackendExecutor {
             passOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZPass) : "keep",
         };
 
+        const variant = cfg.cubeMask ? this.cubePipeline(device, cfg.cubeMask) : null;
+        const module = variant?.shader ?? this.shaderModule!;
+        const variantMask = cfg.cubeMask ?? 0;
+        const buffers: GPUVertexBufferLayout[] | null = variantMask ? [this.vertexLayout] : null;
+        if (variantMask & 15) buffers!.push({
+            arrayStride: 8, attributes: [{ shaderLocation: 6, offset: 0, format: "float32x2" }],
+        });
+        if (variantMask & THIRD_TEXTURE_VARIANT) buffers!.push({
+            arrayStride: 12, attributes: [{ shaderLocation: 7, offset: 0, format: "float32x3" }],
+        });
         const pipeline = device.createRenderPipeline({
-            layout: cfg.gpuLighting ? this.lightingPipelineLayout! : this.pipelineLayout!,
+            layout: variant?.pipeline ?? (cfg.gpuLighting ? this.lightingPipelineLayout! : this.pipelineLayout!),
             vertex: {
-                module: this.shaderModule!,
+                module,
                 entryPoint: cfg.listMesh ? "vs_list" : cfg.gpuLighting ? "vs_lit" : "vs_main",
-                buffers: cfg.listMesh ? listVertexLayout : cfg.gpuLighting ? [{
+                buffers: buffers ?? (cfg.listMesh ? listVertexLayout : cfg.gpuLighting ? [{
                     arrayStride: ARENA_BYTE_STRIDE,
                     attributes: [
                         { shaderLocation: 0, offset: 0, format: "float32x4" },
@@ -1641,10 +2029,10 @@ export class OpenGLBackendExecutor {
                         { shaderLocation: 4, offset: 32, format: "float32x3" },
                         { shaderLocation: 5, offset: VERT_LIGHT_MATERIAL * 4, format: "float32x3" },
                     ],
-                }] : [this.vertexLayout],
+                }] : [this.vertexLayout]),
             },
             fragment: {
-                module: this.shaderModule!,
+                module,
                 entryPoint: "fs_main",
                 targets: [{
                     format: this.targetFormat ?? "bgra8unorm",
@@ -1687,8 +2075,11 @@ export class OpenGLBackendExecutor {
         useTex1: boolean,
         format0: BaseFormat,
         format1: BaseFormat,
+        third?: GLThirdTextureDraw,
+        format2?: BaseFormat,
     ): void {
-        this.uniformScratchF32.fill(0);
+        const uniformBytes = third ? this.uniformScratchU8 : this.uniformBaseU8;
+        this.uniformScratchF32.fill(0, 0, uniformBytes.length / 4);
         const flags = I[i + CI_FLAGS];
         const vpW = I[i + CI_VP_W];
         const vpH = I[i + CI_VP_H];
@@ -1746,18 +2137,25 @@ export class OpenGLBackendExecutor {
             this.uniformScratchF32[32 + k] = this.clamp01(F[f + CF_ENV_COLOR1 + k]);
         }
 
+        if (third) {
+            this.uniformScratchU32[36] = third.mode;
+            this.uniformScratchU32[37] = third.rgb;
+            this.uniformScratchU32[38] = third.alpha;
+            this.uniformScratchU32[39] = format2 ?? BaseFormat.RGBA;
+            for (let k = 0; k < 4; k++) this.uniformScratchF32[40 + k] = this.clamp01(third.color[k]);
+        }
         if (this.uniformStagingActive) {
-            const end = offset + UNIFORM_BLOCK_SIZE;
+            const end = offset + uniformBytes.length;
             if (this.uniformStaging.length < end) {
                 const grown = new Uint8Array(Math.max(end, this.uniformCapacity * this.uniformStride));
                 grown.set(this.uniformStaging.subarray(0, this.uniformStagingHi));
                 this.uniformStaging = grown;
             }
-            this.uniformStaging.set(this.uniformScratchU8, offset);
+            this.uniformStaging.set(uniformBytes, offset);
             if (end > this.uniformStagingHi) this.uniformStagingHi = end;
             return;
         }
-        queue.writeBuffer(this.uniformBuffer!, offset, this.uniformScratchBuffer, 0, UNIFORM_BLOCK_SIZE);
+        queue.writeBuffer(this.uniformBuffer!, offset, this.uniformScratchBuffer, 0, uniformBytes.length);
     }
 
     private flushUniformUploads(queue: GPUQueue): void {

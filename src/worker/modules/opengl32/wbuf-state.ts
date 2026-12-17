@@ -32,7 +32,9 @@ import type { GLRingRun } from "./ring-run";
  *   glUnlockArraysEXT                   — ends the CVA lock; dropping the cache must not be
  *                                        deferred past a following trap that reads arrays.
  *   glLoadMatrix* / glMultMatrix* / gl*fv — GL dereferences the pointer AT CALL TIME, so a
- *                                        deferred read can see a scratch the guest reused.
+ *                                        deferred scalar read can see a scratch the guest reused.
+ *                                        (glLoadMatrixf and plane glTexGenfv use StructCapture
+ *                                        in pointer-state-wbuf.ts to snapshot the payload inline.)
  *   glOrtho / glFrustum                 — six GLdoubles = 12 DWORDs, past the 8-arg trampolines.
  *   glViewport / glClear                — append to the command stream, not just context state.
  *   glGet* / glIsEnabled / glGetError / glReadPixels — the guest reads the result.
@@ -71,6 +73,10 @@ const RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
     ["glTranslatef", 3], ["glRotatef", 4], ["glScalef", 3],
     ["glLockArraysEXT", 2],
 ];
+
+const VBO_BIND_RING_FUNCTIONS = [
+    ["glBindBuffer", 2], ["glBindBufferARB", 2],
+] as const;
 
 const ZERO_ARG_RING_FUNCTIONS: ReadonlyArray<string> = [
     "glPushMatrix", "glPopMatrix", "glLoadIdentity", "glEnd",
@@ -121,8 +127,11 @@ export function registerWriteBufferGLStateFunctions(
     }
 
     const apiRegistry = APIRegistry.getInstance();
+    const flags = globalThis as { __openglVboEnabled?: boolean; __openglVboBindWbuf?: boolean };
+    const functions = flags.__openglVboEnabled !== false && flags.__openglVboBindWbuf !== false
+        ? [...RING_FUNCTIONS, ...VBO_BIND_RING_FUNCTIONS] : RING_FUNCTIONS;
     let count = 0;
-    for (const [name, argCount] of RING_FUNCTIONS) {
+    for (const [name, argCount] of functions) {
         const impl = exports[name];
         if (typeof impl !== "function") continue;
         const plain = plainImpl(name, impl, raw, ctx);

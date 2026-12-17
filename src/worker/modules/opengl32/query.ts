@@ -1,8 +1,10 @@
+import { cubeImage, isCubeFace, CUBE_TARGET } from "./texture-cube";
+import { baseInternalFormat, BaseFormat } from "./texture";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
-import { OpenGLContext, boundTextureStorageId } from "./context";
+import { OpenGLContext, boundTextureStorageId, configuredTextureUnitCount, textureStackForUnit } from "./context";
 import {
-    GL_NO_ERROR, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
+    GL_NO_ERROR, GL_INVALID_OPERATION, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_UNITS, GL_MAX_MODELVIEW_STACK_DEPTH,
     GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_LIGHTS,
     GL_MAX_CLIP_PLANES, GL_MAX_VIEWPORT_DIMS, GL_MAX_ATTRIB_STACK_DEPTH,
@@ -29,7 +31,7 @@ import {
     GL_COMPRESSED_LUMINANCE_ALPHA_LATC2_EXT, GL_COMPRESSED_SIGNED_LUMINANCE_ALPHA_LATC2_EXT,
     GL_SAMPLE_BUFFERS, GL_SAMPLES,
     GL_TEXTURE0, GL_TRUE, GL_FALSE,
-    GL_IMPL_MAX_TEXTURE_SIZE, GL_PROXY_TEXTURE_2D,
+    GL_IMPL_MAX_TEXTURE_SIZE, GL_PROXY_TEXTURE_2D, GL_MAX_CUBE_MAP_TEXTURE_SIZE,
     GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR,
     GL_COMBINE_RGB, GL_COMBINE_ALPHA, GL_RGB_SCALE, GL_ALPHA_SCALE,
     GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SOURCE2_RGB,
@@ -45,6 +47,24 @@ import {
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
+import {
+    BUFFER_SLOT_COLOR, BUFFER_SLOT_NORMAL, BUFFER_SLOT_TC0, BUFFER_SLOT_VERTEX,
+    checkedGuestMemoryView, peekBufferBindings,
+} from "./buffer-context";
+import { getClientAttribStackDepth } from "./client-attrib";
+
+const GL_INVALID_ENUM = 0x0500;
+const GL_CLIENT_ATTRIB_STACK_DEPTH = 0x0BB1;
+const GL_ARRAY_BUFFER_BINDING = 0x8894;
+const GL_ELEMENT_ARRAY_BUFFER_BINDING = 0x8895;
+const GL_VERTEX_ARRAY_BUFFER_BINDING = 0x8896;
+const GL_NORMAL_ARRAY_BUFFER_BINDING = 0x8897;
+const GL_COLOR_ARRAY_BUFFER_BINDING = 0x8898;
+const GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING = 0x889A;
+const GL_VERTEX_ARRAY_POINTER = 0x808E;
+const GL_NORMAL_ARRAY_POINTER = 0x808F;
+const GL_COLOR_ARRAY_POINTER = 0x8090;
+const GL_TEXTURE_COORD_ARRAY_POINTER = 0x8092;
 
 const GL_RED_BITS = 0x0D52;
 const GL_GREEN_BITS = 0x0D53;
@@ -84,7 +104,7 @@ const COMPRESSED_TEXTURE_FORMATS = [
     GL_COMPRESSED_SIGNED_LUMINANCE_ALPHA_LATC2_EXT,
 ];
 
-export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+export function createQueryExports(ctx: OpenGLContext, options?: { vboDiagnosticsAllowed?: () => boolean }): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     function allocGuestString(str: string): number {
@@ -126,7 +146,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 // env mode (applyTexEnv), also spelled both ways by different engines.
                 str = [
                     "GL_ARB_multitexture",
+                    "GL_ARB_texture_cube_map",
                     "GL_EXT_compiled_vertex_array",
+                    "GL_EXT_draw_range_elements",
                     "GL_ARB_texture_env_add",
                     "GL_EXT_texture_env_add",
                     "GL_ARB_texture_env_combine",
@@ -137,7 +159,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     "GL_EXT_texture_compression_s3tc",
                     "GL_ARB_texture_compression_rgtc",
                     "GL_EXT_texture_compression_latc",
-                ].join(" ");
+                ].concat(options?.vboDiagnosticsAllowed?.() ? ["GL_ARB_vertex_buffer_object"] : []).join(" ");
                 break;
             default: return 0;
         }
@@ -150,6 +172,23 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     const isTexGenEnabled = (cap: number) =>
         (ctx.textureUnits[ctx.activeTextureUnit].texGenMask & (1 << (cap - GL_TEXTURE_GEN_S))) !== 0;
 
+    const clientBufferOrStackScalar = (pname: number): number | null => {
+        switch (pname) {
+            case GL_CLIENT_ATTRIB_STACK_DEPTH: return getClientAttribStackDepth(ctx);
+            case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: return 16;
+            case GL_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.arrayBinding?.name ?? 0;
+            case GL_ELEMENT_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.elementBinding?.name ?? 0;
+            case GL_VERTEX_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_VERTEX)?.name ?? 0;
+            case GL_NORMAL_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_NORMAL)?.name ?? 0;
+            case GL_COLOR_ARRAY_BUFFER_BINDING: return peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_COLOR)?.name ?? 0;
+            case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING: {
+                const unit = ctx.clientActiveTextureUnit;
+                return unit < 2 ? (peekBufferBindings(ctx)?.getAttributeBinding(BUFFER_SLOT_TC0 + unit)?.name ?? 0) : 0;
+            }
+            default: return null;
+        }
+    };
+
     exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0;
         const ptr = args[1] >>> 0;
@@ -158,12 +197,21 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const writeInt = (v: number) => Mem.writeUint32(ptr, v);
         const writeInts = (vals: number[]) => { for (let i = 0; i < vals.length; i++) Mem.writeUint32(ptr + i * 4, vals[i]); };
 
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            const out = checkedGuestMemoryView(ctx, ptr, 4, true);
+            new DataView(out.buffer, out.byteOffset, 4).setInt32(0, clientVal, true);
+            return 0;
+        }
+
         switch (pname) {
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
                 writeInt(+isTexGenEnabled(pname));
                 break;
-            case GL_MAX_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
-            case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
+            case GL_MAX_TEXTURE_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
+            case 0x8514: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTextureCube ?? 0); break;
+            case 0x8513: writeInt(+!!ctx.textureUnits[ctx.activeTextureUnit].enabledCube); break;
+            case GL_MAX_TEXTURE_UNITS: writeInt(configuredTextureUnitCount(ctx)); break;
             // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
             // that sizes a stack or a rasteriser tolerance from it gets a value no
             // conformant driver could return.
@@ -209,7 +257,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_BINDING_2D: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTexture); break;
             case GL_MODELVIEW_STACK_DEPTH: writeInt(ctx.modelviewStack.top + 1); break;
             case GL_PROJECTION_STACK_DEPTH: writeInt(ctx.projectionStack.top + 1); break;
-            case GL_TEXTURE_STACK_DEPTH: writeInt(ctx.textureStack.top + 1); break;
+            case GL_TEXTURE_STACK_DEPTH: writeInt(textureStackForUnit(ctx).top + 1); break;
             case GL_COLOR_WRITEMASK: writeInts([ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0]); break;
             case GL_UNPACK_ALIGNMENT: writeInt(ctx.unpackAlignment); break;
             case GL_PACK_ALIGNMENT: writeInt(ctx.packAlignment); break;
@@ -245,13 +293,20 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const writeF32 = (v: number) => view.setFloat32(ptr, v, true);
         const writeF32s = (vals: ArrayLike<number>) => { for (let i = 0; i < vals.length; i++) view.setFloat32(ptr + i * 4, vals[i], true); };
 
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            const out = checkedGuestMemoryView(ctx, ptr, 4, true);
+            new DataView(out.buffer, out.byteOffset, 4).setFloat32(0, clientVal, true);
+            return 0;
+        }
+
         switch (pname) {
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
                 writeF32(+isTexGenEnabled(pname));
                 break;
             case GL_MODELVIEW_MATRIX: writeF32s(ctx.modelviewStack.stack[ctx.modelviewStack.top]); break;
             case GL_PROJECTION_MATRIX: writeF32s(ctx.projectionStack.stack[ctx.projectionStack.top]); break;
-            case GL_TEXTURE_MATRIX: writeF32s(ctx.textureStack.stack[ctx.textureStack.top]); break;
+            case GL_TEXTURE_MATRIX: writeF32s(textureStackForUnit(ctx).stack[textureStackForUnit(ctx).top]); break;
             case GL_DEPTH_RANGE: writeF32s([ctx.depthRangeNear, ctx.depthRangeFar]); break;
             case GL_COLOR_CLEAR_VALUE: writeF32s([ctx.clearR, ctx.clearG, ctx.clearB, ctx.clearA]); break;
             case GL_ALPHA_TEST_REF: writeF32(ctx.alphaRef); break;
@@ -274,6 +329,13 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const mem = ctx.process.getCurrentMemory();
         const view = new DataView(mem.buffer, mem.byteOffset);
         const writeF64 = (v: number) => view.setFloat64(ptr, v, true);
+
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            const out = checkedGuestMemoryView(ctx, ptr, 8, true);
+            new DataView(out.buffer, out.byteOffset, 8).setFloat64(0, clientVal, true);
+            return 0;
+        }
 
         switch (pname) {
             case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
@@ -302,6 +364,12 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const pname = args[0] >>> 0;
         const ptr = args[1] >>> 0;
         if (!ptr) return 0;
+
+        const clientVal = clientBufferOrStackScalar(pname);
+        if (clientVal !== null) {
+            checkedGuestMemoryView(ctx, ptr, 1, true)[0] = clientVal !== 0 ? 1 : 0;
+            return 0;
+        }
 
         let val = 0;
         switch (pname) {
@@ -333,8 +401,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glIsEnabled'] = (_ctx, _mem, args): number => {
         const cap = args[0] >>> 0;
-        const enabled = cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q
-            ? isTexGenEnabled(cap) : ctx.enableFlags.has(cap);
+        const enabled = cap === 0x8513 ? !!ctx.textureUnits[ctx.activeTextureUnit].enabledCube
+            : cap >= GL_TEXTURE_GEN_S && cap <= GL_TEXTURE_GEN_Q ? isTexGenEnabled(cap) : ctx.enableFlags.has(cap);
         return enabled ? GL_TRUE : GL_FALSE;
     };
 
@@ -400,8 +468,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetMaterialfv'] = (): number => 0;
     exports['glGetMaterialiv'] = (): number => 0;
 
-    function texParameterValue(pname: number): number | null {
-        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+    function texParameterValue(target: number, pname: number): number | null {
+        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
         if (!tex) return null;
         switch (pname) {
             case GL_TEXTURE_WRAP_S: return tex.wrapS;
@@ -414,7 +482,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameterfv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[1] >>> 0);
+        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
         if (!ptr || v === null) return 0;
         const mem = ctx.process.getCurrentMemory();
         new DataView(mem.buffer, mem.byteOffset).setFloat32(ptr, v, true);
@@ -423,7 +491,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameteriv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[1] >>> 0);
+        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
         if (!ptr || v === null) return 0;
         Mem.writeUint32(ptr, v | 0);
         return 0;
@@ -442,9 +510,10 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             height = ctx.proxyTextureHeight;
             internalFormat = ctx.proxyTextureInternalFormat;
         } else {
-            const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
-            if (!tex || level !== 0) return 0;
-            width = tex.width; height = tex.height; internalFormat = tex.internalFormat;
+            const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
+            const image = isCubeFace(target) ? cubeImage(ctx, target, level) : tex;
+            if (!image || (!isCubeFace(target) && level !== 0)) return 0;
+            width = image.width; height = image.height; internalFormat = image.internalFormat;
         }
         const present = width > 0 && height > 0;
         switch (pname) {
@@ -452,14 +521,15 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_HEIGHT: return height;
             case GL_TEXTURE_DEPTH: return present ? 1 : 0;
             case GL_TEXTURE_INTERNAL_FORMAT: return internalFormat;
-            case GL_TEXTURE_BORDER: return 0;
+            case GL_TEXTURE_BORDER: return isCubeFace(target) ? cubeImage(ctx, target, level)?.border ?? 0 : 0;
             // We decompress on upload and store RGBA8, so the component sizes a caller
             // sees are the ones it will actually sample.
             case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE:
-            case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_ALPHA_SIZE: return present ? 8 : 0;
+            case GL_TEXTURE_BLUE_SIZE: return present ? 8 : 0;
+            case GL_TEXTURE_ALPHA_SIZE: return present && baseInternalFormat(internalFormat) !== BaseFormat.RGB ? 8 : 0;
             case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE: return 0;
             case GL_TEXTURE_COMPRESSED: return GL_FALSE;
-            case GL_TEXTURE_COMPRESSED_IMAGE_SIZE: return width * height * 4;
+            case GL_TEXTURE_COMPRESSED_IMAGE_SIZE: ctx.error = GL_INVALID_OPERATION; return null;
             default: return null;
         }
     }
@@ -481,7 +551,22 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glGetPointerv'] = (): number => 0;
+    exports['glGetPointerv'] = (_ctx, _mem, args): number => {
+        const pname = args[0] >>> 0;
+        const ptr = args[1] >>> 0;
+        let val: number;
+        switch (pname) {
+            case GL_VERTEX_ARRAY_POINTER: val = ctx.vertexArray.pointer; break;
+            case GL_NORMAL_ARRAY_POINTER: val = ctx.normalArray.pointer; break;
+            case GL_COLOR_ARRAY_POINTER: val = ctx.colorArray.pointer; break;
+            case GL_TEXTURE_COORD_ARRAY_POINTER: val = ctx.texCoordArrays[ctx.clientActiveTextureUnit]?.pointer ?? 0; break;
+            default: ctx.error = GL_INVALID_ENUM; return 0;
+        }
+        if (!ptr) return 0;
+        const view = checkedGuestMemoryView(ctx, ptr, 4, true);
+        new DataView(view.buffer, view.byteOffset, view.byteLength).setUint32(0, val >>> 0, true);
+        return 0;
+    };
     exports['glAreTexturesResident'] = (): number => GL_TRUE;
 
     return exports;

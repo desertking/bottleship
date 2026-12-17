@@ -4,6 +4,7 @@ import { stateKeys } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
+import { gammaService } from "../../core/gamma-service";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, MAX_LIGHTING_BYTES, resetOpenGLContext, createTextureUnit,
@@ -115,6 +116,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     proxyTextureInternalFormat: "save",
     immediateMode: "save",
     immediateFlatBuf: "save",
+    immediateCubeDirections: "save",
+    immediateCubeQ: "save",
     immediateFlatCount: "save",
     immediatePrimMode: "save",
     drawMergeHint: "transient",
@@ -163,6 +166,8 @@ export const OPENGL_CONTEXT_FIELDS = {
 } as const satisfies Record<keyof OpenGLContext, FieldPolicy>;
 
 export const GL_TEXTURE_FIELDS = {
+    target: "save",
+    cubeImages: "save",
     id: "save",
     width: "save",
     height: "save",
@@ -177,7 +182,8 @@ export const GL_TEXTURE_FIELDS = {
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
 export const GL_TEXTURE_UNIT_FIELDS = {
-    enabled2d: "save",
+    boundTexture1d: "save", boundTexture3d: "save", boundTextureCube: "save",
+    enabled2d: "save", enabledCube: "save", textureStack: "save",
     texGenMask: "save",
     texGen: "save",
     boundTexture: "save",
@@ -277,6 +283,11 @@ export interface OpenGLColorTarget {
     pixels: string;
 }
 
+interface OpenGLSavedGammaRamp {
+    channels: string;
+    isIdentity: boolean;
+}
+
 export interface OpenGLSavedState {
     context: Record<string, SaveValue>;
     wgl: Record<string, SaveValue>;
@@ -284,6 +295,7 @@ export interface OpenGLSavedState {
     presenterActive: boolean;
     color: OpenGLColorTarget | null;
     immediateMaterials: ImmediateMaterialSnapshot | null;
+    gamma?: OpenGLSavedGammaRamp | null;
 }
 
 export const OPENGL32_SCHEMA = {
@@ -304,7 +316,8 @@ export const OPENGL32_SCHEMA = {
     glu: stateKeys<GluState>({ nextQuadricId: true, quadrics: true }),
     color: stateKeys<OpenGLColorTarget>({ width: true, height: true, pixels: true }),
     immediateMaterials: stateKeys<ImmediateMaterialSnapshot>({ index: true, materials: true }),
-    state: stateKeys<OpenGLSavedState>({ context: true, wgl: true, glu: true, presenterActive: true, color: true, immediateMaterials: true }),
+    gamma: stateKeys<OpenGLSavedGammaRamp>({ channels: true, isIdentity: true }),
+    state: stateKeys<OpenGLSavedState>({ context: true, wgl: true, glu: true, presenterActive: true, color: true, immediateMaterials: true, gamma: true }),
 };
 
 export interface OpenGLRestoreDebt {
@@ -432,13 +445,23 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
     textureStack: record(GL_MATRIX_STACK_FIELDS),
     lights: listOf(record(GL_LIGHT_FIELDS)),
-    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)) })),
+    textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS, { texGen: listOf(record(GL_TEXGEN_FIELDS)),
+        boundTexture1d: value => (value as number) ?? 0, boundTexture3d: value => (value as number) ?? 0,
+        boundTextureCube: value => (value as number) ?? 0, enabledCube: value => !!value,
+        textureStack: (value, where, io) => value ? record(GL_MATRIX_STACK_FIELDS)(value, where, io, value) : null,
+    })),
     vertexArray: record(GL_ARRAY_POINTER_FIELDS),
     normalArray: record(GL_ARRAY_POINTER_FIELDS),
     colorArray: record(GL_ARRAY_POINTER_FIELDS),
     texCoordArrays: listOf(record(GL_ARRAY_POINTER_FIELDS)),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
-    textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels })),
+    textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels, target: value => (value as number) ?? 0, cubeImages: (value, _where, io) => {
+        if (!value) return null;
+        return Object.fromEntries(Object.entries(value).map(([key, image]) => {
+            const face = image as import("./context").GLCubeImage;
+            return [key, { ...face, data: io.blob(face.data.slice()) }];
+        })) as SaveValue;
+    } })),
     displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
 };
 
@@ -456,6 +479,11 @@ function encodeStream(ctx: OpenGLContext, io: Io): SaveValue {
         count,
         i32: count > 0 ? io.blob(ownedBytes(ctx.commands.i32.subarray(0, count * CMD_I32))) : null,
         f32: count > 0 ? io.blob(ownedBytes(ctx.commands.f32.subarray(0, count * CMD_F32))) : null,
+        ...(ctx.commands.indexUsed > 0 ? {
+            indexUsed: ctx.commands.indexUsed,
+            indices: io.blob(ownedBytes(ctx.commands.indices.subarray(0, ctx.commands.indexUsed))),
+            indexRanges: io.blob(ownedBytes(ctx.commands.indexRanges.subarray(0, count * 2))),
+        } : {}),
         ...(lightingUsed > 0 ? {
             lightingUsed,
             lighting: io.blob(ownedBytes(lightingData.subarray(0, lightingUsed))),
@@ -465,7 +493,9 @@ function encodeStream(ctx: OpenGLContext, io: Io): SaveValue {
 
 function encodeArena(ctx: OpenGLContext, io: Io): SaveValue {
     const used = ctx.vertArena.used;
-    return { used, data: used > 0 ? io.blob(ownedBytes(ctx.vertArena.data.subarray(0, used))) : null };
+    return { used, data: used > 0 ? io.blob(ownedBytes(ctx.vertArena.data.subarray(0, used))) : null,
+        ...(used > 0 && ctx.vertArena.cubeDirections ? { cubeDirections: io.blob(ownedBytes(ctx.vertArena.cubeDirections.subarray(0, used / VERT_FLOATS * 2))) } : {}),
+        ...(used > 0 && ctx.vertArena.cubeQ ? { cubeQ: io.blob(ownedBytes(ctx.vertArena.cubeQ.subarray(0, used / VERT_FLOATS * 2))) } : {}) };
 }
 
 function encodeImmediate(ctx: OpenGLContext, io: Io): SaveValue {
@@ -483,6 +513,7 @@ export function captureOpenGL(ctx: OpenGLContext, wgl: WglState, io: Io): OpenGL
         if (key === "commands") context[key] = encodeStream(ctx, io);
         else if (key === "vertArena") context[key] = encodeArena(ctx, io);
         else if (key === "immediateFlatBuf") context[key] = encodeImmediate(ctx, io);
+        else if ((key === "immediateCubeDirections" || key === "immediateCubeQ")) context[key] = ctx.immediateFlatCount && value ? io.blob(ownedBytes((value as Float32Array).subarray(0, ctx.immediateFlatCount * 2))) : null;
         else if (CONTEXT_ENCODERS[key]) context[key] = CONTEXT_ENCODERS[key]!(value, where, io, ctx);
         else context[key] = encodeTop(value, where);
     }
@@ -503,7 +534,17 @@ export function captureOpenGL(ctx: OpenGLContext, wgl: WglState, io: Io): OpenGL
     }
     const readback = colorReadback;
     colorReadback = null;
+    const ramp = presenterActive ? gammaService.captureRamp() : null;
+    let gamma: OpenGLSavedGammaRamp | null = null;
+    if (ramp) {
+        const channels = new Float32Array(768);
+        channels.set(ramp.red);
+        channels.set(ramp.green, 256);
+        channels.set(ramp.blue, 512);
+        gamma = { channels: io.blob(new Uint8Array(channels.buffer)), isIdentity: ramp.isIdentity };
+    }
     return {
+        gamma,
         context,
         wgl: wglSaved,
         glu: captureGluState(),
@@ -534,6 +575,12 @@ function restoreMap(saved: SaveValue, value: (v: SaveValue) => unknown): Map<unk
 function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextureObject {
     const s = saved as Record<string, SaveValue>;
     return {
+        target: (s.target as number) || undefined,
+        cubeImages: s.cubeImages ? Object.fromEntries(Object.entries(s.cubeImages as Record<string, SaveValue>).map(([key, image]) => {
+            const face = image as Record<string, SaveValue>;
+            return [key, { width: face.width as number, height: face.height as number, border: face.border as number,
+                internalFormat: face.internalFormat as number, data: decodePixels(face.data!, blob)! }];
+        })) : undefined,
         id: s.id as number,
         width: s.width as number,
         height: s.height as number,
@@ -594,6 +641,24 @@ export function migrateOpenGLTexGen(saved: SaveValue): SaveValue {
     ];
     return { ...state, context } as unknown as SaveValue;
 }
+export function migrateOpenGLCubeData(saved: SaveValue): SaveValue {
+    const state = saved as unknown as OpenGLSavedState;
+    const context: Record<string, SaveValue> = { ...state.context, immediateCubeDirections: null };
+    context.textureUnits = (state.context.textureUnits as Array<Record<string, SaveValue>>).map(unit => ({
+        ...unit, boundTexture1d: 0, boundTexture3d: 0, boundTextureCube: 0, enabledCube: false,
+    }));
+    context.textures = (state.context.textures as SaveValue[][]).map(([id, value]) => {
+        const texture = value as Record<string, SaveValue>;
+        return [id!, { ...texture, target: texture.target ?? ((texture.width as number) > 0 ? 0x0DE1 : 0), cubeImages: null }];
+    });
+    return { ...state, context } as unknown as SaveValue;
+}
+export function migrateOpenGLCubeMatrix(saved: SaveValue): SaveValue {
+    const state = saved as unknown as OpenGLSavedState;
+    const context: Record<string, SaveValue> = { ...state.context, immediateCubeQ: null };
+    context.textureUnits = (state.context.textureUnits as Array<Record<string, SaveValue>>).map(unit => ({ ...unit, textureStack: null }));
+    return { ...state, context } as unknown as SaveValue;
+}
 
 export function restoreOpenGL(
     ctx: OpenGLContext, wgl: WglState, state: OpenGLSavedState, blob: RestoreContext["blob"], debt: OpenGLRestoreDebt,
@@ -605,8 +670,10 @@ export function restoreOpenGL(
     for (const key of Object.keys(OPENGL_CONTEXT_FIELDS) as (keyof typeof OPENGL_CONTEXT_FIELDS)[]) {
         if (OPENGL_CONTEXT_FIELDS[key] !== "save") continue;
         const saved = state.context[key];
+        if (saved === undefined && (key === "immediateCubeDirections" || key === "immediateCubeQ")) { target[key] = null; continue; }
         if (saved === undefined) throw new Error(`opengl32: the saved state has no ${key}`);
         switch (key) {
+            case "immediateCubeDirections": case "immediateCubeQ": target[key] = saved ? new Float32Array(blob(saved as string).slice().buffer) : null; break;
             case "textures": target[key] = restoreMap(saved, v => restoreTexture(v, blob)); break;
             case "displayLists": target[key] = restoreMap(saved, restoreDisplayList); break;
             case "cva": ctx.cva = restoreCva(saved); break;
@@ -629,6 +696,13 @@ export function restoreOpenGL(
                         floats = new Float32Array(bytes.buffer);
                     }
                     ctx.commands.restore(count, new Int32Array(i32.buffer), floats);
+                    if (s.indexUsed !== undefined) {
+                        const used = s.indexUsed as number;
+                        if (!Number.isSafeInteger(used) || used <= 0 || used > 0x10000000) throw new Error("opengl32: invalid saved index extent");
+                        ctx.commands.restoreIndices(
+                            new Uint32Array(copyBytes(blob, s.indices as string, used * 4, "element indices").buffer),
+                            new Int32Array(copyBytes(blob, s.indexRanges as string, count * 8, "element ranges").buffer));
+                    }
                     if (s.lightingUsed !== undefined) {
                         const used = s.lightingUsed as number;
                         if (!Number.isInteger(used) || used <= 0 || used % 4 || used * 4 > MAX_LIGHTING_BYTES) {
@@ -644,6 +718,8 @@ export function restoreOpenGL(
                 const s = saved as Record<string, SaveValue>;
                 const used = s.used as number;
                 if (used > 0) ctx.vertArena.restore(new Float32Array(copyBytes(blob, s.data as string, used * 4, "vertex arena").buffer));
+                ctx.vertArena.cubeDirections = s.cubeDirections ? new Float32Array(copyBytes(blob, s.cubeDirections as string, used / VERT_FLOATS * 8, "cube directions").buffer) : null;
+                ctx.vertArena.cubeQ = s.cubeQ ? new Float32Array(copyBytes(blob, s.cubeQ as string, used / VERT_FLOATS * 8, "cube q").buffer) : null;
                 break;
             }
             case "immediateFlatBuf": {
@@ -674,6 +750,13 @@ export function restoreOpenGL(
     restoreImmediateMaterials(ctx, state.immediateMaterials);
 
     const render = System.getInstance().services.render;
+    if (state.gamma && state.presenterActive) {
+        const channels = new Float32Array(copyBytes(blob, state.gamma.channels, 768 * 4, "display gamma ramp").buffer);
+        gammaService.restoreRamp({
+            red: channels.subarray(0, 256), green: channels.subarray(256, 512),
+            blue: channels.subarray(512), isIdentity: state.gamma.isIdentity,
+        });
+    }
     if (state.presenterActive && ctx.presenter) render.setActive(ctx.presenter);
     else if (ctx.presenter && render.getActive() === ctx.presenter) render.setActive(null);
 

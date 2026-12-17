@@ -35,6 +35,7 @@ export const enum GLDrawCommandType {
     DRAW = 1,
     VIEWPORT = 2,
     SCISSOR = 3,
+    COPY_TEX_IMAGE = 4,
 }
 
 // ---- Flat (SoA) command stream ----
@@ -100,6 +101,18 @@ export const CI_COMBINE1_ALPHA = 36;
 export const CI_CLEAR_MASK = 1;
 export const CI_CLEAR_STENCIL = 2;
 
+export const CI_COPY_TEX_ID = 1;
+export const CI_COPY_TEX_REPLACING = 2;
+export const CI_COPY_TEX_FORMAT = 3;
+export const CI_COPY_TEX_X = 4;
+export const CI_COPY_TEX_Y = 5;
+export const CI_COPY_TEX_W = 6;
+export const CI_COPY_TEX_H = 7;
+export const CI_COPY_TEX_DST_X = 8;
+export const CI_COPY_TEX_DST_Y = 9;
+export const CI_COPY_TEX_TEX_W = 10;
+export const CI_COPY_TEX_TEX_H = 11;
+
 // DRAW — float state
 export const CF_ALPHA_REF = 0;
 export const CF_FOG_R = 1;
@@ -138,8 +151,16 @@ export const DF_COLOR_MASK_A = 1 << 9;
 export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 export const DF_QUADS_INDEXED = 1 << 12;
+export const DF_ELEMENTS_INDEXED = 1 << 19;
+export const DF_VERTEX_REUSED = 1 << 20;
+export const DF_THIRD_TEXTURE = 1 << 21;
+export const MAX_VERTEX_REUSE_RANGES = 512;
 export const DF_GPU_LIGHTING = 1 << 13;
 export const DF_LIST_MESH = 1 << 14;
+export const DF_CUBE0 = 1 << 15;
+export const DF_CUBE1 = 1 << 16;
+export const DF_PROJECTIVE0 = 1 << 17;
+export const DF_PROJECTIVE1 = 1 << 18;
 export const MAX_LIST_MESH_BYTES = 4 * 1024 * 1024;
 
 export const VERT_LIGHT_MATERIAL = VERT_SECONDARY_COLOR;
@@ -208,6 +229,15 @@ export class GLCapSet extends Set<number> {
     }
 }
 
+export interface GLThirdTextureDraw {
+    texture: number;
+    mode: number;
+    rgb: number;
+    alpha: number;
+    color: Float32Array;
+    coordOffset: number;
+}
+
 export class GLCommandStream {
     count = 0;
     i32: Int32Array;
@@ -216,9 +246,43 @@ export class GLCommandStream {
     lightingData = new Float32Array(0);
     lightingUsed = 0;
     lightingScratch?: Float32Array;
+    thirdTextures?: Map<number, GLThirdTextureDraw>;
     readonly listMeshes = new Map<number, ListMeshDraw>();
     listInstances = new Uint32Array(0);
     listInstanceCount = 0;
+    indices: Uint32Array = new Uint32Array(0);
+    indexUsed = 0;
+    indexRanges: Int32Array = new Int32Array(0);
+
+    appendIndices(source: Uint32Array, count: number, min: number): number {
+        const offset = this.indexUsed, end = offset + count;
+        if (end > this.indices.length) {
+            const next = new Uint32Array(Math.max(256, end, this.indices.length * 2));
+            next.set(this.indices.subarray(0, offset));
+            this.indices = next;
+        }
+        for (let i = 0; i < count; i++) this.indices[offset + i] = source[i] - min;
+        this.indexUsed = end;
+        return offset;
+    }
+
+    setIndexRange(command: number, offset: number, count: number): void {
+        if (this.indexRanges.length < this.capacity * 2) {
+            const next = new Int32Array(this.capacity * 2);
+            next.set(this.indexRanges);
+            this.indexRanges = next;
+        }
+        this.indexRanges[command * 2] = offset;
+        this.indexRanges[command * 2 + 1] = count;
+    }
+
+    restoreIndices(indices?: Uint32Array, ranges?: Int32Array): void {
+        this.indexUsed = indices?.length ?? 0;
+        if (!this.indexUsed) return;
+        if (!ranges || ranges.length !== this.count * 2) throw new Error("opengl32: invalid indexed command ranges");
+        this.indices = indices!;
+        this.indexRanges = ranges;
+    }
 
     appendListInstance(state: number): number {
         const index = this.listInstanceCount++;
@@ -248,7 +312,8 @@ export class GLCommandStream {
 
     /** Drop the most recently allocated record (used when a draw merges backwards). */
     pop(): void {
-        if (this.count > 0) this.count--;
+        if (this.count === 0) return;
+        this.thirdTextures?.delete(--this.count);
     }
 
     typeAt(idx: number): number {
@@ -273,11 +338,14 @@ export class GLCommandStream {
     reset(): void {
         this.count = 0;
         this.lightingUsed = 0;
+        this.indexUsed = 0;
         this.listMeshes.clear();
+        this.thirdTextures?.clear();
         this.listInstanceCount = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
+        this.indexUsed = 0;
         while (this.capacity < count) this.grow();
         this.i32.set(i32.subarray(0, count * CMD_I32));
         this.f32.set(f32.subarray(0, count * CMD_F32));
@@ -293,12 +361,23 @@ export class GLCommandStream {
         this.i32 = i32;
         this.f32 = f32;
         this.capacity = capacity;
+        if (this.indexRanges.length) {
+            const ranges = new Int32Array(capacity * 2);
+            ranges.set(this.indexRanges);
+            this.indexRanges = ranges;
+        }
     }
 }
 
 /** Growable per-frame vertex store. Draw commands hold (offset, count) into it. */
 export class GLVertexArena {
+    epoch = 0;
     data: Float32Array;
+    cubeDirections: Float32Array | null = null;
+    cubeQ: Float32Array | null = null;
+    thirdTexCoords?: Float32Array;
+    thirdTexCoordUsed = 0;
+    deferredThirdTexCoordUsed = 0;
     /** Write cursor, in floats. */
     used = 0;
 
@@ -319,10 +398,16 @@ export class GLVertexArena {
     }
 
     reset(): void {
+        this.epoch++;
         this.used = 0;
+        this.cubeDirections = null;
+        this.cubeQ = null;
+        this.thirdTexCoordUsed = 0;
+        this.deferredThirdTexCoordUsed = 0;
     }
 
     restore(data: Float32Array): void {
+        this.epoch++;
         if (data.length > this.data.length) {
             let capacity = this.data.length;
             while (capacity < data.length) capacity *= 2;
@@ -335,7 +420,13 @@ export class GLVertexArena {
 
 // ---- Texture state ----
 
+export interface GLCubeImage {
+    width: number; height: number; internalFormat: number; border: number; data: Uint8Array;
+}
+
 export interface GLTextureObject {
+    target?: number;
+    cubeImages?: Record<string, GLCubeImage>;
     id: number;
     width: number;
     height: number;
@@ -359,8 +450,13 @@ export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 
 export interface GLTextureUnit {
     enabled2d: boolean;
+    enabledCube?: boolean;
+    textureStack: GLMatrixStack | null;
     texGenMask: number;
     texGen: GLTexGenState[];
+    boundTexture1d?: number;
+    boundTexture3d?: number;
+    boundTextureCube?: number;
     boundTexture: number; // texture name (0 = the default texture object)
     texEnvMode: number;
     /** GL_TEXTURE_ENV_COLOR — the GL_CONSTANT combiner argument. */
@@ -376,20 +472,26 @@ export interface GLTextureUnit {
     rgbScale: number;      // GL_RGB_SCALE: 1, 2 or 4
     alphaScale: number;    // GL_ALPHA_SCALE
 }
-
-/** Only S and T are consumed by the two-dimensional texture draw path. */
 export function hasTexGen(ctx: OpenGLContext): boolean {
-    return ((ctx.textureUnits[0].texGenMask | ctx.textureUnits[1].texGenMask) & 3) !== 0;
+    const a = ctx.textureUnits[0], b = ctx.textureUnits[1];
+    return !!ctx.textureUnits[2]?.enabled2d || !!ctx.textureUnits[2]?.enabledCube
+        || ((a.texGenMask | b.texGenMask) & 11) !== 0
+        || !!(a.enabledCube && (a.texGenMask & 4)) || !!(b.enabledCube && (b.texGenMask & 4));
 }
 
 /** Storage key for whatever this unit has bound, the default object included. */
-export function boundTextureStorageId(unit: GLTextureUnit): number {
-    return unit.boundTexture === 0 ? DEFAULT_TEXTURE_STORAGE_ID : unit.boundTexture;
+export function textureBindingKey(target: number): "boundTexture" | "boundTexture1d" | "boundTexture3d" | "boundTextureCube" {
+    return target === 0x0DE0 ? "boundTexture1d" : target === 0x806F ? "boundTexture3d"
+        : target === 0x8513 ? "boundTextureCube" : "boundTexture";
+}
+export function boundTextureStorageId(unit: GLTextureUnit, target = 0x0DE1): number {
+    const name = unit[textureBindingKey(target)] ?? 0;
+    return name || (DEFAULT_TEXTURE_STORAGE_ID + (target === 0x8513 ? 3 : target === 0x806F ? 2 : target === 0x0DE0 ? 1 : 0));
 }
 
 export function createTextureUnit(): GLTextureUnit {
     return {
-        enabled2d: false,
+        enabled2d: false, enabledCube: false, textureStack: null,
         texGenMask: 0,
         texGen: [
             createTexGenState([1, 0, 0, 0]),
@@ -397,7 +499,7 @@ export function createTextureUnit(): GLTextureUnit {
             createTexGenState([0, 0, 0, 0]),
             createTexGenState([0, 0, 0, 0]),
         ],
-        boundTexture: 0,
+        boundTexture: 0, boundTexture1d: 0, boundTexture3d: 0, boundTextureCube: 0,
         texEnvMode: GL_MODULATE,
         envColor: new Float32Array([0, 0, 0, 0]),
         combineRgb: GL_MODULATE,
@@ -760,6 +862,8 @@ export interface OpenGLContext {
     // Immediate mode
     immediateMode: boolean;
     immediateFlatBuf: Float32Array;
+    immediateCubeDirections: Float32Array | null;
+    immediateCubeQ: Float32Array | null;
     immediateFlatCount: number;
     immediatePrimMode: number;
     drawMergeHint: number;
@@ -881,6 +985,11 @@ export interface GLLightState {
     quadraticAttenuation: number;
 }
 
+export function textureStackForUnit(ctx: OpenGLContext, unit = ctx.activeTextureUnit): GLMatrixStack {
+    if (unit === 0) return ctx.textureStack;
+    return ctx.textureUnits[unit].textureStack ??= createMatrixStack(32);
+}
+
 function createMatrixStack(maxDepth: number): GLMatrixStack {
     const initial = new Float32Array(16);
     mat4Identity(initial);
@@ -954,7 +1063,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
             switch (this.matrixMode) {
                 case GL_MODELVIEW: return this.modelviewStack;
                 case 0x1701: return this.projectionStack; // GL_PROJECTION
-                case 0x1702: return this.textureStack; // GL_TEXTURE
+                case 0x1702: return textureStackForUnit(this);
                 default: return this.modelviewStack;
             }
         },
@@ -1052,6 +1161,8 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         immediateMode: false,
         immediateFlatBuf: new Float32Array(65536 * VERT_FLOATS),
+        immediateCubeDirections: null,
+        immediateCubeQ: null,
         immediateFlatCount: 0,
         immediatePrimMode: 0,
         drawMergeHint: -2,
@@ -1111,7 +1222,18 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonOffsetUnits: 0,
     };
 
+    configuredTextureUnitCount(ctx);
     return ctx;
+}
+
+export function configuredTextureUnitCount(ctx: OpenGLContext): number {
+    if (ctx.textureUnits.length === 2
+        && (globalThis as { __openglThirdTextureUnit?: boolean }).__openglThirdTextureUnit !== false) {
+        ctx.textureUnits.push(createTextureUnit());
+        ctx.texCoordArrays.push(defaultArrayPointer());
+        ctx.currentTexCoord.push(new Float32Array([0, 0, 0, 1]));
+    }
+    return ctx.textureUnits.length;
 }
 
 export function resetOpenGLContext(ctx: OpenGLContext): void {

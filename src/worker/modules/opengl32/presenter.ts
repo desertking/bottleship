@@ -7,6 +7,7 @@ import { statsOverlay } from "../../core/stats-overlay";
 import { captureGLFrameIfArmed } from "./frame-capture";
 import { guestDrawableSize } from "./drawable";
 import { beginGLWorkPresent, finishGLWorkPresent, failGLWorkPresent } from "./work-digest";
+import { hasPendingDeferredGeometry, isDeferredGeometryEnabled, takeDeferredVboFrame } from "./deferred-vbo-geometry";
 import { PresentPipeline } from "../../render/split/present-pipeline";
 import { framePacer } from "../../core/frame-pacer";
 
@@ -27,11 +28,19 @@ export class OpenGLPresenter implements RenderActive {
         if (!executor || ctx.commands.count === 0) return;
         const size = guestDrawableSize(ctx.drawableDC);
         executor.setDrawableSize(size.width, size.height);
+        const deferredMode = hasPendingDeferredGeometry(ctx) || isDeferredGeometryEnabled(ctx);
+        const deferredGeometry = deferredMode ? takeDeferredVboFrame(ctx) : null;
         const submitted = executor.executeFrame({
             commands: ctx.commands,
             vertArena: ctx.vertArena.data,
+            cubeDirections: ctx.vertArena.cubeDirections,
+            thirdTexCoords: ctx.vertArena.thirdTexCoordUsed
+                ? ctx.vertArena.thirdTexCoords?.subarray(0, ctx.vertArena.thirdTexCoordUsed) : undefined,
             usedVertices: ctx.vertArena.used,
             textures: ctx.textures,
+            deferredGeometry,
+            deferredContext: deferredMode ? ctx : undefined,
+            cubeQ: deferredMode ? ctx.vertArena.cubeQ : undefined,
         }, undefined, false);
         if (submitted instanceof Promise) {
             void submitted.catch((error) => Logger.warn(LogCategory.SYSTEM, `OpenGL readback flush: ${String(error)}`));
@@ -90,11 +99,20 @@ export class OpenGLPresenter implements RenderActive {
             captureGLFrameIfArmed(ctx, dw, dh);
             if (work) work.executorCalled = true;
             try {
+                const deferredMode = hasPendingDeferredGeometry(ctx) || isDeferredGeometryEnabled(ctx);
+                const deferredGeometry = deferredMode ? takeDeferredVboFrame(ctx) : null;
                 const submitted = ctx.executor.executeFrame({
                     commands: ctx.commands,
                     vertArena: ctx.vertArena.data,
+                    vertexArenaOwner: ctx.vertArena,
+                    cubeDirections: ctx.vertArena.cubeDirections,
+                    thirdTexCoords: ctx.vertArena.thirdTexCoordUsed
+                        ? ctx.vertArena.thirdTexCoords?.subarray(0, ctx.vertArena.thirdTexCoordUsed) : undefined,
                     usedVertices: ctx.vertArena.used,
                     textures: ctx.textures,
+                    deferredGeometry,
+                    deferredContext: deferredMode ? ctx : undefined,
+                    cubeQ: deferredMode ? ctx.vertArena.cubeQ : undefined,
                 }, work);
                 if (submitted instanceof Promise) pending = submitted;
                 else if (work) work.returned = true;

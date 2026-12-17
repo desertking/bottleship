@@ -1,3 +1,6 @@
+import { isDeferredGeometryEnabled } from "./deferred-vbo-geometry";
+import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ } from "./cube-coordinates";
+import { captureThirdTexture, captureThirdTextureMetadata } from "./third-texture";
 import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-dispatcher";
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
@@ -10,21 +13,22 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    DF_QUADS_INDEXED, DF_GPU_LIGHTING,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_THIRD_TEXTURE, DF_STENCIL_TEST, DF_SCISSOR,
+    DF_ELEMENTS_INDEXED, DF_QUADS_INDEXED, DF_GPU_LIGHTING, DF_CUBE0, DF_CUBE1, DF_PROJECTIVE0, DF_PROJECTIVE1,
     writeTexEnvSlots, texEnvSlotsEqual, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_OPERATION, GL_FILL, GL_POLYGON_OFFSET_FILL,
-    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
+    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_NORMAL_MAP, GL_REFLECTION_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG, GL_LIGHTING, GL_LIGHT_MODEL_TWO_SIDE,
 } from "./constants";
 import { selectDraw } from "./selection";
+import { dedupEmittedVertices } from "./vertex-dedup";
 import { Logger, LogCategory } from "../../core/logger";
 import { guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
-import { applyLightingFlat, immediateMaterialIndex, queueGpuLighting, resetImmediateMaterials } from "./lighting";
+import { applyLightingFlat, immediateMaterialIndex, queueGpuLighting, resetImmediateMaterials, prepareNormalMatrix } from "./lighting";
 import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
 import {
     GLRingRun, GL_RUN_BEGIN, GL_RUN_VERTEX3, GL_RUN_VERTEX2, GL_RUN_TEXCOORD2, GL_RUN_NORMAL3,
@@ -71,6 +75,7 @@ function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: numb
     buf[b+11] = ctx.currentTexCoord[0][0]; buf[b+12] = ctx.currentTexCoord[0][1];
     buf[b+13] = ctx.currentTexCoord[1][0]; buf[b+14] = ctx.currentTexCoord[1][1];
     buf[b+15] = immediateMaterialIndex(ctx); buf[b+16] = buf[b+17] = 0;
+    captureCubeDirection(ctx, ctx.immediateFlatCount);
     ctx.immediateFlatCount++;
 }
 
@@ -219,7 +224,18 @@ function computeTexGenCoordFlat(
     ex: number, ey: number, ez: number,              // eye-space pos
     enx: number, eny: number, enz: number,           // eye-space normal
 ): number {
+    if (mode === GL_SPHERE_MAP || mode === GL_REFLECTION_MAP) {
+        const length = Math.hypot(enx, eny, enz);
+        if (length) { enx /= length; eny /= length; enz /= length; }
+    }
     switch (mode) {
+        case GL_NORMAL_MAP: return coordIndex === 0 ? enx : coordIndex === 1 ? eny : enz;
+        case GL_REFLECTION_MAP: {
+            const length = Math.hypot(ex, ey, ez);
+            const ux = length ? ex / length : 0, uy = length ? ey / length : 0, uz = length ? ez / length : 0;
+            const dot2 = 2 * (ux * enx + uy * eny + uz * enz);
+            return coordIndex === 0 ? ux - dot2 * enx : coordIndex === 1 ? uy - dot2 * eny : uz - dot2 * enz;
+        }
         case GL_OBJECT_LINEAR:
             return objPlane[0]*ox + objPlane[1]*oy + objPlane[2]*oz + objPlane[3]*ow;
         case GL_EYE_LINEAR:
@@ -241,10 +257,43 @@ function computeTexGenCoordFlat(
     }
 }
 
-export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number): void {
+/** @transient(normal transform scratch, rebuilt before each TexGen draw) */
+const texGenNormalMatrix = new Float64Array(9);
+function applyObjectLinearTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number,
+    cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): boolean {
+    for (let unitIndex = 0; unitIndex < 2; unitIndex++) {
+        const unit = ctx.textureUnits[unitIndex];
+        const mask = unit.texGenMask & (3 | (unit.enabledCube && cubeDirections ? 4 : 0) | (textureQ ? 8 : 0));
+        for (let coord = 0; coord < 4; coord++) {
+            if ((mask & (1 << coord)) && unit.texGen[coord].mode !== GL_OBJECT_LINEAR) return false;
+        }
+    }
+    for (let unit = 0; unit < 2; unit++) {
+        const state = ctx.textureUnits[unit];
+        const mask = state.texGenMask & (3 | (state.enabledCube && cubeDirections ? 4 : 0) | (textureQ ? 8 : 0));
+        for (let coord = 0; coord < 4; coord++) {
+            if (!(mask & (1 << coord))) continue;
+            const plane = state.texGen[coord].objectPlane;
+            const output = coord === 3 ? textureQ! : coord === 2 ? cubeDirections! : buf;
+            const stride = coord < 2 ? VERT_FLOATS : 2;
+            let destination = coord < 2 ? offset + 11 + 2 * unit + coord : offset / VERT_FLOATS * 2 + unit;
+            for (let i = 0; i < count; i++) {
+                const b = offset + i * VERT_FLOATS;
+                output[destination] = plane[0]*buf[b] + plane[1]*buf[b+1] + plane[2]*buf[b+2] + plane[3]*buf[b+3];
+                destination += stride;
+            }
+        }
+    }
+    return true;
+}
+
+export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): void {
     if (!hasTexGen(ctx)) return;
+    if (applyObjectLinearTexGenFlat(ctx, buf, offset, count, cubeDirections, textureQ)) return;
 
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
+    prepareNormalMatrix(mv, texGenNormalMatrix);
+    const nm = texGenNormalMatrix;
 
     for (let i = 0; i < count; i++) {
         const b = offset + i * VERT_FLOATS;
@@ -257,20 +306,27 @@ export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: n
         const ez = mv[2]*ox + mv[6]*oy + mv[10]*oz + mv[14]*ow;
 
         // Eye-space normal
-        let enx = mv[0]*onx + mv[4]*ony + mv[8]*onz;
-        let eny = mv[1]*onx + mv[5]*ony + mv[9]*onz;
-        let enz = mv[2]*onx + mv[6]*ony + mv[10]*onz;
-        const nlen = Math.sqrt(enx*enx + eny*eny + enz*enz);
-        if (nlen > 1e-8) { enx /= nlen; eny /= nlen; enz /= nlen; }
+        let enx = nm[0]*onx + nm[3]*ony + nm[6]*onz;
+        let eny = nm[1]*onx + nm[4]*ony + nm[7]*onz;
+        let enz = nm[2]*onx + nm[5]*ony + nm[8]*onz;
+        if (ctx.enableFlags.has(0x0BA1) || ctx.enableFlags.has(0x803A)) {
+            const nlen = Math.hypot(enx, eny, enz);
+            if (nlen) { enx /= nlen; eny /= nlen; enz /= nlen; }
+        }
 
-        for (let unit = 0; unit < ctx.textureUnits.length; unit++) {
+        for (let unit = 0; unit < 2; unit++) {
             const { texGenMask, texGen } = ctx.textureUnits[unit];
-            for (let coord = 0; coord < 2; coord++) {
+            for (let coord = 0; coord < 4; coord++) {
+                if (coord === 2 && !(ctx.textureUnits[unit].enabledCube && cubeDirections)) continue;
+                if (coord === 3 && !textureQ) continue;
                 if ((texGenMask & (1 << coord)) === 0) continue;
                 const { mode, objectPlane, eyePlane } = texGen[coord];
-                buf[b + 11 + 2 * unit + coord] = computeTexGenCoordFlat(
+                const value = computeTexGenCoordFlat(
                     mode, objectPlane, eyePlane, coord, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz,
                 );
+                if (coord === 3) textureQ![b / VERT_FLOATS * 2 + unit] = value;
+                else if (coord === 2) cubeDirections![b / VERT_FLOATS * 2 + unit] = value;
+                else buf[b + 11 + 2 * unit + coord] = value;
             }
         }
     }
@@ -301,7 +357,7 @@ function mergePrimStride(mode: number, flags: number): number {
 
 export function drawFlags(ctx: OpenGLContext): number {
     const en = ctx.enableFlags;
-    let flags = 0;
+    let flags = (ctx.textureUnits[0].enabledCube ? DF_CUBE0 : 0) | (ctx.textureUnits[1].enabledCube ? DF_CUBE1 : 0);
     if (en.has(0x0B71)) flags |= DF_DEPTH_TEST;
     if (ctx.depthMask) flags |= DF_DEPTH_MASK;
     if (en.has(0x0BE2)) flags |= DF_BLEND;
@@ -324,8 +380,8 @@ export function drawRecordMatches(ctx: OpenGLContext, I: Int32Array, F: Float32A
     const offsetFill = ctx.enableFlags.has(GL_POLYGON_OFFSET_FILL);
     return I[p + CI_MODE] === (mode | 0)
         && I[p + CI_FLAGS] === flags
-        && I[p + CI_TEX_ID0] === ((unit0.enabled2d ? boundTextureStorageId(unit0) : 0) | 0)
-        && I[p + CI_TEX_ID1] === ((unit1.enabled2d ? boundTextureStorageId(unit1) : 0) | 0)
+        && I[p + CI_TEX_ID0] === ((unit0.enabledCube ? boundTextureStorageId(unit0, 0x8513) : unit0.enabled2d ? boundTextureStorageId(unit0) : 0) | 0)
+        && I[p + CI_TEX_ID1] === ((unit1.enabledCube ? boundTextureStorageId(unit1, 0x8513) : unit1.enabled2d ? boundTextureStorageId(unit1) : 0) | 0)
         && I[p + CI_DEPTH_FUNC] === (ctx.depthFunc | 0)
         && I[p + CI_BLEND_SRC] === (ctx.blendSrc | 0)
         && I[p + CI_BLEND_DST] === (ctx.blendDst | 0)
@@ -380,8 +436,8 @@ export function writeDrawRecord(ctx: OpenGLContext, I: Int32Array, F: Float32Arr
     I[i + CI_ALPHA_FUNC] = ctx.alphaFunc;
     I[i + CI_CULL_FACE] = ctx.cullFace;
     I[i + CI_FRONT_FACE] = ctx.frontFace;
-    I[i + CI_TEX_ID0] = unit0.enabled2d ? boundTextureStorageId(unit0) : 0;
-    I[i + CI_TEX_ID1] = unit1.enabled2d ? boundTextureStorageId(unit1) : 0;
+    I[i + CI_TEX_ID0] = unit0.enabledCube ? boundTextureStorageId(unit0, 0x8513) : unit0.enabled2d ? boundTextureStorageId(unit0) : 0;
+    I[i + CI_TEX_ID1] = unit1.enabledCube ? boundTextureStorageId(unit1, 0x8513) : unit1.enabled2d ? boundTextureStorageId(unit1) : 0;
     I[i + CI_TEXENV0] = unit0.texEnvMode;
     I[i + CI_TEXENV1] = unit1.texEnvMode;
     writeTexEnvSlots(I, F, i, f, unit0, unit1);
@@ -419,10 +475,10 @@ export function writeDrawRecord(ctx: OpenGLContext, I: Int32Array, F: Float32Arr
     F[f + CF_POLYGON_OFFSET_UNITS] = offsetFill ? ctx.polygonOffsetUnits : 0;
 }
 
-function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, extraFlags = 0, capture?: GLDrawEmissionCapture): void {
+function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, extraFlags = 0, capture?: GLDrawEmissionCapture, third?: ReturnType<typeof captureThirdTexture>): void {
     if (ctx.renderMode !== GL_RENDER) return;
 
-    const flags = drawFlags(ctx) | extraFlags;
+    const flags = drawFlags(ctx) | extraFlags | (third ? DF_THIRD_TEXTURE : 0);
     const stream = ctx.commands;
     const I = stream.i32, F = stream.f32;
 
@@ -430,7 +486,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
 
     const last = stream.count - 1;
     const hint = ctx.drawMergeHint;
-    if (last >= 0 && isMergeableMode(mode) && stream.typeAt(last) === GLDrawCommandType.DRAW) {
+    if (!third && !(flags & DF_ELEMENTS_INDEXED) && last >= 0 && isMergeableMode(mode) && stream.typeAt(last) === GLDrawCommandType.DRAW) {
         const p = last * CMD_I32;
         if (I[p + CI_VERT_OFFSET] + I[p + CI_VERT_COUNT] * VERT_FLOATS === vertOffset &&
             I[p + CI_VERT_COUNT] % mergePrimStride(mode, flags) === 0 &&
@@ -446,10 +502,31 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     const idx = stream.alloc(GLDrawCommandType.DRAW);
     if (hint !== -2) ctx.drawMergeHint = idx;
     writeDrawRecord(ctx, stream.i32, stream.f32, idx * CMD_I32, idx * CMD_F32, mode, flags);
+    if (third) (stream.thirdTextures ??= new Map()).set(idx, third);
     stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = vertOffset;
     stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = vertCount;
     if (capture) capture.commandIndex = idx;
+    if ((flags & DF_ELEMENTS_INDEXED) && vertCount >= 64 && !isDeferredGeometryEnabled(ctx)) dedupEmittedVertices(ctx, idx, capture);
     ctx.frameSnapshot.drawCalls++;
+}
+
+export function emitDeferredIndexedDrawCommand(ctx: OpenGLContext, mode: number, denseCount: number): number {
+    if (ctx.renderMode !== GL_RENDER) return -1;
+    const third = captureThirdTextureMetadata(ctx);
+    const flags = drawFlags(ctx) | DF_ELEMENTS_INDEXED | (third ? DF_THIRD_TEXTURE : 0);
+    const stream = ctx.commands;
+    ctx.frameSnapshot.vertexCount += denseCount;
+    const idx = stream.alloc(GLDrawCommandType.DRAW);
+    if (ctx.drawMergeHint !== -2) ctx.drawMergeHint = idx;
+    writeDrawRecord(ctx, stream.i32, stream.f32, idx * CMD_I32, idx * CMD_F32, mode, flags);
+    if (third) {
+        (stream.thirdTextures ??= new Map()).set(idx, third);
+        ctx.vertArena.deferredThirdTexCoordUsed += denseCount * 3;
+    }
+    stream.i32[idx * CMD_I32 + CI_VERT_OFFSET] = 0;
+    stream.i32[idx * CMD_I32 + CI_VERT_COUNT] = denseCount;
+    ctx.frameSnapshot.drawCalls++;
+    return idx;
 }
 
 export function quadsIndexed(ctx: OpenGLContext, mode: number): boolean {
@@ -460,7 +537,7 @@ export function quadsIndexed(ctx: OpenGLContext, mode: number): boolean {
 
 export function emitDrawCommandFlat(
     ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, preTransformed = false,
-    transformSource = false,
+    transformSource = false, srcCube: Float32Array | null = null, srcCubeQ: Float32Array | null = null,
 ): void {
     if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, src, 0, srcCount); return; }
     if (quadsIndexed(ctx, mode)) {
@@ -471,13 +548,14 @@ export function emitDrawCommandFlat(
         const base = arena.used;
         const dst = arena.data;
         for (let i = 0, d = base; i < quadVerts; i++, d += VERT_FLOATS) copyVert(src, i, dst, d);
+        if (srcCube) appendCubeDirections(arena, srcCube, quadVerts, mode, base, true, srcCubeQ);
         emitArenaDraw(ctx, mode, base, quadVerts, preTransformed, DF_QUADS_INDEXED);
         return;
     }
     const expected = assembledVertCount(mode, srcCount);
     if (expected === 0) return;
 
-    if (transformSource && !preTransformed && !ctx.enableFlags.has(GL_LIGHTING)) {
+    if (transformSource && !preTransformed && !ctx.enableFlags.has(GL_LIGHTING) && !hasTexGen(ctx)) {
         applyTexGenFlat(ctx, src, 0, srcCount);
         transformFlatVerts(ctx, src, 0, srcCount);
         preTransformed = true;
@@ -487,6 +565,7 @@ export function emitDrawCommandFlat(
     arena.reserve(expected);
     const base = arena.used;
     const asmCount = assembleFlatVerts(src, srcCount, mode, arena.data, base);
+    if (srcCube) appendCubeDirections(arena, srcCube, srcCount, mode, base, false, srcCubeQ);
     if (asmCount === 0) return;
     emitArenaDraw(ctx, mode, base, asmCount, preTransformed);
 }
@@ -510,16 +589,22 @@ export function emitArenaDraw(
     const arena = ctx.vertArena;
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
+    const third = captureThirdTexture(ctx, mode, base, count, preTransformed);
 
-    if (!preTransformed) applyTexGenFlat(ctx, arena.data, base, count);
-    const gpuLighting = !preTransformed && ctx.renderMode === GL_RENDER &&
-        queueGpuLighting(ctx, arena.data, base, count, mode);
+    if (!preTransformed) {
+        prepareGeneratedQ(ctx, base, count);
+        applyTexGenFlat(ctx, arena.data, base, count, arena.cubeDirections, arena.cubeQ);
+    }
+    if (arena.cubeDirections && (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube)) applyCubeTextureMatrices(ctx, base, count);
+    extraFlags |= publishProjectiveQ(ctx, base, count);
+    const gpuLighting = !third && !(extraFlags & (DF_PROJECTIVE0 | DF_PROJECTIVE1)) && !preTransformed && ctx.renderMode === GL_RENDER &&
+        !ctx.textureUnits[0].enabledCube && !ctx.textureUnits[1].enabledCube && queueGpuLighting(ctx, arena.data, base, count, mode);
     if (!gpuLighting) {
         applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
         if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
     }
 
-    pushGLDrawCommand(ctx, mode, base, count, extraFlags | (gpuLighting ? DF_GPU_LIGHTING : 0), capture);
+    pushGLDrawCommand(ctx, mode, base, count, extraFlags | (gpuLighting ? DF_GPU_LIGHTING : 0), capture, third);
 }
 
 export function emitDrawCommandFromPrebaked(
@@ -550,6 +635,8 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.immediateMode = true;
         ctx.immediatePrimMode = args[0] >>> 0;
         ctx.immediateFlatCount = 0;
+        ctx.immediateCubeDirections = null;
+        ctx.immediateCubeQ = null;
         resetImmediateMaterials(ctx);
         return 0;
     };
@@ -560,8 +647,10 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
             return 0;
         }
         ctx.immediateMode = false;
-        emitDrawCommandFlat(ctx, ctx.immediatePrimMode, ctx.immediateFlatBuf, ctx.immediateFlatCount, false, true);
+        emitDrawCommandFlat(ctx, ctx.immediatePrimMode, ctx.immediateFlatBuf, ctx.immediateFlatCount, false, true, ctx.immediateCubeDirections, ctx.immediateCubeQ);
         ctx.immediateFlatCount = 0;
+        ctx.immediateCubeDirections = null;
+        ctx.immediateCubeQ = null;
         resetImmediateMaterials(ctx);
         return 0;
     };
@@ -1211,6 +1300,18 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
 
+    for (const [name, implementation] of Object.entries(exports)) {
+        const match = /^glTexCoord([123])/.exec(name);
+        if (!match) continue;
+        const size = Number(match[1]);
+        exports[name] = (...args) => {
+            const result = implementation(...args), tc = ctx.currentTexCoord[ctx.activeTextureUnit];
+            if (size === 1) tc[1] = 0;
+            if (size <= 2) tc[2] = 0;
+            tc[3] = 1;
+            return result;
+        };
+    }
     return exports;
 }
 
@@ -1337,6 +1438,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
                 tc[0] = bitsToF32(mem32[ptr >> 2]);
                 tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                tc[2] = 0; tc[3] = 1;
             }, GL_RUN_TEXCOORD2);
     }
 
@@ -1353,6 +1455,8 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.immediateMode = true;
             ctx.immediatePrimMode = mem32[ptr >> 2] >>> 0;
             ctx.immediateFlatCount = 0;
+            ctx.immediateCubeDirections = null;
+        ctx.immediateCubeQ = null;
             resetImmediateMaterials(ctx);
         }, GL_RUN_BEGIN);
 
@@ -1390,6 +1494,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
             tc[0] = bitsToF32(mem32[ptr >> 2]);
             tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                tc[2] = 0; tc[3] = 1;
         }, GL_RUN_TEXCOORD2);
 
     // --- glColor4f (r, g, b, a) ---

@@ -3,7 +3,7 @@
  * Column-major 4x4 matrices (OpenGL convention).
  */
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { OpenGLContext, mat4Identity, mat4Multiply, GLMatrixStack } from "./context";
+import { OpenGLContext, mat4Identity, mat4Multiply, GLMatrixStack, textureStackForUnit } from "./context";
 import { GL_MODELVIEW, GL_PROJECTION, GL_TEXTURE, GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW,
          GL_INVALID_ENUM, GL_NO_ERROR } from "./constants";
 
@@ -116,6 +116,15 @@ function readFloat32Matrix(mem: Uint8Array, ptr: number, out: Float32Array): voi
         out[i] = view.getFloat32(ptr + i * 4, true);
     }
 }
+export function applyLoadMatrixfFromMemory(ctx: OpenGLContext, mem: Uint8Array, offset: number): void {
+    readFloat32Matrix(mem, offset, ctx.currentMatrix());
+}
+export function applyLoadMatrixfBits(ctx: OpenGLContext, bits: readonly number[]): void {
+    const out = ctx.currentMatrix();
+    for (let i = 0; i < 16; i++) {
+        out[i] = bitsToF32(bits[i]);
+    }
+}
 
 function readFloat64Matrix(mem: Uint8Array, ptr: number, out: Float32Array): void {
     const view = new DataView(mem.buffer, mem.byteOffset);
@@ -159,7 +168,7 @@ function getStackForMode(ctx: OpenGLContext, mode: number): GLMatrixStack | null
     switch (mode) {
         case GL_MODELVIEW: return ctx.modelviewStack;
         case GL_PROJECTION: return ctx.projectionStack;
-        case GL_TEXTURE: return ctx.textureStack;
+        case GL_TEXTURE: return textureStackForUnit(ctx);
         default: return null;
     }
 }

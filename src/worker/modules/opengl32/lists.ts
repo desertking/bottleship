@@ -1,3 +1,4 @@
+import { needsTextureSideband } from "./cube-coordinates";
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import type { GLDisplayList, GLListCommand, OpenGLContext } from "./context";
 import {
@@ -9,8 +10,13 @@ import { createListPrimitiveCompiler, emitListPrimitive, type ListPrimitive } fr
 
 import { compileListMesh, drawListMesh, type ListMesh } from "./list-mesh";
 import { savestatesEnabled } from "../../savestate/participant";
+import { applyLoadMatrixfBits } from "./matrix";
+import { applyTexGenPlaneBits } from "./state";
+import { INTERNAL_LIST_BARRIER, resetListRecordingState } from "./array-list-recording";
 
 const RECORDED_CALL_LISTS = "glCallListsRecorded";
+export const RECORDED_LOAD_MATRIXF = "glLoadMatrixfRecorded";
+export const RECORDED_TEX_GENFV = "glTexGenfvRecorded";
 const MAX_LIST_NESTING = 64;
 const MAX_PLAN_ITEMS = 65536;
 const MAX_LIST_GEOMETRY_BYTES = 32 * 1024 * 1024;
@@ -72,10 +78,16 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
     let replayDepth = 0;
 
     function compileLocal(list: GLDisplayList): ListItem[] | null {
+        if (ctx.textureUnits.some(unit => unit.enabled2d) &&
+            list.commands.some(command => /^(glTexCoord4|glMultiTexCoord4)/.test(command.fn))) return null;
         const cached = localItems.get(list);
         if (cached !== undefined) return cached;
         const items: ListItem[] = [];
         const { commands } = list;
+        if (commands.some(command => (command.fn === "glEnable" && (command.args[0] === 0x8513 || command.args[0] === 0xc63)))) {
+            localItems.set(list, null);
+            return null;
+        }
         for (let i = 0; i < commands.length; i++) {
             const command = commands[i];
             if (command.fn === "glBegin") {
@@ -153,6 +165,11 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const run = (cmd: GLListCommand): void => {
             if (cmd.fn === RECORDED_CALL_LISTS) {
                 for (const name of cmd.args) replayList(sysCtx, mem, [(ctx.listBase + name) >>> 0]);
+            } else if (cmd.fn === RECORDED_LOAD_MATRIXF) {
+                applyLoadMatrixfBits(ctx, cmd.args);
+            } else if (cmd.fn === RECORDED_TEX_GENFV) {
+                applyTexGenPlaneBits(ctx, cmd.args[0], cmd.args[1], cmd.args, 2);
+            } else if (cmd.fn === INTERNAL_LIST_BARRIER) {
             } else {
                 const fn = table[cmd.fn];
                 if (typeof fn === "function") fn(sysCtx, mem, cmd.args);
@@ -163,7 +180,8 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.replayingList = true;
         replayDepth++;
         try {
-            const plan = replayDepth === 1 && !ctx.immediateMode && ctx.renderMode !== 0x1c02 ? resolvePlan(list) : null;
+            const plan = replayDepth === 1 && !ctx.immediateMode && ctx.renderMode !== 0x1c02
+                && !needsTextureSideband(ctx) ? resolvePlan(list) : null;
             for (const item of plan ?? list.commands) {
                 if ("fn" in item) run(item);
                 else emitListPrimitive(ctx, item, run);
@@ -208,6 +226,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.compilingList = list;
         ctx.compilingListMode = mode;
         ctx.compilingCommands = [];
+        resetListRecordingState(ctx);
         return 0;
     };
 
@@ -228,6 +247,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         plans = new WeakMap();
         ctx.compilingList = null;
         ctx.compilingCommands = [];
+        resetListRecordingState(ctx);
         return 0;
     };
 

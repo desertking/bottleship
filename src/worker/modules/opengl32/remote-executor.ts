@@ -1,7 +1,9 @@
+import { acknowledgeDeferredVboFrame, completeDeferredNativeFrame,
+    onDeferredVboTransportError, recordDeferredFrameSubmitted, recordDeferredThirdReceipt } from "./deferred-vbo-geometry";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
-import { CMD_I32, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
+import { CMD_I32, VERT_FLOATS, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
 import type { ListMesh } from "./list-mesh";
 import {
     repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply, type OpenGLListMeshPacket,
@@ -13,6 +15,8 @@ import { Logger, LogCategory } from "../../core/logger";
 import { System } from "../../core/system";
 
 const owner = { kind: "opengl", label: "OpenGL", logCategory: LogCategory.SYSTEM, packetOnly: true };
+const MIN_VERTEX_TRANSFER_BYTES = 8 * 1024 * 1024;
+const MAX_VERTEX_STORAGE_BYTES = 40 * 1024 * 1024;
 /** @transient(render address, unique for each executor as long as this worker exists) */
 let nextSlot = 1;
 
@@ -26,6 +30,9 @@ export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend)
 }
 
 export class OpenGLRemoteExecutor {
+    readonly supportsDeferredVboGeometry = true;
+    readonly supportsGpuCopyTexImage = true;
+    private deferredInFlight = 0;
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
     private readonly textures = new Map<number, GLTextureObject>();
@@ -47,9 +54,16 @@ export class OpenGLRemoteExecutor {
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
+    private renderedThirdTextureDraws = 0;
 
-    getTransportStats(): { frames: number; reads: number } {
-        return { frames: this.workerFrames, reads: this.workerReads };
+    getRenderedThirdTextureDraws(): number {
+        return this.renderedThirdTextureDraws;
+    }
+    /** @transient(worker-owned scratch storage until the packet reply returns it) */
+    private spareVertexStorage?: Float32Array<ArrayBuffer>;
+
+    getTransportStats(): { frames: number; reads: number; localFallback: boolean } {
+        return { frames: this.workerFrames, reads: this.workerReads, localFallback: this.local };
     }
 
     constructor(private readonly backend: WebGPUBackend, private readonly ready: Promise<SplitRenderClient | null>,
@@ -96,13 +110,46 @@ export class OpenGLRemoteExecutor {
         return next;
     }
 
+    private takeVertexStorage(input: OpenGLFrameInput, present: boolean, used: number): Float32Array<ArrayBuffer> | undefined {
+        const source = input.vertArena;
+        const arena = input.vertexArenaOwner;
+        if (!present || !this.workerFrames || this.local || arena?.data !== source
+            || !(source.buffer instanceof ArrayBuffer) || source.byteOffset !== 0 || source.byteLength !== source.buffer.byteLength
+            || !Number.isInteger(used) || used > source.length || used * Float32Array.BYTES_PER_ELEMENT < MIN_VERTEX_TRANSFER_BYTES
+            || source.byteLength > MAX_VERTEX_STORAGE_BYTES) return;
+        const spare = this.spareVertexStorage;
+        if (!spare || spare.length < source.length) {
+            try { arena.data = new Float32Array(source.length); }
+            catch { return; }
+        } else {
+            arena.data = spare;
+        }
+        this.spareVertexStorage = undefined;
+        return new Float32Array(source.buffer, 0, used);
+    }
+
     executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, present = true): Promise<boolean> {
         const { commands, vertArena } = input;
         const [width, height] = this.getDrawableSize();
         const i32 = commands.i32.slice(0, commands.count * CMD_I32);
         const f32 = commands.f32.slice(0, commands.count * CMD_F32);
-        const vertices = vertArena.slice(0, input.usedVertices);
-        const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
+        const used = Math.min(input.usedVertices ?? vertArena.length, vertArena.length);
+        const cubeDirections = input.cubeDirections?.slice(0, used / VERT_FLOATS * 2);
+        const transfer: Transferable[] = [i32.buffer, f32.buffer];
+        if (cubeDirections) transfer.push(cubeDirections.buffer);
+        const deferredMode = !!input.deferredContext;
+        const cubeQ = deferredMode ? input.cubeQ?.slice(0, used / VERT_FLOATS * 2) : undefined;
+        if (cubeQ) transfer.push(cubeQ.buffer);
+        const deferredGeometry = input.deferredGeometry ?? undefined;
+        if (deferredGeometry) transfer.push(deferredGeometry.buffer);
+        if (deferredMode) recordDeferredFrameSubmitted(input.deferredContext, ++this.deferredInFlight);
+        const thirdTexCoords = input.thirdTexCoords?.slice();
+        const thirdTextures = commands.thirdTextures?.size ? [...commands.thirdTextures] : undefined;
+        if (thirdTexCoords) transfer.push(thirdTexCoords.buffer);
+        if (thirdTextures) for (const [, draw] of thirdTextures) transfer.push(draw.color.buffer as ArrayBuffer);
+        const indices = commands.indexUsed ? commands.indices.slice(0, commands.indexUsed) : undefined;
+        const indexRanges = indices ? commands.indexRanges.slice(0, commands.count * 2) : undefined;
+        if (indices && indexRanges) transfer.push(indices.buffer, indexRanges.buffer);
         const changed: GLTextureObject[] = [], removed: number[] = [];
         for (const id of this.textures.keys()) {
             if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
@@ -113,10 +160,15 @@ export class OpenGLRemoteExecutor {
                 old.width === tex.width && old.height === tex.height && old.internalFormat === tex.internalFormat &&
                 old.wrapS === tex.wrapS && old.wrapT === tex.wrapT &&
                 old.minFilter === tex.minFilter && old.magFilter === tex.magFilter) continue;
-            this.textures.set(id, { ...tex });
+            this.textures.set(id, { ...tex, dirty: false });
             const data = tex.data?.slice() ?? null;
             if (data) transfer.push(data.buffer);
-            changed.push({ ...tex, data });
+            const cubeImages = tex.cubeImages && Object.fromEntries(Object.entries(tex.cubeImages).map(([key, image]) => {
+                const copy = image.data.slice(); transfer.push(copy.buffer);
+                return [key, { ...image, data: copy }];
+            }));
+            changed.push({ ...tex, data, cubeImages });
+            tex.dirty = false;
         }
         const lighting = commands.lightingUsed > 0 ? commands.lightingData.slice(0, commands.lightingUsed) : null;
         if (lighting) transfer.push(lighting.buffer);
@@ -156,12 +208,27 @@ export class OpenGLRemoteExecutor {
         this.resetTextures = false;
         const resetMeshes = this.resetMeshes;
         this.resetMeshes = false;
-        return this.enqueue({
-            type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
-            lighting, listInstances, listDraws, newMeshes, removedMeshes, resetMeshes,
-        }, transfer).then(raw => {
+        const ownedVertices = this.takeVertexStorage(input, present, used);
+        const vertices = ownedVertices ?? vertArena.slice(0, used);
+        transfer.push(vertices.buffer);
+        return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
+            count: commands.count, i32, f32, vertices, recycleVertexStorage: !!ownedVertices,
+            cubeDirections, thirdTexCoords, thirdTextures, cubeQ, deferredGeometry, deferredMode, indices, indexRanges, changed, removed, resetTextures,
+            lighting, listInstances, listDraws, newMeshes, removedMeshes, resetMeshes }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
+            if (reply.thirdTextureDraws) this.renderedThirdTextureDraws += reply.thirdTextureDraws;
+            if (deferredMode) {
+                this.deferredInFlight--;
+                if (!reply.deferredReply) onDeferredVboTransportError(input.deferredContext);
+                else if (deferredGeometry) acknowledgeDeferredVboFrame(input.deferredContext,
+                    reply.deferredReply.buffer, reply.deferredReply.frameId,
+                    reply.deferredReply.completedDraws, reply.deferredReply.errors, deferredGeometry.poolId, reply.deferredReply);
+                else if (input.deferredContext) completeDeferredNativeFrame(input.deferredContext);
+            }
+            if (deferredMode) recordDeferredThirdReceipt(input.deferredContext, reply.thirdGeometry);
+            if (!this.destroyed && reply.recycledVertexStorage instanceof ArrayBuffer) {
+                this.spareVertexStorage = new Float32Array(reply.recycledVertexStorage);
+            }
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);
             if (!reply.bitmap) return reply.submitted;
@@ -169,6 +236,10 @@ export class OpenGLRemoteExecutor {
             if (this.destroyed || !this.isActive()) { reply.bitmap.close(); return false; }
             return this.screen.import(reply.bitmap, reply.rect);
         }, error => {
+            if (deferredMode) {
+                this.deferredInFlight--;
+                onDeferredVboTransportError(input.deferredContext);
+            }
             // The worker may not hold the textures this frame carried: replace its whole set.
             this.textures.clear();
             this.resetTextures = true;
@@ -198,6 +269,7 @@ export class OpenGLRemoteExecutor {
         if (this.destroyed) return;
         this.destroyed = true;
         this.screen.destroy();
+        this.spareVertexStorage = undefined;
         this.textures.clear();
         this.meshIds = new WeakMap();
         this.removedMeshes.length = 0;

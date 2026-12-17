@@ -25,10 +25,12 @@ import {
     writeUpDrawCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
+    type StructCaptureScalarGuard,
 } from '../../src/worker/modules/d3d9/capture-trampolines';
 import type { ShadowTrampolineSpec } from '../../src/worker/modules/d3d9/capture-trampolines';
-import type { StubAllocator } from '../../src/worker/core/thunking/thunk-memory-manager';
+import { stubsPreserveEflags, type StubAllocator } from '../../src/worker/core/thunking/thunk-memory-manager';
 import { LOCALE_STUB_BAIL_REASONS } from '../../src/worker/modules/kernel32/locale-data';
+import { GL_EYE_PLANE, GL_OBJECT_PLANE, GL_Q, GL_S, GL_TEXTURE_GEN_MODE } from '../../src/worker/modules/opengl32/constants';
 
 const PRINT = !!process.env.SNAPSHOT_PRINT;
 
@@ -264,4 +266,335 @@ describe('thunk stub emitters — byte-identity snapshots', () => {
             expect(actual).toEqual(EXPECTED[name]);
         });
     }
+});
+
+interface ExecResult {
+    eax: number;
+    esp: number;
+    eflags: number;
+    outCalled: boolean;
+    outPort: number;
+    outFuncId: number;
+    retImm: number;
+}
+function runStructCaptureStub(
+    mem: Uint8Array,
+    trampAddr: number,
+    funcId: number,
+    args: number[],
+    initialEflags = 0x246,
+): ExecResult {
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let eax = funcId >>> 0;
+    let ecx = 0;
+    let edx = 0;
+    let ebx = 0;
+    let esi = 0;
+    let edi = 0;
+    let eflags = initialEflags >>> 0;
+    let eip = trampAddr >>> 0;
+    let esp = 0x18000;
+    const STACK_RET = 0xDEADBEEF;
+
+    const push32 = (v: number) => {
+        esp = (esp - 4) >>> 0;
+        dv.setUint32(esp, v >>> 0, true);
+    };
+    const pop32 = () => {
+        const v = dv.getUint32(esp, true);
+        esp = (esp + 4) >>> 0;
+        return v;
+    };
+    const setSubFlags = (a: number, b: number) => {
+        const ua = a >>> 0;
+        const ub = b >>> 0;
+        const res = (ua - ub) >>> 0;
+        const cf = ua < ub ? 1 : 0;
+        const zf = res === 0 ? 0x40 : 0;
+        const sf = (res & 0x80000000) !== 0 ? 0x80 : 0;
+        const sa = (ua & 0x80000000) !== 0;
+        const sb = (ub & 0x80000000) !== 0;
+        const sr = (res & 0x80000000) !== 0;
+        const of = (sa !== sb && sa !== sr) ? 0x800 : 0;
+        eflags = (eflags & ~0x8D5) | cf | zf | sf | of;
+        return res;
+    };
+    const flag = (mask: number) => (eflags & mask) !== 0;
+
+    for (let i = args.length - 1; i >= 0; i--) push32(args[i]);
+    push32(STACK_RET);
+
+    let outCalled = false;
+    let outPort = 0;
+    let outFuncId = 0;
+
+    for (let step = 0; step < 512; step++) {
+        const op = mem[eip++];
+        switch (op) {
+            case 0x9C: push32(eflags); break;
+            case 0x9D: eflags = pop32(); break;
+            case 0x51: push32(ecx); break;
+            case 0x52: push32(edx); break;
+            case 0x53: push32(ebx); break;
+            case 0x56: push32(esi); break;
+            case 0x57: push32(edi); break;
+            case 0x59: ecx = pop32(); break;
+            case 0x5A: edx = pop32(); break;
+            case 0x5B: ebx = pop32(); break;
+            case 0x5E: esi = pop32(); break;
+            case 0x5F: edi = pop32(); break;
+            case 0x2D: { const imm = dv.getUint32(eip, true); eip += 4; eax = setSubFlags(eax, imm); break; }
+            case 0x3D: { const imm = dv.getUint32(eip, true); eip += 4; setSubFlags(eax, imm); break; }
+            case 0xBB: { ebx = dv.getUint32(eip, true); eip += 4; break; }
+            case 0xBA: { edx = dv.getUint32(eip, true); eip += 4; break; }
+            case 0xB9: { ecx = dv.getUint32(eip, true); eip += 4; break; }
+            case 0x03: {
+                const modrm = mem[eip++];
+                if (modrm !== 0xDA) throw new Error(`unexpected 03 modrm ${modrm.toString(16)}`);
+                ebx = (ebx + edx) >>> 0;
+                break;
+            }
+            case 0x31: {
+                const modrm = mem[eip++];
+                if (modrm !== 0xC0) throw new Error(`unexpected 31 modrm ${modrm.toString(16)}`);
+                eax = 0;
+                eflags = (eflags & ~0x8D5) | 0x40;
+                break;
+            }
+            case 0x85: {
+                const modrm = mem[eip++];
+                if (modrm !== 0xF6) throw new Error(`unexpected 85 modrm ${modrm.toString(16)}`);
+                eflags = (eflags & ~0x8D5) | (esi === 0 ? 0x40 : 0) | ((esi & 0x80000000) !== 0 ? 0x80 : 0);
+                break;
+            }
+            case 0x81: {
+                const modrm = mem[eip++];
+                if (modrm === 0xFE) { const imm = dv.getUint32(eip, true); eip += 4; setSubFlags(esi, imm); }
+                else if (modrm === 0xFA) { const imm = dv.getUint32(eip, true); eip += 4; setSubFlags(edx, imm); }
+                else if (modrm === 0x05) {
+                    const addr = dv.getUint32(eip, true); eip += 4;
+                    const imm = dv.getUint32(eip, true); eip += 4;
+                    dv.setUint32(addr, (dv.getUint32(addr, true) + imm) >>> 0, true);
+                } else {
+                    throw new Error(`unexpected 81 modrm ${modrm.toString(16)}`);
+                }
+                break;
+            }
+            case 0x89: {
+                const modrm = mem[eip++];
+                if (modrm === 0xC7) edi = eax;
+                else if (modrm === 0xF8) eax = edi;
+                else if (modrm === 0x03) dv.setUint32(ebx, eax, true);
+                else if (modrm === 0x3B) dv.setUint32(ebx, edi, true);
+                else if (modrm === 0x43) { const d = dv.getInt8(eip++); dv.setUint32(ebx + d, eax, true); }
+                else throw new Error(`unexpected 89 modrm ${modrm.toString(16)}`);
+                break;
+            }
+            case 0x8B: {
+                const modrm = mem[eip++];
+                if (modrm === 0x15) { const addr = dv.getUint32(eip, true); eip += 4; edx = dv.getUint32(addr, true); }
+                else if (modrm === 0x44 && mem[eip++] === 0x24) { eax = dv.getUint32(esp + dv.getInt8(eip++), true); }
+                else if (modrm === 0x74 && mem[eip++] === 0x24) { esi = dv.getUint32(esp + dv.getInt8(eip++), true); }
+                else throw new Error(`unexpected 8B modrm ${modrm.toString(16)}`);
+                break;
+            }
+            case 0x8D: {
+                const modrm = mem[eip++];
+                if (modrm !== 0x7B) throw new Error(`unexpected 8D modrm ${modrm.toString(16)}`);
+                edi = (ebx + dv.getInt8(eip++)) >>> 0;
+                break;
+            }
+            case 0xF3: {
+                const op2 = mem[eip++];
+                if (op2 !== 0xA5) throw new Error(`unexpected F3 ${op2.toString(16)}`);
+                while (ecx > 0) {
+                    if (esi + 4 > mem.length) throw new Error(`rep movsd OOB read at 0x${esi.toString(16)}`);
+                    dv.setUint32(edi, dv.getUint32(esi, true), true);
+                    esi = (esi + 4) >>> 0;
+                    edi = (edi + 4) >>> 0;
+                    ecx--;
+                }
+                break;
+            }
+            case 0x0F: {
+                const cc = mem[eip++];
+                const rel = dv.getInt32(eip, true); eip += 4;
+                const take = cc === 0x84 ? flag(0x40)
+                    : cc === 0x85 ? !flag(0x40)
+                    : cc === 0x87 ? (!flag(1) && !flag(0x40))
+                    : cc === 0x8D ? (flag(0x80) === flag(0x800))
+                    : (() => { throw new Error(`unexpected 0F ${cc.toString(16)}`); })();
+                if (take) eip = (eip + rel) >>> 0;
+                break;
+            }
+            case 0xEF: {
+                outCalled = true;
+                outPort = edx >>> 0;
+                outFuncId = eax >>> 0;
+                break;
+            }
+            case 0xC2: {
+                const retImm = dv.getUint16(eip, true);
+                const retAddr = pop32();
+                expect(retAddr).toBe(STACK_RET);
+                esp = (esp + retImm) >>> 0;
+                return { eax, esp, eflags, outCalled, outPort, outFuncId, retImm };
+            }
+            default:
+                throw new Error(`unexpected opcode 0x${op.toString(16)} at 0x${(eip - 1).toString(16)}`);
+        }
+    }
+    throw new Error('stub execution did not terminate');
+}
+
+describe('writeStructCaptureTrampoline scalar guards', () => {
+    const texGenGuards: StructCaptureScalarGuard[] = [
+        { argIndex: 0, min: GL_S, max: GL_Q },
+        { argIndex: 1, min: GL_OBJECT_PLANE, max: GL_EYE_PLANE },
+    ];
+
+    it('empty guards keep exact 224-byte unguarded snapshot unchanged', () => {
+        const ctx = mkCtx();
+        const r = writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 2, ptrArgIndex: 1, payloadDwords: 16, guards: [] });
+        expect(r).toEqual(EXPECTED.structCaptureTrampoline.result);
+        expect(sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd))
+            .toBe(EXPECTED.structCaptureTrampoline.hashes.code);
+    });
+
+    it('validates guard argIndex and inclusive ranges and clones guard metadata', () => {
+        const ctx = mkCtx();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: -1, min: 0, max: 1 }] })).toThrow();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: 3, min: 0, max: 1 }] })).toThrow();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: 2, min: 0, max: 1 }] })).toThrow();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: 0, min: 10, max: 5 }] })).toThrow();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: 0, min: -1, max: 5 }] })).toThrow();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: 0, min: 0, max: 0x100000000 }] })).toThrow();
+        expect(() => writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: [{ argIndex: 0.5, min: 0, max: 1 }] })).toThrow();
+
+        const callerGuards = texGenGuards.map(g => ({ ...g }));
+        const r = writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: callerGuards });
+        expect(r.codeRegionEnd - r.codeRegionBase).toBeGreaterThan(224);
+        const beforeHash = sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd);
+        callerGuards[0].min = 0xFFFF;
+        callerGuards.push({ argIndex: 1, min: 0, max: 0 });
+        expect(sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd)).toBe(beforeHash);
+    });
+
+    it('captures valid glTexGenfv/glLoadMatrixf and falls back before ptr read on bad coord/pname/MODE/OOB/overflow', () => {
+        const ctx = mkCtx();
+        const dv = new DataView(ctx.mem.buffer);
+        const texGenStub = writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 3, ptrArgIndex: 2, payloadDwords: 4, guards: texGenGuards });
+        const matStub = writeStructCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { argCount: 1, ptrArgIndex: 0, payloadDwords: 16 });
+
+        const PLANE_PTR = 0x50000;
+        const planeBits = [0x3F800000, 0x80000000, 0x40000000, 0x7FC00000];
+        for (let i = 0; i < 4; i++) dv.setUint32(PLANE_PTR + i * 4, planeBits[i], true);
+
+        const initialEflags = 0x247;
+        dv.setUint32(RING_CTRL, 0, true);
+        const okPlane = runStructCaptureStub(
+            ctx.mem, texGenStub.trampAddr, 0x77, [GL_Q, GL_EYE_PLANE, PLANE_PTR], initialEflags);
+        expect(okPlane.outCalled).toBe(false);
+        expect(okPlane.eax).toBe(0);
+        expect(okPlane.esp).toBe(0x18000);
+        expect(okPlane.retImm).toBe(12);
+        expect(dv.getUint32(RING_CTRL, true)).toBe(32);
+        expect(dv.getUint32(RING_DATA, true)).toBe(0x77);
+        expect(dv.getUint32(RING_DATA + 4, true)).toBe(GL_Q);
+        expect(dv.getUint32(RING_DATA + 8, true)).toBe(GL_EYE_PLANE);
+        expect(dv.getUint32(RING_DATA + 12, true)).toBe(PLANE_PTR);
+        for (let i = 0; i < 4; i++) {
+            expect(dv.getUint32(RING_DATA + 16 + i * 4, true)).toBe(planeBits[i]);
+        }
+        if (stubsPreserveEflags()) {
+            expect(okPlane.eflags).toBe(initialEflags);
+        }
+        for (const badCoord of [GL_S - 1, GL_Q + 1, 0xFFFFFFFF]) {
+            for (const badPtr of [0, 0xDEAD0000]) {
+                const res = runStructCaptureStub(
+                    ctx.mem, texGenStub.trampAddr, 0x77, [badCoord, GL_OBJECT_PLANE, badPtr], initialEflags);
+                expect(res.outCalled).toBe(true);
+                expect(res.outPort).toBe(0xB077);
+                expect(res.outFuncId).toBe(0x77);
+                expect(res.esp).toBe(0x18000);
+                expect(res.retImm).toBe(12);
+                expect(dv.getUint32(RING_CTRL, true)).toBe(32);
+                if (stubsPreserveEflags()) expect(res.eflags).toBe(initialEflags);
+            }
+        }
+        for (const badPname of [0x2503, 0x1000]) {
+            const res = runStructCaptureStub(
+                ctx.mem, texGenStub.trampAddr, 0x77, [GL_S, badPname, 0xDEAD0000], initialEflags);
+            expect(res.outCalled).toBe(true);
+            expect(res.outFuncId).toBe(0x77);
+            expect(res.esp).toBe(0x18000);
+            expect(dv.getUint32(RING_CTRL, true)).toBe(32);
+        }
+        const modePtr = MEM_SIZE - 4;
+        dv.setUint32(modePtr, 0x46160000, true);
+        const modeRes = runStructCaptureStub(
+            ctx.mem, texGenStub.trampAddr, 0x77, [GL_S, GL_TEXTURE_GEN_MODE, modePtr], initialEflags);
+        expect(modeRes.outCalled).toBe(true);
+        expect(modeRes.outPort).toBe(0xB077);
+        expect(modeRes.outFuncId).toBe(0x77);
+        expect(modeRes.esp).toBe(0x18000);
+        expect(dv.getUint32(RING_CTRL, true)).toBe(32);
+        for (const badPtr of [0, MEM_SIZE - 12]) {
+            const res = runStructCaptureStub(
+                ctx.mem, texGenStub.trampAddr, 0x77, [GL_S, GL_OBJECT_PLANE, badPtr], initialEflags);
+            expect(res.outCalled).toBe(true);
+            expect(res.outFuncId).toBe(0x77);
+            expect(res.esp).toBe(0x18000);
+            expect(dv.getUint32(RING_CTRL, true)).toBe(32);
+        }
+        dv.setUint32(RING_CTRL, RING_CAP - 16, true);
+        const ovfPlane = runStructCaptureStub(
+            ctx.mem, texGenStub.trampAddr, 0x77, [GL_S, GL_OBJECT_PLANE, PLANE_PTR], initialEflags);
+        expect(ovfPlane.outCalled).toBe(true);
+        expect(ovfPlane.outFuncId).toBe(0x77);
+        expect(ovfPlane.esp).toBe(0x18000);
+        expect(dv.getUint32(RING_CTRL, true)).toBe(RING_CAP - 16);
+        const MAT_PTR = 0x51000;
+        for (let i = 0; i < 16; i++) dv.setUint32(MAT_PTR + i * 4, 0x3F800000 + i, true);
+        dv.setUint32(RING_CTRL, 0, true);
+        const okMat = runStructCaptureStub(ctx.mem, matStub.trampAddr, 0x88, [MAT_PTR], initialEflags);
+        expect(okMat.outCalled).toBe(false);
+        expect(okMat.eax).toBe(0);
+        expect(okMat.retImm).toBe(4);
+        expect(okMat.esp).toBe(0x18000);
+        expect(dv.getUint32(RING_CTRL, true)).toBe(72);
+        expect(dv.getUint32(RING_DATA, true)).toBe(0x88);
+        expect(dv.getUint32(RING_DATA + 4, true)).toBe(MAT_PTR);
+        for (let i = 0; i < 16; i++) {
+            expect(dv.getUint32(RING_DATA + 8 + i * 4, true)).toBe(0x3F800000 + i);
+        }
+
+        const oobMat = runStructCaptureStub(ctx.mem, matStub.trampAddr, 0x88, [MEM_SIZE - 60], initialEflags);
+        expect(oobMat.outCalled).toBe(true);
+        expect(oobMat.outFuncId).toBe(0x88);
+        expect(oobMat.esp).toBe(0x18000);
+        expect(dv.getUint32(RING_CTRL, true)).toBe(72);
+    });
 });

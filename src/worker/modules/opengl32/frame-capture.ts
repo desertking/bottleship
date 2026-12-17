@@ -1,3 +1,4 @@
+import { hasPendingDeferredGeometry } from "./deferred-vbo-geometry";
 /**
  * One-shot completed GL frame capture. Optional bounded emission metadata records
  * state before later UI calls change it and normals before fog reuses their slot.
@@ -71,6 +72,9 @@ export interface GLFrameCapture {
     i32: Int32Array;
     f32: Float32Array;
     verts: Float32Array;
+    indices?: Uint32Array;
+    indexRanges?: Int32Array;
+    cubeDirections?: Float32Array;
     drawEmissions: GLDrawEmissionCapture[];
     emissionCoverage: { enabled: boolean; limit: number; dropped: number; commandsBeforeArm: number | null };
 }
@@ -88,7 +92,11 @@ let last: GLFrameCapture | null = null;
 
 export interface GLFrameCaptureOptions { drawState?: boolean; maxDrawStates?: number; }
 /** Arming midway through a frame cannot recover earlier state: coverage says so. */
+export function isGLFrameCaptureArmed(ctx: OpenGLContext): boolean {
+    return armed && (!armedContext || armedContext === ctx);
+}
 export function armGLFrameCapture(options: GLFrameCaptureOptions = {}, ctx?: OpenGLContext): void {
+    if (hasPendingDeferredGeometry(ctx)) throw new Error("Deferred geometry already accepted; capture a subsequent native frame");
     armed = true;
     last = null;
     armedContext = ctx;
@@ -171,6 +179,8 @@ export function captureGLFrameIfArmed(ctx: OpenGLContext, drawableW: number, dra
         i32,
         f32: new Float32Array(ctx.commands.f32.subarray(0, n * CMD_F32)),
         verts,
+        ...(stream.indexUsed ? { indices: stream.indices.slice(0, stream.indexUsed), indexRanges: stream.indexRanges.slice(0, n * 2) } : {}),
+        ...(ctx.vertArena.cubeDirections ? { cubeDirections: ctx.vertArena.cubeDirections.slice(0, ctx.vertArena.used / VERT_FLOATS * 2) } : {}),
         drawEmissions: emissions ?? [],
         emissionCoverage: { enabled: emissions !== null, limit: emissionLimit, dropped, commandsBeforeArm },
     };

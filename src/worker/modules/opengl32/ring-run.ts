@@ -1,3 +1,4 @@
+import { captureCubeDirection } from "./cube-coordinates";
 import type { ThunkImplementation, X86Context } from "../../core/thunking/thunk-dispatcher";
 import type { WriteBufRunConsumer, WriteBufRunTables } from "../../core/thunking/wbuf-run";
 import { type OpenGLContext, VERT_FLOATS, applyColorMaterial } from "./context";
@@ -88,6 +89,7 @@ export class GLRingRun implements WriteBufRunConsumer {
                     const tc = ctx.currentTexCoord[ctx.activeTextureUnit]!;
                     tc[0] = f32[a]!;
                     tc[1] = f32[a + 1]!;
+                    tc[2] = 0; tc[3] = 1;
                     break;
                 }
                 case GL_RUN_VERTEX2:
@@ -126,6 +128,8 @@ export class GLRingRun implements WriteBufRunConsumer {
                         ctx.immediateMode = true;
                         ctx.immediatePrimMode = mem32[a]! >>> 0;
                         ctx.immediateFlatCount = 0;
+                        ctx.immediateCubeDirections = null;
+                        ctx.immediateCubeQ = null;
                         resetImmediateMaterials(ctx);
                     }
                     break;
@@ -199,6 +203,7 @@ export class GLRingRun implements WriteBufRunConsumer {
         buf[b + 11] = t0[0]!; buf[b + 12] = t0[1]!;
         buf[b + 13] = t1[0]!; buf[b + 14] = t1[1]!;
         buf[b + 15] = immediateMaterialIndex(ctx); buf[b + 16] = buf[b + 17] = 0;
+        if (ctx.textureUnits[0].enabledCube || ctx.textureUnits[1].enabledCube) captureCubeDirection(ctx, ctx.immediateFlatCount);
         ctx.immediateFlatCount++;
     }
 }

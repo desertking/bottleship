@@ -41,6 +41,8 @@ function frame(ctx: any) {
         cmds: Array.from(ctx.commands.i32.subarray(0, ctx.commands.count * CMD_I32)),
         verts: Array.from(ctx.vertArena.data.subarray(0, ctx.vertArena.used)),
         mv: Array.from(ctx.modelviewStack.stack[ctx.modelviewStack.top]),
+        indices: Array.from(ctx.commands.indices.subarray(0, ctx.commands.indexUsed)),
+        indexRanges: Array.from(ctx.commands.indexRanges.subarray(0, ctx.commands.count * 2)),
     };
 }
 
@@ -62,7 +64,7 @@ test("a fast-path draw produces the same frame as the trapping export", () => {
     stdcall(b.dv, [GL_TRIANGLES, 0, 6]);
     expect(b.regs.glDrawArrays!(ESP, b.dv, b.mem, null, null)).toBe(0);
     expect(frame(b.ctx)).toEqual(frame(a.ctx));
-    expect(b.ctx.vertArena.used).toBe(15 * VERT_FLOATS);
+    expect(b.ctx.vertArena.used).toBe(12 * VERT_FLOATS);
 });
 
 test("negative: arguments are read in stdcall order and a throw never falls through to a second run", () => {
