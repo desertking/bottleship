@@ -1,3 +1,5 @@
+import type { WwtHypercall } from "./hypercall";
+
 interface PortDevice {
     device?: unknown;
     read8?(): number;
@@ -13,7 +15,8 @@ interface PortCpu {
     reg32: Int32Array;
     instruction_pointer: Int32Array;
     io: { ports: { [port: number]: PortDevice | undefined } };
-    wwtHypercall?: { dispatch(functionId: number): boolean };
+    materializeFpu?(): void;
+    wwtHypercall?: Pick<WwtHypercall, "dispatch">;
 }
 
 const readOpenBus = () => -1;
@@ -54,7 +57,7 @@ export function emulateWwtPortIo(
         cpu.instruction_pointer[0] = cursor;
         beforeIo?.();
         const value = cpu.reg32[0] & mask;
-        if (allowPortable && port === 0xb077 && width === 32 && cpu.wwtHypercall?.dispatch(value >>> 0)) return true;
+        if (allowPortable && port === 0xb077 && width === 32 && cpu.wwtHypercall?.dispatch(value >>> 0, cpu)) return true;
         write.call(device.device, value);
     } else {
         const read = device[`read${width}`];

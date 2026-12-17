@@ -20,6 +20,10 @@ interface HypercallExports extends WebAssembly.Exports {
 export const HANDLER_WWT_GM8_NAME_LOOKUP = 135;
 export const HANDLER_WWT_GM8_UNSCALED_COLLISION = 136;
 
+function isFpuHandler(handler: number): boolean {
+    return handler >= 17 && handler <= 45;
+}
+
 export interface WwtHypercall {
     readonly pageAddress: number;
     readonly d3d9ArenaExports: WebAssembly.Exports;
@@ -29,7 +33,7 @@ export interface WwtHypercall {
         dispatch(configAddress: number, wwtCpu: number): number;
     };
     supportsHandler(handlerId: number): boolean;
-    dispatch(functionId: number): boolean;
+    dispatch(functionId: number, cpu?: { materializeFpu?(): void }): boolean;
     dispatchInteger(functionId: number): boolean | null;
 }
 
@@ -68,10 +72,11 @@ export async function installWwtHypercall(
     const page = new Uint8Array(machine.memory.buffer, pageAddress, PAGE_SIZE);
     const enabled = new Uint32Array(machine.memory.buffer, pageAddress + ENABLED_OFFSET, 1);
     let publishedAtMs = -Infinity;
-    const dispatch = (id: number) => {
-        if (machine.refreshWallTimers && id > 0 && id < 0x10000) {
+    const dispatch: WwtHypercall["dispatch"] = (id, cpu) => {
+        if ((cpu || machine.refreshWallTimers) && id > 0 && id < 0x10000) {
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
-            if (handler >= 1 && handler <= 3) {
+            if (isFpuHandler(handler)) cpu?.materializeFpu?.();
+            if (machine.refreshWallTimers && handler >= 1 && handler <= 3) {
                 const now = performance.now();
                 if (now - publishedAtMs >= CLOCK_REPUBLISH_MS) {
                     machine.refreshWallTimers();
@@ -122,7 +127,7 @@ export async function installWwtHypercall(
         dispatchInteger: id => {
             if (id <= 0 || id >= 0x10000 || enabled[0] === 0) return null;
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
-            if ((handler >= 17 && handler <= 45) || supported[handler] !== 1) return null;
+            if (isFpuHandler(handler) || supported[handler] !== 1) return null;
             return dispatch(id);
         },
     };
