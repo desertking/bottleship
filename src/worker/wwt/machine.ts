@@ -944,7 +944,17 @@ export class BottleShipMachine implements WwtMachine {
             }
             const replace = foregroundSlot !== undefined && this.lookup(address) === foregroundSlot ? address : undefined;
             if (!missing && replace === undefined) return;
-            for (let i = 0; i < code.length; i++) {
+            let i = 0;
+            if (code.length >= 32) {
+                if (end > this.guestBytes.length || this.guestBytes[address] !== code[0]) return;
+                i = 1;
+                const current = new DataView(this.guestBytes.buffer, this.guestBytes.byteOffset + address, code.length);
+                const snapshot = new DataView(code.buffer, code.byteOffset, code.length);
+                for (; i + 4 <= code.length; i += 4) {
+                    if (current.getUint32(i) !== snapshot.getUint32(i)) return;
+                }
+            }
+            for (; i < code.length; i++) {
                 if (this.guestBytes[address + i] !== code[i]) return;
             }
             this.installCompiledModule(result.module, address.toString(16), undefined, undefined, true, address,
