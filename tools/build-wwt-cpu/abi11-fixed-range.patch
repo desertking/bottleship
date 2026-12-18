@@ -1,0 +1,41 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2426,6 +2426,15 @@
+     /// load may access is within CHECK_WINDOW of every address the check
+     /// may have passed.
+     fn check_covered(&self, v: V, off: u32) -> bool {
++        if self.f.mode == Mode::X86 && !self.mem64() && self.f.ty(v) == Ty::I32 {
++            if let (Some(base), Some(limit)) = (self.const_of[v as usize], self.m.cfg.guest_limit) {
++                if let Some(address) = base.checked_add(off) {
++                    if address >= NULL_LIMIT && address <= limit.saturating_sub(16) {
++                        return true;
++                    }
++                }
++            }
++        }
+         let (v, lo2, r) = self.resolve(v, off);
+         let hi2 = lo2.wrapping_add(r);
+         let near = |a: u32, b: u32| (a.wrapping_sub(b) as i32).unsigned_abs() <= CHECK_WINDOW;
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -320,3 +320,20 @@
+         assert!(wat.contains("i32.store8 offset=576"));
+     }
+ }
++
++#[test]
++fn fixed_address_range() {
++    for opt in [0, 1] {
++        let checked = |a: u32| {
++            let mut bytes = vec![0xa1];
++            bytes.extend_from_slice(&a.to_le_bytes());
++            bytes.push(0xc3);
++            flat_snippet(&bytes, opt).contains("i32.const 16711664")
++        };
++        assert!(checked(0xffff));
++        assert!(!checked(0x10000));
++        assert!(!checked(0xfffff0));
++        assert!(checked(0xfffff1));
++        assert!(checked(0xffffffff));
++    }
++}
