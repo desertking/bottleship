@@ -113,6 +113,7 @@ def main():
                 "abi11-dead-carry.patch",
                 "abi11-x87-slot-masks.patch",
                 "abi11-fixed-range.patch",
+                "abi11-local-tee.patch",
             )]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)

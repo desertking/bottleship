@@ -1,0 +1,42 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -1190,6 +1190,21 @@
+     }
+ 
+     fn emit(&mut self, mut i: W<'static>) {
++        match (self.out.last(), &i) {
++            (Some(W::LocalSet(a)), W::LocalGet(b)) if a == b => {
++                *self.out.last_mut().unwrap() = W::LocalTee(*b);
++                return;
++            }
++            (Some(W::LocalGet(a)), W::LocalSet(b)) if a == b => {
++                self.out.pop();
++                return;
++            }
++            (Some(W::LocalTee(a)), W::LocalSet(b)) if a == b => {
++                *self.out.last_mut().unwrap() = i;
++                return;
++            }
++            _ => {}
++        }
+         if self.unit_type.is_some() {
+             // Existing fault and preemption exits already materialize state.
+             // Their EIP becomes the first result of an EXITED tuple.
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -337,3 +337,15 @@
+         assert!(checked(0xffffffff));
+     }
+ }
++
++#[test]
++fn reuse_local_on_stack() {
++    let wat = flat_snippet(&[0x8b, 0x04, 0x8b, 0x01, 0xd8, 0x89, 0x02, 0xc3], 0);
++    let lines: Vec<_> = wat.lines().map(str::trim).collect();
++    for pair in lines.windows(2) {
++        if let Some(local) = pair[0].strip_prefix("local.set ") {
++            assert_ne!(pair[1], format!("local.get {local}"));
++        }
++    }
++    assert!(wat.contains("local.tee"));
++}
