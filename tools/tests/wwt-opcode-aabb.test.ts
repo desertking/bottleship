@@ -117,6 +117,13 @@ test("OPCODE prefix preserves i386 state and falls back without guest writes", a
         }
         expect(stats.hits).toBe(counts.length);
 
+        for (const count of [0, 1, 2, 3]) {
+            setup(count, 1, 0x3f800000, false);
+            const before = state();
+            expect(prefix(cpu, machine.guestLimit, machine.storeMap, loop)).toBe(0);
+            expect(state()).toEqual(before);
+        }
+
         for (const [tag, word, overlap] of [
             [1, 0x7fc00100, false], [1, 0x80000001, false], [1, 0x3f800000, true], [0xff, 0x3f800000, false],
         ] as const) {

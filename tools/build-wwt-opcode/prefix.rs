@@ -80,22 +80,25 @@ fn supported(values: v128) -> bool {
 #[target_feature(enable = "simd128")]
 pub extern "C" fn prefix(cpu: u32, limit: u32, map: u32, loop_header: u32) -> u32 {
     let stack = read::<u32>(cpu + 16);
-    let this = read::<u32>(cpu + 4);
     if limit < 0x20000
-        || !inside(this, 0x4c, limit)
         || stack < NULL_LIMIT + 64
         || !inside(stack, 16, limit)
         || !plain_ram(map, stack - 64, 80)
-        || read::<u32>(cpu + EFLAGS_SYS) & 0x100 != 0
     {
         return 0;
     }
-    let indices = read::<u32>(stack + 4);
     let count = read::<u32>(stack + 8);
+    if !(4..=MAX_BOXES).contains(&count) {
+        return 0;
+    }
+    let this = read::<u32>(cpu + 4);
+    if !inside(this, 0x4c, limit) || read::<u32>(cpu + EFLAGS_SYS) & 0x100 != 0 {
+        return 0;
+    }
+    let indices = read::<u32>(stack + 4);
     let output = read::<u32>(stack + 12);
     let boxes = read::<u32>(this + 0x48);
-    if !(4..=MAX_BOXES).contains(&count)
-        || !inside(indices, 4 * count, limit)
+    if !inside(indices, 4 * count, limit)
         || !inside(output, BOX_BYTES, limit)
         || !plain_ram(map, output, BOX_BYTES)
         || !separate(output, BOX_BYTES, this, 0x4c)
