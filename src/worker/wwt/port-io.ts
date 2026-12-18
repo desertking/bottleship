@@ -32,6 +32,19 @@ export function emulateWwtPortIo(
     cpu: PortCpu, eip: number, beforeIo?: () => void, allowPortable = true, allowOpenBus?: () => boolean,
 ): boolean {
     const mem = cpu.mem8;
+    if (mem[eip] === 0xef) {
+        const port = cpu.reg32[2] & 0xffff;
+        const device = cpu.io.ports[port];
+        if (device?.write32) {
+            const write = device.write32;
+            cpu.instruction_pointer[0] = eip + 1;
+            beforeIo?.();
+            const value = cpu.reg32[0];
+            if (allowPortable && port === 0xb077 && cpu.wwtHypercall?.dispatch(value >>> 0, cpu)) return true;
+            write.call(device.device, value);
+            return true;
+        }
+    }
     let cursor = eip >>> 0;
     let operand16 = false;
     // 32-bit flat code. Segment/address-size and REP prefixes don't change scalar port I/O.

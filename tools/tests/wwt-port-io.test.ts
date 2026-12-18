@@ -48,3 +48,46 @@ test("registered virtual handlers take precedence in Win9x", () => {
     expect(emulateWwtPortIo(cpu, 1, undefined, true, () => true)).toBe(true);
     expect(value).toBe(0x78);
 });
+
+test("OUT DX,EAX retires once before dispatch and preserves a redirected IP", () => {
+    const device = { seen: 0 };
+    const calls: string[] = [];
+    const cpu = {
+        ...fixture([0xef], 0xb077),
+        io: { ports: { [0xb077]: { device, write32(this: typeof device, value: number) {
+            calls.push("device");
+            this.seen = value;
+            cpu.instruction_pointer[0] = 900;
+        } } } },
+        wwtHypercall: { dispatch(id: number) {
+            calls.push("dispatch");
+            expect(id).toBe(0xffffffff);
+            return accepted;
+        } },
+    };
+    let accepted = false;
+    cpu.reg32[0] = -1;
+    const retire = () => {
+        expect(cpu.instruction_pointer[0]).toBe(2);
+        calls.push("retire");
+    };
+    expect(emulateWwtPortIo(cpu, 1, retire)).toBe(true);
+    expect(device.seen).toBe(-1);
+    expect(cpu.instruction_pointer[0]).toBe(900);
+    expect(calls.splice(0)).toEqual(["retire", "dispatch", "device"]);
+    accepted = true;
+    expect(emulateWwtPortIo(cpu, 1, retire)).toBe(true);
+    expect(calls.splice(0)).toEqual(["retire", "dispatch"]);
+    expect(emulateWwtPortIo(cpu, 1, retire, false)).toBe(true);
+    expect(calls).toEqual(["retire", "device"]);
+});
+
+test("operand-size override keeps OUT DX,AX on the word device", () => {
+    let written = 0;
+    const cpu = { ...fixture([0x66, 0xef]), io: { ports: { [0x3b4]: {
+        write16(value: number) { written = value; }, write32() { throw Error("wrong width"); },
+    } } } };
+    expect(emulateWwtPortIo(cpu, 1)).toBe(true);
+    expect(written).toBe(0x5678);
+    expect(cpu.instruction_pointer[0]).toBe(3);
+});

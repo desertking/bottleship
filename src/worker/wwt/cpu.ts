@@ -1211,32 +1211,18 @@ export class WwtCpu {
         this.previous_ip[0] = eip;
 
         const id = this.reg32[0];
-        const esp = this.reg32[4] >>> 0;
-        const returnAddress = esp + 4 <= this.mem8.length ? this.guestData.getUint32(esp, true) : 0;
+        const entryEsp = this.reg32[4] >>> 0;
+        const returnAddress = entryEsp + 4 <= this.mem8.length ? this.guestData.getUint32(entryEsp, true) : 0;
         const portIo = (code === F.PRIVILEGED_INSTRUCTION || code === F.ILLEGAL_INSTRUCTION)
             && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false, this.allowOpenBus);
         if (portIo) {
             const index = (this.portCursor++ % (this.recentPorts.length / 6)) * 6;
             this.recentPorts[index] = id;
             this.recentPorts[index + 1] = eip;
-            this.recentPorts[index + 2] = esp;
+            this.recentPorts[index + 2] = entryEsp;
             this.recentPorts[index + 3] = returnAddress;
             this.recentPorts[index + 4] = this.instruction_pointer[0];
             this.recentPorts[index + 5] = this.reg32[4];
-        }
-        const privileged = ((code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
-            && emulateProtectedInstruction(this, this.guestData, eip))
-            || ((code === F.GENERAL_PROTECTION || code === F.UNSUPPORTED || code === F.ILLEGAL_INSTRUCTION)
-                && emulateDescriptorInstruction(this, this.guestData, eip));
-        if (!portIo && !privileged) {
-            if (code === F.UNSUPPORTED) this.logUntranslatable(eip);
-            if (this.faultCount++ < 8) this.logGuestFault(code, eip, info);
-            const present = (this.cr[0] & 0x80000000) !== 0 && this.translateAddress(info, false, true) !== undefined;
-            if (!deliverProtectedFault(this, this.guestData, F, code, eip, info, present)) return undefined;
-        } else if (privileged) {
-            this.retireEmulatedInstruction(cpu);
-        }
-        if (portIo) {
             this.contract.thunks++;
             // A handler that completed synchronously leaves EIP on the instruction after OUT.
             // Running that RET here is what the guest would execute next, including a parked
@@ -1252,6 +1238,19 @@ export class WwtCpu {
                 this.contract.inlineReturns++;
             } else {
                 this.contract.unwinds++;
+            }
+        } else {
+            const privileged = ((code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
+                && emulateProtectedInstruction(this, this.guestData, eip))
+                || ((code === F.GENERAL_PROTECTION || code === F.UNSUPPORTED || code === F.ILLEGAL_INSTRUCTION)
+                    && emulateDescriptorInstruction(this, this.guestData, eip));
+            if (!privileged) {
+                if (code === F.UNSUPPORTED) this.logUntranslatable(eip);
+                if (this.faultCount++ < 8) this.logGuestFault(code, eip, info);
+                const present = (this.cr[0] & 0x80000000) !== 0 && this.translateAddress(info, false, true) !== undefined;
+                if (!deliverProtectedFault(this, this.guestData, F, code, eip, info, present)) return undefined;
+            } else {
+                this.retireEmulatedInstruction(cpu);
             }
         }
         const yieldNow = this.in_hlt[0] !== 0 || this.yieldAtDeadline(cpu, this.instruction_pointer[0] >>> 0, false);
