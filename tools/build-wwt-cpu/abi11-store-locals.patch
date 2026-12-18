@@ -1,0 +1,79 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2957,6 +2957,10 @@
+             !matches!(mem.size, 1 | 2 | 4) {
+             return None;
+         }
++        let last = limit.saturating_sub(u32::from(mem.size));
++        if !self.pending.iter().any(|&(v, ..)| v == val) {
++            return Some((self.local_of[val as usize], last));
++        }
+         let local = match self.smc_store_i32 {
+             Some(local) => local,
+             None => {
+@@ -2967,7 +2971,7 @@
+         };
+         self.get(val);
+         self.emit(W::LocalSet(local));
+-        Some((local, limit.saturating_sub(u32::from(mem.size))))
++        Some((local, last))
+     }
+ 
+     fn emit_smc_store_value(&mut self, value: V, saved: Option<(u32, u32)>) {
+@@ -3022,27 +3026,27 @@
+                 self.emit(W::If(BlockType::Empty));
+             }
+         }
+-        let at = self.tmp_i32b;
+-        let addr = self.addr_local(addr);
+-        self.emit(W::LocalGet(addr));
++        let mut at = self.addr_local(addr);
+         if mem.offset != 0 {
++            self.emit(W::LocalGet(at));
+             self.emit(W::I32Const(mem.offset as i32));
+             self.emit(W::I32Add);
+-        }
+-        self.emit(W::LocalSet(at));
++            at = self.tmp_i32b;
++            self.emit(W::LocalSet(at));
++        }
+         self.store_map_byte(at);
+-        self.emit(W::I32Const(store_map::CODE as i32));
+-        self.emit(W::I32And);
+         if mem.size > 1 {
+             self.emit(W::LocalGet(at));
+             self.emit(W::I32Const(mem.size as i32 - 1));
+             self.emit(W::I32Add);
+-            self.emit(W::LocalSet(self.tmp_i32));
+-            self.store_map_byte(self.tmp_i32);
+-            self.emit(W::I32Const(store_map::CODE as i32));
+-            self.emit(W::I32And);
++            self.emit(W::I32Const(12));
++            self.emit(W::I32ShrU);
++            let map = self.native_table(G_STORE_MAP);
++            self.emit(W::I32Load8U(memarg(map, 0)));
+             self.emit(W::I32Or);
+         }
++        self.emit(W::I32Const(store_map::CODE as i32));
++        self.emit(W::I32And);
+         self.emit(W::If(BlockType::Empty));
+         if let Some((value, last_safe)) = value {
+             self.emit(W::LocalGet(at));
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -349,3 +349,15 @@
+     }
+     assert!(wat.contains("local.tee"));
+ }
++
++#[test]
++fn merge_store_page_bits() {
++    for opt in [0, 1] {
++        let wat = flat_snippet(&[0x89, 0x10, 0xc3], opt);
++        let map = "i32.load8_u offset=21053440";
++        let reads: Vec<_> = wat.split(map).collect();
++        assert_eq!(reads.len(), 3);
++        assert!(!reads[1].contains("i32.and"));
++        assert!(reads[2].trim_start().starts_with("i32.or"));
++    }
++}
