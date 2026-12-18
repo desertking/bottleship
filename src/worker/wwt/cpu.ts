@@ -930,7 +930,9 @@ export class WwtCpu {
             }
             if (A.PAGE_HAS_MMIO !== undefined) this.setCpuWord(cpu, A.PAGE_HAS_MMIO, Number(this.io.mmio.hasApertures));
         }
-        for (let segment = 0; segment < 6; segment++) g.setUint16(A.SEG_SEL + 2 * segment, this.sreg[segment], true);
+        for (let offset = 0; offset < 12; offset += 4) {
+            g.setUint32(A.SEG_SEL + offset, h.getUint32(V.sreg + offset, true), true);
+        }
         const flags = this.flags[0];
         this.setCpuWord(cpu, A.FK, 0);
         this.setCpuWord(cpu, A.FR, flags & ARITHMETIC_FLAGS);
@@ -1001,7 +1003,9 @@ export class WwtCpu {
         this.flags_changed[0] = 0;
         this.segment_offsets[4] = this.cpuWord(cpu, A.FS_BASE);
         this.segment_offsets[5] = this.cpuWord(cpu, A.GS_BASE);
-        for (let segment = 0; segment < 6; segment++) this.sreg[segment] = g.getUint16(A.SEG_SEL + 2 * segment, true);
+        for (let offset = 0; offset < 12; offset += 4) {
+            h.setUint32(V.sreg + offset, g.getUint32(A.SEG_SEL + offset, true), true);
+        }
         if (lazyFpu) {
             if (this.fpuLazyCpu !== cpu) this.materializeFpu();
             this.fpuLazyCpu = cpu;

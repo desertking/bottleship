@@ -543,6 +543,43 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         }
     }
 
+    test("port handoffs round trip six distinct selectors without touching LDTR and TR", async () => {
+        const { machine } = await fastMachine();
+        try {
+            const base = machine.nativeAlloc(4096, 4096);
+            const core = new WwtCpu(machine, GUEST_LIMIT, {
+                pageAddress: 0, d3d9ArenaExports: {}, supportsHandler: () => false,
+                dispatch: () => false, integerRoute: () => "general",
+            }, base);
+            const selectors = [0x103, 0x20b, 0x313, 0x41b, 0x523, 0xf62b];
+            const changed = [0x834b, 0x753, 0x85b, 0x963, 0xa6b, 0xb73];
+            core.sreg.set([...selectors, 0xcd, 0xef]);
+            core.mem8.set([0xef, 0xf4], PARK);
+            core.reg32[2] = 0x1234;
+            core.instruction_pointer[0] = PARK;
+            core.reg32[4] = STACK;
+            let guest = 0;
+            const onFault = machine.onFault!;
+            machine.onFault = (cpu, code, eip, info) => {
+                guest = cpu + machine.abi.cpu.SEG_SEL;
+                core.sreg.fill(0, 0, 6);
+                return onFault(cpu, code, eip, info);
+            };
+            core.io.register_write(0x1234, null, undefined, undefined, () => {
+                expect([...core.sreg]).toEqual([...selectors, 0xcd, 0xef]);
+                core.sreg.set(changed);
+                core.requestYield();
+            });
+            core.main_loop();
+            expect(guest).toBeGreaterThan(0);
+            const view = new DataView(machine.memory.buffer);
+            expect(changed.map((_, i) => view.getUint16(guest + 2 * i, true))).toEqual(changed);
+            expect([...core.sreg.slice(6)]).toEqual([0xcd, 0xef]);
+        } finally {
+            machine.dispose();
+        }
+    });
+
     test("an HLE stub reached through a JMP export returns into its translated caller", async () => {
         const inline = await runHleCalls({});
         expect(inline.dispatches).toBe(0);
