@@ -172,3 +172,36 @@ describe("wait completions are kinds plus data", () => {
         expect(view.getUint32(ESP, true)).toBe(0x00401234);
     });
 });
+
+test("nested timer callbacks can rearm the outer timer and cancel the inner one", () => {
+    const wheel = new TimerWheel();
+    const seen: number[] = [];
+    const actions: (number | boolean)[] = [];
+    const blocked = () => {
+        try {
+            wheel.captureState();
+            return false;
+        } catch {
+            return true;
+        }
+    };
+    let outer = 0;
+    wheel.bind(TimerKind.DSOUND_NOTIFY, (_owner, _arg, id) => {
+        seen.push(id);
+        actions.push(wheel.cancel(id), wheel.reschedule(outer, 9, true, TimerKind.MSS_TIMER, 1), blocked());
+    });
+    wheel.bind(TimerKind.MSS_TIMER, (_owner, _arg, id) => {
+        seen.push(id);
+        if (seen.length === 1) actions.push(wheel.poll(1), blocked());
+        else actions.push(wheel.cancel(id));
+    });
+    outer = wheel.add(1, true, TimerKind.MSS_TIMER, 0, 0);
+    const inner = wheel.add(1, true, TimerKind.DSOUND_NOTIFY, 0, 0);
+    expect(wheel.poll(1)).toBe(1);
+    expect(wheel.nextFireIn(1)).toBe(9);
+    expect(wheel.poll(9.99)).toBe(0);
+    expect(wheel.poll(10)).toBe(1);
+    expect(seen).toEqual([outer, inner, outer]);
+    expect(actions).toEqual([true, true, true, 1, true, true]);
+    expect(wheel.captureState().entries).toEqual([]);
+});

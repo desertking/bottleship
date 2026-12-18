@@ -85,7 +85,7 @@ const WINMM_COALESCE_MS = 5;
 export class TimerWheel {
     private heap: TimerEntry[] = [];
     private entries = new Map<number, TimerEntry>();
-    private activeCallbacks = new Map<number, TimerEntry>();
+    private callbackDepth = 0;
     private nextId = 1;
     private _firedCount = 0;
     private readonly boundHandlers: (TimerHandler | undefined)[] = [];
@@ -136,7 +136,7 @@ export class TimerWheel {
         entry.intervalMs = periodic ? clamped : 0;
         entry.kind = kind;
 
-        if (this.activeCallbacks.get(timerId) === entry) {
+        if (entry.heapIndex === -1) {
             return true;
         }
 
@@ -189,7 +189,7 @@ export class TimerWheel {
             // must NOT abort the remaining due timers this tick or unwind into the
             // scheduler tick — log and continue, matching the old setInterval-per-
             // timer isolation.
-            this.activeCallbacks.set(top.id, top);
+            this.callbackDepth++;
             try {
                 const handler = this.boundHandlers[top.kind] ?? timerHandlers[top.kind];
                 if (handler) handler(top.owner, top.arg, top.id);
@@ -197,7 +197,7 @@ export class TimerWheel {
             } catch (e) {
                 Logger.error(LogCategory.THREAD, `TimerWheel: callback threw (kind=${top.kind}, id=${top.id}): ${e}`);
             } finally {
-                this.activeCallbacks.delete(top.id);
+                if (this.callbackDepth > 0) this.callbackDepth--;
             }
 
             // Re-add periodic timers
@@ -219,7 +219,7 @@ export class TimerWheel {
                 this.entries.delete(top.id);
             }
         }
-        this._firedCount += fired;
+        if (fired) this._firedCount += fired;
         return fired;
     }
 
@@ -261,7 +261,7 @@ export class TimerWheel {
     }
 
     captureState(): { nextId: number; entries: number[][] } {
-        if (this.activeCallbacks.size > 0) throw new Error('timer wheel: captured while a timer callback runs');
+        if (this.callbackDepth > 0) throw new Error('timer wheel: captured while a timer callback runs');
         const entries: number[][] = [];
         for (const e of this.entries.values()) {
             if (!e.cancelled) entries.push([e.id, e.fireAt, e.intervalMs, e.kind, e.owner, e.arg]);
@@ -287,7 +287,7 @@ export class TimerWheel {
         }
         this.heap.length = 0;
         this.entries.clear();
-        this.activeCallbacks.clear();
+        this.callbackDepth = 0;
         this.nextId = 1;
         this._firedCount = 0;
         this._firedByKind = new Array(TIMER_KIND_COUNT).fill(0);
