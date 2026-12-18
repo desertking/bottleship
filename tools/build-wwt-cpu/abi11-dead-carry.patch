@@ -1,0 +1,74 @@
+--- a/crates/wwt/src/opt.rs
++++ b/crates/wwt/src/opt.rs
+@@ -62,6 +62,21 @@
+     }
+ }
+ 
++fn carry_overwritten(rest: &[Inst]) -> bool {
++    for inst in rest {
++        if inst.dst == Some(FK) {
++            return matches!(inst.op, Op::Const(k)
++                if matches!(fl::op_of(k as u32), fl::ADD | fl::SUB | fl::LOGIC | fl::EXPLICIT));
++        }
++        if inst.op.has_side_effects() || matches!(inst.op, Op::Cond(_) | Op::Eflags)
++            || inst.op.uses().into_iter().any(|u| u == FC)
++        {
++            return false;
++        }
++    }
++    false
++}
++
+ /// Lowers `Cond` and `Eflags` to explicit operations.
+ pub fn lower_flags(f: &mut Function) {
+     let x64 = f.mode == Mode::X64;
+@@ -93,7 +108,14 @@
+         let insts = std::mem::take(&mut f.blocks[b].insts);
+         let mut k = kin[b];
+         let mut out = Vec::with_capacity(insts.len());
+-        for inst in insts {
++        let mut insts = insts.into_iter();
++        while let Some(inst) = insts.next() {
++            if !x64 && inst.dst == Some(FC) && matches!(inst.op, Op::Copy(_))
++                && matches!(k, Kind::Known(v) if matches!(fl::op_of(v), fl::INC | fl::DEC))
++                && carry_overwritten(insts.as_slice())
++            {
++                continue;
++            }
+             match (&inst.op, inst.dst) {
+                 (Op::Cond(cc), Some(dst)) => {
+                     let e = match k {
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -263,3 +263,31 @@
+         .validate_all(&result.wasm)
+         .expect("valid module");
+ }
++
++#[test]
++fn dead_incdec_carry() {
++    use wwt::ir::{Helper, Op};
++
++    for mut cfg in [wwt::Config::fast(), wwt::Config::default()] {
++        cfg.lift.smc_deopt = true;
++        cfg.codegen.smc_deopt = true;
++        let evaluates = |bytes: &[u8]| {
++            let (f, unsupported) = translate_snippet(bytes, 0x401000, &cfg);
++            assert!(unsupported.is_empty());
++            let module = build_module(std::slice::from_ref(&f), &cfg);
++            wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
++                .validate_all(&module)
++                .unwrap();
++            f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
++                matches!(i.op, Op::CallHelper(Helper::EvalCond, _))
++            })
++        };
++        assert!(!evaluates(&[0x40, 0x39, 0xd8, 0x72, 0xfb, 0xc3]));
++        assert!(!evaluates(&[0x49, 0x85, 0xc9, 0x75, 0xfb, 0xc3]));
++        assert!(evaluates(&[0x40, 0xc3]));
++        assert!(evaluates(&[0x48, 0x11, 0xca, 0xc3]));
++        assert!(evaluates(&[0x40, 0x0f, 0x92, 0xc2, 0x39, 0xd8, 0xc3]));
++        assert!(evaluates(&[0x40, 0x89, 0x10, 0x39, 0xd8, 0xc3]));
++        assert!(evaluates(&[0x40, 0xd3, 0xe2, 0xc3]));
++    }
++}
