@@ -1,0 +1,144 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -915,6 +915,8 @@
+     children: Vec<Vec<BlockId>>,
+     merge: Vec<bool>,
+     loop_header: Vec<bool>,
++    single_loop: Vec<bool>,
++    outside: Vec<bool>,
+     /// Scratch locals.
+     tmp_i32: u32,
+     /// The thread's call depth before a call (see `call_depth_enter`).
+@@ -1011,6 +1013,8 @@
+             children: vec![vec![]; n],
+             merge: vec![false; n],
+             loop_header: vec![false; n],
++            single_loop: vec![true; n],
++            outside: vec![],
+             tmp_i32: 0,
+             depth_local: 0,
+             open_labels: 0,
+@@ -1600,6 +1604,7 @@
+                 }
+                 if self.rpo_num[p as usize] >= self.rpo_num[b as usize] {
+                     self.loop_header[b as usize] = true;
++                    self.single_loop[b as usize] &= p == b;
+                     if !self.dominates(b, p) {
+                         reducible = false;
+                     }
+@@ -1764,6 +1769,82 @@
+         self.alias_tree.truncate(scope.1);
+     }
+ 
++    fn prepare_x87_loop(&mut self, x: BlockId) {
++        let block = &self.f.blocks[x as usize];
++        if !matches!(block.term, Term::Branch { t, f, .. } if (t == x) != (f == x))
++            || !self.single_loop[x as usize] || self.f.mode != Mode::X86 || self.mem64()
++            || !block.insts.iter().any(|i| matches!(i.op, Op::X87Round24 { .. }))
++        {
++            return;
++        }
++        let mut stable = Vec::new();
++        let mut copied = None;
++        let mut written = false;
++        let mut balanced = true;
++        for inst in &block.insts {
++            let Some(d) = inst.dst else { continue };
++            if d == FPU_TOP {
++                balanced = matches!(inst.op, Op::Copy(v) if Some(v) == copied);
++                written = true;
++                continue;
++            }
++            if self.def_block[d as usize] != x {
++                continue;
++            }
++            let fixed = |v| v == CPU || (v == FPU_TOP && !written) || stable.contains(&v);
++            let imm = |v: V| self.const_of[v as usize].is_some() && self.def_block[v as usize] == x;
++            match inst.op {
++                Op::Copy(FPU_TOP) if !written => copied = Some(d),
++                Op::Bin(BinOp::I32Add | BinOp::I32And | BinOp::I32Shl | BinOp::I32Rotl, a, b)
++                    if (fixed(a) && (fixed(b) || imm(b))) || (imm(a) && fixed(b)) => {}
++                _ => continue,
++            }
++            stable.push(d);
++            if stable.len() > 80 {
++                return;
++            }
++        }
++        if !balanced || stable.len() < 5 {
++            return;
++        }
++        if self.outside.is_empty() {
++            self.outside.resize(self.f.vtypes.len(), false);
++        }
++        let mut uses = HashMap::new();
++        for inst in &block.insts {
++            if inst.dst.is_some_and(|d| stable.contains(&d)) {
++                for v in inst.op.uses() {
++                    *uses.entry(v).or_insert(0) += 1;
++                }
++            }
++        }
++        let mut nodes = stable.into_iter().peekable();
++        for inst in &block.insts {
++            let Some(d) = inst.dst else { continue };
++            if nodes.next_if_eq(&d).is_none() {
++                continue;
++            }
++            for v in inst.op.uses() {
++                if let Some(value) = self.const_of[v as usize] {
++                    self.emit(W::I32Const(value as i32));
++                    if self.use_count[v as usize] == 1 {
++                        self.outside[v as usize] = true;
++                    }
++                } else {
++                    self.get(v);
++                }
++            }
++            if let Op::Bin(op, ..) = inst.op {
++                self.emit(bin_instr(op));
++            }
++            if self.use_count[d as usize] != uses.get(&d).copied().unwrap_or(0) {
++                self.local_of[d as usize] = self.new_local(ValType::I32);
++            }
++            self.set(d);
++            self.outside[d as usize] = true;
++        }
++    }
++
+     fn do_tree_inner(&mut self, x: BlockId) {
+         let mut merges: Vec<BlockId> = self.children[x as usize]
+             .iter()
+@@ -1772,6 +1853,7 @@
+             .collect();
+         merges.sort_by_key(|&c| std::cmp::Reverse(self.rpo_num[c as usize]));
+         if self.loop_header[x as usize] {
++            self.prepare_x87_loop(x);
+             self.emit(W::Loop(BlockType::Empty));
+             self.ctx.push(Ctx::Loop(x));
+             self.node_within(x, &merges);
+@@ -2320,6 +2402,8 @@
+                     }
+                     _ => unreachable!(),
+                 }
++            } else if inst.dst.is_some_and(|d| self.outside.get(d as usize) == Some(&true)) {
++                continue;
+             } else if deferred[k] {
+                 self.pending
+                     .push((inst.dst.unwrap(), inst.clone(), trace[k]));
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -371,3 +371,13 @@
+         assert!(fault < resume);
+     }
+ }
++
++#[test]
++fn x87_balanced_loop_masks() {
++    for opt in [0, 1] {
++        let balanced = flat_snippet(&[0xdd, 0x00, 0xdc, 0x08, 0xdd, 0x18, 0x49, 0x75, 0xf7, 0xc3], opt);
++        let unbalanced = flat_snippet(&[0xdd, 0x00, 0xdc, 0x08, 0x49, 0x75, 0xf9, 0xc3], opt);
++        assert!(balanced.split_once("loop").unwrap().0.contains("i32.rotl"));
++        assert!(!unbalanced.split_once("loop").unwrap().0.contains("i32.rotl"));
++    }
++}

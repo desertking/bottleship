@@ -116,6 +116,7 @@ def main():
                 "abi11-local-tee.patch",
                 "abi11-store-locals.patch",
                 "abi11-constant-use.patch",
+                "abi11-x87-loop.patch",
             )]
         for patch in patches:
             subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workspace, check=True)
