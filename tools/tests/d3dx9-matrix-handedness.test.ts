@@ -133,3 +133,26 @@ test("the matrix fast path supports output aliasing and declines writes across t
     expect(fastMultiply(stack, view, mem, words, null)).toBeNull();
     expect(view.getUint32(stack, true)).toBe(0x10000);
 });
+
+test("MatrixMultiply retains scalar rounding and signed zero with overlapping matrices", () => {
+    let seed = 2318;
+    const next = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return Math.fround((seed / 2147483648 - 1) * 2 ** (seed % 120 - 60));
+    };
+    for (let n = 0; n < 1024; n++) {
+        const a = Float32Array.from({ length: 16 }, () => n ? next() : -0);
+        const b = Float32Array.from({ length: 16 }, () => n ? next() : 1);
+        const expected = new Float32Array(16);
+        for (let i = 0; i < 16; i++) {
+            let sum = 0;
+            for (let k = 0; k < 4; k++) sum += a[(i & 12) + k] * b[4 * k + (i & 3)];
+            expected[i] = sum;
+        }
+        const output = [OUT, EYE, EYE + 4, EYE + 64][n % 4];
+        mem.set(new Uint8Array(a.buffer), EYE);
+        mem.set(new Uint8Array(b.buffer), EYE + 64);
+        expect(math["D3DXMatrixMultiply"]!({} as never, mem, [output, EYE, EYE + 64])).toBe(output);
+        expect(mem.slice(output, output + 64)).toEqual(new Uint8Array(expected.buffer));
+    }
+});

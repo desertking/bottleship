@@ -60,12 +60,10 @@ function writeVec3(addr: number, x: number, y: number, z: number): boolean {
 
 function multiplyMatrices(a: Float32Array, b: Float32Array, out = new Float32Array(16)): Float32Array {
     for (let row = 0; row < 4; row++) {
+        const i = row * 4;
+        const x = a[i], y = a[i + 1], z = a[i + 2], w = a[i + 3];
         for (let col = 0; col < 4; col++) {
-            let sum = 0;
-            for (let k = 0; k < 4; k++) {
-                sum += a[row * 4 + k] * b[k * 4 + col];
-            }
-            out[row * 4 + col] = sum;
+            out[i + col] = 0 + x * b[col] + y * b[col + 4] + z * b[col + 8] + w * b[col + 12];
         }
     }
     return out;
