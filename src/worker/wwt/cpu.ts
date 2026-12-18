@@ -1,7 +1,7 @@
 import { bindOpcodeAabb } from "./opcode-aabb";
 import { bindBlitz3d } from "./blitz3d";
 import { bindPhysx, type PhysxMode, type PhysxModule } from "./physx";
-import { BottleShipMachine } from "./machine";
+import { ARITHMETIC_FLAGS, BottleShipMachine } from "./machine";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
@@ -23,7 +23,6 @@ import { WWT_WALL_QUANTUM_MS } from "./wall-clock";
 import { runSmcPage } from "./protected-smc";
 
 const PAGE = 0x1000;
-const ARITHMETIC_FLAGS = 0x8d5;
 const SYSTEM_FLAGS = 0x00247300;
 const EFLAGS_DIRECTION = 0x400;
 const SLICE_MS = 5;

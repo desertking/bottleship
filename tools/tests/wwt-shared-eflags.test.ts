@@ -118,3 +118,31 @@ test("sharing preserves module metadata and translates every Wasm fault offset",
         machine.dispose();
     }
 });
+
+test.each(["wwt_abi11_function_regions", "wwt_wasm"])("materialized and pending flags match %s", async provider => {
+    const bytes = await Bun.file(new URL(`../../public/wwt-provider/${provider}.wasm`, import.meta.url)).arrayBuffer();
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes), GUEST_LIMIT);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const words = new Uint32Array(machine.memory.buffer);
+        const A = machine.abi.cpu;
+        const set = (offset: number, value: number) => { words[(cpu + offset) >>> 2] = value; };
+        for (const kind of [0, 1, 2, 0x100, 0x201]) {
+            set(A.FK, kind);
+            for (let i = 0; i < 4096; i++) {
+                const value = i | 0xfffff000;
+                set(A.FA, value + 1);
+                set(A.FB, i);
+                set(A.FC, i & 1);
+                set(A.FR, value);
+                set(A.DF, i & 1);
+                set(A.EFLAGS_SYS, i & 0x200);
+                const flags = machine["evalFlags"](kind, value, value + 1, i, i & 1);
+                expect(machine.eflags(cpu)).toBe(flags | ((i & 1) << 10) | (i & 0x200) | 2);
+            }
+        }
+    } finally {
+        machine.dispose();
+    }
+});

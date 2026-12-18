@@ -13,6 +13,7 @@ import { trapAddress, WwtTrapMap } from "./traps";
 import { WwtSharedEflags } from "./shared-eflags";
 import { createSmcFaultFilter, type SmcFaultFilter } from "./smc-filter";
 
+export const ARITHMETIC_FLAGS = 0x8d5;
 const PAGE = 4096;
 const PAGE_COUNT = 1 << 20;
 const WASM_PAGE = 65536;
@@ -1810,9 +1811,12 @@ export class BottleShipMachine implements WwtMachine {
 
     eflags(cpu: number): number {
         const A = this.abi.cpu;
-        const get = (offset: number) => this.words[(cpu + offset) >>> 2];
-        return this.evalFlags(get(A.FK), get(A.FR), get(A.FA), get(A.FB), get(A.FC))
-            | (get(A.DF) << 10) | get(A.EFLAGS_SYS) | 2;
+        const words = this.words;
+        const kind = words[(cpu + A.FK) >>> 2];
+        const result = words[(cpu + A.FR) >>> 2];
+        const arithmetic = kind === 0 ? result & ARITHMETIC_FLAGS : this.evalFlags(kind, result,
+            words[(cpu + A.FA) >>> 2], words[(cpu + A.FB) >>> 2], words[(cpu + A.FC) >>> 2]);
+        return arithmetic | (words[(cpu + A.DF) >>> 2] << 10) | words[(cpu + A.EFLAGS_SYS) >>> 2] | 2;
     }
 
     run(cpu: number, eip: number): number {
