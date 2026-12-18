@@ -230,10 +230,18 @@ class SplitStream {
             this.stats.frontCallsDuringReplay[name] = (this.stats.frontCallsDuringReplay[name] ?? 0) + 1;
             return orig.call(device, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
         }
-        const args: Args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9];
-        let argc = args.length;
-        while (argc > 0 && args[argc - 1] === undefined) argc--;
-        args.length = argc;
+        let args: Args;
+        if (a9 !== undefined) args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9];
+        else if (a8 !== undefined) args = [a0, a1, a2, a3, a4, a5, a6, a7, a8];
+        else if (a7 !== undefined) args = [a0, a1, a2, a3, a4, a5, a6, a7];
+        else if (a6 !== undefined) args = [a0, a1, a2, a3, a4, a5, a6];
+        else if (a5 !== undefined) args = [a0, a1, a2, a3, a4, a5];
+        else if (a4 !== undefined) args = [a0, a1, a2, a3, a4];
+        else if (a3 !== undefined) args = [a0, a1, a2, a3];
+        else if (a2 !== undefined) args = [a0, a1, a2];
+        else if (a1 !== undefined) args = [a0, a1];
+        else if (a0 !== undefined) args = [a0];
+        else args = [];
         if (site.unsupported) this.stats.unsupported[name] = (this.stats.unsupported[name] ?? 0) + 1;
         let recName = name;
         let recArgs = args;

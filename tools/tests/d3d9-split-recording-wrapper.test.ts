@@ -96,6 +96,15 @@ describe("d3d9 split: recording wrapper", () => {
         expect(records[0]!.args).toEqual([0x2000, undefined, true]);
     });
 
+    test("every supported argument count preserves interior gaps and trims the tail", () => {
+        const { front, records } = harness();
+        for (let count = 0; count <= 10; count++) {
+            const args = Array.from({ length: count }, (_, i) => i === count - 1 ? 0 : i % 2 ? undefined : i + 1);
+            Reflect.apply(front.setRenderState, front, [...args, undefined]);
+            expect(records[count]!.args).toEqual(args);
+        }
+    });
+
     test("only the outermost call is recorded", () => {
         const { front, records } = harness();
         front.setVertexShader(5);
