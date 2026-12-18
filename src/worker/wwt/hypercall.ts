@@ -34,7 +34,7 @@ export interface WwtHypercall {
     };
     supportsHandler(handlerId: number): boolean;
     dispatch(functionId: number, cpu?: { materializeFpu?(): void }): boolean;
-    dispatchInteger(functionId: number): boolean | null;
+    integerRoute(functionId: number): "integer" | "general" | "unbound";
 }
 
 async function loadWasmAsset(file: string): Promise<ArrayBuffer> {
@@ -124,11 +124,11 @@ export async function installWwtHypercall(
         },
         supportsHandler: id => supported[id] === 1,
         dispatch,
-        dispatchInteger: id => {
-            if (id <= 0 || id >= 0x10000 || enabled[0] === 0) return null;
+        integerRoute: id => {
+            if (id <= 0 || id >= 0x10000 || enabled[0] === 0) return "general";
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
-            if (isFpuHandler(handler) || supported[handler] !== 1) return null;
-            return dispatch(id);
+            if (handler === 0) return "unbound";
+            return isFpuHandler(handler) || supported[handler] !== 1 ? "general" : "integer";
         },
     };
 }

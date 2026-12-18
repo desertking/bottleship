@@ -27,6 +27,11 @@ function get32(address: number): number {
     return view.getUint32(address, true);
 }
 
+function dispatchInteger(id: number): boolean {
+    expect(portable.integerRoute(id)).toBe("integer");
+    return portable.dispatch(id);
+}
+
 function bind(functionId: number, handler: number, args: number[]): void {
     const offset = functionId < 4096 ? 0x100 + functionId : 0x4000 + functionId - 4096;
     bytes[page + offset] = handler;
@@ -163,7 +168,7 @@ test("CharNext advances one ANSI byte or UTF-16 code unit on readable guest memo
         [47, 0, 0],
     ]) {
         bind(12, handler, [input]);
-        expect(portable.dispatchInteger(12)).toBe(true);
+        expect(dispatchInteger(12)).toBe(true);
         expect(cpu.reg32[0]).toBe(output);
     }
 
@@ -174,11 +179,11 @@ test("CharNext advances one ANSI byte or UTF-16 code unit on readable guest memo
     set32(0x31000 + (start >>> 12) * 4, (start & ~0xfff) | 7);
 
     bind(12, 46, [start]);
-    expect(portable.dispatchInteger(12)).toBe(true);
+    expect(dispatchInteger(12)).toBe(true);
     expect(cpu.reg32[0]).toBe(start + 1);
 
     bind(12, 47, [start]);
-    expect(portable.dispatchInteger(12)).toBe(false);
+    expect(dispatchInteger(12)).toBe(false);
     expect(cpu.reg32[0]).toBe(12);
 });
 
@@ -273,38 +278,38 @@ test("native CRT malloc and free share the FIFO slab with HeapAlloc", () => {
 
     for (const size of [0, 4097]) {
         bind(20, 87, [size]);
-        expect(portable.dispatchInteger(20)).toBe(false);
+        expect(dispatchInteger(20)).toBe(false);
         expect(get32(control + 8)).toBe(base);
     }
 
     bind(20, 87, [1024]);
-    expect(portable.dispatchInteger(20)).toBe(true);
+    expect(dispatchInteger(20)).toBe(true);
     const first = cpu.reg32[0];
     expect(first).toBe(base + 16);
     bind(20, 87, [1024]);
-    expect(portable.dispatchInteger(20)).toBe(true);
+    expect(dispatchInteger(20)).toBe(true);
     const second = cpu.reg32[0];
     expect(second).toBe(first + 1040);
 
     set32(first, 0x12345678);
     bind(21, 88, [first]);
-    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(dispatchInteger(21)).toBe(true);
     expect(cpu.reg32[0]).toBe(0);
     bind(21, 88, [second]);
-    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(dispatchInteger(21)).toBe(true);
     bind(21, 88, [second]);
-    expect(portable.dispatchInteger(21)).toBe(false);
+    expect(dispatchInteger(21)).toBe(false);
 
     bind(22, 70, [0, 0, 1024]);
-    expect(portable.dispatchInteger(22)).toBe(true);
+    expect(dispatchInteger(22)).toBe(true);
     expect(cpu.reg32[0]).toBe(first);
     expect(get32(first)).toBe(0x12345678);
     bind(20, 87, [1024]);
-    expect(portable.dispatchInteger(20)).toBe(true);
+    expect(dispatchInteger(20)).toBe(true);
     expect(cpu.reg32[0]).toBe(second);
 
     bind(21, 88, [0]);
-    expect(portable.dispatchInteger(21)).toBe(true);
+    expect(dispatchInteger(21)).toBe(true);
     expect(cpu.reg32[0]).toBe(0);
     expect(get32(control + 0x10)).toBe(4);
     expect(get32(control + 0x14)).toBe(2);
@@ -539,4 +544,25 @@ test("native fabs replaces the full marker when reusing an extended slot", () =>
     expect(portable.dispatch(12)).toBe(true);
     expect(view.getFloat64(slot, true)).toBe(3.25);
     expect(get32(slot + 8)).toBe(0x7ffe);
+});
+
+test("integer routing follows current bindings and preserves general dispatch", () => {
+    for (const id of [1, 4095, 4096, 65535]) {
+        bind(id, 0, []);
+        expect(portable.integerRoute(id)).toBe("unbound");
+        expect(portable.dispatch(id)).toBe(false);
+        bind(id, 17, []);
+        expect(portable.integerRoute(id)).toBe("general");
+        bind(id, 255, []);
+        expect(portable.integerRoute(id)).toBe("general");
+        bind(id, 58, []);
+        expect(portable.integerRoute(id)).toBe("integer");
+        const resume = portable.suspendDispatch!();
+        expect(portable.integerRoute(id)).toBe("general");
+        resume();
+        expect(portable.integerRoute(id)).toBe("integer");
+        bind(id, 0, []);
+        expect(portable.integerRoute(id)).toBe("unbound");
+    }
+    for (const id of [-1, 0, 65536]) expect(portable.integerRoute(id)).toBe("general");
 });

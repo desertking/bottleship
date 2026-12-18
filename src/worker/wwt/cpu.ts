@@ -1156,6 +1156,8 @@ export class WwtCpu {
         if ((this.words[regs + 2] & 0xffff) !== 0xb077) return null;
         const functionId = this.words[regs] >>> 0;
         if (functionId === 0 || functionId >= 65536) return null;
+        const route = this.wwtHypercall.integerRoute(functionId);
+        if (route !== "integer") return route === "unbound" ? false : null;
         const oldCounter = this.instruction_counter[0];
         const retired = A.RETIRED_INSNS;
         const nextCounter = ((retired === undefined ? oldCounter : this.cpuWord(cpu, retired)) + 1) >>> 0;
@@ -1163,7 +1165,7 @@ export class WwtCpu {
         this.reg32[1] = this.words[regs + 1];
         this.reg32[4] = this.words[regs + 4];
         this.instruction_counter[0] = nextCounter;
-        const dispatched = this.wwtHypercall.dispatchInteger(functionId);
+        const dispatched = this.wwtHypercall.dispatch(functionId);
         if (!dispatched) {
             this.instruction_counter[0] = oldCounter;
             return dispatched;

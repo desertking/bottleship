@@ -149,7 +149,7 @@ export class StagedWwtStart {
                 d3d9ArenaExports,
                 supportsHandler: () => false,
                 dispatch: () => false,
-                dispatchInteger: () => null,
+                integerRoute: () => "general",
             }, machine.nativeAlloc(4096, 4096));
             return { cpu, machine };
         } catch (error) {

@@ -67,7 +67,7 @@ test.skipIf(!sharedAssets)("protected WWT continues in v86's shared RAM at a non
                 const compiled = await compileHandoffProbe(translator, ramSize, code, true);
                 const cpu = new WwtCpu(machine, ramSize, {
                     pageAddress: 0, d3d9ArenaExports: {}, supportsHandler: () => false,
-                    dispatch: () => false, dispatchInteger: () => null,
+                    dispatch: () => false, integerRoute: () => "general",
                 }, machine.nativeAlloc(4096, 4096));
                 return { machine, compiled, cpu };
             } catch (error) {
@@ -109,7 +109,7 @@ test.skipIf(!sharedAssets)("protected WWT yields at the scheduler park without s
         await machine.init();
         const cpu = new WwtCpu(machine, ramSize, {
             pageAddress: 0, d3d9ArenaExports: {}, supportsHandler: () => false,
-            dispatch: () => false, dispatchInteger: () => null,
+            dispatch: () => false, integerRoute: () => "general",
         }, machine.nativeAlloc(4096, 4096));
         const park = 0x100000;
         cpu.mem8.set([0xeb, 0xfe], park);

@@ -479,6 +479,13 @@ describe("fast ABI11 in the BottleShip runtime", () => {
                 { hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm") });
             const core = new WwtCpu(machine, GUEST_LIMIT, hypercall, cpuStateBase);
             const view = new DataView(machine.memory.buffer);
+            view.setUint32(hypercall.pageAddress + 8, 1, true);
+            let dispatches = 0;
+            const dispatch = hypercall.dispatch;
+            hypercall.dispatch = (id, cpu) => {
+                dispatches++;
+                return dispatch(id, cpu);
+            };
             const pc = PARK, stub = 0x80000, exported = 0x300000, iat = 0x31000;
             core.mem8.set([0xb8, 1, 0, 0, 0, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc2, 4, 0], stub);
             core.mem8[exported] = 0xe9;
@@ -526,7 +533,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
                 core.main_loop();
                 slices++;
             }
-            return { core, machine, doubled, reported, slices, polls, esp: core.reg32[4] >>> 0,
+            return { core, machine, dispatches, doubled, reported, slices, polls, esp: core.reg32[4] >>> 0,
                 stubTail: machine.lookup(stub + 11), continuation: machine.lookup(pc + 16) };
         } finally {
             delete g.__wwtNoInlineReturn;
@@ -538,6 +545,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
 
     test("an HLE stub reached through a JMP export returns into its translated caller", async () => {
         const inline = await runHleCalls({});
+        expect(inline.dispatches).toBe(0);
         expect(inline.doubled).toEqual([21, 21, 21]);
         expect(inline.reported).toEqual([126]);
         expect(inline.esp).toBe(STACK);
