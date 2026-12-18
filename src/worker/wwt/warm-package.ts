@@ -492,6 +492,7 @@ export class WwtWarmPackage {
             (globalThis as { __wwtSyncWarmDemand?: boolean }).__wwtSyncWarmDemand !== false) {
             try {
                 entry.module = new WebAssembly.Module(entry.wasm);
+                entry.wasm = undefined;
                 this.stats.demandSyncCompiled++;
             } catch {
                 this.stats.errors++;
@@ -553,6 +554,7 @@ export class WwtWarmPackage {
     close(): void {
         this.controller.abort();
         this.demand.clear();
+        this.demandLoose.clear();
         this.demandOrder.length = 0;
     }
 }

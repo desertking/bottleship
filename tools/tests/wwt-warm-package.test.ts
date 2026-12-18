@@ -632,8 +632,14 @@ test("a matching demand record that the background has not compiled yet is compi
         expect(server.lookupDemand(0x20100, codes[1], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
         expect(server.stats.demandSyncCompiled).toBe(1);
         expect(server.stats.demandNotReady).toBe(0);
-        expect(server.lookupDemand(0x20100, codes[1], [], 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        const compiled = server.lookupDemand(0x20100, codes[1], [], 0, 0);
+        expect(compiled).toBeInstanceOf(WebAssembly.Module);
+        expect(server["demandOrder"][1].wasm).toBeUndefined();
+        expect(server.lookupDemand(0x20100, codes[1], [1], 0, 0, 0, true)).toBe(compiled);
         expect(server.stats.demandSyncCompiled).toBe(1);
+        server.close();
+        expect(server["demandLoose"].size).toBe(0);
+        expect(server.lookupDemand(0x20100, codes[1], [], 0, 0)).toBeUndefined();
     } finally {
         server.close();
         while (gates.length) gates.shift()!();
