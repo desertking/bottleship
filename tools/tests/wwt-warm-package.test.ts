@@ -519,6 +519,15 @@ test("a demand record recorded with other known entries matches only through the
     try {
         await server.ready;
         for (let i = 0; i < 200 && server.stats.demandCompiled < 1; i++) await Bun.sleep(5);
+        const known = [0x20001];
+        let serialized = 0;
+        known.join = separator => { serialized++; return Array.prototype.join.call(known, separator); };
+        expect(server.lookupDemand(0x20000, code.subarray(1), known, 0, 0)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, code, known, 1, 0, 2, true)).toBeUndefined();
+        expect(server.lookupDemand(0x20000, code, known, 0, 1)).toBeUndefined();
+        expect(serialized).toBe(0);
+        expect(server.lookupDemand(0x20000, code, known, 1, 0, 0)).toBeInstanceOf(WebAssembly.Module);
+        expect(serialized).toBe(1);
         expect(server.lookupDemand(0x20000, code, [0x20001], 0, 0)).toBeInstanceOf(WebAssembly.Module);
         expect(server.stats.demandLooseHits).toBe(0);
         expect(server.lookupDemand(0x20000, code, [], 0, 0)).toBeUndefined();

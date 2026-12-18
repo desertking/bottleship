@@ -216,7 +216,7 @@ function looseDemandContext(input: { length: number; flags: number; opt: number 
 }
 
 function demandContext(input: DemandInput, known: string): string {
-    return `${input.length}/${input.flags}/${input.opt}/${known}`;
+    return `${looseDemandContext(input)}/${known}`;
 }
 
 export interface WarmPackageStats {
@@ -466,11 +466,16 @@ export class WwtWarmPackage {
         portableFlags = flags, allowLoose = false): WebAssembly.Module | undefined {
         const contexts = this.demand.get(address);
         if (!contexts) return undefined;
+        const context = looseDemandContext({ length: code.length, flags, opt });
+        const portableContext = portableFlags === flags ? undefined
+            : looseDemandContext({ length: code.length, flags: portableFlags, opt });
+        const loose = this.demandLoose.get(address);
+        const looseCandidates = loose?.get(context);
+        const loosePortable = portableContext === undefined ? undefined : loose?.get(portableContext);
+        if (!looseCandidates && !loosePortable) return undefined;
         const knownKey = knownHash(known);
-        const context = { address, length: code.length, flags, opt };
-        const candidates = contexts.get(demandContext(context, knownKey));
-        const portable = portableFlags === flags ? undefined
-            : contexts.get(demandContext({ ...context, flags: portableFlags }, knownKey));
+        const candidates = looseCandidates && contexts.get(`${context}/${knownKey}`);
+        const portable = loosePortable && contexts.get(`${portableContext}/${knownKey}`);
         let codeKey: string | undefined;
         let entry: DemandEntry | undefined;
         if (candidates || portable) {
@@ -478,9 +483,6 @@ export class WwtWarmPackage {
             entry = candidates?.get(codeKey) ?? portable?.get(codeKey);
         }
         if (!entry && allowLoose) {
-            const loose = this.demandLoose.get(address);
-            const looseCandidates = loose?.get(looseDemandContext(context));
-            const loosePortable = portableFlags === flags ? undefined : loose?.get(looseDemandContext({ ...context, flags: portableFlags }));
             if (looseCandidates || loosePortable) {
                 codeKey ??= sha256HexSync(code);
                 entry = looseCandidates?.get(codeKey) ?? loosePortable?.get(codeKey);
