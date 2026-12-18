@@ -910,11 +910,23 @@ export class WwtCpu {
             : decodeF80(this.hostState.getUint32(at, true), this.hostState.getUint32(at + 4, true), exponent);
     }
 
+    private copyGpr(dst: number, src: number): void {
+        const words = this.words;
+        words[dst] = words[src];
+        words[dst + 1] = words[src + 1];
+        words[dst + 2] = words[src + 2];
+        words[dst + 3] = words[src + 3];
+        words[dst + 4] = words[src + 4];
+        words[dst + 5] = words[src + 5];
+        words[dst + 6] = words[src + 6];
+        words[dst + 7] = words[src + 7];
+    }
+
     private applyHostState(cpu: number): void {
         const A = this.machine.abi.cpu;
         const g = this.guestState(cpu);
         const h = this.hostState;
-        this.words.set(this.reg32, (cpu + A.GPR) >>> 2);
+        this.copyGpr((cpu + A.GPR) >>> 2, this.reg32.byteOffset >>> 2);
         this.setCpuWord(cpu, A.EIP, this.instruction_pointer[0]);
         this.setCpuWord(cpu, A.FS_BASE, this.segment_offsets[4]);
         this.setCpuWord(cpu, A.GS_BASE, this.segment_offsets[5]);
@@ -995,8 +1007,7 @@ export class WwtCpu {
         const g = this.guestState(cpu);
         const h = this.hostState;
         if (A.RETIRED_INSNS !== undefined) this.instruction_counter[0] = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
-        const gpr = (cpu + A.GPR) >>> 2;
-        this.words.copyWithin(this.reg32.byteOffset >>> 2, gpr, gpr + 8);
+        this.copyGpr(this.reg32.byteOffset >>> 2, (cpu + A.GPR) >>> 2);
         this.instruction_pointer[0] = eip;
         this.flags[0] = this.machine.eflags(cpu);
         this.flags_changed[0] = 0;

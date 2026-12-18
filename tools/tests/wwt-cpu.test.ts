@@ -868,3 +868,30 @@ test("a deferred PE compile is keyed by the image at load time", async () => {
         else Reflect.deleteProperty(globalThis, "navigator");
     }
 });
+
+test("WWT transfers all eight guest registers in both directions for each CPU", async () => {
+    const size = 4 << 20;
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11_function_regions.wasm"), true), size);
+    await host.init();
+    try {
+        const state = host.nativeAlloc(4096, 4096);
+        const hypercall = await installWwtHypercall(host, size, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const core = new WwtCpu(host, size, hypercall, state);
+        const values = [0, -1, 0x7fffffff, -0x80000000, 0x54000, 5, -6, 7];
+        const cpus = [host.newCpu(), host.newCpu()];
+        const views = cpus.map(cpu => new Int32Array(host.memory.buffer, cpu + host.abi.cpu.GPR, 8));
+        for (const [i, cpu] of cpus.entries()) {
+            views[i].set(values);
+            core.publishGuestState(cpu, pc, true);
+            expect([...core.reg32]).toEqual(values);
+            core.reg32.set(values.map(x => x ^ (i + 1)));
+            core["applyHostState"](cpu);
+        }
+        for (const [i, view] of views.entries()) expect([...view]).toEqual(values.map(x => x ^ (i + 1)));
+    } finally {
+        host.dispose();
+    }
+});
