@@ -1,0 +1,40 @@
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -3755,6 +3755,21 @@
+             let (ops, effects) = FnGen::stack_operands(&blk.insts[c].op);
+             claim(blk, &mut deferred, &one_use, &ops, effects, c);
+         }
++        if !self.cvtt_window && self.f.mode == Mode::X86 {
++            for (i, inst) in blk.insts.iter().enumerate() {
++                let (Some(d), Op::Const(_)) = (inst.dst, &inst.op) else { continue };
++                if deferred[i] || !one_use(d) || self.def_block[d as usize] != self.cur_block {
++                    continue;
++                }
++                deferred[i] = blk.insts[i + 1..].iter().take(12).any(|use_inst| match use_inst.op {
++                    Op::SmcBarrier(next) => next == d,
++                    Op::Un(_, a) | Op::Copy(a) => a == d,
++                    Op::Bin(_, a, b) => a == d || b == d,
++                    Op::Select { cond, t, f } => cond == d || t == d || f == d,
++                    _ => false,
++                });
++            }
++        }
+         deferred
+     }
+ 
+--- a/crates/wwt/tests/regressions.rs
++++ b/crates/wwt/tests/regressions.rs
+@@ -361,3 +361,13 @@
+         assert!(reads[2].trim_start().starts_with("i32.or"));
+     }
+ }
++
++#[test]
++fn resume_constant_on_smc_exit() {
++    for opt in [0, 1] {
++        let wat = flat_snippet(&[0x89, 0x10, 0x90, 0xc3], opt);
++        let fault = wat.find("i32.const -531169272").unwrap();
++        let resume = wat.find("i32.const 4198402").unwrap();
++        assert!(fault < resume);
++    }
++}
