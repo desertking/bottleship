@@ -870,7 +870,6 @@ export class BottleShipMachine implements WwtMachine {
 
     private isReturnSite(ret: number): boolean {
         const b = this.guestBytes;
-        if (ret < this.abi.null_limit + 6 || ret >= this.guestLimit) return false;
         const call = b[ret - 5] === 0xe8 ||
             (b[ret - 6] === 0xff && (b[ret - 5] === 0x15 || ((b[ret - 5] & 0xf8) === 0x90 && b[ret - 5] !== 0x94))) ||
             (b[ret - 2] === 0xff && ((b[ret - 1] & 0xf8) === 0xd0 || ((b[ret - 1] & 0xf8) === 0x10 && b[ret - 1] !== 0x14 && b[ret - 1] !== 0x15))) ||
@@ -887,11 +886,13 @@ export class BottleShipMachine implements WwtMachine {
         const esp = this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2];
         if (esp < this.abi.null_limit || esp > this.guestLimit - RETURN_SCAN_WORDS * 4 || esp & 3) return;
         if (this.returnPrefetched.size > MAX_RETURN_MEMORY) this.returnPrefetched.clear();
-        const view = new DataView(this.guestBytes.buffer, this.guestBytes.byteOffset);
+        if (!pool.hasIdleWorker) return;
+        const first = esp >>> 2;
+        const minimum = this.abi.null_limit + 6;
         let submitted = 0;
         for (let i = 0; i < RETURN_SCAN_WORDS && submitted < MAX_RETURN_PREFETCH; i++) {
-            const ret = view.getUint32(esp + i * 4, true);
-            if (!pool.hasIdleWorker) break;
+            const ret = this.guestWords[first + i];
+            if (ret < minimum || ret >= this.guestLimit) continue;
             if (this.returnPrefetched.has(ret) || this.lookup(ret) || !this.isReturnSite(ret)) continue;
             const codeEnd = this.codeEnd?.(ret) ?? this.guestLimit;
             if (codeEnd >= this.guestLimit || this.isWritableCodePage(ret >>> 12)) continue;
@@ -909,8 +910,9 @@ export class BottleShipMachine implements WwtMachine {
             pool.submit({ address: ret, code: snapshot, known, guestLimit: this.guestLimit, opt: this.regionOpt },
                 result => this.installBackgroundDemand(ret, snapshot, result));
             submitted++;
+            if (!pool.hasIdleWorker) break;
         }
-        if (!submitted && pool.hasIdleWorker) this.idleReturnScanUntil = now + IDLE_RETURN_SCAN_MS;
+        if (!submitted) this.idleReturnScanUntil = now + IDLE_RETURN_SCAN_MS;
     }
 
     enableDemandPool(): void {

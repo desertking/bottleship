@@ -62,3 +62,34 @@ test.each([true, false])("a yield hands the pending return address to the backgr
         machine.dispose();
     }
 });
+
+test("return scanning skips out-of-range words and stops when the last worker is assigned", async () => {
+    const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11_function_regions.wasm", import.meta.url)).arrayBuffer();
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, true), guestLimit);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const words = new Uint32Array(machine.memory.buffer);
+        const memory = new Uint8Array(machine.memory.buffer);
+        words[(cpu + machine.abi.cpu.GPR + 16) >>> 2] = stack;
+        const returns = [caller + 5, callee + 5];
+        for (const ret of returns) memory[ret - 5] = 0xe8;
+        words.set([0, guestLimit, 0xffffffff, ...returns], (stack >>> 2) + 59);
+        const jobs: number[] = [];
+        let checks = 0;
+        machine.codeEnd = () => codeEnd;
+        machine.canWriteCode = () => false;
+        Object.assign(machine, { demandCompiler: {
+            available: true,
+            get hasIdleWorker() { checks++; return jobs.length === 0; },
+            submit(job: DemandCompileJob) { jobs.push(job.address); },
+            dispose() {},
+        } });
+        machine["prefetchReturns"](cpu);
+        expect(jobs).toEqual([returns[0]]);
+        expect(checks).toBe(2);
+        expect(machine["idleReturnScanUntil"]).toBe(0);
+    } finally {
+        machine.dispose();
+    }
+});
