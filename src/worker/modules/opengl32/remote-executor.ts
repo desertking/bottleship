@@ -21,7 +21,7 @@ const MAX_VERTEX_STORAGE_BYTES = 40 * 1024 * 1024;
 let nextSlot = 1;
 
 export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend) {
-    if ((globalThis as { __openglRenderWorker?: boolean }).__openglRenderWorker !== false &&
+    if (backend.kind !== "webgl2" && (globalThis as { __openglRenderWorker?: boolean }).__openglRenderWorker !== false &&
         typeof OffscreenCanvas !== "undefined" && typeof OffscreenCanvas.prototype.transferToImageBitmap === "function") {
         return new OpenGLRemoteExecutor(backend, acquireSplitRenderClient(ctx.process.dispatcher, owner),
             () => System.getInstance().services.render.getActive() === ctx.presenter);

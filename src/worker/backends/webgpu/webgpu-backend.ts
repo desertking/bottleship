@@ -30,7 +30,26 @@ const RECREATE_BACKOFF_MS = [0, 100, 250, 500, 1000, 2000];
 const OVERLAY_DEST_SCRATCH = new Float32Array(24);
 
 export class WebGPUBackend implements RenderBackend {
-    readonly kind = "webgpu";
+    static supports(backend: RenderBackend | null | undefined): backend is WebGPUBackend {
+        return backend?.kind === "webgpu" || backend?.kind === "webgl2";
+    }
+
+    private webgl2 = false;
+    get kind(): "webgpu" | "webgl2" { return this.webgl2 ? "webgl2" : "webgpu"; }
+
+    async initializeWebGL2(canvas: OffscreenCanvas): Promise<void> {
+        const { createWebGL2Device } = await import("../webgl2/device");
+        const { context, device } = await createWebGL2Device(canvas);
+        this.webgl2 = true;
+        this.context = context;
+        this.format = "rgba8unorm";
+        this.device = device;
+        this.queue = device.queue;
+        this.bcSupported = false;
+        this.configureContext();
+        this.createDeviceResources();
+    }
+
     private device: GPUDevice | null = null;
     private queue: GPUQueue | null = null;
     private context: GPUCanvasContext | null = null;
@@ -87,7 +106,7 @@ export class WebGPUBackend implements RenderBackend {
     private forcingLoss = false;
 
     async initialize(canvas: OffscreenCanvas): Promise<void> {
-        if (!("gpu" in navigator)) {
+        if (!navigator.gpu) {
             throw new Error("WebGPU unavailable: navigator.gpu is absent — this browser/worker does not expose the WebGPU API.");
         }
         const device = await this.requestDevice();

@@ -187,7 +187,7 @@ async function deviceRenderer(): Promise<{ renderer: InstanceType<typeof FFPRend
     const process = system.process;
     if (!process?.canvas) throw new Error('d3d8: no canvas to restore the device on');
     let backend = system.services.render.getBackend() as WebGPUBackend | null;
-    if (!backend || backend.kind !== 'webgpu') {
+    if (!WebGPUBackend.supports(backend)) {
         backend = new WebGPUBackend();
         await backend.initialize(process.canvas);
         system.services.render.setBackend(backend);

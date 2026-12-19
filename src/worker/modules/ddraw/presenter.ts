@@ -233,7 +233,7 @@ export class DDrawPresenter implements RenderActive {
         const last = this.lastPresented;
         if (!last || this.blendEnabled) return;
         const backend = System.getInstance().services.render.getBackend();
-        if (backend?.kind !== "webgpu") return;
+        if (!WebGPUBackend.supports(backend)) return;
         const webgpu = backend as WebGPUBackend;
         const device = webgpu.getDevice();
         const queue = webgpu.getQueue();
@@ -559,7 +559,7 @@ export class DDrawPresenter implements RenderActive {
                     `${surface.width}x${surface.height} bpp=${surface.format.bpp} gpuDirty=${isRenderSurface(surface) ? (surface as any).gpuDirty : '?'} ` +
                     `gpuTex=${!!surface.gpuTexture} gpuTexView=${!!surface.gpuTextureView} backend=${backend?.kind ?? 'none'}`);
             }
-            if (backend?.kind === "webgpu") {
+            if (WebGPUBackend.supports(backend)) {
                 const webgpu = backend as WebGPUBackend;
                 const device = webgpu.getDevice();
                 const queue = webgpu.getQueue();
@@ -986,7 +986,7 @@ export class DDrawPresenter implements RenderActive {
         if (!this.blendEnabled || !this.interpolator || !this.interpolator.hasFrame()) return;
         const system = System.getInstance();
         const backend = system.services.render.getBackend();
-        if (backend?.kind !== "webgpu") return;
+        if (!WebGPUBackend.supports(backend)) return;
         const webgpu = backend as WebGPUBackend;
         const device = webgpu.getDevice();
         const queue = webgpu.getQueue();
@@ -1158,6 +1158,18 @@ export class DDrawPresenter implements RenderActive {
             return;
         }
 
+        if (device.limits?.maxStorageBufferBindingSize === 0) {
+            executor.flush();
+            const pixels = decodeSurfaceFormatToRgba8(mem, surfacePtr, width, height, pitch, format,
+                surface.rgbaScratch, surface.srcColorKey, resolvePalette(surface));
+            surface.rgbaScratch = pixels;
+            uploadToGPUTexture(queue, surface.gpuTexture!, pixels, width, height, undefined, "rgba8unorm");
+            if (isRenderSurface(surface)) {
+                surface.gpuDirty = false;
+                surface.lastUploadVersion = surface.version;
+            }
+            return;
+        }
         const textureConverter = executor.getTextureConverter();
         const palette = resolvePalette(surface);
         if (!palette) {
@@ -1289,7 +1301,7 @@ export class DDrawPresenter implements RenderActive {
         const backend = system.services.render.getBackend();
         const srcView = surface.gpuTextureRGB565View;
         const dstView = surface.gpuTextureView;
-        const encode = backend?.kind === "webgpu" && srcView && dstView
+        const encode = WebGPUBackend.supports(backend) && srcView && dstView
             ? (encoder: GPUCommandEncoder) => (backend as WebGPUBackend).convertRGB565ToRGBA(srcView, dstView, encoder)
             : undefined;
         if (encode && !deferConversion) {

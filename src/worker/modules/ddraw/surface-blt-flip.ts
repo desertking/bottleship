@@ -1396,7 +1396,7 @@ export function createSurfaceBltFlipExports(context: DDrawContext): Record<strin
         // An owned RGB565/RGB888 flip buffer can round-trip all native bits on Lock. Leave
         // guest-exposed storage, indexed formats and unusual clipping on the CPU path.
         const spriteFormat = colorKey && nativeSpriteFormat(dstState);
-        const gpuSpriteTarget = spriteFormat && isRenderSurface(dstState) &&
+        const gpuSpriteTarget = context.backend?.kind !== "webgl2" && spriteFormat && isRenderSurface(dstState) &&
             dstState.mode === "CPU" && dstState.implicitChainMember && dstState.spriteBatchEligible && !dstState.everLocked &&
             dstState.activeLeaseId === undefined &&
             (dstState.caps & (DDSCAPS_BACKBUFFER | DDSCAPS_SYSTEMMEMORY | DDSCAPS_3DDEVICE)) === DDSCAPS_BACKBUFFER &&
