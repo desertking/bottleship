@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { boundTextureStorageId, type OpenGLContext, type GLTextureObject, type GLCubeImage } from "./context";
@@ -84,8 +85,7 @@ export function createCubeTextureExports(ctx: OpenGLContext, ensureTexture: (id:
     };
     return exports;
 }
-/** @transient(immutable pixel-layout lookup; never modified after construction) */
-const PACKED = new Map<number, { bytes: number; bits: number[]; reverse?: boolean }>([
+const PACKED: SessionBinding<"@transient(immutable pixel formats)", ReadonlyMap<number, { bytes: number; bits: number[]; reverse?: boolean }>> = new Map([
     [0x8032,{bytes:1,bits:[3,3,2]}],[0x8362,{bytes:1,bits:[3,3,2],reverse:true}],
     [0x8363,{bytes:2,bits:[5,6,5]}],[0x8364,{bytes:2,bits:[5,6,5],reverse:true}],
     [0x8033,{bytes:2,bits:[4,4,4,4]}],[0x8365,{bytes:2,bits:[4,4,4,4],reverse:true}],

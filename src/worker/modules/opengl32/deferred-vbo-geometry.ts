@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import type { DeferredThirdReceipt } from "./deferred-vbo-replay";
 import { isGLFrameCaptureArmed } from "./frame-capture";
 import { isGLWorkDigestArmed } from "./work-digest";
@@ -54,9 +55,9 @@ interface DeferredContextState {
     stats: DeferredGeometryStats;
 }
 
-const contextStates = new WeakMap<OpenGLContext, DeferredContextState>();
-const pendingContexts = new Set<OpenGLContext>();
-const contextGuards = new WeakMap<OpenGLContext, () => boolean>();
+const contextStates: SessionBinding<"@refuse(queued VBO geometry requires bindings)", WeakMap<OpenGLContext, DeferredContextState>> = new WeakMap();
+const pendingContexts: SessionBinding<"@refuse(pending VBO draws require bindings)", Set<OpenGLContext>> = new Set();
+const contextGuards: SessionBinding<"@transient(WGL predicate installed at initialization)", WeakMap<OpenGLContext, () => boolean>> = new WeakMap();
 export function configureDeferredGeometryContext(ctx: OpenGLContext, guard: () => boolean): void {
     contextGuards.set(ctx, guard);
 }

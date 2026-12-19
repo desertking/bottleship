@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import {
     boundTextureStorageId, packCombinerAlpha, packCombinerRgb, textureStackForUnit, VERT_FLOATS,
     type GLThirdTextureDraw, type OpenGLContext,
@@ -18,7 +19,7 @@ interface ThirdTextureStats {
     rejected: number;
 }
 
-const textureStats = new WeakMap<OpenGLContext, ThirdTextureStats>();
+const textureStats: SessionBinding<"@transient(draw diagnostics)", WeakMap<OpenGLContext, ThirdTextureStats>> = new WeakMap();
 
 export function readThirdTextureStats(ctx: OpenGLContext | null): ThirdTextureStats | null {
     if (!ctx) return null;

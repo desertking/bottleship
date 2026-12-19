@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext, VERT_FLOATS } from "./context";
 import {
@@ -17,8 +18,8 @@ export const INTERNAL_LIST_BARRIER = "__glListSnapshotBarrier";
 export const MAX_LIST_CAPTURE_BYTES = 64 * 1024 * 1024;
 const GL_OUT_OF_MEMORY = 0x0505;
 
-const _f32 = new Float32Array(1);
-const _u32 = new Uint32Array(_f32.buffer);
+const _f32: SessionBinding<"@transient(floating point conversion scratch)", Float32Array<ArrayBuffer>> = new Float32Array(1);
+const _u32: SessionBinding<"@transient(bit view of conversion scratch)", Uint32Array<ArrayBuffer>> = new Uint32Array(_f32.buffer);
 
 function f32Bits(v: number): number {
     _f32[0] = v;
@@ -35,7 +36,7 @@ interface ListRecordingState {
     bytes: number;
 }
 
-const recordingStates = new WeakMap<OpenGLContext, ListRecordingState>();
+const recordingStates: SessionBinding<"@refuse(VBO list recording requires live bindings)", WeakMap<OpenGLContext, ListRecordingState>> = new WeakMap();
 
 function getRecordingState(ctx: OpenGLContext): ListRecordingState {
     let state = recordingStates.get(ctx);

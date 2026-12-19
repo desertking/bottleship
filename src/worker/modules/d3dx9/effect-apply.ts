@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 /**
  * Applying one pass of a compiled effect to the device.
  *
@@ -484,8 +485,7 @@ function shaderFor(
  */
 /** @transient(diagnostics only) */
 const zeroUploadCensus = new Map<string, ZeroUploadRow>();
-/** @transient(diagnostics only) */
-let zeroUploadGeneration = 0;
+let zeroUploadGeneration: SessionBinding<"@transient(upload diagnostics)", number> = 0;
 
 interface ZeroUploadRow { name: string; stage: string; register: number; zero: number; nonZero: number; paramZero: number; paramFlags: number; sameObjectWritten: number }
 

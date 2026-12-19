@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 /**
  * ID3DXEffect for titles that load a .fx at runtime.
  *
@@ -719,12 +720,9 @@ export function createEffectExports(
         return scratch.getFloat32(0, true);
     };
 
-    /** @transient(synchronous scratch storage) */
-    let valueScratch = new ArrayBuffer(256);
-    /** @transient(synchronous scratch storage) */
-    let pointerScratch = new ArrayBuffer(64);
-    /** @transient(synchronous scratch storage) */
-    let pointerMatrixScratch = new ArrayBuffer(1024);
+    let valueScratch: SessionBinding<"@transient(synchronous scratch)", ArrayBuffer> = new ArrayBuffer(256);
+    let pointerScratch: SessionBinding<"@transient(synchronous scratch)", ArrayBuffer> = new ArrayBuffer(64);
+    let pointerMatrixScratch: SessionBinding<"@transient(synchronous scratch)", ArrayBuffer> = new ArrayBuffer(1024);
     const scratchOf = (current: ArrayBuffer, bytes: number): ArrayBuffer => {
         if (current.byteLength >= bytes) return current;
         let size = current.byteLength;

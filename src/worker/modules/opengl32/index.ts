@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { GL_ATTRIB_SCHEMA, captureAttribStacks, restoreAttribStacks, type GLAttribStacks } from "./attrib-stack";
 import { configureDeferredGeometryContext, disposeDeferredVboGeometry, getDeferredVboGeometryStats } from "./deferred-vbo-geometry";
 import { getSimdIndexWords } from "./client-arrays";
@@ -24,7 +25,7 @@ import {
     createContextBufferExports, disposeBufferBindings, getBufferDiagnostics,
     peekBufferBindings, type GLBufferDiagnostics,
 } from "./buffer-context";
-import { createClientAttribExports, resetClientAttribStack } from "./client-attrib";
+import { captureClientStack, restoreClientStack, createClientAttribExports, resetClientAttribStack } from "./client-attrib";
 import {
     notifyListRecordingCommand, recordArrayListCommand, resetListRecordingState,
 } from "./array-list-recording";
@@ -116,7 +117,7 @@ function snapshotPointerStateCommand(
     return null;
 }
 
-const IMMEDIATE_CLIENT_STATE_COMMANDS = new Set<string>([
+const IMMEDIATE_CLIENT_STATE_COMMANDS: SessionBinding<"@transient(immutable command names)", ReadonlySet<string>> = new Set([
     "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer",
     "glEdgeFlagPointer", "glIndexPointer",
     "glEnableClientState", "glDisableClientState",
@@ -166,11 +167,15 @@ export class OpenGL32 implements IModule {
             id: 'opengl32-attrib', version: 1, order: 60, schema: GL_ATTRIB_SCHEMA as unknown as SaveValue,
             capture: () => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
-                return captureAttribStacks(this.context) as unknown as SaveValue;
+                const saved = captureAttribStacks(this.context);
+                saved.client = captureClientStack(this.context);
+                return saved as unknown as SaveValue;
             },
             restore: (saved) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
-                restoreAttribStacks(this.context, saved as unknown as GLAttribStacks);
+                const { server, client } = saved as unknown as GLAttribStacks;
+                restoreAttribStacks(this.context, { server, client: [] });
+                restoreClientStack(this.context, client);
             },
         });
         const removeContext = savestateParticipants.add({

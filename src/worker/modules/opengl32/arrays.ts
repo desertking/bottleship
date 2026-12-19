@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { recordDenseBufferCensus } from "./buffer-census";
 import { setImmediateCubeDirection } from "./cube-coordinates";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
@@ -85,7 +86,7 @@ export function createArrayExports(
 ): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     const selectListArray = createArraySelectionCache();
-    let denseIndices = new Uint32Array(0);
+    let denseIndices: SessionBinding<"@transient(rewritten before each gather)", Uint32Array<ArrayBuffer>> = new Uint32Array(0);
 
     // idx must come from the index scratch so that [min,max] describes it.
     function draw(mode: number, idx: Uint32Array, count: number, args: number[], elements = false, clientIndexBytes = 0): void {

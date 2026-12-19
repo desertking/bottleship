@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { MAX_THIRD_COORD_WORDS } from "./third-texture";
 import { isSubDataJournalEnabled, lookupJournalUnion } from "./deferred-vbo-journal";
 import { elemSize } from "./client-arrays";
@@ -357,7 +358,7 @@ export function unpackFlatCpuPrepState(
     };
 }
 
-let nextPersistentFrameId = 1;
+let nextPersistentFrameId: SessionBinding<"@transient(unique render worker packet sequence)", number> = 1;
 
 export class PersistentVboFrame {
     readonly layout: PersistentVboFrameLayout;

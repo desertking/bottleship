@@ -1,12 +1,11 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import rangeUrl from "./index-range.wasm?url";
 
 export type RangeScanner = (address: number, count: number) => bigint;
 
-/** @transient(an optional, read-only module compiled once per worker) */
-let rangeModule: WebAssembly.Module | undefined;
-/** @transient(while the optional module is loading, callers use the JS decoder) */
-let requested = false;
-const scanners = new WeakMap<WebAssembly.Memory, RangeScanner | null>();
+let rangeModule: SessionBinding<"@transient(optional compiled decoder)", WebAssembly.Module | undefined>;
+let requested: SessionBinding<"@transient(decoder request in flight)", boolean> = false;
+const scanners: SessionBinding<"@transient(decoder rebuilt per memory)", WeakMap<WebAssembly.Memory, RangeScanner | null>> = new WeakMap();
 
 export function getIndexRangeScanner(memory: WebAssembly.Memory | undefined, bytes: Uint8Array): RangeScanner | null {
     const buffer = memory?.buffer as ArrayBufferLike | undefined;

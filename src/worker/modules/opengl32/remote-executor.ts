@@ -59,7 +59,6 @@ export class OpenGLRemoteExecutor {
     getRenderedThirdTextureDraws(): number {
         return this.renderedThirdTextureDraws;
     }
-    /** @transient(worker-owned scratch storage until the packet reply returns it) */
     private spareVertexStorage?: Float32Array<ArrayBuffer>;
 
     getTransportStats(): { frames: number; reads: number; localFallback: boolean } {

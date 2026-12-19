@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { invalidateJournal, reclaimJournal, recordJournalSubData } from "./deferred-vbo-journal";
 export type Thunk = (_ctx: unknown, mem: Uint8Array, args: number[]) => number;
 
@@ -42,7 +43,7 @@ export const GL_BUFFER_CONSTANTS = {
   DYNAMIC_COPY: 0x88ea,
 } as const;
 
-const VALID_USAGES = new Set<number>([
+const VALID_USAGES: SessionBinding<"@transient(immutable enum table)", ReadonlySet<number>> = new Set([
   GL_BUFFER_CONSTANTS.STREAM_DRAW,
   GL_BUFFER_CONSTANTS.STREAM_READ,
   GL_BUFFER_CONSTANTS.STREAM_COPY,
@@ -54,7 +55,7 @@ const VALID_USAGES = new Set<number>([
   GL_BUFFER_CONSTANTS.DYNAMIC_COPY,
 ]);
 
-const VALID_ACCESS = new Set<number>([
+const VALID_ACCESS: SessionBinding<"@transient(immutable enum table)", ReadonlySet<number>> = new Set([
   GL_BUFFER_CONSTANTS.READ_ONLY,
   GL_BUFFER_CONSTANTS.WRITE_ONLY,
   GL_BUFFER_CONSTANTS.READ_WRITE,

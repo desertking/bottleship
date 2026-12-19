@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { isDeferredGeometryEnabled } from "./deferred-vbo-geometry";
 import { captureCubeDirection, appendCubeDirections, applyCubeTextureMatrices, prepareGeneratedQ, publishProjectiveQ } from "./cube-coordinates";
 import { captureThirdTexture, captureThirdTextureMetadata } from "./third-texture";
@@ -257,8 +258,7 @@ function computeTexGenCoordFlat(
     }
 }
 
-/** @transient(normal transform scratch, rebuilt before each TexGen draw) */
-const texGenNormalMatrix = new Float64Array(9);
+const texGenNormalMatrix: SessionBinding<"@transient(recomputed for each TexGen draw)", Float64Array<ArrayBuffer>> = new Float64Array(9);
 function applyObjectLinearTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number,
     cubeDirections?: Float32Array | null, textureQ?: Float32Array | null): boolean {
     for (let unitIndex = 0; unitIndex < 2; unitIndex++) {

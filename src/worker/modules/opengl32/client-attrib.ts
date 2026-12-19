@@ -1,3 +1,5 @@
+import type { SessionBinding } from "../../savestate/session-binding";
+import type { GLClientAttribEntry } from "./attrib-stack";
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import type { GLBufferObject } from "./buffer-objects";
@@ -41,7 +43,7 @@ export interface ClientAttribEntry {
     vertex: VertexArraySnapshot | null;
 }
 
-const clientAttribStacks = new WeakMap<OpenGLContext, ClientAttribEntry[]>();
+const clientAttribStacks: SessionBinding<"@participant(opengl32-attrib)", WeakMap<OpenGLContext, ClientAttribEntry[]>> = new WeakMap();
 
 function cloneArrayPointer(arr: GLArrayPointer): GLArrayPointer {
     return {
@@ -94,6 +96,36 @@ export function resetClientAttribStack(ctx: OpenGLContext): void {
     }
     stack.length = 0;
     clientAttribStacks.delete(ctx);
+}
+
+export function captureClientStack(ctx: OpenGLContext): GLClientAttribEntry[] {
+    return getClientAttribStackEntries(ctx).map(({ mask, pixel, vertex }) => {
+        const fields: GLClientAttribEntry["fields"] = Object.entries(pixel ?? {});
+        if (vertex) {
+            for (const key of ["vertexArray", "normalArray", "colorArray", "texCoordArrays", "clientActiveTextureUnit"] as const) {
+                fields.push([key, vertex[key]]);
+            }
+        }
+        return structuredClone({ mask, fields });
+    });
+}
+
+export function restoreClientStack(ctx: OpenGLContext, saved: GLClientAttribEntry[]): void {
+    resetClientAttribStack(ctx);
+    if (!saved.length) return;
+    const stack = structuredClone(saved).map(({ mask, fields }) => {
+        const { vertexArray, normalArray, colorArray, texCoordArrays, clientActiveTextureUnit, ...pixel } =
+            Object.fromEntries(fields) as unknown as PixelStoreSnapshot & VertexArraySnapshot;
+        return {
+            mask,
+            pixel: mask & GL_CLIENT_PIXEL_STORE_BIT ? pixel : null,
+            vertex: mask & GL_CLIENT_VERTEX_ARRAY_BIT ? {
+                vertexArray, normalArray, colorArray, texCoordArrays, clientActiveTextureUnit,
+                arrayBinding: null, elementBinding: null, attributeBindings: null,
+            } : null,
+        };
+    });
+    clientAttribStacks.set(ctx, stack);
 }
 
 export function createClientAttribExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {

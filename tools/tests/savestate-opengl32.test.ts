@@ -695,3 +695,27 @@ test("the active OpenGL display gamma ramp survives an image restore", () => {
     restoreInto(rig, saved, graph);
     expect(gammaService.captureRamp()).toEqual(ramp);
 });
+
+test("the public GL client stack round-trips through the v1 attribute participant", () => {
+    const r = makeRig();
+    const attrib = savestateParticipants.all().find(p => p.id === "opengl32-attrib")!;
+    r.call("glPixelStorei", 0x0CF5, 1);
+    r.call("glVertexPointer", 3, 0x1406, 12, 0x400);
+    r.call("glPushClientAttrib", 3);
+    r.call("glPixelStorei", 0x0CF5, 8);
+    r.call("glVertexPointer", 2, 0x1406, 8, 0x800);
+    r.call("glPushClientAttrib", 1);
+    const saved = throughCodec(attrib.capture(newObjectGraph() as never));
+    r.call("glPopClientAttrib");
+    r.call("glPopClientAttrib");
+    r.call("glPixelStorei", 0x0CF5, 4);
+    r.call("glVertexPointer", 2, 0x1406, 8, 0x900);
+    attrib.restore(saved, {} as never);
+    r.call("glPopClientAttrib");
+    expect(r.ctx.unpackAlignment).toBe(8);
+    expect(r.ctx.vertexArray.pointer).toBe(0x900);
+    r.call("glPopClientAttrib");
+    expect(r.ctx.unpackAlignment).toBe(1);
+    expect(r.ctx.vertexArray.pointer).toBe(0x400);
+    expect(r.call("glGetError")).toBe(0);
+});

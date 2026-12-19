@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { getDenseBufferCensus, resetDenseBufferCensus } from "./buffer-census";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { MemoryAccessError } from "../../core/thunking/thunk-errors";
@@ -68,9 +69,9 @@ interface ShadowViewCacheEntry {
     views: GuestViews;
 }
 
-const contextEntries = new WeakMap<OpenGLContext, BufferContextEntry>();
-const shadowViewsCache = new WeakMap<GLBufferObject, ShadowViewCacheEntry>();
-const namespaceOwners = new WeakMap<GLBufferNamespace, Set<OpenGLContext>>();
+const contextEntries: SessionBinding<"@refuse(active VBO bindings)", WeakMap<OpenGLContext, BufferContextEntry>> = new WeakMap();
+const shadowViewsCache: SessionBinding<"@transient(views rebuilt from buffer storage)", WeakMap<GLBufferObject, ShadowViewCacheEntry>> = new WeakMap();
+const namespaceOwners: SessionBinding<"@refuse(shared VBO namespace)", WeakMap<GLBufferNamespace, Set<OpenGLContext>>> = new WeakMap();
 
 function freeGuestMapping(ctx: OpenGLContext): (ptr: number) => void {
     return (ptr: number) => ctx.process.memory.free(ptr);

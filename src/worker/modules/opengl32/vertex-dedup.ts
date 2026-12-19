@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 
 import {
     CI_FLAGS, CI_MODE, CI_VERT_COUNT, CI_VERT_OFFSET, CMD_I32, DF_CUBE0, DF_CUBE1,
@@ -112,8 +113,7 @@ export class GLVertexDedup {
     }
 }
 
-/** @transient(post-output range index, bounded and invalidated by arena reset/restore) */
-const deduplicators = new WeakMap<OpenGLContext, GLVertexDedup>();
+const deduplicators: SessionBinding<"@transient(arena index invalidated on restore)", WeakMap<OpenGLContext, GLVertexDedup>> = new WeakMap();
 export function dedupEmittedVertices(ctx: OpenGLContext, command: number, capture?: GLDrawEmissionCapture): void {
     if ((globalThis as { __noGlVertexDedup?: boolean }).__noGlVertexDedup) return;
     let dedup = deduplicators.get(ctx);

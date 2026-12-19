@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 
 import type { OpenGLContext, GLArrayPointer } from "./context";
 import { peekBufferBindings } from "./buffer-context";
@@ -13,7 +14,7 @@ interface Census {
     evictions: number; oversized: number; modelBytes: number; wallMs: number;
     entries: Map<string, Entry>;
 }
-const states = new WeakMap<OpenGLContext, Census>();
+const states: SessionBinding<"@transient(draw diagnostics)", WeakMap<OpenGLContext, Census>> = new WeakMap();
 function state(ctx: OpenGLContext): Census {
     let s = states.get(ctx);
     if (!s) {

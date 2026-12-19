@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { needsTextureSideband, reserveCubeDirections } from "./cube-coordinates";
 import { getIndexRangeScanner, type RangeScanner } from "./index-range";
 /**
@@ -231,8 +232,7 @@ let _indexScratch = new Uint32Array(8192);
 let _idxMin = 0;
 /** @transient(index range of the draw in flight) */
 let _idxMax = 0;
-/** @transient(aggregate diagnostic for direct SIMD range reads) */
-let simdIndexWords = 0;
+let simdIndexWords: SessionBinding<"@transient(index scan diagnostics)", number> = 0;
 
 /** Lowest / highest index of the most recent decode — the range a lock must cover. */
 export function lastIndexMin(): number { return _idxMin; }

@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import { JOURNAL_RING_ENTRIES } from "./deferred-vbo-journal";
 import { createContextBufferExports, peekBufferBindings } from "./buffer-context";
 import type { GLBufferBindings, GLBufferObject } from "./buffer-objects";
@@ -65,7 +66,7 @@ import {
 const GL_ARRAY_BUFFER = 0x8892;
 const DEFAULT_WORKER_VBO_MAX_BYTES = PERSISTENT_VBO_MAX_BYTES;
 const DEFAULT_WORKER_VBO_MAX_OBJECTS = PERSISTENT_VBO_MAX_OBJECTS;
-const EMPTY_MEMORY = new Uint8Array(0);
+const EMPTY_MEMORY: SessionBinding<"@transient(empty read-only view)", Uint8Array<ArrayBuffer>> = new Uint8Array(0);
 
 interface WorkerVboEntry {
     serial: number;

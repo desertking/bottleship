@@ -1,3 +1,4 @@
+import type { SessionBinding } from "../../savestate/session-binding";
 import type { GLBufferNamespace, GLBufferObject } from "./buffer-objects";
 
 export const JOURNAL_RING_ENTRIES = 128;
@@ -14,8 +15,8 @@ interface ObjectJournal {
     storeSize: number;
 }
 
-const journals = new WeakMap<GLBufferObject, ObjectJournal>();
-const namespaceBytes = new WeakMap<GLBufferNamespace, number>();
+const journals: SessionBinding<"@refuse(live VBO mutation journal)", WeakMap<GLBufferObject, ObjectJournal>> = new WeakMap();
+const namespaceBytes: SessionBinding<"@refuse(live VBO journal accounting)", WeakMap<GLBufferNamespace, number>> = new WeakMap();
 
 export function isSubDataJournalEnabled(): boolean {
     return (globalThis as { __openglDeferredVboSubDataJournal?: boolean }).__openglDeferredVboSubDataJournal !== false;
