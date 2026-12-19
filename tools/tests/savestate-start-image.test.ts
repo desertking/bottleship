@@ -211,6 +211,23 @@ describe('binding policy', () => {
         expect(await startImageKey(wwt, 'schema')).not.toBe(await startImageKey({ ...wwt, configHash: 'other' }, 'schema'));
     });
 
+    it('recognizes the pre-VBO layout without dropping later imports or unrelated GL calls', async () => {
+        const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
+        const modules = ['opengl32'];
+        const current = await noteBootIdentity({ ...input, layout: { thunks: [
+            [4, 'opengl32:glBindBufferARB'], [5, 'opengl32:glBufferData'],
+            [6, 'opengl32:glReadBuffer'], [7, 'opengl32:glBindBufferARB'],
+        ], modules } });
+        const old = await noteBootIdentity({ ...input, layout: { thunks: [
+            [4, 'opengl32:glReadBuffer'], [5, 'opengl32:glBindBufferARB'],
+        ], modules } });
+        const unrelated = await noteBootIdentity({ ...input, layout: { thunks: [
+            [4, 'opengl32:glReadBuffer'],
+        ], modules } });
+        expect(current.legacyLayouts).toContain(old.bootLayout);
+        expect(current.legacyLayouts).not.toContain(unrelated.bootLayout);
+    });
+
     it('preserves the old import-order MPR thunk and removes added CRT and kernel aliases', async () => {
         const input = { gameId: 'g', manifest: {}, entries: [], config: {} };
         const modules = ['kernel32', 'kernelbase'];

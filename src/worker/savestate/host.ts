@@ -1,3 +1,4 @@
+import { BUFFER_EXPORT_NAMES } from "../modules/opengl32/buffer-names";
 import type { PersistedRegistryState } from '../runtime/filesystem/registry-persistence';
 import { System } from '../core/system';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
@@ -109,6 +110,23 @@ export async function noteBootIdentity(input: {
     };
     await addLegacyLayout(layout, false);
     let legacyMprImports = input.legacyMprImports;
+    {
+        const buffers = new Set(BUFFER_EXPORT_NAMES.map(name => "opengl32:" + name.toLowerCase()));
+        const kept: Array<[number, string]> = [];
+        const imports = new Map<number, readonly string[]>();
+        let removed = 0;
+        for (const [id, name] of thunks) {
+            if (buffers.delete(name.toLowerCase())) removed++;
+            else kept.push([id - removed, name]);
+            const legacy = legacyMprImports?.get(id);
+            if (legacy) imports.set(id - removed, [...(imports.get(id - removed) ?? []), ...legacy]);
+        }
+        if (removed) {
+            thunks = kept;
+            if (legacyMprImports) legacyMprImports = imports;
+            await addLegacyLayout({ thunks, modules });
+        }
+    }
     {
         const laterExports = new Set([
             'gdi32:getglyphindicesw',

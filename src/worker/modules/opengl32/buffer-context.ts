@@ -1,3 +1,4 @@
+import { BUFFER_EXPORT_NAMES } from "./buffer-names";
 import type { SessionBinding } from "../../savestate/session-binding";
 import { getDenseBufferCensus, resetDenseBufferCensus } from "./buffer-census";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
@@ -20,20 +21,6 @@ export const BUFFER_SLOT_COLOR = 1;
 export const BUFFER_SLOT_NORMAL = 2;
 export const BUFFER_SLOT_TC0 = 3;
 export const BUFFER_SLOT_TC1 = 4;
-
-const BUFFER_EXPORT_NAMES: readonly (keyof GLBufferExports)[] = [
-    "glBindBuffer", "glBindBufferARB",
-    "glGenBuffers", "glGenBuffersARB",
-    "glDeleteBuffers", "glDeleteBuffersARB",
-    "glIsBuffer", "glIsBufferARB",
-    "glBufferData", "glBufferDataARB",
-    "glBufferSubData", "glBufferSubDataARB",
-    "glGetBufferSubData", "glGetBufferSubDataARB",
-    "glMapBuffer", "glMapBufferARB",
-    "glUnmapBuffer", "glUnmapBufferARB",
-    "glGetBufferParameteriv", "glGetBufferParameterivARB",
-    "glGetBufferPointerv", "glGetBufferPointervARB",
-];
 
 export interface GLBufferDrawCounters {
     vboDraws: number;
