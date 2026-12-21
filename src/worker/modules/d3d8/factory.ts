@@ -299,7 +299,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
             // its own executor and arena replays everything it is asked, from here on.
             const dispatcher = process.dispatcher as unknown as SplitDispatcher | undefined;
             let device: D3D8DeviceAdapter;
-            if (backend.kind !== "webgl2" && d3d8SplitWanted() && dispatcher) {
+            if (d3d8SplitWanted() && dispatcher && (backend.kind !== "webgl2" || d3d8SplitWorkerWanted())) {
                 device = new D3D8DeviceAdapter(splitFrontExecutor(), bbWidth, bbHeight, backend, "front");
                 const remote = d3d8SplitWorkerWanted()
                     ? await acquireD3D8RenderClient(dispatcher as unknown as RenderHandlerSource) : null;

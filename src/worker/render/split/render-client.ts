@@ -170,7 +170,8 @@ export class SplitRenderClient implements SplitRemote {
             Logger.error(this.log, `[split] render worker error: ${this.lastError}`);
             this.settleReady(false);
         };
-        this.worker.postMessage({ type: "init", flags: snapshotFlags(), kinds: owner.packetOnly ? [] : [owner.kind] });
+        const webgl2 = System.getInstance().services.render.getBackend()?.kind === "webgl2";
+        this.worker.postMessage({ type: "init", webgl2, flags: snapshotFlags(), kinds: owner.packetOnly ? [] : [owner.kind] });
     }
 
     /** True once the worker reported a live GPU device; false on an init failure or timeout. */
