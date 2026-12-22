@@ -40,6 +40,7 @@ export const PARTICIPANT_IDS = [
     'mscoree',
     'winmm',
     'dplayx',
+    'dpnet',
     'dmusic',
     'xinput1_3',
     'binkw32',

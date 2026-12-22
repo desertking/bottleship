@@ -35,6 +35,11 @@ interface PeerState {
     lobby?: LobbyPeerRegistration; lobbyEvents: WeakSet<object>; lobbyDevice?: DirectPlayAddress;
     caps: number[]; spcaps: Map<string, number[]>; stats: Map<number, number[]>;
 }
+export interface DirectPlay8PeerState {
+    handle: number; role: DirectPlay8Role; initialized: boolean; routine: number; userContext: number; nextHandle: number;
+    generation: number; connectGeneration: number; caps: number[]; spcaps: Array<[string, number[]]>; stats: Array<[number, number[]]>;
+    localInfo: { name: string; nameNull: boolean; data: number[]; flags: number };
+}
 const roleNames: Record<string, DirectPlay8Role> = { IDirectPlay8Peer: "peer", IDirectPlay8Client: "client", IDirectPlay8Server: "server" };
 const SYNC = 0x80000000;
 const NATIVE_GROUP_CALLBACKS: readonly number[] = [1, 0x12, 8, 9, 3];
@@ -50,8 +55,11 @@ export class DirectPlay8NetworkApi {
     private state(ptr: number, role: DirectPlay8Role): PeerState | null {
         const obj = SystemResourceProvider.getInstance().getComObjectByAddress(ptr);
         if (!obj || ![DP8_PEER, DP8_CLIENT, DP8_SERVER].includes(obj.iid)) return null;
-        let state = this.states.get(obj.handle);
-        if (!state) {
+        return this.states.get(obj.handle) ?? this.createState(obj.handle, role);
+    }
+    private createState(handle: number, role: DirectPlay8Role): PeerState {
+        let state: PeerState;
+        {
             state = { session: new DirectPlay8Session(this.network, role), generation: 0, nextHandle: 1,
                 operations: new Map(), connectOwners: new Set(), closing: false, pendingConnect: false, connectGeneration: 0, lobbyEvents: new WeakSet(), sends: null!, sendRecords: new Map(), caps: [20, 0, 200, 14, 25000], spcaps: new Map(), stats: new Map() };
             const owner = state;
@@ -90,9 +98,63 @@ export class DirectPlay8NetworkApi {
                 }
                 return true;
             };
-            this.states.set(obj.handle, state);
+            this.states.set(handle, state);
         }
         return state;
+    }
+    private attachCallbacks(s: PeerState, routine: number, userContext: number): DirectPlay8Callbacks {
+        const callbacks = s.callbacks = new DirectPlay8Callbacks(this.process, s.session, this.addresses, routine, userContext);
+        callbacks.onSpace = () => s.sends.retryCompletions();
+        s.session.onIndicate = request => s.callbacks!.indicate(request);
+        s.session.onNativeIndicate = request => s.callbacks!.indicateNative(request);
+        s.session.virtualProvider.onEnumQuery = request => s.callbacks!.query(request);
+        return callbacks;
+    }
+    private peerOpen(handle: number, s: PeerState): string[] {
+        const out: string[] = [];
+        if (s.closing) out.push('closing');
+        if (s.pendingConnect || s.connectOwners.size) out.push('a connect');
+        if (s.operations.size) out.push(`${s.operations.size} async operation(s)`);
+        if (s.sendRecords.size || s.sends.reservedJobs || s.sends.pendingBytes) out.push('sends');
+        if (s.lobby || s.lobbyDevice) out.push('a lobby registration');
+        if (s.nativeDiscovery) out.push('a host enumeration');
+        if (s.session.initialized !== !!s.callbacks) out.push('a half initialized object');
+        out.push(...s.session.openForSavestate(), ...(s.callbacks?.openForSavestate() ?? []));
+        return out.map(what => `DirectPlay8 ${s.session.role} 0x${(handle >>> 0).toString(16)}: ${what}`);
+    }
+    openForSavestate(): string[] {
+        const out = [...this.states].flatMap(([handle, s]) => this.peerOpen(handle, s));
+        if (this.lobbyRegistrations.size) out.push(`${this.lobbyRegistrations.size} lobby registration(s)`);
+        if (this.sendOperations.activeLeases) out.push(`${this.sendOperations.activeLeases} leased send operation(s)`);
+        return out;
+    }
+    captureSavestate(): DirectPlay8PeerState[] {
+        const open = this.openForSavestate();
+        if (open.length) throw new Error(`dpnet: not idle: ${open.slice(0, 6).join(', ')}${open.length > 6 ? ', …' : ''}`);
+        return [...this.states].map(([handle, s]) => ({
+            handle, role: s.session.role, initialized: s.session.initialized, routine: s.callbacks?.routine ?? 0, userContext: s.callbacks?.userContext ?? 0,
+            nextHandle: s.nextHandle, generation: s.generation, connectGeneration: s.connectGeneration, caps: [...s.caps],
+            spcaps: [...s.spcaps].map(([guid, caps]) => [guid, [...caps]]), stats: [...s.stats].map(([id, values]) => [id, [...values]]),
+            localInfo: { name: s.session.localInfo.name, nameNull: !!s.session.localInfo.nameNull, data: [...s.session.localInfo.data], flags: s.session.localInfo.flags },
+        }));
+    }
+    restoreSavestate(saved: DirectPlay8PeerState[]): void {
+        const open = this.openForSavestate();
+        if (this.states.size || open.length) throw new Error(`dpnet: the fresh session already holds DirectPlay8 objects`);
+        const iids: Record<DirectPlay8Role, string> = { peer: DP8_PEER, client: DP8_CLIENT, server: DP8_SERVER };
+        for (const p of saved) {
+            const obj = SystemResourceProvider.getInstance().getComObject(p.handle);
+            if (obj?.iid !== iids[p.role]) throw new Error(`dpnet: COM object 0x${(p.handle >>> 0).toString(16)} is not a DirectPlay8 ${p.role}`);
+            const s = this.createState(p.handle, p.role);
+            s.nextHandle = p.nextHandle; s.generation = p.generation; s.connectGeneration = p.connectGeneration; s.caps = [...p.caps];
+            s.spcaps = new Map(p.spcaps.map(([guid, caps]) => [guid, [...caps]]));
+            s.stats = new Map(p.stats.map(([id, values]) => [id, [...values]]));
+            s.session.localInfo = { name: p.localInfo.name, nameNull: p.localInfo.nameNull, data: [...p.localInfo.data], flags: p.localInfo.flags };
+            if (!p.initialized) continue;
+            const hr = s.session.initialize();
+            if (hr) throw new Error(`dpnet: DirectPlay8 ${p.role} 0x${(p.handle >>> 0).toString(16)} cannot initialize: 0x${(hr >>> 0).toString(16)}`);
+            this.attachCallbacks(s, p.routine, p.userContext);
+        }
     }
     private lobbySettings(state: PeerState): Lobby8Settings | undefined {
         const desc = state.session.engine.desc; if (!desc) return undefined;
@@ -274,12 +336,7 @@ export class DirectPlay8NetworkApi {
             if (a[3] & ~7) return DPN.INVALIDFLAGS;
             if (!this.guest.valid(a[2], 1, "rx")) return DPN.INVALIDPOINTER;
             const hr = s.session.initialize(); if (hr) return hr;
-            s.callbacks = new DirectPlay8Callbacks(this.process, s.session, this.addresses, a[2], a[1]);
-            s.callbacks.onSpace = () => s.sends.retryCompletions();
-            s.session.onIndicate = request => s.callbacks!.indicate(request);
-            s.session.onNativeIndicate = request => s.callbacks!.indicateNative(request);
-            s.session.virtualProvider.onEnumQuery = request => s.callbacks!.query(request);
-            const executor = s.callbacks.queue.executor, generation = s.generation;
+            const executor = this.attachCallbacks(s, a[2], a[1]).queue.executor, generation = s.generation;
             return executor.initialized ? executor.ready().then<ThunkResult, ThunkResult>(() => ({ value: generation === s.generation ? DPN.OK : DPN.USERCANCEL }), () => ({ value: DPN.OUTOFMEMORY,
                 resumeOnOwner: () => { if (generation !== s.generation) return DPN.USERCANCEL;
                     s.callbacks?.close(); s.callbacks = undefined; s.session.dispose(); return DPN.OUTOFMEMORY; } })) : DPN.OK;
