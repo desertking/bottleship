@@ -13,6 +13,23 @@ export function bytes(src: Data, offset = 0, size?: number) {
 
 export const MAX_BUFFER_SIZE = 256 * 1024 * 1024;
 
+export function half(value: number): number {
+    const f = new Float32Array([value]);
+    const bits = new Uint32Array(f.buffer)[0]!;
+    const sign = (bits >>> 16) & 0x8000;
+    const exponent = (bits >>> 23) & 0xff;
+    const mantissa = bits & 0x7fffff;
+    if (exponent === 0xff) return sign | 0x7c00 | (mantissa ? 0x200 : 0);
+    const e = exponent - 127 + 15;
+    if (e >= 0x1f) return sign | 0x7c00;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        const m = (mantissa | 0x800000) >>> (1 - e);
+        return sign | ((m + 0x1000) >>> 13);
+    }
+    return sign | ((e << 10) | (mantissa >>> 13)) + ((mantissa >>> 12) & 1);
+}
+
 export class BufferResource {
     private handle: WebGLBuffer | null = null;
     private mapped?: ArrayBuffer;
@@ -128,8 +145,16 @@ export function xyz(origin: GPUOrigin3D = {}): [number, number, number] {
     return [origin.x ?? 0, origin.y ?? 0, origin.z ?? 0];
 }
 
+/** @transient(constant format table) */
+const FLOAT32_FORMATS: ReadonlySet<GPUTextureFormat> = new Set(["r32float", "rg32float", "rgba32float"]);
+/** @transient(per GL context extension answer, dies with the context) */
+const floatLinear = new WeakMap<GL, boolean>();
+/** @transient(marks on host sampler objects, which die with them) */
+export const linearSamplers = new WeakSet<WebGLSampler>();
+
 export class Texture {
     readonly handle: WebGLTexture;
+    readonly unfilterable: boolean;
     readonly width: number;
     readonly height: number;
     readonly depthOrArrayLayers: number;
@@ -174,6 +199,9 @@ export class Texture {
         if (!layout || this.sampleCount !== 1)
             throw new Error(`Unsupported WebGL2 texture: ${d.format} x${this.sampleCount}`);
         this.layout = layout;
+        let linear = floatLinear.get(gl);
+        if (linear === undefined) floatLinear.set(gl, linear = !!gl.getExtension("OES_texture_float_linear"));
+        this.unfilterable = FLOAT32_FORMATS.has(d.format) && !linear;
         this.handle = gl.createTexture()!;
         const t = (this.target =
             this.dimension === "3d"
@@ -252,6 +280,37 @@ export class Texture {
 
 export type View = ReturnType<Texture["createView"]>;
 
+export function readbackTexels(gl: GL, texture: Texture, count: number) {
+    const type = texture.layout[2];
+    if (type === gl.UNSIGNED_INT || type === gl.UNSIGNED_SHORT) return { format: gl.RGBA_INTEGER, type: gl.UNSIGNED_INT, texels: new Uint32Array(count * 4) };
+    if (type === gl.FLOAT || type === gl.HALF_FLOAT) return { format: gl.RGBA, type: gl.FLOAT, texels: new Float32Array(count * 4) };
+    return { format: gl.RGBA, type: gl.UNSIGNED_BYTE, texels: new Uint8Array(count * 4) };
+}
+
+export function packTexels(gl: GL, texture: Texture, texels: ArrayLike<number>, w: number, h: number, bytesPerRow?: number) {
+    const [, , type, bpp] = texture.layout;
+    const name = texture.format;
+    const channels = name.startsWith("rgba") || name.startsWith("bgra") ? 4 : name.startsWith("rg") ? 2 : 1;
+    const size = bpp / channels;
+    const pitch = bytesPerRow ?? w * bpp;
+    const out = new Uint8Array((h - 1) * pitch + w * bpp);
+    const view = new DataView(out.buffer);
+    for (let row = 0; row < h; row++) {
+        for (let col = 0; col < w; col++) {
+            for (let c = 0; c < channels; c++) {
+                const value = texels[(row * w + col) * 4 + c]!;
+                const at = row * pitch + col * bpp + c * size;
+                if (type === gl.FLOAT) view.setFloat32(at, value, true);
+                else if (type === gl.HALF_FLOAT) view.setUint16(at, half(value), true);
+                else if (size === 4) view.setUint32(at, value, true);
+                else if (size === 2) view.setUint16(at, value, true);
+                else out[at] = value;
+            }
+        }
+    }
+    return out;
+}
+
 export function sampler(gl: GL, d: GPUSamplerDescriptor = {}) {
     const s = gl.createSampler()!;
     const wrap = (v?: GPUAddressMode) =>
@@ -272,6 +331,7 @@ export function sampler(gl: GL, d: GPUSamplerDescriptor = {}) {
               : gl.NEAREST_MIPMAP_NEAREST,
     );
     gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, d.magFilter === "linear" ? gl.LINEAR : gl.NEAREST);
+    if (linear || d.magFilter === "linear" || d.mipmapFilter === "linear") linearSamplers.add(s);
     gl.samplerParameterf(s, gl.TEXTURE_MIN_LOD, d.lodMinClamp ?? 0);
     gl.samplerParameterf(s, gl.TEXTURE_MAX_LOD, d.lodMaxClamp ?? 32);
     return s;

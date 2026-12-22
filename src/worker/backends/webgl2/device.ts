@@ -1,5 +1,5 @@
 import { shaderCompiler } from "./shaders";
-import { MAX_BUFFER_SIZE, BufferResource, bytes, extent, type Region, sampler, Texture, type View, xyz } from "./resources";
+import { MAX_BUFFER_SIZE, BufferResource, bytes, extent, packTexels, readbackTexels, type Region, sampler, Texture, type View, xyz } from "./resources";
 import { attach, colorSetup, type Pipeline, recordPass } from "./render";
 
 type Commands = (() => void)[];
@@ -45,6 +45,7 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
     const compile = await shaderCompiler();
     const indexed = gl.getExtension("OES_draw_buffers_indexed");
     gl.getExtension("EXT_color_buffer_float");
+    gl.getExtension("EXT_float_blend");
     gl.getExtension("OES_texture_float_linear");
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
@@ -94,9 +95,15 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
         }
         touched(dst);
     }
+    function packedPixels(src: Region, dst: Layout, x: number, y: number, w: number, h: number) {
+        const { format, type, texels } = readbackTexels(gl, src.texture, w * h);
+        gl.readPixels(x, y, w, h, format, type, texels);
+        dst.buffer.takePixels(dst.offset ?? 0, packTexels(gl, src.texture, texels, w, h, dst.bytesPerRow));
+    }
     function pixels(src: Region, dst: Layout, size: GPUExtent3D) {
         const [x, y] = read(src);
         const [w, h] = extent(size);
+        if (src.texture.layout[3] !== 4 || src.texture.layout[2] !== gl.UNSIGNED_BYTE) return packedPixels(src, dst, x, y, w, h);
         const pitch = dst.bytesPerRow ?? w * 4;
         const b = new Uint8Array((h - 1) * pitch + w * 4);
         gl.pixelStorei(gl.PACK_ROW_LENGTH, pitch / 4);
@@ -116,7 +123,7 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
         const commands: Commands = [];
         return {
             beginRenderPass(desc: Parameters<typeof recordPass>[2]) {
-                return recordPass(gl, compile, desc, commands, touched);
+                return recordPass(gl, compile, desc, commands, touched, fail);
             },
             beginComputePass() {
                 throw new Error("WebGL2 cannot execute a compute pass");
@@ -247,7 +254,15 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
             },
         } as Pipeline;
     }
-    const scopes: GPUErrorFilter[] = [];
+    const scopes: { filter: GPUErrorFilter; error: Error | null }[] = [];
+    function pending(): Error | null {
+        const code = gl.getError();
+        return code === gl.NO_ERROR ? null : new Error(`WebGL2 error 0x${code.toString(16)}`);
+    }
+    function fail(message: string) {
+        const scope = scopes.at(-1);
+        if (scope) scope.error ??= new Error(message);
+    }
     const device = {
         webglFrameContext: handoff ? context : undefined,
         queue,
@@ -287,14 +302,22 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
         },
         createCommandEncoder: encoder,
         pushErrorScope(filter: GPUErrorFilter) {
-            scopes.push(filter);
+            const error = pending();
+            const outer = scopes.at(-1);
+            if (outer && error) outer.error ??= error;
+            scopes.push({ filter, error: null });
         },
         async popErrorScope() {
-            if (!scopes.pop()) throw new Error("Missing graphics error scope");
-            const code = gl.getError();
-            return code === gl.NO_ERROR ? null : new Error(`WebGL2 error 0x${code.toString(16)}`);
+            const scope = scopes.pop();
+            if (!scope) throw new Error("Missing graphics error scope");
+            return scope.error ?? pending();
         },
     };
     const surface = handoff ? { ...context, canvas: display } : context;
     return { device: device as unknown as GPUDevice, context: surface as unknown as GPUCanvasContext };
+}
+
+export function withoutCompletionWaits(device: GPUDevice): GPUDevice {
+    const queue = { ...(device.queue as unknown as Record<string, unknown>), onSubmittedWorkDone: async () => {} };
+    return { ...(device as unknown as Record<string, unknown>), queue } as unknown as GPUDevice;
 }

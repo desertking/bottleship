@@ -1,4 +1,4 @@
-import { BufferResource, type View } from "./resources";
+import { BufferResource, linearSamplers, type View } from "./resources";
 import { link, type Stage } from "./shaders";
 
 type GL = WebGL2RenderingContext;
@@ -221,6 +221,7 @@ export function recordPass(
     desc: Pass,
     commands: (() => void)[],
     target: (view: View) => void,
+    fail: (message: string) => void = () => {},
 ) {
     let pipeline: Pipeline;
     let applied: Pipeline | undefined;
@@ -330,6 +331,7 @@ export function recordPass(
                 const { key: [group, id], sampler, location } = data.images[unit];
                 const v = groups[group].bindings.get(id) as View;
                 const t = v.texture;
+                let rebound = false;
                 const max = v.levels ? v.mipLevel + v.levels - 1 : t.mipLevelCount - 1;
                 if (textures[unit] !== t || t.baseLevel !== v.mipLevel || t.maxLevel !== max) {
                     if (activeUnit !== unit) {
@@ -339,6 +341,7 @@ export function recordPass(
                     if (textures[unit] !== t) {
                         gl.bindTexture(t.target, t.handle);
                         textures[unit] = t;
+                        rebound = true;
                     }
                     if (t.baseLevel !== v.mipLevel) {
                         gl.texParameteri(t.target, gl.TEXTURE_BASE_LEVEL, v.mipLevel);
@@ -353,7 +356,9 @@ export function recordPass(
                 if (samplers[unit] !== filter) {
                     gl.bindSampler(unit, filter);
                     samplers[unit] = filter;
+                    rebound = true;
                 }
+                if (rebound && t.unfilterable && filter && linearSamplers.has(filter)) fail(`WebGL2 cannot filter ${t.format} linearly`);
                 if (!p.unitsAssigned) gl.uniform1i(location, unit);
             }
             p.unitsAssigned = true;
