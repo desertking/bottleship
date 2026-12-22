@@ -21,12 +21,14 @@ import { Bass } from "../../../src/worker/modules/bass";
 import { BinkW32 } from "../../../src/worker/modules/binkw32";
 import { Comctl32 } from "../../../src/worker/modules/comctl32";
 import { Comdlg32 } from "../../../src/worker/modules/comdlg32";
+import { Crtdll } from "../../../src/worker/modules/crtdll";
 import { D3dxof } from "../../../src/worker/modules/d3dxof";
 import { D3dx9 } from "../../../src/worker/modules/d3dx9";
 import { DbgHelp } from "../../../src/worker/modules/dbghelp";
 import { DInput } from "../../../src/worker/modules/dinput/dinput";
 import { DMusic } from "../../../src/worker/modules/dmusic";
 import { DPlayX } from "../../../src/worker/modules/dplayx/dplayx";
+import { Dpnet } from "../../../src/worker/modules/dpnet/dpnet";
 import { DSound } from "../../../src/worker/modules/dsound/dsound";
 import { GdiPlus } from "../../../src/worker/modules/gdiplus";
 import { ImageHlp } from "../../../src/worker/modules/imagehlp";
@@ -90,8 +92,8 @@ export function registerGoldenParticipants() {
     const bass = new Bass();
     Object.assign(bass, { process });
     for (const owner of [
-        new Avifil32(), bass, new BinkW32(), new Comctl32(), new Comdlg32(), new D3dx9(), new D3dxof(), new DbgHelp(),
-        new DInput(), new DMusic(), new DPlayX(), dsound, new GdiPlus(),
+        new Avifil32(), bass, new BinkW32(), new Comctl32(), new Comdlg32(), new Crtdll(), new D3dx9(), new D3dxof(), new DbgHelp(),
+        new DInput(), new DMusic(), new DPlayX(), new Dpnet(), dsound, new GdiPlus(),
         new ImageHlp(), new Imm32(), new Msacm32(), new Msvcp90(), new Msvcrt(), new Msvfw32(),
         new Ole32(), new Oleaut32(), new Quartz(), new SmackW32(), new Version(),
         new WinMM(), new XInput1_3(), new Netapi32(), new Tapi32(), new Wtsapi32(), new OpenAL(), new ALUT(),

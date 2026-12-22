@@ -14,3 +14,4 @@ resources have additional tests in the existing per-module suites.
 Keep historical fixture bytes when changing a schema. Add the migration, then
 add a fixture for the newly shipped version. The tests should continue reading
 the previous version.
+`directplay8-crtdll.bss` pins the CRTDLL participant and a DirectPlay8 section with an initialized peer, an address and a parked callback thread.
