@@ -38,7 +38,7 @@ export class WebGPUBackend implements RenderBackend {
     get kind(): "webgpu" | "webgl2" { return this.webgl2 ? "webgl2" : "webgpu"; }
 
     async initializeWebGL2(canvas: OffscreenCanvas, handoff = false): Promise<void> {
-        const { createWebGL2Device } = await import("../webgl2/device");
+        const { createWebGL2Device, withoutCompletionWaits } = await import("../webgl2/device");
         const { context, device } = await createWebGL2Device(canvas, handoff);
         this.webgl2 = true;
         this.context = context;
@@ -48,6 +48,10 @@ export class WebGPUBackend implements RenderBackend {
         this.bcSupported = false;
         this.configureContext();
         this.createDeviceResources();
+        setD3D9MsaaCapabilityContract(null);
+        setD3D9FloatCapabilityContract(null);
+        setD3D9VolumeCapabilityContract(null);
+        await probeD3D9WebGpuCapabilities(withoutCompletionWaits(device), () => this.device === device);
     }
 
     private device: GPUDevice | null = null;
