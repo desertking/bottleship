@@ -45,7 +45,20 @@ export function createTranslator(instance: WebAssembly.Instance) {
 type Compile = Awaited<ReturnType<typeof shaderCompiler>>;
 export type Stage = { module: { code: string }; entryPoint?: string };
 
-export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs?: Stage) {
+type Linked = ReturnType<typeof linkProgram>;
+/** @transient(GL programs of one context, which die with it) */
+const programs = new WeakMap<WebGL2RenderingContext, Map<string, Linked>>();
+
+export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs?: Stage): Linked {
+    let cache = programs.get(gl);
+    if (!cache) programs.set(gl, cache = new Map());
+    const key = [vs.module.code, vs.entryPoint ?? "", fs?.module.code ?? "", fs?.entryPoint ?? "", fs ? "1" : "0"].join("\0");
+    let linked = cache.get(key);
+    if (!linked) cache.set(key, linked = linkProgram(gl, compile, vs, fs));
+    return linked;
+}
+
+function linkProgram(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs?: Stage) {
     const program = gl.createProgram();
     if (!program) throw new Error("WebGL2 program allocation failed");
     const blocks: { index: number; key: Key; size: number }[] = [];
