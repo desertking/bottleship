@@ -53,6 +53,8 @@ export const REVISION: Revision = {
 export interface TreeBuilder {
     /** The entry of _BuildHierarchy. */
     entry: number;
+    /** The code of the recursion: Split, Subdivide and _BuildHierarchy. */
+    code: readonly [number, number];
     /** The counter of nodes, the constant 0.5, and the builder's virtual functions from the second one on. */
     sites: readonly number[];
 }
@@ -93,6 +95,7 @@ export function findTreeBuilder(code: Uint8Array, base: number, revision: Revisi
     if (halves.some(address => address !== halves[0])) return null;
     return {
         entry: base + hierarchy + revision.build,
+        code: [base + hierarchy, base + hierarchy + revision.hierarchy.bytes],
         sites: [view.getUint32(hierarchy + revision.counter, true), halves[0]!, ...[globalBox, ...values, validate].map(at => base + at)],
     };
 }

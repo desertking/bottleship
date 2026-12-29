@@ -149,6 +149,77 @@ export function validatePrologueBytes(bytes: Uint8Array): string | null {
     return null;
 }
 
+/** What a filter calls until it has its stub: xor eax,eax / ret, "run the original". */
+const DECLINE = Uint8Array.of(0x31, 0xc0, 0xc3);
+const jump = (from: number, to: number): Uint8Array => {
+    const code = Uint8Array.of(0xe9, 0, 0, 0, 0);
+    new DataView(code.buffer).setInt32(1, to - (from + 5), true);
+    return code;
+};
+
+/** Where the jump at `address` goes, or 0 if there is none. */
+export function jumpTarget(mem: Uint8Array, address: number): number {
+    if (mem[address] !== 0xe9) return 0;
+    return (address + 5 + new DataView(mem.buffer, mem.byteOffset).getInt32(address + 1, true)) >>> 0;
+}
+
+export type FilterRequest = Pick<PatchRequest, 'libId' | 'functionName' | 'moduleName' | 'targetAddress'>
+    & Required<Pick<PatchRequest, 'prologueLen' | 'entryFilter'>>;
+
+/** Put a filter in front of a function (HookedFunction.bindAtEntry). It declines until bindFilter. */
+export function applyFilter(ctx: PatchContext, req: FilterRequest): Uint8Array | null {
+    const mem = ctx.getMemory();
+    if (!mem) return null;
+    const { targetAddress: target, prologueLen, entryFilter } = req;
+    const originalBytes = mem.slice(target, target + 16);
+    const prologue = originalBytes.slice(0, prologueLen);
+    const reason = validatePrologueBytes(prologue);
+    if (reason) {
+        Logger.error(LogCategory.SYSTEM, `[HLE-lib] applyFilter: refused for ${req.libId}:${req.functionName}: ${reason}`);
+        return null;
+    }
+    // The gate, the trampoline, and the filter.
+    const gate = ctx.thunkGenerator.findCodeAtEnd(mem, 256), trampoline = gate + 16, body = gate + 48;
+    const filter = entryFilter({
+        mem, targetAddress: target, stubAddress: gate, trampolineAddress: trampoline,
+        allocCode: size => {
+            if (body + size > gate + 256) throw new Error(`the filter of ${req.libId}:${req.functionName} is too long`);
+            return body;
+        },
+    });
+    if (!filter) return null;
+    writeGuestCode(mem, DECLINE, gate);
+    writeGuestCode(mem, prologue, trampoline);
+    writeGuestCode(mem, jump(trampoline + prologueLen, target + prologueLen), trampoline + prologueLen);
+    writeGuestCode(mem, jump(target, filter), target);
+    return originalBytes;
+}
+
+/** Give a filter its stub. One that came with a savestate has it already. */
+export function bindFilter(
+    ctx: PatchContext, req: FilterRequest & Pick<PatchRequest, 'callingConvention' | 'argCount' | 'handler'>, originalBytes: Uint8Array,
+): PatchHandle | null {
+    const mem = ctx.getMemory();
+    const filter = mem ? jumpTarget(mem, req.targetAddress) : 0;
+    if (!mem || !filter) return null;
+    const gate = filter & ~0xff;
+    const module = `${req.libId}-hle@${req.moduleName}`;
+    let stubAddress = jumpTarget(mem, gate);
+    if (!stubAddress) {
+        const stub = ctx.thunkGenerator.allocateOneStub(module, req.functionName, req.argCount, req.callingConvention);
+        stubAddress = stub.address;
+        if (!writeGuestCode(mem, stub.code, stubAddress)) return null;
+    }
+    ctx.dispatcher.register(module, req.functionName, req.handler);
+    ctx.dispatcher.applyPendingRegistrations?.();
+    if (!jumpTarget(mem, gate)) writeGuestCode(mem, jump(gate, stubAddress), gate);
+    return {
+        libId: req.libId, functionName: req.functionName, moduleName: req.moduleName ?? '', targetAddress: req.targetAddress,
+        stubAddress, originalBytes, functionId: ctx.thunkGenerator.getStubByAddress(stubAddress)?.functionId ?? -1,
+        trampolineAddress: gate + 16,
+    };
+}
+
 /**
  * Apply a single patch. Returns the PatchHandle on success, or null if the
  * environment isn't ready (e.g. memory not yet available).

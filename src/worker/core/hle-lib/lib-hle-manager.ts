@@ -21,7 +21,8 @@ import type { ThunkGenerator } from '../thunking/thunk-generator';
 import { EmulatorConfig } from '../emulator-config-manager';
 import { runDetector } from './lib-detector';
 import { libRegistry } from './lib-registry';
-import { applyPatch, PatchContext } from './lib-patcher';
+import { applyFilter, applyPatch, bindFilter, jumpTarget, type FilterRequest, PatchContext } from './lib-patcher';
+import { savestatesEnabled } from '../../savestate/participant';
 import { applyNativeLeaves, findNativeLeaves, type NativeLeafSite, applyNativeSplices } from './native-leaves';
 import {
     LiveShadowView,
@@ -39,7 +40,7 @@ import {
 import { preemptionManager } from '../cpu/preemption-manager';
 import { writeGuestCode } from '../memory/guest-code';
 import { MEM_THUNK_CODE_BASE, MEM_ROM_BASE } from '../cpu/emulator-config';
-import type { HleReportEntry, HookedFunction, LibMatch, PatchHandle, ShadowHookStatus, ShadowSite, ShadowSpec } from './types';
+import type { HleReportEntry, HookedFunction, LibDescriptor, LibMatch, PatchHandle, ShadowHookStatus, ShadowSite, ShadowSpec } from './types';
 
 interface ManagerInit {
     dispatcher: ThunkDispatcher;
@@ -74,6 +75,8 @@ class LibHleManager {
     /** Static CRT leaves replaced in place (native-leaves.ts) — they run as guest code, so
      *  there is no hit count, only where they were replaced. */
     private nativeLeafSites: NativeLeafSite[] = [];
+    /** Filters that were put in when a module loaded (HookedFunction.bindAtEntry), and are bound by onEntryPoint. */
+    private filters: Array<{ request: FilterRequest; descriptor: LibDescriptor; originalBytes: Uint8Array }> = [];
 
     initialize(init: ManagerInit): void {
         this.init = init;
@@ -217,7 +220,57 @@ class LibHleManager {
 
             if (this.applyMatch(match)) patched = true;
         }
+        // With savestates, the stubs of a session are part of what a state has to agree with.
+        if (!savestatesEnabled()) this.bindFilters();
         return patched;
+    }
+
+    /** The program is about to start, or to go on from a savestate. */
+    onEntryPoint(restored: boolean, modules: readonly LoadedPEModule[], threadIn: (start: number, end: number) => number | null): void {
+        if (!this.init) return;
+        if (restored) this.filterRestored(modules, threadIn);
+        this.bindFilters();
+    }
+
+    /**
+     * Memory is now that of the savestate. A module that has the original code gets the filter that it would
+     * have got when it loaded. The resolver compares the whole code, so one with a filter does not match.
+     */
+    private filterRestored(modules: readonly LoadedPEModule[], threadIn: (start: number, end: number) => number | null): void {
+        const mem = this.init?.getMemory(), cfg = EmulatorConfig.getInstance().hleLibs;
+        if (!mem) return;
+        this.filters = this.filters.filter(({ request }) => jumpTarget(mem, request.targetAddress) !== 0);
+        if (!cfg.enable || cfg.logOnly) return;
+        for (const module of modules) {
+            // A patch in a DLL that was loaded at run time cannot be saved.
+            if (module.contentHash) continue;
+            for (const descriptor of libRegistry.getAll()) {
+                if (descriptor.id === this.init?.disabledLibId || !Object.values(descriptor.functions).some(f => f.bindAtEntry)) continue;
+                const match = runDetector(descriptor, module);
+                if (!match) continue;
+                const functionMatches = match.functionMatches.filter(({ name, code }) => {
+                    if (!descriptor.functions[name]?.bindAtEntry || !code) return false;
+                    const thread = threadIn(...code);
+                    if (thread !== null) Logger.log(LogCategory.SYSTEM, `[HLE-lib] ${descriptor.id}:${name}: thread ${thread} is in it, the original stays`);
+                    return thread === null;
+                });
+                this.applyMatch({ ...match, functionMatches });
+            }
+        }
+    }
+
+    private bindFilters(): void {
+        if (!this.init) return;
+        for (const { request, descriptor, originalBytes } of this.filters.splice(0)) {
+            const { functionName: name } = request, decl = descriptor.functions[name], handler = descriptor.handlers[name];
+            const handle = bindFilter(this.init, { ...request, handler, callingConvention: decl.callingConvention, argCount: decl.argCount }, originalBytes);
+            if (!handle) continue;
+            this.patches.set(LibHleManager.patchKey(descriptor.id, handle.moduleName, name), handle);
+            if (decl.hypercallHandlerId !== undefined && handle.functionId >= 0) {
+                hypercallDataManager.registerRawHandler(handle.functionId, decl.hypercallHandlerId);
+            }
+            Logger.log(LogCategory.SYSTEM, `[HLE-lib] Bound ${descriptor.id}:${name} at 0x${handle.targetAddress.toString(16)} (module=${handle.moduleName})`);
+        }
     }
 
     /** Kill switch for A/B: `setWorkerFlag('__noNativeLeaves', true)` before the image loads. */
@@ -255,6 +308,13 @@ class LibHleManager {
             const prologueLen = fm.prologueLen ?? decl.prologueLen;
             const entryFilter = fm.entryFilter ?? decl.entryFilter;
             const key = LibHleManager.patchKey(descriptor.id, module.name, fm.name);
+            if (decl.bindAtEntry && entryFilter && prologueLen !== undefined) {
+                const request = { libId: descriptor.id, functionName: fm.name, moduleName: module.name, targetAddress: fm.address, prologueLen, entryFilter };
+                const originalBytes = applyFilter(patchCtx, request);
+                if (originalBytes) this.filters.push({ request, descriptor, originalBytes });
+                patched ||= originalBytes !== null;
+                continue;
+            }
 
             // Guarded Inner-Loop HLE: shadow-enabled hooks derive their handler
             // from the kernel. The trampoline (prologueLen) is only needed for
@@ -665,6 +725,7 @@ class LibHleManager {
         this.hits.clear();
         this.shadowRuntimes.clear();
         this.nativeLeafSites = [];
+        this.filters = [];
         this.sentinelAddress = 0; // thunk region is rebuilt with the process
         this.warnedNoExport = false;
         // Descriptors hold per-site state resolved out of the old image (table addresses,

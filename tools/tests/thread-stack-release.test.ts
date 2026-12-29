@@ -376,6 +376,32 @@ describe("scheduler/thread-stack release — stale-reference gates", () => {
     });
 });
 
+test("a thread is in code that it runs or that its stack returns to", () => {
+    const { s, mem } = setup();
+    const id = spawn(s, mem), t = thread(s, id), view = new DataView(mem.buffer);
+    const at = (eip: number, esp: number) => { t.context = { ...t.context!, eip, esp }; return s.threadIn(0x401000, 0x402000); };
+    const top = t.stackTop - 0x100;
+    expect(at(0x402000, top)).toBeNull();
+    expect(at(0x401fff, top)).toBe(id);
+    view.setUint32(top + 0x40, 0x401234, true);
+    expect(at(0x500000, top)).toBe(id);
+    // What is below the stack pointer is no longer in use.
+    expect(at(0x500000, top + 0x44)).toBeNull();
+    // A fiber runs on a stack that the thread was not given.
+    view.setUint32(0x3000010, 0x401000, true);
+    expect(at(0x500000, 0x3000000)).toBe(id);
+    // The registers of the running thread are in the CPU.
+    (s as any).currentThreadId = id;
+    const { cpu } = (s as any).process.v86;
+    cpu.reg32[4] = top + 0x44;
+    expect(s.threadIn(0x401000, 0x402000)).toBeNull();
+    cpu.instruction_pointer[0] = 0x401000;
+    expect(s.threadIn(0x401000, 0x402000)).toBe(id);
+    kill(s, id);
+    (s as any).currentThreadId = 0;
+    expect(at(0x401000, top)).toBeNull();
+});
+
 function spawnBase(s: Scheduler, mem: Uint8Array): number {
     return thread(s, spawn(s, mem)).stackBase;
 }

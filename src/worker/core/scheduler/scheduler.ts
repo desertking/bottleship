@@ -2891,6 +2891,26 @@ export class Scheduler {
         return false;
     }
 
+    /** A thread that runs code in [start, end), or may return to it: a value on its stack points there. */
+    threadIn(start: number, end: number): number | null {
+        const cpu = this.getCpu(), mem = this.process?.getCurrentMemory();
+        if (!cpu || !mem) return this.threads.keys().next().value ?? null;
+        const words = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const inside = (address: number) => address >= start && address < end;
+        for (const t of this.threads.values()) {
+            if (t.state === ThreadState.TERMINATED) continue;
+            const live = t.id === this.currentThreadId;
+            const eip = (live ? cpuViews(cpu).instructionPointer[0]! : t.context?.eip ?? 0) >>> 0;
+            const esp = (live ? readEsp(cpu) : t.context?.esp ?? 0) >>> 0;
+            if (inside(eip)) return t.id;
+            const own = esp >= t.stackBase >>> 0 && esp < t.stackTop >>> 0;
+            const top = Math.min(own ? t.stackTop >>> 0 : esp + 0x10000, mem.length - 3);
+            // A stack pointer need not be aligned.
+            for (let at = esp; esp && at < top; at += 4) if (inside(words.getUint32(at, true))) return t.id;
+        }
+        return null;
+    }
+
     /**
      * Give a reaped thread's stack back — to the stack pool, or (past the pool ceiling)
      * to MemoryManager. Windows deallocates the stack when the thread terminates; holding

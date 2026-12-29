@@ -273,7 +273,7 @@ function invent() {
         values: at.values.map(v => ({ ...routine(v, 0x40, [0x10]), half: 0x10 })), validate: routine(at.validate, 0x10, []),
     };
     const BASE = 0x401000;
-    const found = { entry: BASE + 0x1c0, sites: [COUNTER_AT, HALF_AT, ...[at.globalBox, ...at.values, at.validate].map(v => BASE + v)] };
+    const found = { entry: BASE + 0x1c0, code: [BASE + 0x100, BASE + 0x300] as const, sites: [COUNTER_AT, HALF_AT, ...[at.globalBox, ...at.values, at.validate].map(v => BASE + v)] };
     return { code, data, revision, at, BASE, found };
 }
 

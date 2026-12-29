@@ -52,7 +52,7 @@ function resolve({ module }: ResolverModuleView): HookedFunctionMatch[] {
         const code = Mem.readBytes(base, section.virtualSize);
         const found = code && findTreeBuilder(code, base);
         if (!found) continue;
-        return [{ name: NAME, address: found.entry, entryFilter: info => writeFilter(info, found.sites) }];
+        return [{ name: NAME, address: found.entry, code: found.code, entryFilter: info => writeFilter(info, found.sites) }];
     }
     return [];
 }
@@ -116,6 +116,7 @@ export const opcodeDescriptor: LibDescriptor = {
             argCount: 4,
             required: false,
             prologueLen: 6,
+            bindAtEntry: true,
             hypercallHandlerId: HANDLER_OPCODE_TREE,
         },
     },

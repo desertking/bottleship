@@ -3,6 +3,7 @@
 
 import { deriveStackCleanupFromMangledName } from "./msvc-mangling";
 import { invalidateGuestCode, writeGuestCode } from "../memory/guest-code";
+import { MEM_THUNK_CODE_BASE, MEM_THUNK_CODE_SIZE } from "../cpu/emulator-config";
 
 export interface ThunkStub {
     address: number;
@@ -507,6 +508,19 @@ export class ThunkGenerator {
      */
     allocateRawCodeArea(sizeBytes: number): number {
         return this.bumpCode(Math.ceil(sizeBytes / 16) * 16);
+    }
+
+    /**
+     * Space at the end of the code region, far from the stubs. The address depends only on what was put
+     * there before, which guest memory itself shows: what is free is zero.
+     */
+    findCodeAtEnd(mem: Uint8Array, sizeBytes: number): number {
+        const size = Math.ceil(sizeBytes / 256) * 256;
+        const end = Math.min(mem.length, MEM_THUNK_CODE_BASE + MEM_THUNK_CODE_SIZE);
+        for (let at = end - size; at >= this.currentAddress + 0x10000; at -= 256) {
+            if (mem.subarray(at, at + size).every(byte => byte === 0)) return at;
+        }
+        throw new Error('[ThunkGenerator] no space at the end of the code region');
     }
 
     getStubById(id: number): ThunkStub | undefined {

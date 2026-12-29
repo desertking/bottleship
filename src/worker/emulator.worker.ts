@@ -2475,6 +2475,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       } finally {
         if (loadFailed === null) {
           const restored = (globalThis as { __bsSavestateRestored?: { kind?: string } }).__bsSavestateRestored?.kind === "restored";
+          libHleManager.onEntryPoint(restored, system.process?.moduleRegistry.getAllModules() ?? [], (start, end) => system.scheduler.threadIn(start, end));
           if (restored) await system.process?.loader.relinkRestoredImages();
           resumeEmulator();
         }

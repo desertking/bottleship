@@ -116,6 +116,13 @@ export interface HookedFunction {
      */
     externallyResolved?: boolean;
     /**
+     * For a hook that is an entry filter in front of a native handler, whose handler answers 0 to run the
+     * original: put the filter in when the module loads, but give it its stub only when the program is
+     * about to start. A savestate then loads with and without the hook, and the hook is put into a state
+     * that was taken without it. The filter's address is the same in every session, and with it the image.
+     */
+    bindAtEntry?: boolean;
+    /**
      * Instruction-boundary byte length of the function prologue (≥5, ≤15),
      * measured during RE (`re disasm`). When present, the patcher builds a
      * TRAMPOLINE (relocated prologue + JMP back) so the framework can invoke
@@ -348,6 +355,8 @@ export interface HookedFunctionMatch {
     prologueLen?: number;
     /** The entry filter for this copy, where it needs what the resolver found. */
     entryFilter?: HookedFunction['entryFilter'];
+    /** The code [start, end) that no thread may be in when the hook is put into a savestate. */
+    code?: readonly [number, number];
 }
 
 export interface LibMatch {
