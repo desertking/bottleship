@@ -19,8 +19,8 @@
  * The function has no result. What differs afterwards is what its convention leaves open: EAX, ECX, EDX,
  * the flags, the x87 condition and exception flags, and the stack below the call.
  *
- * Opt in with `setWorkerFlag('__opcodeHle', true)` before the image loads. Without it, and with savestates
- * enabled, the program is not touched.
+ * Opt in with `setWorkerFlag('__opcodeHle', true)` before the image loads. Without it the program is not
+ * touched.
  */
 
 import { savestatesEnabled } from '../../../../savestate/participant';
@@ -42,8 +42,10 @@ const optedIn = (): boolean => (globalThis as { __opcodeHle?: boolean }).__opcod
 
 function resolve({ module }: ResolverModuleView): HookedFunctionMatch[] {
     if (!optedIn() || !hypercallDataManager.hasNativeHandler(HANDLER_OPCODE_TREE)) return [];
-    // As for zlib-inflate: a module that is patched here cannot always be saved.
-    if (savestatesEnabled()) return [];
+    // A DLL that is loaded while the program runs cannot be saved with a patch in it. Everything else is:
+    // the filter, the trampoline and the changed entry are guest memory, and where a session that loads
+    // the state has no such kernel, the stub answers 0 and the filter runs the original.
+    if (savestatesEnabled() && module.unsaved) return [];
     for (const section of module.sections ?? []) {
         if ((section.characteristics & IMAGE_SCN_MEM_EXECUTE) === 0) continue;
         const base = module.baseAddress + section.virtualAddress;

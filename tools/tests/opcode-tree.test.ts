@@ -299,7 +299,7 @@ test("the library is found by all of its routines, wherever its addresses point"
     expect(findTreeBuilder(code.subarray(0, 0x3008), BASE, revision)).toBeNull();
 });
 
-test("nothing is looked for unless the switch is on, nor with savestates", () => {
+test("nothing is looked for unless the switch is on, nor in a module that could not be saved", () => {
     const flags = globalThis as { __opcodeHle?: boolean; __savestates?: boolean };
     const module = { name: "game.exe", baseAddress: IMAGE_BASE - 0x1000, sections: [
         { name: ".text", virtualAddress: 0x1000, virtualSize: STACK - 0x100000 - IMAGE_BASE, characteristics: 0x60000020 },
@@ -317,9 +317,14 @@ test("nothing is looked for unless the switch is on, nor with savestates", () =>
         expect([found(), reads]).toEqual([[], 0]);
         flags.__opcodeHle = true;
         if (image) mem.set([0xff, 0x05], entry), view.setUint32(entry + 2, counter, true);
-        expect([found().map(match => match.address), reads]).toEqual([image ? [entry] : [], 1]);
-        flags.__savestates = true;
+        for (const savestates of [false, true]) {
+            flags.__savestates = savestates;
+            expect([found().map(match => match.address), reads]).toEqual([image ? [entry] : [], 1]);
+        }
+        module.unsaved = "has no content hash";
         expect([found(), reads]).toEqual([[], 0]);
+        flags.__savestates = false;
+        expect([found().length, reads]).toEqual([image ? 1 : 0, 1]);
     } finally {
         delete flags.__opcodeHle;
         flags.__savestates = __savestates;
